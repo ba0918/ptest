@@ -149,4 +149,28 @@ mod tests {
 
         assert!(parsed.is_err());
     }
+
+    #[test]
+    fn option_without_its_value_is_a_usage_error() {
+        assert!(parse(&args(&["list", "--filter"])).is_err());
+        assert!(parse(&args(&["list", "--format"])).is_err());
+    }
+
+    #[test]
+    fn missing_subcommand_is_a_usage_error() {
+        assert!(parse(&args(&[])).is_err());
+    }
+
+    #[test]
+    fn usage_error_is_jsonl_only_when_jsonl_format_was_given() {
+        let error = |list: &[&str]| parse(&args(list)).unwrap_err().format;
+
+        assert_eq!(
+            error(&["list", "--format", "jsonl", "--bogus"]),
+            Format::Jsonl
+        );
+        assert_eq!(error(&["list", "--bogus"]), Format::Text);
+        assert_eq!(error(&["list", "--format", "xml"]), Format::Text);
+        assert_eq!(error(&["run", "--format", "jsonl"]), Format::Jsonl);
+    }
 }

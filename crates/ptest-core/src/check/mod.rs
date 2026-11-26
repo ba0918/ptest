@@ -795,4 +795,40 @@ mod tests {
     fn test_on_a_constant_is_an_attribute_error() {
         assert_attribute_error("#[Test]\nconst X = 1;\n");
     }
+
+    /// 権限を無視できる利用者(root など)では読めない状況を作れないので、そのときは `false`。
+    fn make_unreadable(path: &Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::read_dir(path).is_err() && fs::read(path).is_err()
+    }
+
+    #[test]
+    fn unreadable_php_file_is_reported_as_a_syntax_error() {
+        let project = Project::new().file("tests/secret.php", "<?php\n");
+        if !make_unreadable(&project.root().join("tests/secret.php")) {
+            return;
+        }
+
+        let problems = project.problems();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax]);
+        assert_eq!(problems[0].locations, vec![at("tests/secret.php", 1)]);
+    }
+
+    #[test]
+    fn unreadable_directory_is_reported_as_a_syntax_error() {
+        let project = Project::new().file("tests/locked/a.php", "<?php\n");
+        let locked = project.root().join("tests/locked");
+        if !make_unreadable(&locked) {
+            return;
+        }
+
+        let problems = project.problems();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax], "{problems:?}");
+        assert!(problems[0].message.contains("tests/locked"), "{problems:?}");
+    }
 }
