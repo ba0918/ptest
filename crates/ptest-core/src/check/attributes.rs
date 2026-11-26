@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::discovery::DiscoveredFile;
-use crate::discovery::attribute::{AttrArgs, AttrKind, CaseFact, CaseKey};
+use crate::discovery::attribute::{ArgError, AttrArgs, AttrKind, CaseFact, CaseKey};
 use crate::discovery::collect::{AttributeFact, Facts, FunctionFact, Placement, Target};
 use crate::problem::{Location, Problem, ProblemKind};
 
@@ -56,7 +56,8 @@ impl Found<'_> {
 /// 属性1つについて、引数の書き方と、付いている対象の種類を見る。
 fn check_attribute(found: &mut Found<'_>, attribute: &AttributeFact) {
     let name = attribute.kind.name();
-    if let Err(reason) = &attribute.args {
+    if let Err(error) = attribute.args {
+        let reason = arg_error_text(attribute.kind, error);
         found.add(
             &[attribute.line],
             format!(
@@ -280,4 +281,40 @@ fn repeated_keys(cases: &[CaseFact]) -> Vec<String> {
         }
     }
     repeated
+}
+
+/// 引数が書ける式でない理由の説明。
+fn arg_error_text(kind: AttrKind, error: ArgError) -> String {
+    match error {
+        ArgError::Named => "属性の引数に名前は付けられません".to_owned(),
+        ArgError::Spread => "属性の引数に展開や参照は使えません".to_owned(),
+        ArgError::Count => match kind {
+            AttrKind::Test => "#[Test] に渡せる引数は表示名の1つだけです".to_owned(),
+            AttrKind::Skip => "#[Skip] に渡せる引数は理由の1つだけです".to_owned(),
+            AttrKind::CasesFrom => {
+                "#[CasesFrom] には、組を返す関数の名前を1つ渡してください".to_owned()
+            }
+            AttrKind::Throws => "#[Throws] には、例外のクラス名を1つ渡してください".to_owned(),
+            AttrKind::Cases => "#[Cases] には、組の配列を1つ渡してください".to_owned(),
+            AttrKind::BeforeEach | AttrKind::Isolated => {
+                format!("#[{}] は引数を取りません", kind.name())
+            }
+        },
+        ArgError::NotString => {
+            "表示名、理由、関数名は、文字列をそのまま書いてください(定数や式は使えません)"
+                .to_owned()
+        }
+        ArgError::NotClassName => {
+            "#[Throws] の引数は、クラス名::class の形で書いてください".to_owned()
+        }
+        ArgError::CasesNotArray => {
+            "#[Cases] の引数は、組の配列をそのまま書いてください(定数や式は使えません)".to_owned()
+        }
+        ArgError::CasesSpread => "#[Cases] の組の一覧に、展開や参照は使えません".to_owned(),
+        ArgError::CaseKey => "組のキーは、文字列か整数をそのまま書いてください".to_owned(),
+        ArgError::CaseNotArray => {
+            "組は配列をそのまま書いてください(定数や式は使えません)".to_owned()
+        }
+        ArgError::CaseSpread => "組の中に、展開や参照は使えません".to_owned(),
+    }
 }

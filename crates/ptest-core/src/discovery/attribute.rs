@@ -89,49 +89,73 @@ pub struct CaseFact {
     pub elements: usize,
 }
 
+/// 属性の引数が「書ける式」でない理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgError {
+    /// 名前付き引数を使っている。
+    Named,
+    /// 展開(`...`)や参照を使っている。
+    Spread,
+    /// 引数の数が違う。
+    Count,
+    /// 表示名、理由、関数名が、そのまま書いた文字列でない。
+    NotString,
+    /// `#[Throws]` の引数が `クラス名::class` の形でない。
+    NotClassName,
+    /// `#[Cases]` の引数が、そのまま書いた配列でない。
+    CasesNotArray,
+    /// `#[Cases]` の組の一覧に展開や参照がある。
+    CasesSpread,
+    /// 組のキーが、そのまま書いた文字列か整数でない。
+    CaseKey,
+    /// 組が、そのまま書いた配列でない。
+    CaseNotArray,
+    /// 組の中に展開や参照がある。
+    CaseSpread,
+}
+
 /// 属性の引数を読む。仕様の「書ける式」でなければ、その理由を返す。
 /// `resolve_class` は、ソースに書かれたクラス名を、名前空間と `use` で解決する。
 pub fn read_args(
     kind: AttrKind,
     attribute: &Attribute<'_, '_>,
     resolve_class: &dyn Fn(&Name<'_, '_>) -> Option<String>,
-) -> Result<AttrArgs, String> {
+) -> Result<AttrArgs, ArgError> {
     let values = positional_values(&attribute.args)?;
     match kind {
         AttrKind::Test => match values.as_slice() {
             [] => Ok(AttrArgs::Test { name: None }),
             [name] => Ok(AttrArgs::Test {
-                name: Some(literal_string(name).ok_or("表示名は文字列をそのまま書いてください")?),
+                name: Some(literal_string(name).ok_or(ArgError::NotString)?),
             }),
-            _ => Err("#[Test] に渡せる引数は表示名の1つだけです".to_owned()),
+            _ => Err(ArgError::Count),
         },
         AttrKind::BeforeEach | AttrKind::Isolated => match values.as_slice() {
             [] => Ok(AttrArgs::Empty),
-            _ => Err(format!("#[{}] は引数を取りません", kind.name())),
+            _ => Err(ArgError::Count),
         },
         AttrKind::Skip => match values.as_slice() {
             [] => Ok(AttrArgs::Skip(None)),
             [reason] => Ok(AttrArgs::Skip(Some(
-                literal_string(reason).ok_or("スキップの理由は文字列をそのまま書いてください")?,
+                literal_string(reason).ok_or(ArgError::NotString)?,
             ))),
-            _ => Err("#[Skip] に渡せる引数は理由の1つだけです".to_owned()),
+            _ => Err(ArgError::Count),
         },
         AttrKind::CasesFrom => match values.as_slice() {
             [function] => Ok(AttrArgs::CasesFrom(
-                literal_string(function).ok_or("関数名は文字列をそのまま書いてください")?,
+                literal_string(function).ok_or(ArgError::NotString)?,
             )),
-            _ => Err("#[CasesFrom] には、組を返す関数の名前を1つ渡してください".to_owned()),
+            _ => Err(ArgError::Count),
         },
         AttrKind::Throws => match values.as_slice() {
             [class] => Ok(AttrArgs::Throws(
-                class_constant(class, resolve_class)
-                    .ok_or("#[Throws] の引数は、クラス名::class の形で書いてください")?,
+                class_constant(class, resolve_class).ok_or(ArgError::NotClassName)?,
             )),
-            _ => Err("#[Throws] には、例外のクラス名を1つ渡してください".to_owned()),
+            _ => Err(ArgError::Count),
         },
         AttrKind::Cases => match values.as_slice() {
             [cases] => read_cases(cases).map(AttrArgs::Cases),
-            _ => Err("#[Cases] には、組の配列を1つ渡してください".to_owned()),
+            _ => Err(ArgError::Count),
         },
     }
 }
@@ -156,31 +180,29 @@ fn class_constant(
 }
 
 /// `#[Cases]` の引数(組の配列)を読む。
-fn read_cases(expr: &Expr<'_, '_>) -> Result<Vec<CaseFact>, String> {
+fn read_cases(expr: &Expr<'_, '_>) -> Result<Vec<CaseFact>, ArgError> {
     let ExprKind::Array(elements) = &expr.kind else {
-        return Err(
-            "#[Cases] の引数は、組の配列をそのまま書いてください(定数や式は使えません)".to_owned(),
-        );
+        return Err(ArgError::CasesNotArray);
     };
     elements.iter().map(read_case).collect()
 }
 
-fn read_case(element: &ArrayElement<'_, '_>) -> Result<CaseFact, String> {
+fn read_case(element: &ArrayElement<'_, '_>) -> Result<CaseFact, ArgError> {
     let ArrayElementKind::Value(value) = &element.kind else {
-        return Err("#[Cases] の組の一覧に、展開や参照は使えません".to_owned());
+        return Err(ArgError::CasesSpread);
     };
     let key = match &element.key {
         None => CaseKey::Implicit,
-        Some(key) => case_key(key).ok_or("組のキーは、文字列か整数をそのまま書いてください")?,
+        Some(key) => case_key(key).ok_or(ArgError::CaseKey)?,
     };
     let ExprKind::Array(items) = &value.kind else {
-        return Err("組は配列をそのまま書いてください(定数や式は使えません)".to_owned());
+        return Err(ArgError::CaseNotArray);
     };
     if items
         .iter()
         .any(|item| !matches!(item.kind, ArrayElementKind::Value(_)))
     {
-        return Err("組の中に、展開や参照は使えません".to_owned());
+        return Err(ArgError::CaseSpread);
     }
     Ok(CaseFact {
         key,
@@ -221,15 +243,15 @@ fn integer_string(text: &str) -> Option<i64> {
 /// 引数を、名前なしで並べた値として取り出す。名前付き引数や展開は書けない。
 fn positional_values<'a, 'arena, 'src>(
     args: &'a [Arg<'arena, 'src>],
-) -> Result<Vec<&'a Expr<'arena, 'src>>, String> {
+) -> Result<Vec<&'a Expr<'arena, 'src>>, ArgError> {
     args.iter()
         .map(|arg| {
             if arg.name.is_some() {
-                return Err("属性の引数に名前は付けられません".to_owned());
+                return Err(ArgError::Named);
             }
             match &arg.kind {
                 ArgKind::Value(expr) => Ok(expr),
-                _ => Err("属性の引数に展開や参照は使えません".to_owned()),
+                _ => Err(ArgError::Spread),
             }
         })
         .collect()

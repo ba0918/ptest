@@ -16,7 +16,7 @@ use php_lexer::{Lexer, TokenKind};
 use php_rs_parser::source_map::SourceMap;
 use php_rs_parser::{ParseOptions, PhpVersion};
 
-use super::attribute::{AttrArgs, AttrKind, CaseFact, CaseKey, read_args};
+use super::attribute::{ArgError, AttrArgs, AttrKind, CaseFact, CaseKey, read_args};
 use crate::php_version::SyntaxVersion;
 
 /// 1つのファイルから集めた情報。
@@ -96,7 +96,7 @@ pub struct AttributeFact {
     /// 属性の名前のある行。
     pub line: u32,
     /// 引数。書ける式でなければ、その理由。
-    pub args: Result<AttrArgs, String>,
+    pub args: Result<AttrArgs, ArgError>,
 }
 
 /// 解析に失敗した位置と説明。
@@ -194,21 +194,27 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
             };
             let mut is_test = false;
             for attribute in facts.attributes_of(index) {
-                match (attribute.kind, &attribute.args) {
-                    (AttrKind::Test, args) => {
-                        is_test = true;
-                        if let Ok(AttrArgs::Test { name: Some(name) }) = args {
+                if attribute.kind == AttrKind::Test {
+                    is_test = true;
+                }
+                if attribute.kind == AttrKind::Isolated {
+                    info.isolated = true;
+                }
+                // 引数が書ける式でないものは、実行前のエラーとして別に報告する
+                let Ok(args) = &attribute.args else {
+                    continue;
+                };
+                match args {
+                    AttrArgs::Test { name } => {
+                        if let Some(name) = name {
                             info.name.clone_from(name);
                         }
                     }
-                    (AttrKind::Isolated, _) => info.isolated = true,
-                    (_, Ok(AttrArgs::Skip(reason))) => info.skip_reason.clone_from(reason),
-                    (_, Ok(AttrArgs::Throws(class))) => info.throws = Some(class.clone()),
-                    (_, Ok(AttrArgs::CasesFrom(function))) => {
-                        info.cases_from = Some(function.clone());
-                    }
-                    (_, Ok(AttrArgs::Cases(cases))) => info.cases = Some(case_labels(cases)),
-                    _ => {}
+                    AttrArgs::Skip(reason) => info.skip_reason.clone_from(reason),
+                    AttrArgs::Throws(class) => info.throws = Some(class.clone()),
+                    AttrArgs::CasesFrom(function) => info.cases_from = Some(function.clone()),
+                    AttrArgs::Cases(cases) => info.cases = Some(case_labels(cases)),
+                    AttrArgs::Empty => {}
                 }
             }
             is_test.then_some(info)
