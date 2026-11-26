@@ -1,0 +1,476 @@
+//! 設定ファイル `ptest.toml` の読み込み。
+
+use std::fs;
+use std::io::ErrorKind;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
+
+use toml::de::{DeTable, DeValue};
+
+use crate::problem::{Location, Problem, ProblemKind};
+
+/// 設定ファイルの名前。プロジェクトのルートに置く。
+pub const CONFIG_FILE: &str = "ptest.toml";
+
+/// 設定に書かれていないときに使う準備ファイル。
+const DEFAULT_BOOTSTRAP: &str = "vendor/autoload.php";
+
+/// 既定値と設定ファイルを合わせた設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// テストのディレクトリ(プロジェクトのルートからの相対パスで書かれたまま)。
+    pub tests: Vec<PathBuf>,
+    /// カバレッジで計装の対象にするディレクトリ。
+    pub sources: Vec<PathBuf>,
+    /// php ワーカーの起動に使うコマンド。
+    pub php: String,
+    /// 準備ファイル。`None` は準備ファイルなし。
+    pub bootstrap: Option<PathBuf>,
+    pub workers: NonZeroUsize,
+    pub timeout_secs: NonZeroU64,
+    pub fail_on_warning: bool,
+}
+
+/// 設定の項目。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Tests,
+    Sources,
+    Php,
+    Bootstrap,
+    Workers,
+    Timeout,
+    FailOnWarning,
+}
+
+impl Key {
+    const ALL: [Key; 7] = [
+        Key::Tests,
+        Key::Sources,
+        Key::Php,
+        Key::Bootstrap,
+        Key::Workers,
+        Key::Timeout,
+        Key::FailOnWarning,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Key::Tests => "tests",
+            Key::Sources => "sources",
+            Key::Php => "php",
+            Key::Bootstrap => "bootstrap",
+            Key::Workers => "workers",
+            Key::Timeout => "timeout",
+            Key::FailOnWarning => "fail_on_warning",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Key> {
+        Key::ALL.into_iter().find(|key| key.name() == name)
+    }
+}
+
+impl Config {
+    fn defaults(cpu_count: NonZeroUsize) -> Self {
+        Config {
+            tests: vec![PathBuf::from("tests")],
+            sources: vec![PathBuf::from("src")],
+            php: "php".to_owned(),
+            bootstrap: None,
+            workers: cpu_count,
+            timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
+            fail_on_warning: true,
+        }
+    }
+}
+
+/// プロジェクトのルート `root` の設定を読む。`cpu_count` は `workers` の既定値。
+pub fn load(root: &Path, cpu_count: NonZeroUsize) -> Result<Config, Vec<Problem>> {
+    let config = Config::defaults(cpu_count);
+    let (mut config, written, mut problems) = match fs::read_to_string(root.join(CONFIG_FILE)) {
+        Ok(text) => apply_file(config, &text),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            (config, Written::default(), Vec::new())
+        }
+        Err(error) => {
+            let message =
+                format!("{CONFIG_FILE} を読めません({error})。読み取りの権限を確認してください。");
+            return Err(vec![Problem::new(ProblemKind::Config, message, Vec::new())]);
+        }
+    };
+    problems.extend(check_tests_dirs(root, &config, &written));
+    match &config.bootstrap {
+        Some(bootstrap) => problems.extend(check_bootstrap(root, bootstrap, &written)),
+        None => {
+            let default = PathBuf::from(DEFAULT_BOOTSTRAP);
+            if root.join(&default).is_file() {
+                config.bootstrap = Some(default);
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(config)
+    } else {
+        problems.sort_by(|a, b| a.locations.cmp(&b.locations));
+        Err(problems)
+    }
+}
+
+fn check_tests_dirs(root: &Path, config: &Config, written: &Written) -> Vec<Problem> {
+    config
+        .tests
+        .iter()
+        .filter(|dir| !root.join(dir).is_dir())
+        .map(|dir| {
+            let message = format!(
+                "テストのディレクトリ {} がありません。ディレクトリを作るか、{CONFIG_FILE} の tests を直してください。",
+                dir.display()
+            );
+            Problem::new(ProblemKind::Config, message, written.location(Key::Tests))
+        })
+        .collect()
+}
+
+/// 設定ファイルに書かれた準備ファイルがあるかを確かめる。
+fn check_bootstrap(root: &Path, bootstrap: &Path, written: &Written) -> Option<Problem> {
+    if root.join(bootstrap).is_file() {
+        return None;
+    }
+    let message = format!(
+        "準備ファイル {} がありません。ファイルを作るか、{CONFIG_FILE} の bootstrap を直してください。",
+        bootstrap.display()
+    );
+    Some(Problem::new(
+        ProblemKind::Config,
+        message,
+        written.location(Key::Bootstrap),
+    ))
+}
+
+/// 設定ファイルに書かれた項目の場所。
+#[derive(Default)]
+struct Written {
+    lines: Vec<(Key, Location)>,
+}
+
+impl Written {
+    fn location(&self, wanted: Key) -> Vec<Location> {
+        self.lines
+            .iter()
+            .filter(|(key, _)| *key == wanted)
+            .map(|(_, location)| location.clone())
+            .collect()
+    }
+}
+
+/// 設定ファイルの内容を `config` に上書きする。誤りは全て集める。
+fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>) {
+    let table = match DeTable::parse(text) {
+        Ok(table) => table,
+        Err(error) => {
+            let message = format!(
+                "{CONFIG_FILE} は TOML として正しくありません({})。TOML の書き方を直してください。",
+                error.message().trim_end()
+            );
+            let locations = error
+                .span()
+                .map(|span| vec![config_location(text, span.start)])
+                .unwrap_or_default();
+            let problems = vec![Problem::new(ProblemKind::Config, message, locations)];
+            return (config, Written::default(), problems);
+        }
+    };
+    let mut written = Written::default();
+    let mut problems = Vec::new();
+    for (key, value) in table.get_ref() {
+        let name = key.get_ref().as_ref();
+        let line_of = |offset: usize| vec![config_location(text, offset)];
+        let Some(known) = Key::from_name(name) else {
+            let names: Vec<&str> = Key::ALL.iter().map(|key| key.name()).collect();
+            let message = format!(
+                "{CONFIG_FILE} に知らない項目 {name} があります。項目名を直すか、削除してください。使える項目は {} です。",
+                names.join("、")
+            );
+            problems.push(Problem::new(
+                ProblemKind::Config,
+                message,
+                line_of(key.span().start),
+            ));
+            continue;
+        };
+        written
+            .lines
+            .push((known, config_location(text, key.span().start)));
+        if let Err(expected) = apply_value(&mut config, known, value.get_ref()) {
+            let message = format!("{CONFIG_FILE} の {name} は、{expected}で書いてください。");
+            problems.push(Problem::new(
+                ProblemKind::Config,
+                message,
+                line_of(key.span().start),
+            ));
+        }
+    }
+    (config, written, problems)
+}
+
+/// 項目1つの値を `config` に入れる。型や範囲が違えば、期待する値の説明を返す。
+fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(), &'static str> {
+    match key {
+        Key::Tests => config.tests = string_array(value).ok_or("文字列の配列")?,
+        Key::Sources => config.sources = string_array(value).ok_or("文字列の配列")?,
+        Key::Php => config.php = string(value).ok_or("文字列")?.to_owned(),
+        Key::Bootstrap => {
+            config.bootstrap = Some(PathBuf::from(string(value).ok_or("文字列")?));
+        }
+        Key::Workers => {
+            config.workers = positive_integer(value)
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(NonZeroUsize::new)
+                .ok_or("1 以上の整数")?;
+        }
+        Key::Timeout => {
+            config.timeout_secs = positive_integer(value)
+                .and_then(|n| u64::try_from(n).ok())
+                .and_then(NonZeroU64::new)
+                .ok_or("1 以上の整数(秒)")?;
+        }
+        Key::FailOnWarning => match value {
+            DeValue::Boolean(b) => config.fail_on_warning = *b,
+            _ => return Err("真偽値(true か false)"),
+        },
+    }
+    Ok(())
+}
+
+fn string<'a>(value: &'a DeValue<'_>) -> Option<&'a str> {
+    match value {
+        DeValue::String(s) => Some(s.as_ref()),
+        _ => None,
+    }
+}
+
+fn string_array(value: &DeValue<'_>) -> Option<Vec<PathBuf>> {
+    let DeValue::Array(items) = value else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| string(item.get_ref()).map(PathBuf::from))
+        .collect()
+}
+
+fn positive_integer(value: &DeValue<'_>) -> Option<i64> {
+    let DeValue::Integer(integer) = value else {
+        return None;
+    };
+    i64::from_str_radix(integer.as_str(), integer.radix())
+        .ok()
+        .filter(|n| *n >= 1)
+}
+
+/// 設定ファイルの中のバイト位置を、場所にする。
+fn config_location(text: &str, offset: usize) -> Location {
+    let before = text.get(..offset).unwrap_or(text);
+    let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
+    Location {
+        file: PathBuf::from(CONFIG_FILE),
+        line: u32::try_from(line).unwrap_or(u32::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const CPUS: NonZeroUsize = NonZeroUsize::new(6).unwrap();
+
+    fn project() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("tests")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn defaults_apply_without_a_config_file() {
+        let dir = project();
+
+        let config = load(dir.path(), CPUS).unwrap();
+
+        assert_eq!(
+            config,
+            Config {
+                tests: vec![PathBuf::from("tests")],
+                sources: vec![PathBuf::from("src")],
+                php: "php".to_owned(),
+                bootstrap: None,
+                workers: CPUS,
+                timeout_secs: NonZeroU64::new(60).unwrap(),
+                fail_on_warning: true,
+            }
+        );
+    }
+
+    fn write_config(dir: &tempfile::TempDir, text: &str) {
+        fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
+    }
+
+    #[test]
+    fn written_items_override_defaults_and_the_rest_stay_default() {
+        let dir = project();
+        write_config(&dir, "php = \"php8.5\"\nworkers = 3\n");
+
+        let config = load(dir.path(), CPUS).unwrap();
+
+        assert_eq!(config.php, "php8.5");
+        assert_eq!(config.workers, NonZeroUsize::new(3).unwrap());
+        assert_eq!(config.tests, vec![PathBuf::from("tests")]);
+        assert_eq!(config.timeout_secs, NonZeroU64::new(60).unwrap());
+    }
+
+    fn problems(dir: &tempfile::TempDir) -> Vec<Problem> {
+        load(dir.path(), CPUS).unwrap_err()
+    }
+
+    fn config_problem_at(line: u32) -> impl Fn(&Problem) -> bool {
+        move |p| {
+            p.kind == ProblemKind::Config
+                && p.locations
+                    == vec![Location {
+                        file: PathBuf::from(CONFIG_FILE),
+                        line,
+                    }]
+        }
+    }
+
+    #[test]
+    fn invalid_toml_is_a_config_error() {
+        let dir = project();
+        write_config(&dir, "workers = 3\nphp = = \"php\"\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(config_problem_at(2)(&problems[0]), "{problems:?}");
+    }
+
+    #[test]
+    fn unknown_item_is_a_config_error() {
+        let dir = project();
+        write_config(&dir, "php = \"php\"\ntest = [\"tests\"]\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(config_problem_at(2)(&problems[0]), "{problems:?}");
+        assert!(problems[0].message.contains("test"), "{problems:?}");
+    }
+
+    #[test]
+    fn value_of_a_different_type_is_a_config_error() {
+        let dir = project();
+        write_config(&dir, "workers = \"many\"\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
+    }
+
+    #[test]
+    fn zero_workers_is_a_config_error() {
+        let dir = project();
+        write_config(&dir, "workers = 0\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
+    }
+
+    #[test]
+    fn zero_timeout_is_a_config_error() {
+        let dir = project();
+        write_config(&dir, "timeout = 0\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
+    }
+
+    #[test]
+    fn missing_tests_directory_is_a_config_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Config);
+        assert!(problems[0].message.contains("tests"), "{problems:?}");
+    }
+
+    #[test]
+    fn unknown_item_and_missing_tests_directory_are_both_reported() {
+        let dir = project();
+        write_config(&dir, "tests = [\"tests\", \"spec\"]\nbogus = 1\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
+        assert!(problems[0].message.contains("spec"), "{problems:?}");
+        assert!(config_problem_at(2)(&problems[1]), "{problems:?}");
+        assert!(problems[1].message.contains("bogus"), "{problems:?}");
+    }
+
+    #[test]
+    fn written_bootstrap_that_does_not_exist_is_a_config_error() {
+        let dir = project();
+        write_config(&dir, "bootstrap = \"tests/bootstrap.php\"\n");
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
+    }
+
+    #[test]
+    fn missing_default_bootstrap_means_no_bootstrap() {
+        let dir = project();
+
+        let config = load(dir.path(), CPUS).unwrap();
+
+        assert_eq!(config.bootstrap, None);
+    }
+
+    #[test]
+    fn existing_default_bootstrap_is_used() {
+        let dir = project();
+        fs::create_dir(dir.path().join("vendor")).unwrap();
+        fs::write(dir.path().join("vendor/autoload.php"), "<?php\n").unwrap();
+
+        let config = load(dir.path(), CPUS).unwrap();
+
+        assert_eq!(config.bootstrap, Some(PathBuf::from("vendor/autoload.php")));
+    }
+
+    #[test]
+    fn unreadable_config_file_is_a_config_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = project();
+        write_config(&dir, "php = \"php\"\n");
+        let file = dir.path().join(CONFIG_FILE);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&file).is_ok() {
+            // 権限を無視できる利用者(root など)では、この状況を作れない
+            return;
+        }
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Config);
+    }
+}

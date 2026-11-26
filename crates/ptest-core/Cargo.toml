@@ -7,3 +7,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
