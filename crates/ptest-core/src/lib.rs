@@ -2,4 +2,5 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod config;
+pub mod php_version;
 pub mod problem;
