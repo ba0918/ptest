@@ -1,0 +1,199 @@
+//! テストのディレクトリから、解析する PHP ファイルを探す。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+/// 解析する PHP ファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    /// 出力に使うパス。プロジェクトのルートからの相対パス、外にあれば絶対パス。
+    pub path: PathBuf,
+    /// `.` と `..` を取り除いた絶対パス(リンクは解決しない)。
+    pub absolute: PathBuf,
+    /// リンクを解決した実体のパス。同じファイルかどうかの判定に使う。
+    pub real: PathBuf,
+}
+
+/// 探す途中で読めなかったディレクトリ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalkError {
+    /// 出力に使うパス。
+    pub path: PathBuf,
+    pub message: String,
+}
+
+/// `dirs`(`root` からの相対パス)以下の、拡張子が `.php` のファイルを、パスのバイト列の昇順に返す。
+/// ディレクトリへのシンボリックリンクはたどらない。実体が同じファイルは1回だけ返す。
+pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkError>) {
+    let root = normalize(root);
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    for dir in dirs {
+        walk(&root, &normalize(&root.join(dir)), &mut found, &mut errors);
+    }
+    found.sort_by(|a: &SourceFile, b: &SourceFile| {
+        a.path
+            .as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.path.as_os_str().as_encoded_bytes())
+    });
+    let mut seen = HashSet::new();
+    found.retain(|file| seen.insert(file.real.clone()));
+    (found, errors)
+}
+
+fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<WalkError>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            errors.push(WalkError {
+                path: display_path(root, dir),
+                message: error.to_string(),
+            });
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                errors.push(WalkError {
+                    path: display_path(root, dir),
+                    message: error.to_string(),
+                });
+                continue;
+            }
+        };
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            walk(root, &path, found, errors);
+        } else if path.extension().is_some_and(|e| e == "php") && path.is_file() {
+            found.push(SourceFile {
+                path: display_path(root, &path),
+                real: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+                absolute: path,
+            });
+        }
+    }
+}
+
+/// 出力に使う形のパス。`root` の中なら相対パス、外なら絶対パス。
+pub fn display_path(root: &Path, absolute: &Path) -> PathBuf {
+    absolute
+        .strip_prefix(root)
+        .map_or_else(|_| absolute.to_path_buf(), Path::to_path_buf)
+}
+
+/// `.` と `..` を、ファイルシステムを見ずに取り除く。
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component);
+            }
+        }
+    }
+    normalized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(root: &Path, relative: &str, text: &str) {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn found(root: &Path) -> Vec<String> {
+        let (files, errors) = php_files(root, &[PathBuf::from("tests")]);
+        assert!(errors.is_empty(), "{errors:?}");
+        files
+            .into_iter()
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn php_files_of_any_name_are_found_and_other_extensions_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tests/deep/any_name.php", "<?php\n");
+        write(dir.path(), "tests/notes.txt", "");
+        write(dir.path(), "tests/config.php.dist", "");
+        write(dir.path(), "tests/php", "");
+
+        assert_eq!(found(dir.path()), vec!["tests/deep/any_name.php"]);
+    }
+
+    #[test]
+    fn files_are_ordered_by_the_bytes_of_their_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tests/a/b.php", "");
+        write(dir.path(), "tests/a.php", "");
+        write(dir.path(), "tests/a-b.php", "");
+        write(dir.path(), "tests/B.php", "");
+
+        assert_eq!(
+            found(dir.path()),
+            vec![
+                "tests/B.php",
+                "tests/a-b.php",
+                "tests/a.php",
+                "tests/a/b.php"
+            ]
+        );
+    }
+
+    #[test]
+    fn symlinked_directories_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "elsewhere/linked.php", "");
+        write(dir.path(), "tests/real.php", "");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), dir.path().join("tests/link"))
+            .unwrap();
+
+        assert_eq!(found(dir.path()), vec!["tests/real.php"]);
+    }
+
+    #[test]
+    fn the_same_file_reached_twice_is_listed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "tests/unit/a.php", "");
+        std::os::unix::fs::symlink(
+            dir.path().join("tests/unit/a.php"),
+            dir.path().join("tests/z_link.php"),
+        )
+        .unwrap();
+
+        let (files, _) = php_files(
+            dir.path(),
+            &[PathBuf::from("tests"), PathBuf::from("tests/unit")],
+        );
+
+        let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(paths, vec![PathBuf::from("tests/unit/a.php")]);
+    }
+
+    #[test]
+    fn directory_outside_the_project_is_shown_as_an_absolute_path() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("project");
+        fs::create_dir(&root).unwrap();
+        write(outer.path(), "shared/s.php", "");
+
+        let (files, _) = php_files(&root, &[PathBuf::from("../shared")]);
+
+        assert_eq!(files[0].path, outer.path().join("shared/s.php"));
+    }
+}

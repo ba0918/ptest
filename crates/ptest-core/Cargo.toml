@@ -9,6 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+php-ast = "0.29.1"
+php-lexer = "0.29.1"
+php-rs-parser = "0.29.1"
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse"] }
 
 [dev-dependencies]
