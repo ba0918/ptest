@@ -10,6 +10,16 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 
 ## 現在有効な文書
 
+### 製品の仕様(テスト実行の核)
+
+- [テストの書き方](spec/test-writing.md):属性、検証、前準備と片付け、データを変えて繰り返すテスト
+- [テストの実行](spec/test-run.md):テストの発見、並列実行、異常時の動き、`ptest run` と `ptest list`
+- [出力](spec/output.md):失敗の種別、JSONL 形式、text 形式、集計
+- [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
+- [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
+
+### PoC
+
 - [PoC の仕様](spec/poc.md):設計の前提になっている4つの仮説を、試作と測定で確認する
 - [PoC の実装計画](plans/poc.md)
 - [PoC のレポート](notes/poc/report.md):4つの仮説の合否と測定値。生データは [measurements.json](notes/poc/measurements.json)
