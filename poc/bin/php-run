@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# php-cmd が出力するコマンドラインで php を実行する。
+#
+#   php-run <条件> [--pcov-dir <dir>] -- <php に渡す引数...>
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cond="${1:?条件名を指定する}"
+shift
+pcov_dir=()
+if [[ "${1:-}" == "--pcov-dir" ]]; then
+    pcov_dir=("$2")
+    shift 2
+fi
+[[ "${1:-}" == "--" ]] && shift
+
+eval "cmd=($("$here/php-cmd" "$cond" "${pcov_dir[@]}"))"
+exec "${cmd[@]}" "$@"

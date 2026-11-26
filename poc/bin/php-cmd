@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# 測定の条件名を受け取り、その条件に必要な拡張と設定だけを付けた `php -n` のコマンドラインを出力する。
+#
+#   php-cmd <条件> [PCOV の対象ディレクトリ]
+#
+# 条件:
+#   plain   計装なし(OPcache だけ)
+#   pcov    plain + PCOV(第2引数で対象ディレクトリ。省略時は brick/math の src/)
+#   xdebug  plain + Xdebug(カバレッジのモードだけ)
+#   fork    plain + pcntl
+#   db      plain + pcntl + PDO + pdo_sqlite + pdo_pgsql
+#
+# 拡張の絶対パスは、この環境の php が読む追加の ini ファイルから実行時に読み取る。
+# gmp と bcmath はどの条件でも読み込まない(brick/math に PHP 実装の計算を使わせるため)。
+# JIT は既定(無効)のまま。OPcache のファイルキャッシュは設定しない。
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cond="${1:?条件名を指定する: plain | pcov | xdebug | fork | db}"
+pcov_dir="${2:-$here/vendor/brick/math/src}"
+
+scan_dir="$(php --ini | sed -n 's/^Scan for additional .ini files in: *//p' | tr -d '"')"
+ext_path() {
+    # $1: 拡張名。追加の ini ファイルの extension= / zend_extension= 行から .so の絶対パスを探す。
+    local p
+    p="$(cat "$scan_dir"/*.ini | sed -nE "s/^(zend_)?extension=(.*\/$1\.so)$/\2/p" | head -1)"
+    [[ -n "$p" ]] || { echo "拡張が見つからない: $1" >&2; exit 1; }
+    printf '%s' "$p"
+}
+
+args=(php -n -d opcache.enable=1 -d opcache.enable_cli=1)
+case "$cond" in
+    plain) ;;
+    pcov)
+        args+=(-d "extension=$(ext_path pcov)" -d pcov.enabled=1 -d "pcov.directory=$pcov_dir")
+        ;;
+    xdebug)
+        args+=(-d "zend_extension=$(ext_path xdebug)" -d xdebug.mode=coverage)
+        ;;
+    fork)
+        args+=(-d "extension=$(ext_path pcntl)")
+        ;;
+    db)
+        args+=(-d "extension=$(ext_path pcntl)" -d "extension=$(ext_path pdo)"
+               -d "extension=$(ext_path pdo_sqlite)" -d "extension=$(ext_path pdo_pgsql)")
+        ;;
+    *)
+        echo "未知の条件: $cond" >&2
+        exit 1
+        ;;
+esac
+
+printf '%q ' "${args[@]}"
+echo

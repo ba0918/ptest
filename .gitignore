@@ -1,0 +1,8 @@
+# PoC: composer の取得物
+/poc/vendor/
+# PoC: Rust のビルド出力
+/poc/rust/target/
+# PoC: 生成コードと計装済みコード
+/poc/build/
+# PoC: 測定結果(まとめたものは docs/notes/poc/ に置く)
+/poc/results/
