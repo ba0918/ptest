@@ -234,3 +234,81 @@ test('randomRange: 注入した乱数源で範囲内', function () {
     $r = BigInteger::randomRange(10, 20, $bytes);
     assert_true($r->isGreaterThanOrEqualTo(10) && $r->isLessThanOrEqualTo(20));
 });
+
+// 以下、BigInteger の公開メソッドを一通り呼ぶために足したテスト。
+
+test('ofNullable', function () {
+    assert_same(null, BigInteger::ofNullable(null));
+    assert_str('7', BigInteger::ofNullable('7'));
+});
+
+test('parse: 許可した構文だけを受け付ける', function () {
+    assert_str('1200', BigInteger::parse('1.2e3', \Brick\Math\NumberSyntax::SCIENTIFIC, 10));
+    assert_throws(NumberFormatException::class, fn () => BigInteger::parse('1.2e3', \Brick\Math\NumberSyntax::INTEGER, 10));
+});
+
+test('parse: 桁数の上限', function () {
+    assert_throws(NumberFormatException::class, fn () => BigInteger::parse('123456', \Brick\Math\NumberSyntax::INTEGER, 5));
+});
+
+test('parseNullable', function () {
+    assert_same(null, BigInteger::parseNullable(null, \Brick\Math\NumberSyntax::INTEGER, 10));
+    assert_str('42', BigInteger::parseNullable('42', \Brick\Math\NumberSyntax::INTEGER, 10));
+});
+
+test('one と ten', function () {
+    assert_str('1', BigInteger::one());
+    assert_str('10', BigInteger::ten());
+});
+
+test('lcmAll', function () {
+    assert_str('60', BigInteger::lcmAll(4, 6, 10));
+});
+
+test('nthRoot', function () {
+    assert_str('3', BigInteger::of(27)->nthRoot(3));
+    assert_str('-3', BigInteger::of(-27)->nthRoot(3));
+    assert_str('4', BigInteger::of(100)->nthRoot(3, RoundingMode::Down));
+    assert_str('5', BigInteger::of(100)->nthRoot(3, RoundingMode::Up));
+});
+
+test('nthRoot: 割り切れないと例外', function () {
+    assert_throws(RoundingNecessaryException::class, fn () => BigInteger::of(100)->nthRoot(3));
+});
+
+test('clamp', function () {
+    assert_str('10', BigInteger::of(5)->clamp(10, 20));
+    assert_str('20', BigInteger::of(25)->clamp(10, 20));
+    assert_str('15', BigInteger::of(15)->clamp(10, 20));
+});
+
+test('isNegativeOrZero と isPositiveOrZero', function () {
+    assert_true(BigInteger::zero()->isNegativeOrZero());
+    assert_true(BigInteger::zero()->isPositiveOrZero());
+    assert_false(BigInteger::of(1)->isNegativeOrZero());
+    assert_false(BigInteger::of(-1)->isPositiveOrZero());
+});
+
+test('toBigDecimal と toBigRational と toBigInteger', function () {
+    assert_str('12', BigInteger::of(12)->toBigDecimal());
+    assert_str('12', BigInteger::of(12)->toBigRational());
+    assert_str('12', BigInteger::of(12)->toBigInteger());
+});
+
+test('toString と jsonSerialize', function () {
+    assert_same('-99', BigInteger::of(-99)->toString());
+    assert_same('"-99"', json_encode(BigInteger::of(-99)));
+});
+
+test('serialize と unserialize', function () {
+    $s = serialize(BigInteger::of(BIG_A));
+    assert_str(BIG_A, unserialize($s));
+});
+
+test('modPow: 大きい数', function () {
+    assert_str('881324763952222147862110942378622324760', BigInteger::of(BIG_A)->modPow(BIG_B, '1527229998585248450016808958343740453060'));
+});
+
+test('getLowestSetBit: ゼロは null', function () {
+    assert_same(null, BigInteger::zero()->getLowestSetBit());
+});
