@@ -22,9 +22,14 @@ declare(strict_types=1);
 //
 // mutant の判定: テストが1件でも失敗したら test_failure、テストの実行時間が limits を超えたら timeout、
 // fatal error で止まったら fatal(シャットダウン関数から報告する)。どれかが起きたら残りのテストは実行しない。
-// fork の子が結果を返さずに終わったら、子が SIGALRM で終わった場合は timeout、それ以外は abnormal_exit。
+// テストごとに pcntl_alarm(ceil(上限)) を掛け、止まらないテストはプロセスごと SIGALRM で終わらせる。
+// 結果を返さずに終わったプロセスは、SIGALRM で終わった場合は timeout、それ以外は abnormal_exit とする
+// (fork の子はこの親が、新プロセス方式と使い回し方式のプロセスは Rust 側が判定する)。
 
 namespace PtestPoc;
+
+// 標準出力は Rust とのやり取りに使うので、PHP のエラー表示(CLI の既定は標準出力)は標準エラーに出す。
+ini_set('display_errors', 'stderr');
 
 require_once __DIR__ . '/suite.php';
 
@@ -80,9 +85,13 @@ function run_mutant(array $tests, int $id, array $idx, array $limits): array
     $times = [];
     $verdict = ['verdict' => 'survived', 'reason' => null];
     foreach ($idx as $k => $i) {
+        // 止まらないテストは SIGALRM でプロセスごと終わらせる(秒単位なので、上限より最大1秒遅れる)。
+        // 3方式とも、mutant を実行するプロセスがこの同じ仕組みで止まる。
+        pcntl_alarm((int) ceil($limits[$k]));
         $t0 = hrtime(true);
         [$ok, $msg] = run_test($tests[$i]);
         $dt = (hrtime(true) - $t0) / 1e9;
+        pcntl_alarm(0);
         \PtestRt::$c = [];
         $times[] = $dt;
         Sink::$ran++;
@@ -144,9 +153,8 @@ while (($line = fgets($stdin)) !== false) {
                 break;
             }
             if ($pid === 0) {
-                // 子: 結果をソケットに書いて終わる。止まらない mutant は SIGALRM で終わらせる。
+                // 子: 結果をソケットに書いて終わる。
                 fclose($parentEnd);
-                pcntl_alarm((int) ceil(array_sum($req['limits'])) + 1);
                 Sink::$out = $childEnd;
                 $res = run_mutant($tests, $req['id'], $req['tests'], $req['limits']);
                 fwrite($childEnd, json_encode($res) . "\n");

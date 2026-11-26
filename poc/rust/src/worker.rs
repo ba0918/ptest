@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -57,9 +58,11 @@ impl Worker {
         self.stdin.write_all(s.as_bytes()).is_ok() && self.stdin.flush().is_ok()
     }
 
+    /// 1行を受け取る。JSON でない行は、やり取りが壊れたことを意味するので止める。
     pub fn recv(&self, timeout: Duration) -> Result<Value, RecvError> {
         match self.rx.recv_timeout(timeout) {
-            Ok(line) => serde_json::from_str(&line).map_err(|_| RecvError::Closed),
+            Ok(line) => Ok(serde_json::from_str(&line)
+                .unwrap_or_else(|_| panic!("ワーカーの標準出力に JSON でない行: {line:?}"))),
             Err(RecvTimeoutError::Timeout) => Err(RecvError::Timeout),
             Err(RecvTimeoutError::Disconnected) => Err(RecvError::Closed),
         }
@@ -75,6 +78,11 @@ impl Worker {
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+
+    /// 終わったプロセスを待ち、終わらせたシグナルの番号を返す(シグナルで終わっていなければ None)。
+    pub fn wait_signal(&mut self) -> Option<i32> {
+        self.child.wait().ok().and_then(|s| s.signal())
     }
 
     pub fn quit(mut self) {
