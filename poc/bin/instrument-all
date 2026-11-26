@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Rust の計装プログラムをビルドし、対象コードを3種類の計装で build/ に出力する。
+#
+#   instrument-all [brick] [samples] [gen]   (省略時は存在するもの全て)
+#
+# 出力先: build/<対象>-<cover|mutate|both>/src と build/<対象>-<種類>/meta.json
+# brick の計装から外すファイルがあれば、環境変数 BRICK_EXCLUDE に空白区切りで相対パスを書く。
+set -euo pipefail
+
+poc="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+(cd "$poc/rust" && cargo build --release --quiet)
+bin="$poc/rust/target/release/instrument"
+
+targets=("$@")
+if [[ ${#targets[@]} -eq 0 ]]; then
+    targets=(brick samples)
+    [[ -d "$poc/build/gen/src" ]] && targets+=(gen)
+fi
+
+for t in "${targets[@]}"; do
+    case "$t" in
+        brick) in="$poc/vendor/brick/math/src" ;;
+        samples) in="$poc/samples/php85" ;;
+        gen) in="$poc/build/gen/src" ;;
+        *) echo "未知の対象: $t" >&2; exit 1 ;;
+    esac
+    excl=()
+    if [[ "$t" == brick ]]; then
+        for e in ${BRICK_EXCLUDE:-}; do excl+=(--exclude "$e"); done
+    fi
+    for m in cover mutate both; do
+        rm -rf "$poc/build/$t-$m"
+        "$bin" --mode "$m" --in "$in" --out "$poc/build/$t-$m/src" --meta "$poc/build/$t-$m/meta.json" "${excl[@]}"
+    done
+done
