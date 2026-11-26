@@ -390,6 +390,9 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 }
                 self.within(Target::Other("enum"), false, |this| walk_stmt(this, stmt))
             }
+            StmtKind::Const(_) => {
+                self.within(Target::Other("定数"), false, |this| walk_stmt(this, stmt))
+            }
             StmtKind::If(_)
             | StmtKind::While(_)
             | StmtKind::For(_)
@@ -487,8 +490,13 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             .resolve_name(&attribute.name, NameContext::Class);
         if let ResolvedName::Fqn(name) = resolved
             && let Some(kind) = AttrKind::from_class_name(&name)
-            && let Some(target) = self.targets.last().copied()
         {
+            // 属性を付けられる宣言は全て対象を積んでから歩くので、空なら関数以外の何かに付いている
+            let target = self
+                .targets
+                .last()
+                .copied()
+                .unwrap_or(Target::Other("関数以外"));
             let fact = AttributeFact {
                 kind,
                 target,

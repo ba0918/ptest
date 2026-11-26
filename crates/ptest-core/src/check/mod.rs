@@ -790,4 +790,9 @@ mod tests {
 
         assert_eq!(project.check(&[], None), Ok(Vec::new()));
     }
+
+    #[test]
+    fn test_on_a_constant_is_an_attribute_error() {
+        assert_attribute_error("#[Test]\nconst X = 1;\n");
+    }
 }
