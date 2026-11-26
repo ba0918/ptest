@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# PostgreSQL のコンテナを起動して DB 接続と fork の観察を実行し、終わったらコンテナを削除する。
+#
+#   POSTGRES_PASSWORD=<PoC 用の値> db-fork-run
+#
+# パスワードは環境変数 POSTGRES_PASSWORD で受け取り、ファイルには書かない(docker にも値を書かずに環境から渡す)。
+# ポートは 127.0.0.1 にだけ公開する。
+set -euo pipefail
+
+poc="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[[ -n "${POSTGRES_PASSWORD:-}" ]] || { echo "環境変数 POSTGRES_PASSWORD を指定する" >&2; exit 1; }
+name=ptest-poc-pg
+image=postgres:17
+port="${PTEST_PG_PORT:-55432}"
+
+cleanup() { docker rm -f "$name" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
+docker run -d --rm --name "$name" -e POSTGRES_PASSWORD -p "127.0.0.1:$port:5432" "$image" >/dev/null
+for _ in $(seq 1 60); do
+    if docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+
+PTEST_PG_PORT="$port" "$poc/bin/php-run" db -- "$poc/php/db-fork.php" --out "$poc/results/db-fork.json"
+docker image inspect "$image" --format '{{index .RepoDigests 0}}' > "$poc/results/db-fork-image.txt"
