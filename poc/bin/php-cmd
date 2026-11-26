@@ -6,7 +6,7 @@
 # 条件:
 #   plain   計装なし(OPcache と filter だけ)
 #   pcov    plain + PCOV(第2引数で対象ディレクトリ。省略時は brick/math の src/)
-#   xdebug  plain + Xdebug(カバレッジのモードだけ)
+#   xdebug  plain + Xdebug(カバレッジのモードだけ。第2引数の対象ディレクトリに auto_prepend_file でフィルタを掛ける)
 #   fork    plain + pcntl
 #   db      plain + pcntl + PDO + pdo_sqlite + pdo_pgsql
 #
@@ -36,7 +36,8 @@ case "$cond" in
         args+=(-d "extension=$(ext_path pcov)" -d pcov.enabled=1 -d "pcov.directory=$pcov_dir")
         ;;
     xdebug)
-        args+=(-d "zend_extension=$(ext_path xdebug)" -d xdebug.mode=coverage)
+        args+=(-d "zend_extension=$(ext_path xdebug)" -d xdebug.mode=coverage
+               -d "auto_prepend_file=$here/php/xdebug-filter.php" -d "ptest.cover_dir=$pcov_dir")
         ;;
     fork)
         args+=(-d "extension=$(ext_path pcntl)")
