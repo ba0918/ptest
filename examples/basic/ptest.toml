@@ -1,0 +1,4 @@
+# ptest のサンプルのプロジェクトの設定。書いていない項目は既定値で動く。
+tests = ["tests"]
+sources = ["src"]
+bootstrap = "tests/bootstrap.php"
