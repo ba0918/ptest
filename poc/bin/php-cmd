@@ -4,7 +4,7 @@
 #   php-cmd <条件> [PCOV の対象ディレクトリ]
 #
 # 条件:
-#   plain   計装なし(OPcache だけ)
+#   plain   計装なし(OPcache と filter だけ)
 #   pcov    plain + PCOV(第2引数で対象ディレクトリ。省略時は brick/math の src/)
 #   xdebug  plain + Xdebug(カバレッジのモードだけ)
 #   fork    plain + pcntl
@@ -28,7 +28,8 @@ ext_path() {
     printf '%s' "$p"
 }
 
-args=(php -n -d opcache.enable=1 -d opcache.enable_cli=1)
+# filter は測定の道具ではなく、brick/math が filter_var() を呼ぶので全ての条件で読み込む。
+args=(php -n -d opcache.enable=1 -d opcache.enable_cli=1 -d "extension=$(ext_path filter)")
 case "$cond" in
     plain) ;;
     pcov)
