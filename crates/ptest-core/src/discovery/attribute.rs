@@ -18,7 +18,7 @@ pub enum AttrKind {
 }
 
 impl AttrKind {
-    const ALL: [AttrKind; 7] = [
+    pub const ALL: [AttrKind; 7] = [
         AttrKind::Test,
         AttrKind::BeforeEach,
         AttrKind::Cases,

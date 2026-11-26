@@ -1,0 +1,793 @@
+//! 集めた情報から実行前のエラーを判定し、対象のテストを選ぶ。
+
+mod attributes;
+mod select;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::discovery::collect::{Facts, Placement};
+use crate::discovery::{DiscoveredFile, Discovery, FileContent};
+use crate::problem::{Location, Problem, ProblemKind};
+
+/// 引数で指定した絞り込み。
+#[derive(Debug, Clone, Copy)]
+pub struct Selection<'a> {
+    /// 引数に指定したパス(プロジェクトのルートからの相対パスか絶対パス)。
+    pub paths: &'a [PathBuf],
+    /// `--filter` の文字列。
+    pub filter: Option<&'a str>,
+}
+
+/// 対象のテスト1件。`#[Cases]` のテストは組ごとに1件、`#[CasesFrom]` のテストは1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedTest {
+    /// テストの ID(組ごとのテストは `[キー]` 付き)。
+    pub id: String,
+    /// 表示名。
+    pub name: String,
+    /// テスト関数のあるファイル(出力に使う形)。
+    pub file: PathBuf,
+    /// `function` キーワードのある行。
+    pub line: u32,
+    /// 掛かる `#[BeforeEach]` の関数(名前空間込み)。実行される順。
+    pub before_each: Vec<String>,
+    pub isolated: bool,
+    pub skip_reason: Option<String>,
+    /// `#[CasesFrom]` の関数名。
+    pub cases_from: Option<String>,
+}
+
+/// 実行前のエラーを全て判定する。エラーが無ければ、対象のテストをファイルの順、書いた順に返す。
+pub fn check(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    discovery: &Discovery,
+    selection: &Selection<'_>,
+) -> Result<Vec<SelectedTest>, Vec<Problem>> {
+    let mut problems = syntax_problems(discovery);
+    let has_syntax_errors = !problems.is_empty();
+    problems.extend(duplicate_problems(discovery));
+    for (file, facts) in parsed(discovery) {
+        problems.extend(attributes::attribute_problems(file, facts));
+    }
+    let (scopes, path_problems) = select::scopes(root, test_dirs, selection.paths);
+    let has_path_problems = !path_problems.is_empty();
+    problems.extend(path_problems);
+    let selected: Vec<SelectedTest> = discovery
+        .files
+        .iter()
+        .filter(|file| scopes.is_empty() || scopes.iter().any(|s| s.contains(&file.file)))
+        .flat_map(selected_tests)
+        .filter(|test| selection.filter.is_none_or(|f| test.id.contains(f)))
+        .collect();
+    let narrowed = !selection.paths.is_empty() || selection.filter.is_some();
+    if narrowed && selected.is_empty() && !has_syntax_errors && !has_path_problems {
+        problems.push(nothing_selected(selection));
+    }
+    if problems.is_empty() {
+        Ok(selected)
+    } else {
+        sort_problems(&mut problems);
+        Err(problems)
+    }
+}
+
+fn nothing_selected(selection: &Selection<'_>) -> Problem {
+    let mut given = Vec::new();
+    if !selection.paths.is_empty() {
+        let paths: Vec<String> = selection
+            .paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        given.push(format!("パス {}", paths.join("、")));
+    }
+    if let Some(filter) = selection.filter {
+        given.push(format!("--filter {filter}"));
+    }
+    let message = format!(
+        "{} に当たるテストがありません。パスか --filter を直してください(--filter は ID の一部を、大文字と小文字を区別して照合します)。",
+        given.join(" と ")
+    );
+    Problem::new(ProblemKind::Filter, message, Vec::new())
+}
+
+fn location(file: &DiscoveredFile, line: u32) -> Location {
+    Location {
+        file: file.file.path.clone(),
+        line,
+    }
+}
+
+fn parsed(discovery: &Discovery) -> impl Iterator<Item = (&DiscoveredFile, &Facts)> {
+    discovery
+        .files
+        .iter()
+        .filter_map(|file| match &file.content {
+            FileContent::Parsed(facts) => Some((file, facts)),
+            FileContent::Syntax(_) | FileContent::Unreadable(_) => None,
+        })
+}
+
+fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
+    let mut problems: Vec<Problem> = discovery
+        .walk_errors
+        .iter()
+        .map(|error| {
+            let message = format!(
+                "ディレクトリ {} を読めません({})。読み取りの権限を確認してください。",
+                error.path.display(),
+                error.message
+            );
+            Problem::new(ProblemKind::Syntax, message, Vec::new())
+        })
+        .collect();
+    for file in &discovery.files {
+        let path = file.file.path.display();
+        match &file.content {
+            FileContent::Parsed(_) => {}
+            FileContent::Syntax(error) => problems.push(Problem::new(
+                ProblemKind::Syntax,
+                format!(
+                    "{path} を解析できません({})。PHP の構文を直してください。",
+                    error.message
+                ),
+                vec![location(file, error.line)],
+            )),
+            FileContent::Unreadable(error) => problems.push(Problem::new(
+                ProblemKind::Syntax,
+                format!("{path} を読めません({error})。読み取りの権限を確認してください。"),
+                vec![location(file, 1)],
+            )),
+        }
+    }
+    problems
+}
+
+/// 読み込み時に宣言されうる関数どうし、クラスなどどうしの名前の重複。
+fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
+    let mut functions: HashMap<String, (String, Vec<Location>)> = HashMap::new();
+    let mut class_likes: HashMap<String, (String, Vec<Location>)> = HashMap::new();
+    let declared = |placement: Placement| placement != Placement::InFunctionBody;
+    for (file, facts) in parsed(discovery) {
+        for function in facts.functions.iter().filter(|f| declared(f.placement)) {
+            functions
+                .entry(function.qualified_name.to_ascii_lowercase())
+                .or_insert_with(|| (function.qualified_name.clone(), Vec::new()))
+                .1
+                .push(location(file, function.line));
+        }
+        for class in facts.class_likes.iter().filter(|c| declared(c.placement)) {
+            class_likes
+                .entry(class.qualified_name.to_ascii_lowercase())
+                .or_insert_with(|| (class.qualified_name.clone(), Vec::new()))
+                .1
+                .push(location(file, class.line));
+        }
+    }
+    let duplicates = |what: &str, names: HashMap<String, (String, Vec<Location>)>| {
+        names
+            .into_values()
+            .filter(|(_, locations)| locations.len() > 1)
+            .map(|(name, locations)| {
+                let message = format!(
+                    "{what} {name} が {} か所で宣言されています。ファイルごとに名前空間を分けるか、名前を変えてください。",
+                    locations.len()
+                );
+                Problem::new(ProblemKind::DuplicateName, message, locations)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut problems = duplicates("関数", functions);
+    problems.extend(duplicates(
+        "クラス、インターフェース、トレイト、enum の名前",
+        class_likes,
+    ));
+    problems
+}
+
+/// 種類の順、最初の場所の順に並べる。
+fn sort_problems(problems: &mut [Problem]) {
+    problems.sort_by(|a, b| {
+        let key = |p: &Problem| {
+            (
+                p.kind,
+                p.locations
+                    .first()
+                    .map(|l| (l.file.as_os_str().as_encoded_bytes().to_vec(), l.line)),
+                p.message.clone(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+}
+
+/// ファイルのテストを、対象のテストの形にする。
+fn selected_tests(file: &DiscoveredFile) -> Vec<SelectedTest> {
+    file.tests()
+        .into_iter()
+        .flat_map(|test| {
+            let row = |id: String| SelectedTest {
+                id,
+                name: test.name.clone(),
+                file: file.file.path.clone(),
+                line: test.line,
+                before_each: test.before_each.clone(),
+                isolated: test.isolated,
+                skip_reason: test.skip_reason.clone(),
+                cases_from: test.cases_from.clone(),
+            };
+            match &test.cases {
+                Some(labels) => labels
+                    .iter()
+                    .map(|label| row(format!("{}[{label}]", test.id)))
+                    .collect(),
+                None => vec![row(test.id.clone())],
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::discover;
+    use crate::php_version::SyntaxVersion;
+    use crate::problem::{Location, ProblemKind};
+    use std::fs;
+    use std::path::Path;
+
+    struct Project {
+        dir: tempfile::TempDir,
+    }
+
+    impl Project {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("tests")).unwrap();
+            Project { dir }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn file(self, relative: &str, text: &str) -> Self {
+            let path = self.root().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+            self
+        }
+
+        fn check(&self, paths: &[&str], filter: Option<&str>) -> Result<Vec<String>, Vec<Problem>> {
+            let dirs = [PathBuf::from("tests")];
+            let discovery = discover(self.root(), &dirs, SyntaxVersion::Php85);
+            let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let selection = Selection {
+                paths: &paths,
+                filter,
+            };
+            check(self.root(), &dirs, &discovery, &selection)
+                .map(|tests| tests.into_iter().map(|t| t.id).collect())
+        }
+
+        fn problems(&self) -> Vec<Problem> {
+            self.check(&[], None).unwrap_err()
+        }
+    }
+
+    fn at(file: &str, line: u32) -> Location {
+        Location {
+            file: PathBuf::from(file),
+            line,
+        }
+    }
+
+    fn kinds(problems: &[Problem]) -> Vec<ProblemKind> {
+        problems.iter().map(|p| p.kind).collect()
+    }
+
+    const TEST_USE: &str =
+        "<?php\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test, Throws};\n";
+
+    #[test]
+    fn file_that_cannot_be_parsed_is_a_syntax_error_with_file_and_line() {
+        let project = Project::new().file("tests/broken.php", "<?php\n\n$a = ;\n");
+
+        let problems = project.problems();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax]);
+        assert_eq!(problems[0].locations, vec![at("tests/broken.php", 3)]);
+    }
+
+    #[test]
+    fn functions_with_the_same_name_are_a_duplicate_with_both_locations() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                "<?php\nnamespace Tests;\nfunction setup(): void {}\n",
+            )
+            .file(
+                "tests/b.php",
+                "<?php\nnamespace Tests;\n\nfunction setup(): void {}\n",
+            );
+
+        let problems = project.problems();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::DuplicateName]);
+        assert_eq!(
+            problems[0].locations,
+            vec![at("tests/a.php", 3), at("tests/b.php", 4)]
+        );
+        assert!(problems[0].message.contains("名前空間"), "{problems:?}");
+    }
+
+    #[test]
+    fn same_function_name_in_different_namespaces_is_not_a_duplicate() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                "<?php\nnamespace A;\nfunction setup(): void {}\n",
+            )
+            .file(
+                "tests/b.php",
+                "<?php\nnamespace B;\nfunction setup(): void {}\n",
+            );
+
+        assert!(project.check(&[], None).is_ok());
+    }
+
+    #[test]
+    fn function_and_class_with_the_same_name_are_not_a_duplicate() {
+        let project = Project::new()
+            .file("tests/a.php", "<?php\nfunction money(): void {}\n")
+            .file("tests/b.php", "<?php\nclass Money {}\n");
+
+        assert!(project.check(&[], None).is_ok());
+    }
+
+    #[test]
+    fn class_and_enum_with_the_same_name_are_a_duplicate() {
+        let project = Project::new()
+            .file("tests/a.php", "<?php\nnamespace T;\nclass Status {}\n")
+            .file("tests/b.php", "<?php\nnamespace T;\nenum Status {}\n");
+
+        assert_eq!(kinds(&project.problems()), vec![ProblemKind::DuplicateName]);
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_a_duplicate() {
+        let project = Project::new()
+            .file("tests/a.php", "<?php\nfunction foo(): void {}\n")
+            .file("tests/b.php", "<?php\nfunction Foo(): void {}\n");
+
+        assert_eq!(kinds(&project.problems()), vec![ProblemKind::DuplicateName]);
+    }
+
+    #[test]
+    fn functions_in_top_level_if_blocks_are_checked_for_duplicates() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                "<?php\nif (!function_exists('h')) {\n    function h(): void {}\n}\n",
+            )
+            .file(
+                "tests/b.php",
+                "<?php\nif (!function_exists('h')) {\n    function h(): void {}\n}\n",
+            );
+
+        assert_eq!(kinds(&project.problems()), vec![ProblemKind::DuplicateName]);
+    }
+
+    #[test]
+    fn functions_inside_function_bodies_are_not_checked_for_duplicates() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                "<?php\nfunction a(): void { function h(): void {} }\n",
+            )
+            .file(
+                "tests/b.php",
+                "<?php\nfunction b(): void { function h(): void {} }\n",
+            );
+
+        assert!(project.check(&[], None).is_ok());
+    }
+
+    #[test]
+    fn duplicate_in_the_same_file_is_reported() {
+        let project = Project::new().file(
+            "tests/a.php",
+            "<?php\nfunction twice(): void {}\nfunction twice(): void {}\n",
+        );
+
+        let problems = project.problems();
+
+        assert_eq!(
+            problems[0].locations,
+            vec![at("tests/a.php", 2), at("tests/a.php", 3)]
+        );
+    }
+
+    #[test]
+    fn file_with_a_syntax_error_is_left_out_of_other_checks() {
+        let project = Project::new()
+            .file("tests/a.php", "<?php\nfunction same(): void {}\n$x = ;\n")
+            .file("tests/b.php", "<?php\nfunction same(): void {}\n");
+
+        assert_eq!(kinds(&project.problems()), vec![ProblemKind::Syntax]);
+    }
+
+    #[test]
+    fn two_problems_are_both_reported() {
+        let project = Project::new()
+            .file("tests/a.php", "<?php\n$x = ;\n")
+            .file("tests/b.php", "<?php\nfunction d(): void {}\n")
+            .file("tests/c.php", "<?php\nfunction d(): void {}\n");
+
+        assert_eq!(
+            kinds(&project.problems()),
+            vec![ProblemKind::Syntax, ProblemKind::DuplicateName]
+        );
+    }
+
+    #[test]
+    fn tests_of_a_valid_project_are_selected_in_order() {
+        let project = Project::new()
+            .file("tests/b.php", &format!("{TEST_USE}#[Test] function in_b(): void {{}}\n"))
+            .file(
+                "tests/a.php",
+                &format!("{TEST_USE}#[Test] function first(): void {{}}\n#[Test] function second(): void {{}}\n"),
+            );
+
+        assert_eq!(
+            project.check(&[], None),
+            Ok(vec![
+                "first".to_owned(),
+                "second".to_owned(),
+                "in_b".to_owned()
+            ])
+        );
+    }
+
+    fn attribute_problems(body: &str) -> Vec<Problem> {
+        let project = Project::new().file("tests/t.php", &format!("{TEST_USE}{body}"));
+        let problems = project.problems();
+        assert!(
+            problems.iter().all(|p| p.kind == ProblemKind::Attribute),
+            "{problems:?}"
+        );
+        problems
+    }
+
+    fn assert_attribute_error(body: &str) {
+        let problems = attribute_problems(body);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    #[test]
+    fn attribute_error_has_the_file_and_line_of_the_attribute() {
+        let problems =
+            attribute_problems("class C {\n    #[Test]\n    public function m(): void {}\n}\n");
+
+        assert_eq!(problems[0].locations, vec![at("tests/t.php", 4)]);
+    }
+
+    #[test]
+    fn test_on_a_method_is_an_attribute_error() {
+        assert_attribute_error("class C { #[Test] public function m(): void {} }\n");
+    }
+
+    #[test]
+    fn test_on_a_closure_is_an_attribute_error() {
+        assert_attribute_error("$f = #[Test] function (): void {};\n");
+    }
+
+    #[test]
+    fn before_each_on_a_method_is_an_attribute_error() {
+        assert_attribute_error(
+            "#[Test] function t(): void {}\nclass C { #[BeforeEach] public function m(): void {} }\n",
+        );
+    }
+
+    #[test]
+    fn test_on_a_function_inside_a_block_is_an_attribute_error() {
+        assert_attribute_error("if (true) {\n    #[Test] function t(): void {}\n}\n");
+    }
+
+    #[test]
+    fn test_and_before_each_on_one_function_is_an_attribute_error() {
+        assert_attribute_error("#[Test, BeforeEach] function t(): void {}\n");
+    }
+
+    #[test]
+    fn before_each_taking_arguments_is_an_attribute_error() {
+        assert_attribute_error(
+            "#[Test] function t(): void {}\n#[BeforeEach] function setup(int $a): void {}\n",
+        );
+    }
+
+    #[test]
+    fn before_each_in_a_file_without_tests_is_an_attribute_error() {
+        assert_attribute_error("#[BeforeEach] function setup(): void {}\n");
+    }
+
+    #[test]
+    fn cases_and_cases_from_on_one_test_is_an_attribute_error() {
+        assert_attribute_error(
+            "#[Test, Cases([[1]]), CasesFrom('data')] function t(int $a): void {}\n",
+        );
+    }
+
+    #[test]
+    fn the_same_attribute_twice_is_an_attribute_error() {
+        assert_attribute_error("#[Test, Test] function t(): void {}\n");
+        assert_attribute_error("#[Test, Skip('a'), Skip('b')] function t(): void {}\n");
+    }
+
+    #[test]
+    fn skip_without_a_reason_is_an_attribute_error() {
+        assert_attribute_error("#[Test, Skip] function t(): void {}\n");
+        assert_attribute_error("#[Test, Skip('')] function t(): void {}\n");
+        assert_attribute_error("#[Test, Skip('  ')] function t(): void {}\n");
+    }
+
+    #[test]
+    fn modifier_attributes_on_a_function_without_test_are_attribute_errors() {
+        for attribute in [
+            "Cases([[1]])",
+            "CasesFrom('data')",
+            "Throws(\\RuntimeException::class)",
+            "Skip('why')",
+            "Isolated",
+        ] {
+            let problems = attribute_problems(&format!(
+                "#[Test] function t(): void {{}}\n#[{attribute}] function not_a_test(int $a): void {{}}\n"
+            ));
+            assert_eq!(problems.len(), 1, "{attribute}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn arguments_that_are_not_writable_expressions_are_attribute_errors() {
+        for attribute in [
+            "Test(self::NAME)",
+            "Test(NAME)",
+            "Test('a' . 'b')",
+            "Test(name: 'named')",
+            "Test, Skip(REASON)",
+            "Test, Throws('RuntimeException')",
+            "Test, CasesFrom(DATA)",
+            "Test, Cases(DATA)",
+            "Test, Cases([DATA])",
+            "Test, Cases([...DATA])",
+            "Test, Cases([KEY => [1]])",
+            "Test, Isolated(true)",
+        ] {
+            let params = if attribute.contains("Cases") {
+                "int $a"
+            } else {
+                ""
+            };
+            let problems =
+                attribute_problems(&format!("#[{attribute}] function t({params}): void {{}}\n"));
+            assert_eq!(problems.len(), 1, "{attribute}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn writable_arguments_are_accepted() {
+        let project = Project::new().file(
+            "tests/t.php",
+            &format!(
+                "{TEST_USE}#[Test('表示名'), Skip(<<<'EOT'\n理由\nEOT), Throws(\\RuntimeException::class), Isolated]\nfunction t(): void {{}}\n#[Test, Cases([[new \\ArrayObject([]), 1 + 2], 'k' => [PHP_INT_MAX, [1, 2]]])]\nfunction c($a, $b): void {{}}\n"
+            ),
+        );
+
+        assert!(
+            project.check(&[], None).is_ok(),
+            "{:?}",
+            project.check(&[], None)
+        );
+    }
+
+    #[test]
+    fn cases_without_any_case_is_an_attribute_error() {
+        assert_attribute_error("#[Test, Cases([])] function t(int $a): void {}\n");
+    }
+
+    #[test]
+    fn repeated_string_key_in_cases_is_an_attribute_error() {
+        assert_attribute_error(
+            "#[Test, Cases(['a' => [1], 'a' => [2]])] function t(int $a): void {}\n",
+        );
+    }
+
+    #[test]
+    fn repeated_explicit_integer_key_in_cases_is_an_attribute_error() {
+        assert_attribute_error(
+            "#[Test, Cases([0 => [1], 0 => [2]])] function t(int $a): void {}\n",
+        );
+    }
+
+    #[test]
+    fn keys_php_treats_as_the_same_are_an_attribute_error() {
+        assert_attribute_error("#[Test, Cases([[1], 0 => [2]])] function t(int $a): void {}\n");
+        assert_attribute_error(
+            "#[Test, Cases([1 => [1], '1' => [2]])] function t(int $a): void {}\n",
+        );
+        assert_attribute_error(
+            "#[Test, Cases([5 => [1], [2], 6 => [3]])] function t(int $a): void {}\n",
+        );
+    }
+
+    #[test]
+    fn distinct_keys_in_cases_are_accepted() {
+        let project = Project::new().file(
+            "tests/t.php",
+            &format!(
+                "{TEST_USE}#[Test, Cases([[1], 5 => [2], [3], '01' => [4], 'a' => [5], -1 => [6], [7]])] function t(int $a): void {{}}\n"
+            ),
+        );
+
+        assert_eq!(project.check(&[], None).map(|ids| ids.len()), Ok(7));
+    }
+
+    #[test]
+    fn case_with_the_wrong_number_of_elements_is_an_attribute_error() {
+        assert_attribute_error("#[Test, Cases([[1]])] function t(int $a, int $b): void {}\n");
+        assert_attribute_error("#[Test, Cases([[1, 2, 3]])] function t(int $a, int $b): void {}\n");
+    }
+
+    #[test]
+    fn case_matching_optional_and_variadic_arguments_is_accepted() {
+        let project = Project::new().file(
+            "tests/t.php",
+            &format!(
+                "{TEST_USE}#[Test, Cases([[1], [1, 2]])] function opt(int $a, int $b = 0): void {{}}\n#[Test, Cases([[1], [1, 2, 3, 4]])] function rest(int $a, int ...$r): void {{}}\n"
+            ),
+        );
+
+        assert!(
+            project.check(&[], None).is_ok(),
+            "{:?}",
+            project.check(&[], None)
+        );
+    }
+
+    #[test]
+    fn test_with_arguments_but_no_cases_is_an_attribute_error() {
+        assert_attribute_error("#[Test] function t(int $a): void {}\n");
+    }
+
+    fn two_files() -> Project {
+        Project::new()
+            .file(
+                "tests/unit/cart.php",
+                &format!("<?php\nnamespace Unit;\n{}#[Test] function cart_total(): void {{}}\n#[Test, Cases(['bulk' => [1], [2]])] function price(int $a): void {{}}\n", &TEST_USE[6..]),
+            )
+            .file(
+                "tests/db/repo.php",
+                &format!("<?php\nnamespace Db;\n{}#[Test, CasesFrom('rows')] function saves(int $a): void {{}}\n#[Test] function Cart_loads(): void {{}}\n", &TEST_USE[6..]),
+            )
+    }
+
+    fn filter_problem(result: Result<Vec<String>, Vec<Problem>>) -> Problem {
+        let problems = result.unwrap_err();
+        assert_eq!(kinds(&problems), vec![ProblemKind::Filter], "{problems:?}");
+        problems.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn path_that_does_not_exist_is_a_filter_error() {
+        let project = two_files();
+
+        filter_problem(project.check(&["tests/nope.php"], None));
+    }
+
+    #[test]
+    fn path_outside_the_test_directories_is_a_filter_error() {
+        let project = two_files().file("src/Cart.php", "<?php\n");
+
+        filter_problem(project.check(&["src/Cart.php"], None));
+    }
+
+    #[test]
+    fn path_selects_the_tests_under_it() {
+        let project = two_files();
+
+        assert_eq!(
+            project.check(&["tests/unit"], None),
+            Ok(vec![
+                "Unit\\cart_total".to_owned(),
+                "Unit\\price[bulk]".to_owned(),
+                "Unit\\price[1]".to_owned(),
+            ])
+        );
+        assert_eq!(
+            project
+                .check(&["tests/db/repo.php"], None)
+                .map(|ids| ids.len()),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn filter_is_matched_case_sensitively_against_ids() {
+        let project = two_files();
+
+        assert_eq!(
+            project.check(&[], Some("cart")),
+            Ok(vec!["Unit\\cart_total".to_owned()])
+        );
+    }
+
+    #[test]
+    fn filter_matches_the_key_of_a_cases_test() {
+        let project = two_files();
+
+        assert_eq!(
+            project.check(&[], Some("[bulk]")),
+            Ok(vec!["Unit\\price[bulk]".to_owned()])
+        );
+    }
+
+    #[test]
+    fn filter_matches_a_cases_from_test_by_its_id_without_a_key() {
+        let project = two_files();
+
+        assert_eq!(
+            project.check(&[], Some("saves")),
+            Ok(vec!["Db\\saves".to_owned()])
+        );
+        filter_problem(project.check(&[], Some("saves[")));
+    }
+
+    #[test]
+    fn only_tests_matching_both_path_and_filter_remain() {
+        let project = two_files();
+
+        assert_eq!(
+            project.check(&["tests/db"], Some("Cart")),
+            Ok(vec!["Db\\Cart_loads".to_owned()])
+        );
+        filter_problem(project.check(&["tests/unit"], Some("Cart")));
+    }
+
+    #[test]
+    fn no_test_selected_by_a_filter_is_a_filter_error() {
+        let project = two_files();
+
+        let problem = filter_problem(project.check(&[], Some("nothing matches")));
+
+        assert!(problem.message.contains("nothing matches"), "{problem:?}");
+    }
+
+    #[test]
+    fn no_test_selected_is_not_reported_when_there_is_a_syntax_error() {
+        let project = two_files().file("tests/broken.php", "<?php\n$a = ;\n");
+
+        let problems = project.check(&[], Some("nothing matches")).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax]);
+    }
+
+    #[test]
+    fn duplicates_outside_the_given_path_are_still_reported() {
+        let project = two_files()
+            .file("tests/other/a.php", "<?php\nfunction same(): void {}\n")
+            .file("tests/other/b.php", "<?php\nfunction same(): void {}\n");
+
+        let problems = project.check(&["tests/unit"], None).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::DuplicateName]);
+    }
+
+    #[test]
+    fn no_tests_at_all_without_path_or_filter_is_not_an_error() {
+        let project = Project::new();
+
+        assert_eq!(project.check(&[], None), Ok(Vec::new()));
+    }
+}
