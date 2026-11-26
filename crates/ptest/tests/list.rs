@@ -8,9 +8,11 @@ use serde_json::Value;
 
 const HEADER: &str = "<?php\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\n";
 
-/// PHP 8.5 と答えるだけのコマンド。テストが実際の php に頼らないようにする。
-fn fake_php() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptest-core/tests/fixtures/php/php85")
+/// 決まったバージョンを答えるだけのコマンド。テストが実際の php に頼らないようにする。
+fn fake_php(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ptest-core/tests/fixtures/php")
+        .join(name)
 }
 
 struct Project {
@@ -26,7 +28,11 @@ impl Project {
     }
 
     fn config(self, extra: &str) -> Self {
-        let php = fake_php().to_string_lossy().replace('\\', "\\\\");
+        self.config_with_php("php85", extra)
+    }
+
+    fn config_with_php(self, php: &str, extra: &str) -> Self {
+        let php = fake_php(php).to_string_lossy().replace('\\', "\\\\");
         self.file("ptest.toml", &format!("php = \"{php}\"\n{extra}"))
     }
 
@@ -319,4 +325,21 @@ function t(int $a): void {}
     ] {
         assert!(stdout.contains(expected), "{expected} が無い: {stdout}");
     }
+}
+
+#[test]
+fn syntax_follows_the_version_of_the_configured_php() {
+    let source = format!("{HEADER}#[Test] function t(): void {{ $f = strlen(?); }}\n");
+    let on_85 = Project::new().file("tests/t.php", &source);
+    let on_newer = Project::new()
+        .config_with_php("php87", "")
+        .file("tests/t.php", &source);
+
+    let (lines_85, code_85) = on_85.jsonl(&[]);
+    let (lines_newer, code_newer) = on_newer.jsonl(&[]);
+
+    assert_eq!(code_85, Some(2));
+    assert_eq!(lines_85[0]["kind"], "syntax");
+    assert_eq!(code_newer, Some(0));
+    assert_eq!(ids(&lines_newer), vec!["t"]);
 }
