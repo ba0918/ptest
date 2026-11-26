@@ -53,10 +53,11 @@ function php_files(string $dir): array
 
 /**
  * 対象コードのオートローダを登録し、対象コードの全ファイルとテストを読み込む。
+ * $preload が false なら対象コードは読み込まず、オートロードに任せる($files は対象のファイルの一覧のまま)。
  *
  * @param list<string> $exclude 読み込まないファイルの、ソースディレクトリからの相対パス
  */
-function load_suite(string $suite, ?string $srcDir = null, array $exclude = []): Suite
+function load_suite(string $suite, ?string $srcDir = null, array $exclude = [], bool $preload = true): Suite
 {
     $srcDir = realpath($srcDir ?? default_src($suite)) ?: throw new \RuntimeException("ソースが無い: $srcDir");
     [$prefix, $testGlob] = match ($suite) {
@@ -80,7 +81,9 @@ function load_suite(string $suite, ?string $srcDir = null, array $exclude = []):
         if (in_array($rel, $exclude, true)) {
             continue;
         }
-        require_once $file;
+        if ($preload) {
+            require_once $file;
+        }
         $files[] = $file;
     }
 
