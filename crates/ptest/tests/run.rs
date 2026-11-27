@@ -621,3 +621,51 @@ fn text_abort_still_shows_the_tests_that_failed_before_it() {
     assert!(stderr.contains("T\\A\\exits"), "{stderr}");
     assert_eq!(code, Some(2));
 }
+
+#[test]
+fn bootstrap_that_throws_stops_the_run_with_one_internal_error() {
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nthrow new \\RuntimeException('準備ファイルの例外');\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function a(): void { fail('実行されない'); }\n",
+        );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines[0]["kind"], "internal");
+    assert!(
+        lines[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("準備ファイルの例外")
+    );
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn test_file_that_throws_while_loading_stops_the_run_with_one_internal_error() {
+    let project = Project::new().tests(
+        "A",
+        "throw new \\RuntimeException('読み込みの例外');\n#[Test] function a(): void { fail('実行されない'); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["kind"], "internal");
+    assert!(
+        lines[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("読み込みの例外")
+    );
+    assert!(of_type(&lines, "summary").is_empty());
+    assert_eq!(code, Some(2));
+}
