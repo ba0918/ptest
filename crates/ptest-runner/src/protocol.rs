@@ -1,0 +1,483 @@
+//! 本体と php ワーカーの間の指示と返事。値の表し方は `wire` にある。
+
+use std::path::{Path, PathBuf};
+
+use crate::wire::Value;
+
+/// 本体からワーカーへの指示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// 準備ファイルを読み込む(無ければ読み込まない)。返事は `Ready` か `LoadFailed`。
+    Init {
+        bootstrap: Option<PathBuf>,
+        fail_on_warning: bool,
+    },
+    /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
+    Load(PathBuf),
+    /// テスト関数を実行する。返事は、組ごとの `Result`(`#[CasesFrom]` では先に `Cases`)と、最後の `Done`。
+    Run(TestRequest),
+    /// 終了する。
+    Quit,
+}
+
+/// 実行するテスト関数1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRequest {
+    /// 名前空間込みの関数名。
+    pub function: String,
+    /// 掛かる `#[BeforeEach]` の関数(名前空間込み)。実行する順。
+    pub before_each: Vec<String>,
+    /// `#[Throws]` のクラス名。
+    pub throws: Option<String>,
+    pub cases: CasesRequest,
+}
+
+/// テスト関数の組の扱い。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CasesRequest {
+    /// 組の無いテスト。
+    None,
+    /// `#[Cases]` のテスト。`labels` はソースから読んだ全ての組の `[キー]` の中身、`selected` は実行する組の位置。
+    Listed {
+        labels: Vec<String>,
+        selected: Vec<usize>,
+    },
+    /// `#[CasesFrom]` のテスト。関数名は書かれたまま。
+    From(String),
+}
+
+fn path_value(path: &Path) -> Value {
+    Value::str(path.as_os_str().as_encoded_bytes())
+}
+
+impl Command {
+    pub fn to_value(&self) -> Value {
+        match self {
+            Command::Init {
+                bootstrap,
+                fail_on_warning,
+            } => Value::map(vec![
+                ("type", Value::str("init")),
+                (
+                    "bootstrap",
+                    bootstrap.as_deref().map_or(Value::Null, path_value),
+                ),
+                ("fail_on_warning", Value::Bool(*fail_on_warning)),
+            ]),
+            Command::Load(file) => Value::map(vec![
+                ("type", Value::str("load")),
+                ("file", path_value(file)),
+            ]),
+            Command::Run(request) => Value::map(vec![
+                ("type", Value::str("run")),
+                ("function", Value::str(&request.function)),
+                (
+                    "before_each",
+                    Value::list(request.before_each.iter().map(Value::str).collect()),
+                ),
+                (
+                    "throws",
+                    request.throws.as_ref().map_or(Value::Null, Value::str),
+                ),
+                ("cases", cases_value(&request.cases)),
+            ]),
+            Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
+        }
+    }
+}
+
+fn cases_value(cases: &CasesRequest) -> Value {
+    match cases {
+        CasesRequest::None => Value::map(vec![("kind", Value::str("none"))]),
+        CasesRequest::Listed { labels, selected } => Value::map(vec![
+            ("kind", Value::str("listed")),
+            (
+                "labels",
+                Value::list(labels.iter().map(Value::str).collect()),
+            ),
+            (
+                "selected",
+                Value::list(
+                    selected
+                        .iter()
+                        .map(|&i| Value::Int(i64::try_from(i).unwrap_or(i64::MAX)))
+                        .collect(),
+                ),
+            ),
+        ]),
+        CasesRequest::From(function) => Value::map(vec![
+            ("kind", Value::str("from")),
+            ("function", Value::str(function)),
+        ]),
+    }
+}
+
+/// ワーカーから本体への返事。文字列は、ワーカーから届いたままのバイト列。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// 接続した直後に送る。`token` は本体が渡した合言葉。
+    Hello { token: Vec<u8> },
+    /// 準備ファイルを読み込んだ(または準備ファイルが無い)。
+    Ready,
+    /// テストファイルを読み込んだ。
+    Loaded,
+    /// 準備ファイルかテストファイルの読み込みで、例外が投げられた。
+    LoadFailed { message: Vec<u8> },
+    /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
+    Cases { labels: Vec<Vec<u8>> },
+    /// テスト1件(組のあるテストでは組1つ)の結果。
+    Result(CaseResult),
+    /// 指示されたテスト関数の全ての結果を返した。
+    Done,
+    /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
+    Mismatch { message: Vec<u8> },
+    /// deprecation か、失敗にしなかった warning と notice。
+    Notice(Notice),
+}
+
+/// テスト1件の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseResult {
+    /// 組の位置(`#[Cases]` では本体が渡した全ての組の中での位置、`#[CasesFrom]` では `Cases` の中での
+    /// 位置)。組の無いテストと、組が分かる前に失敗した `#[CasesFrom]` のテストでは `None`。
+    pub case: Option<usize>,
+    /// 失敗の内容。起きた順。空なら成功。
+    pub failures: Vec<Failure>,
+    /// 前準備の始めから片付けの終わりまでの時間(ナノ秒)。
+    pub duration_ns: u64,
+    /// テストの標準出力。失敗したときだけ。
+    pub output: Vec<u8>,
+}
+
+/// 失敗の種別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    Assertion,
+    Exception,
+    NoAssertion,
+    Warning,
+    Setup,
+    Cleanup,
+    Data,
+}
+
+impl FailureKind {
+    /// JSONL の `kind` に出す値。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FailureKind::Assertion => "assertion",
+            FailureKind::Exception => "exception",
+            FailureKind::NoAssertion => "no_assertion",
+            FailureKind::Warning => "warning",
+            FailureKind::Setup => "setup",
+            FailureKind::Cleanup => "cleanup",
+            FailureKind::Data => "data",
+        }
+    }
+
+    fn parse(text: &[u8]) -> Option<FailureKind> {
+        [
+            FailureKind::Assertion,
+            FailureKind::Exception,
+            FailureKind::NoAssertion,
+            FailureKind::Warning,
+            FailureKind::Setup,
+            FailureKind::Cleanup,
+            FailureKind::Data,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str().as_bytes() == text)
+    }
+}
+
+/// ファイルの中の場所。`file` は php が報告した絶対パス。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub file: Vec<u8>,
+    pub line: u32,
+}
+
+/// 呼び出しの履歴の要素1つ。実行していた場所と、その場所を含む関数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub place: Place,
+    pub function: Vec<u8>,
+}
+
+/// 失敗の内容1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub message: Vec<u8>,
+    pub place: Option<Place>,
+    pub expected: Option<Vec<u8>>,
+    pub actual: Option<Vec<u8>>,
+    pub trace: Option<Vec<Frame>>,
+}
+
+/// テストの外の warning と notice か、deprecation か。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Deprecation,
+    Warning,
+}
+
+/// deprecation か、失敗にしなかった warning と notice 1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub message: Vec<u8>,
+    pub place: Option<Place>,
+    /// テストの中(前準備、本体、片付け)で出たか。
+    pub in_test: bool,
+}
+
+/// 読めない返事だった。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolError {
+    pub reason: String,
+}
+
+fn invalid(reason: &str) -> ProtocolError {
+    ProtocolError {
+        reason: reason.to_owned(),
+    }
+}
+
+fn bytes(value: &Value, key: &str) -> Result<Vec<u8>, ProtocolError> {
+    value
+        .get(key)
+        .and_then(Value::as_bytes)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| invalid(key))
+}
+
+fn optional_bytes(value: &Value, key: &str) -> Result<Option<Vec<u8>>, ProtocolError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(text)) => Ok(Some(text.clone())),
+        Some(Value::Bool(_) | Value::Int(_) | Value::Array(_)) => Err(invalid(key)),
+    }
+}
+
+fn line(value: &Value, key: &str) -> Result<u32, ProtocolError> {
+    value
+        .get(key)
+        .and_then(Value::as_int)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| invalid(key))
+}
+
+/// `file` と `line` があれば、場所にする。行の無い場所(内部の関数など)は場所なしとする。
+fn place(value: &Value) -> Result<Option<Place>, ProtocolError> {
+    let Some(file) = optional_bytes(value, "file")? else {
+        return Ok(None);
+    };
+    let line = line(value, "line")?;
+    if file.is_empty() || line == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Place { file, line }))
+}
+
+fn failure(value: &Value) -> Result<Failure, ProtocolError> {
+    let kind = FailureKind::parse(&bytes(value, "kind")?).ok_or_else(|| invalid("kind"))?;
+    let trace = match value.get("trace") {
+        None | Some(Value::Null) => None,
+        Some(frames) => Some(
+            frames
+                .items()
+                .ok_or_else(|| invalid("trace"))?
+                .map(|frame| {
+                    Ok(Frame {
+                        place: Place {
+                            file: bytes(frame, "file")?,
+                            line: line(frame, "line")?,
+                        },
+                        function: bytes(frame, "function")?,
+                    })
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?,
+        ),
+    };
+    Ok(Failure {
+        kind,
+        message: bytes(value, "message")?,
+        place: place(value)?,
+        expected: optional_bytes(value, "expected")?,
+        actual: optional_bytes(value, "actual")?,
+        trace,
+    })
+}
+
+impl Reply {
+    pub fn from_value(value: &Value) -> Result<Reply, ProtocolError> {
+        let kind = bytes(value, "type")?;
+        match kind.as_slice() {
+            b"hello" => Ok(Reply::Hello {
+                token: bytes(value, "token")?,
+            }),
+            b"ready" => Ok(Reply::Ready),
+            b"loaded" => Ok(Reply::Loaded),
+            b"load_failed" => Ok(Reply::LoadFailed {
+                message: bytes(value, "message")?,
+            }),
+            b"cases" => Ok(Reply::Cases {
+                labels: value
+                    .get("labels")
+                    .and_then(Value::items)
+                    .ok_or_else(|| invalid("labels"))?
+                    .map(|label| match label {
+                        Value::Str(text) => Ok(text.clone()),
+                        Value::Int(n) => Ok(n.to_string().into_bytes()),
+                        Value::Null | Value::Bool(_) | Value::Array(_) => Err(invalid("labels")),
+                    })
+                    .collect::<Result<_, _>>()?,
+            }),
+            b"result" => {
+                let case = match value.get("case") {
+                    None | Some(Value::Null) => None,
+                    Some(index) => Some(
+                        index
+                            .as_int()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| invalid("case"))?,
+                    ),
+                };
+                let failures = value
+                    .get("failures")
+                    .and_then(Value::items)
+                    .ok_or_else(|| invalid("failures"))?
+                    .map(failure)
+                    .collect::<Result<_, _>>()?;
+                let duration_ns = value
+                    .get("duration_ns")
+                    .and_then(Value::as_int)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| invalid("duration_ns"))?;
+                Ok(Reply::Result(CaseResult {
+                    case,
+                    failures,
+                    duration_ns,
+                    output: bytes(value, "output")?,
+                }))
+            }
+            b"done" => Ok(Reply::Done),
+            b"mismatch" => Ok(Reply::Mismatch {
+                message: bytes(value, "message")?,
+            }),
+            b"notice" => {
+                let kind = match bytes(value, "kind")?.as_slice() {
+                    b"deprecation" => NoticeKind::Deprecation,
+                    b"warning" => NoticeKind::Warning,
+                    _ => return Err(invalid("kind")),
+                };
+                Ok(Reply::Notice(Notice {
+                    kind,
+                    message: bytes(value, "message")?,
+                    place: place(value)?,
+                    in_test: value
+                        .get("in_test")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| invalid("in_test"))?,
+                }))
+            }
+            _ => Err(invalid("type")),
+        }
+    }
+}
+
+/// 配列のキーの並び(テストで使う)。
+#[cfg(test)]
+fn keys(value: &Value) -> Vec<crate::wire::Key> {
+    match value {
+        Value::Array(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Str(_) => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::Key;
+
+    #[test]
+    fn run_command_carries_the_cases_to_run() {
+        let command = Command::Run(TestRequest {
+            function: "Tests\\t".to_owned(),
+            before_each: vec!["Tests\\setup".to_owned()],
+            throws: None,
+            cases: CasesRequest::Listed {
+                labels: vec!["0".to_owned(), "bulk".to_owned()],
+                selected: vec![1],
+            },
+        });
+
+        let value = command.to_value();
+
+        assert_eq!(value.get("function"), Some(&Value::str("Tests\\t")));
+        let cases = value.get("cases").unwrap();
+        assert_eq!(cases.get("kind"), Some(&Value::str("listed")));
+        assert_eq!(
+            keys(cases.get("labels").unwrap()),
+            vec![Key::Int(0), Key::Int(1)]
+        );
+        assert_eq!(
+            cases
+                .get("selected")
+                .unwrap()
+                .items()
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![&Value::Int(1)]
+        );
+    }
+
+    #[test]
+    fn result_reply_is_read_with_its_failures() {
+        let value = Value::map(vec![
+            ("type", Value::str("result")),
+            ("case", Value::Int(2)),
+            (
+                "failures",
+                Value::list(vec![Value::map(vec![
+                    ("kind", Value::str("assertion")),
+                    ("message", Value::str(b"m\xE9")),
+                    ("file", Value::str("/p/t.php")),
+                    ("line", Value::Int(3)),
+                    ("expected", Value::str("1")),
+                    (
+                        "trace",
+                        Value::list(vec![Value::map(vec![
+                            ("file", Value::str("/p/t.php")),
+                            ("line", Value::Int(3)),
+                            ("function", Value::str("t")),
+                        ])]),
+                    ),
+                ])]),
+            ),
+            ("duration_ns", Value::Int(1500)),
+            ("output", Value::str("out")),
+        ]);
+
+        let Reply::Result(result) = Reply::from_value(&value).unwrap() else {
+            panic!();
+        };
+
+        assert_eq!(result.case, Some(2));
+        let failure = &result.failures[0];
+        assert_eq!(failure.kind, FailureKind::Assertion);
+        assert_eq!(failure.message, b"m\xE9");
+        assert_eq!(failure.place.as_ref().unwrap().line, 3);
+        assert_eq!(failure.expected.as_deref(), Some(&b"1"[..]));
+        assert_eq!(failure.actual, None);
+        assert_eq!(failure.trace.as_ref().unwrap()[0].function, b"t");
+    }
+
+    #[test]
+    fn unknown_reply_type_is_an_error() {
+        let value = Value::map(vec![("type", Value::str("bogus"))]);
+
+        assert!(Reply::from_value(&value).is_err());
+    }
+}

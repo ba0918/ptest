@@ -1,0 +1,1038 @@
+//! 本物の php ワーカーを起動し、やり取りの形式でテストを実行させて、返ってきた結果を確かめる。
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ptest_runner::protocol::{
+    CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, NoticeKind, Reply, TestRequest,
+};
+use ptest_runner::worker::{CollectedOutput, Worker, WorkerConfig, WorkerError};
+
+const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Test, Throws};\nuse function Ptest\\{assert_eq, assert_no_exception, assert_throws, assert_true, cleanup, context, fail};\n";
+
+struct Project {
+    dir: tempfile::TempDir,
+    output: Arc<CollectedOutput>,
+}
+
+impl Project {
+    fn new() -> Self {
+        Project {
+            dir: tempfile::tempdir().expect("一時ディレクトリを作れる"),
+            output: Arc::new(CollectedOutput::default()),
+        }
+    }
+
+    fn file(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(relative);
+        fs::create_dir_all(path.parent().expect("親がある")).expect("ディレクトリを作れる");
+        fs::write(&path, text).expect("ファイルを書ける");
+        path
+    }
+
+    /// `test.php` にテストを書いて、ワーカーで読み込む。
+    fn tests(&self, body: &str) -> Session {
+        self.session(None, true, body)
+    }
+
+    fn session(&self, bootstrap: Option<&str>, fail_on_warning: bool, body: &str) -> Session {
+        let bootstrap = bootstrap.map(|text| self.file("bootstrap.php", text));
+        let test_file = self.file("test.php", &format!("{HEADER}{body}"));
+        let mut worker = self.start(1);
+        worker
+            .send(&Command::Init {
+                bootstrap,
+                fail_on_warning,
+            })
+            .expect("指示を送れる");
+        let mut session = Session {
+            worker,
+            notices: Vec::new(),
+        };
+        assert_eq!(session.next(), Reply::Ready);
+        session
+            .worker
+            .send(&Command::Load(test_file))
+            .expect("指示を送れる");
+        assert_eq!(session.next(), Reply::Loaded);
+        session
+    }
+
+    fn start(&self, number: usize) -> Worker {
+        let library =
+            ptest_runner::library::export(self.dir.path()).expect("ライブラリを書き出せる");
+        let config = WorkerConfig {
+            php: "php".to_owned(),
+            root: self.dir.path().to_path_buf(),
+            library,
+            output: Arc::clone(&self.output) as Arc<_>,
+        };
+        Worker::start(&config, number).expect("ワーカーを起動できる")
+    }
+
+    fn worker_output(&self) -> String {
+        String::from_utf8_lossy(&self.output.of(1)).into_owned()
+    }
+}
+
+struct Session {
+    worker: Worker,
+    /// 受け取った deprecation と warning。
+    notices: Vec<Notice>,
+}
+
+impl Session {
+    /// 次の返事。deprecation と warning は取っておいて飛ばす。
+    fn next(&mut self) -> Reply {
+        loop {
+            match self.worker.receive() {
+                Ok(Reply::Notice(notice)) => self.notices.push(notice),
+                Ok(reply) => return reply,
+                Err(error) => panic!("ワーカーが返事をしない: {}", describe(&error)),
+            }
+        }
+    }
+
+    /// テスト関数を実行させ、`Done` までの返事を返す(`Done` は除く)。
+    fn run(&mut self, request: TestRequest) -> Vec<Reply> {
+        self.worker
+            .send(&Command::Run(request))
+            .expect("指示を送れる");
+        let mut replies = Vec::new();
+        loop {
+            match self.next() {
+                Reply::Done => return replies,
+                reply => replies.push(reply),
+            }
+        }
+    }
+
+    /// 組の無いテストを実行させ、その結果を返す。
+    fn result(&mut self, request: TestRequest) -> CaseResult {
+        let mut replies = self.run(request);
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        match replies.remove(0) {
+            Reply::Result(result) => result,
+            reply => panic!("{reply:?}"),
+        }
+    }
+
+    fn results(&mut self, request: TestRequest) -> Vec<CaseResult> {
+        self.run(request)
+            .into_iter()
+            .filter_map(|reply| match reply {
+                Reply::Result(result) => Some(result),
+                Reply::Cases { .. } => None,
+                reply => panic!("{reply:?}"),
+            })
+            .collect()
+    }
+
+    fn quit(self) {
+        self.worker.quit().expect("ワーカーが終了する");
+    }
+
+    fn deprecations(&self) -> Vec<&Notice> {
+        self.notices
+            .iter()
+            .filter(|n| n.kind == NoticeKind::Deprecation)
+            .collect()
+    }
+
+    fn warnings(&self) -> Vec<&Notice> {
+        self.notices
+            .iter()
+            .filter(|n| n.kind == NoticeKind::Warning)
+            .collect()
+    }
+}
+
+fn describe(error: &WorkerError) -> String {
+    match error {
+        WorkerError::Exited { status, output } => {
+            format!("{status:?}: {}", String::from_utf8_lossy(output))
+        }
+        WorkerError::Spawn(e) | WorkerError::Io(e) => e.to_string(),
+        WorkerError::Protocol(e) => e.reason.clone(),
+    }
+}
+
+fn test(function: &str) -> TestRequest {
+    TestRequest {
+        function: format!("T\\{function}"),
+        before_each: Vec::new(),
+        throws: None,
+        cases: CasesRequest::None,
+    }
+}
+
+fn with_before_each(function: &str, before_each: &[&str]) -> TestRequest {
+    TestRequest {
+        before_each: before_each.iter().map(|f| format!("T\\{f}")).collect(),
+        ..test(function)
+    }
+}
+
+fn throwing(function: &str, class: &str) -> TestRequest {
+    TestRequest {
+        throws: Some(class.to_owned()),
+        ..test(function)
+    }
+}
+
+fn listed(function: &str, labels: &[&str], selected: &[usize]) -> TestRequest {
+    TestRequest {
+        cases: CasesRequest::Listed {
+            labels: labels.iter().map(|&l| l.to_owned()).collect(),
+            selected: selected.to_vec(),
+        },
+        ..test(function)
+    }
+}
+
+fn from(function: &str, provider: &str) -> TestRequest {
+    TestRequest {
+        cases: CasesRequest::From(provider.to_owned()),
+        ..test(function)
+    }
+}
+
+fn kinds(result: &CaseResult) -> Vec<FailureKind> {
+    result.failures.iter().map(|f| f.kind).collect()
+}
+
+fn message(failure: &Failure) -> String {
+    String::from_utf8_lossy(&failure.message).into_owned()
+}
+
+/// ワーカーの中で記録した順序を返すテスト関数 `order` を足す。
+const ORDER: &str = "final class Log { public static array $entries = []; }\n\
+    #[Test] function order(): void { assert_eq(1, 1); }\n";
+
+#[test]
+fn test_that_passes_has_no_failures_and_its_output_is_dropped() {
+    let project = Project::new();
+    let mut session =
+        project.tests("#[Test] function passes(): void { echo 'out'; assert_true(true); }\n");
+
+    let result = session.result(test("passes"));
+
+    assert_eq!(result.failures, Vec::new());
+    assert_eq!(result.output, Vec::<u8>::new());
+    session.quit();
+}
+
+#[test]
+fn failing_test_returns_its_output() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function fails(): void { echo 'before'; print ' and '; printf('%s', 'after'); fail('理由'); }\n",
+    );
+
+    let result = session.result(test("fails"));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Assertion]);
+    assert_eq!(result.output, b"before and after");
+    session.quit();
+}
+
+#[test]
+fn output_buffer_left_open_by_the_test_is_included() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function leaves_buffer(): void { echo 'a'; ob_start(); echo 'b'; ob_start(); echo 'c'; fail('x'); }\n",
+    );
+
+    let result = session.result(test("leaves_buffer"));
+
+    assert_eq!(result.output, b"abc");
+    session.quit();
+}
+
+#[test]
+fn before_each_functions_run_in_order_before_the_body_and_cleanups_in_reverse_after() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{ORDER}\
+         #[BeforeEach] function first(): void {{ Log::$entries[] = 'first'; cleanup(static function () {{ Log::$entries[] = 'cleanup first'; }}); }}\n\
+         #[BeforeEach] function second(): void {{ Log::$entries[] = 'second'; }}\n\
+         #[Test] function body(): void {{ Log::$entries[] = 'body'; cleanup(static function () {{ Log::$entries[] = 'cleanup A'; }}); cleanup(static function () {{ Log::$entries[] = 'cleanup B'; }}); assert_no_exception(); }}\n\
+         #[Test] function check(): void {{ assert_eq(['first', 'second', 'body', 'cleanup B', 'cleanup A', 'cleanup first'], Log::$entries); }}\n"
+    ));
+
+    let body = session.result(with_before_each("body", &["first", "second"]));
+    let check = session.result(test("check"));
+
+    assert_eq!(body.failures, Vec::new());
+    assert_eq!(check.failures, Vec::new(), "{check:?}");
+    session.quit();
+}
+
+#[test]
+fn exception_in_before_each_skips_the_rest_and_the_body_but_runs_cleanups() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{ORDER}\
+         #[BeforeEach] function first(): void {{ cleanup(static function () {{ Log::$entries[] = 'cleanup'; }}); throw new \\RuntimeException('前準備'); }}\n\
+         #[BeforeEach] function second(): void {{ Log::$entries[] = 'second'; }}\n\
+         #[Test] function body(): void {{ Log::$entries[] = 'body'; assert_true(true); }}\n\
+         #[Test] function check(): void {{ assert_eq(['cleanup'], Log::$entries); }}\n"
+    ));
+
+    let body = session.result(with_before_each("body", &["first", "second"]));
+    let check = session.result(test("check"));
+
+    assert_eq!(kinds(&body), vec![FailureKind::Setup]);
+    assert!(message(&body.failures[0]).contains("前準備"));
+    assert!(body.failures[0].place.is_some());
+    assert_eq!(check.failures, Vec::new(), "{check:?}");
+    session.quit();
+}
+
+#[test]
+fn assertion_failure_in_before_each_is_a_setup_failure() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[BeforeEach] function setup(): void { assert_eq(1, 2); }\n#[Test] function body(): void { assert_true(true); }\n",
+    );
+
+    let result = session.result(with_before_each("body", &["setup"]));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Setup]);
+    session.quit();
+}
+
+#[test]
+fn exception_in_the_body_still_runs_the_cleanups_registered_before_it() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{ORDER}\
+         #[Test] function body(): void {{ cleanup(static function () {{ Log::$entries[] = 'cleanup'; }}); throw new \\LogicException('本体'); }}\n\
+         #[Test] function check(): void {{ assert_eq(['cleanup'], Log::$entries); }}\n"
+    ));
+
+    let body = session.result(test("body"));
+    let check = session.result(test("check"));
+
+    assert_eq!(kinds(&body), vec![FailureKind::Exception]);
+    let failure = &body.failures[0];
+    assert!(message(failure).contains("LogicException") && message(failure).contains("本体"));
+    assert!(failure.trace.is_some());
+    assert_eq!(check.failures, Vec::new(), "{check:?}");
+    session.quit();
+}
+
+#[test]
+fn error_thrown_by_the_body_is_an_exception_failure() {
+    let project = Project::new();
+    let mut session = project.tests("#[Test] function type_error(): void { strlen([]); }\n");
+
+    let result = session.result(test("type_error"));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Exception]);
+    assert!(message(&result.failures[0]).contains("TypeError"));
+    session.quit();
+}
+
+#[test]
+fn every_cleanup_runs_even_when_some_throw_and_each_is_a_cleanup_failure() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{ORDER}\
+         #[Test] function body(): void {{\n\
+           cleanup(static function () {{ Log::$entries[] = 'A'; }});\n\
+           cleanup(static function () {{ throw new \\RuntimeException('B'); }});\n\
+           cleanup(static function () {{ assert_eq(1, 2); }});\n\
+           assert_true(true);\n\
+         }}\n\
+         #[Test] function check(): void {{ assert_eq(['A'], Log::$entries); }}\n"
+    ));
+
+    let body = session.result(test("body"));
+    let check = session.result(test("check"));
+
+    assert_eq!(
+        kinds(&body),
+        vec![FailureKind::Cleanup, FailureKind::Cleanup]
+    );
+    assert_eq!(check.failures, Vec::new(), "{check:?}");
+    session.quit();
+}
+
+#[test]
+fn failures_of_several_kinds_are_returned_in_the_order_they_happened() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function many(): void {\n\
+           cleanup(static function () { throw new \\RuntimeException('片付け'); });\n\
+           $a = [];\n\
+           $a['missing'];\n\
+           try { assert_eq(1, 2); } catch (\\Throwable) {}\n\
+           throw new \\LogicException('本体');\n\
+         }\n",
+    );
+
+    let result = session.result(test("many"));
+
+    assert_eq!(
+        kinds(&result),
+        vec![
+            FailureKind::Warning,
+            FailureKind::Assertion,
+            FailureKind::Exception,
+            FailureKind::Cleanup
+        ]
+    );
+    session.quit();
+}
+
+#[test]
+fn caught_assertion_failure_makes_the_test_fail() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function swallowed(): void { try { assert_eq(1, 2); } catch (\\Throwable) {} }\n",
+    );
+
+    let result = session.result(test("swallowed"));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Assertion]);
+    session.quit();
+}
+
+#[test]
+fn test_without_assertions_is_a_no_assertion_failure() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[BeforeEach] function setup(): void { assert_true(true); cleanup(static fn () => assert_true(true)); }\n\
+         #[Test] function empty_body(): void {}\n\
+         #[Test] function only_no_exception(): void { \\Ptest\\assert_no_exception(); }\n\
+         #[Test] function in_a_helper(): void { helper(); }\n\
+         function helper(): void { assert_true(true); }\n",
+    );
+
+    let empty = session.result(with_before_each("empty_body", &["setup"]));
+    let no_exception = session.result(test("only_no_exception"));
+    let helper = session.result(test("in_a_helper"));
+
+    assert_eq!(kinds(&empty), vec![FailureKind::NoAssertion]);
+    assert_eq!(empty.failures[0].place, None);
+    assert_eq!(no_exception.failures, Vec::new());
+    assert_eq!(helper.failures, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn no_assertion_is_given_only_when_there_is_no_other_failure() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function warns(): void { $a = []; $a['x']; }\n\
+         #[Test] function throws(): void { throw new \\RuntimeException('x'); }\n",
+    );
+
+    let warns = session.result(test("warns"));
+    let throws = session.result(test("throws"));
+
+    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
+    assert_eq!(kinds(&throws), vec![FailureKind::Exception]);
+    session.quit();
+}
+
+#[test]
+fn warning_fails_the_test_after_it_runs_to_the_end_with_each_warning_reported() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{ORDER}\
+         #[Test] function warns(): void {{ $a = []; $a['x']; $a['y']; Log::$entries[] = 'end'; assert_true(true); }}\n\
+         #[Test] function check(): void {{ assert_eq(['end'], Log::$entries); }}\n"
+    ));
+
+    let result = session.result(test("warns"));
+    let check = session.result(test("check"));
+
+    assert_eq!(
+        kinds(&result),
+        vec![FailureKind::Warning, FailureKind::Warning]
+    );
+    let failure = &result.failures[0];
+    assert!(
+        message(failure).contains("Undefined array key"),
+        "{failure:?}"
+    );
+    assert!(failure.place.is_some());
+    assert_eq!(check.failures, Vec::new(), "{check:?}");
+    session.quit();
+}
+
+#[test]
+fn warning_message_is_not_mixed_into_the_test_output() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function warns(): void { echo 'mine'; $a = []; $a['x']; assert_true(true); }\n",
+    );
+
+    let result = session.result(test("warns"));
+
+    assert_eq!(result.output, b"mine");
+    session.quit();
+}
+
+#[test]
+fn warning_suppressed_with_at_is_not_counted() {
+    let project = Project::new();
+    let mut session = project
+        .tests("#[Test] function suppressed(): void { $a = []; @$a['x']; assert_true(true); }\n");
+
+    let result = session.result(test("suppressed"));
+
+    assert_eq!(result.failures, Vec::new());
+    assert_eq!(session.notices, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn deprecation_is_not_a_failure_but_is_reported_with_its_place() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function deprecated(): void { trigger_error('古い', E_USER_DEPRECATED); assert_true(true); }\n",
+    );
+
+    let result = session.result(test("deprecated"));
+
+    assert_eq!(result.failures, Vec::new());
+    let deprecations = session.deprecations();
+    assert_eq!(deprecations.len(), 1);
+    assert!(deprecations[0].in_test);
+    assert!(deprecations[0].place.is_some());
+    assert!(String::from_utf8_lossy(&deprecations[0].message).contains("古い"));
+    session.quit();
+}
+
+#[test]
+fn warning_does_not_fail_the_test_when_fail_on_warning_is_false() {
+    let project = Project::new();
+    let mut session = project.session(
+        None,
+        false,
+        "#[Test] function warns(): void { $a = []; $a['x']; assert_true(true); }\n",
+    );
+
+    let result = session.result(test("warns"));
+
+    assert_eq!(result.failures, Vec::new());
+    let warnings = session.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].in_test);
+    session.quit();
+}
+
+#[test]
+fn handler_set_by_the_test_receives_warnings_and_deprecations_instead_of_ptest() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function own_handler(): void {\n\
+           set_error_handler(static fn () => true);\n\
+           $a = [];\n\
+           $a['x'];\n\
+           trigger_error('古い', E_USER_DEPRECATED);\n\
+           assert_true(true);\n\
+         }\n\
+         #[Test] function after(): void { $a = []; $a['x']; assert_true(true); }\n",
+    );
+
+    let own = session.result(test("own_handler"));
+    let after = session.result(test("after"));
+
+    assert_eq!(own.failures, Vec::new());
+    assert_eq!(session.notices, Vec::new());
+    // テストの後は、ptest のハンドラに戻る
+    assert_eq!(kinds(&after), vec![FailureKind::Warning]);
+    session.quit();
+}
+
+#[test]
+fn warnings_outside_tests_are_counted_and_not_failures() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\n$a = [];\n$a['in bootstrap'];\ntrigger_error('準備ファイル', E_USER_DEPRECATED);\n"),
+        true,
+        "$b = [];\n$b['at load'];\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let result = session.result(test("t"));
+
+    assert_eq!(result.failures, Vec::new());
+    assert_eq!(session.warnings().len(), 2);
+    assert!(session.warnings().iter().all(|n| !n.in_test));
+    assert_eq!(session.deprecations().len(), 1);
+    assert!(!session.deprecations()[0].in_test);
+    session.quit();
+}
+
+#[test]
+fn handler_set_by_the_bootstrap_receives_what_happens_outside_tests() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\nset_error_handler(static fn () => true);\n"),
+        true,
+        "$b = [];\n$b['at load'];\n#[Test] function warns(): void { $a = []; $a['x']; assert_true(true); }\n",
+    );
+
+    let result = session.result(test("warns"));
+
+    assert_eq!(session.notices, Vec::new());
+    // テストの間は ptest のハンドラに置き換わる
+    assert_eq!(kinds(&result), vec![FailureKind::Warning]);
+    session.quit();
+}
+
+#[test]
+fn bootstrap_reads_ptest_worker_and_runs_before_the_test_file() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\nconst WORKER_IN_BOOTSTRAP = 'worker ' . PHP_EOL;\n$GLOBALS['worker'] = getenv('PTEST_WORKER');\n"),
+        true,
+        "#[Test] function reads(): void { assert_eq('1', $GLOBALS['worker']); assert_eq(false, getenv('PTEST_TOKEN')); }\n",
+    );
+
+    let result = session.result(test("reads"));
+
+    assert_eq!(result.failures, Vec::new(), "{result:?}");
+    session.quit();
+}
+
+#[test]
+fn top_level_code_of_the_test_file_runs_once_in_the_global_scope() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "$loaded = ($loaded ?? 0) + 1;\n\
+         #[Test] function first(): void { global $loaded; assert_eq(1, $loaded); }\n\
+         #[Test] function second(): void { global $loaded; assert_eq(1, $loaded); }\n",
+    );
+
+    let first = session.result(test("first"));
+    let second = session.result(test("second"));
+
+    assert_eq!(first.failures, Vec::new(), "{first:?}");
+    assert_eq!(second.failures, Vec::new(), "{second:?}");
+    session.quit();
+}
+
+#[test]
+fn static_state_set_by_a_test_is_visible_to_the_next_test_of_the_file() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Counter { public static int $n = 0; }\n\
+         #[Test] function sets(): void { Counter::$n = 5; assert_true(true); }\n\
+         #[Test] function reads(): void { assert_eq(5, Counter::$n); }\n",
+    );
+
+    session.result(test("sets"));
+    let reads = session.result(test("reads"));
+
+    assert_eq!(reads.failures, Vec::new(), "{reads:?}");
+    session.quit();
+}
+
+#[test]
+fn context_value_set_in_before_each_is_read_by_the_body_and_not_by_the_next_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Box { public int $value = 0; }\n\
+         #[BeforeEach] function setup(): void { if (\\Ptest\\context(Box::class)->value === 0) { \\Ptest\\context(Box::class)->value = 7; } }\n\
+         #[Test] function reads(): void { assert_eq(7, context(Box::class)->value); context(Box::class)->value = 9; }\n\
+         #[Test] function fresh(): void { assert_eq(0, context(Box::class)->value); }\n",
+    );
+
+    let reads = session.result(with_before_each("reads", &["setup"]));
+    let fresh = session.result(test("fresh"));
+
+    assert_eq!(reads.failures, Vec::new(), "{reads:?}");
+    assert_eq!(fresh.failures, Vec::new(), "{fresh:?}");
+    session.quit();
+}
+
+#[test]
+fn duration_is_measured() {
+    let project = Project::new();
+    let mut session =
+        project.tests("#[Test] function sleeps(): void { usleep(20000); assert_true(true); }\n");
+
+    let result = session.result(test("sleeps"));
+
+    assert!(result.duration_ns >= 20_000_000, "{}", result.duration_ns);
+    session.quit();
+}
+
+#[test]
+fn invalid_utf8_in_output_and_exception_message_is_returned_as_bytes() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function bytes(): void { echo \"caf\\xE9\"; throw new \\RuntimeException(\"m\\xE9\"); }\n",
+    );
+
+    let result = session.result(test("bytes"));
+
+    assert_eq!(result.output, b"caf\xE9");
+    assert!(result.failures[0].message.ends_with(b"m\xE9"));
+    session.quit();
+}
+
+#[test]
+fn throws_test_passes_when_the_class_or_a_subclass_is_thrown() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function throws_it(): void { throw new \\InvalidArgumentException('x'); }\n",
+    );
+
+    let exact = session.result(throwing("throws_it", "InvalidArgumentException"));
+    let parent = session.result(throwing("throws_it", "LogicException"));
+
+    assert_eq!(exact.failures, Vec::new());
+    assert_eq!(parent.failures, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn throws_test_fails_when_nothing_or_another_class_is_thrown() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function nothing(): void {}\n\
+         #[Test] function other(): void { throw new \\RuntimeException('別'); }\n",
+    );
+
+    let nothing = session.result(throwing("nothing", "InvalidArgumentException"));
+    let other = session.result(throwing("other", "InvalidArgumentException"));
+
+    assert_eq!(kinds(&nothing), vec![FailureKind::Exception]);
+    assert_eq!(nothing.failures[0].place, None);
+    assert_eq!(kinds(&other), vec![FailureKind::Exception]);
+    assert!(other.failures[0].place.is_some());
+    session.quit();
+}
+
+#[test]
+fn assertion_failure_is_not_the_exception_a_throws_test_expects() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function fails(): void { assert_eq(1, 2); }\n\
+         #[Test] function caught_then_throws(): void { try { assert_eq(1, 2); } catch (\\Throwable) {} throw new \\RuntimeException('期待'); }\n\
+         #[Test] function caught_then_nothing(): void { try { assert_eq(1, 2); } catch (\\Throwable) {} }\n",
+    );
+
+    let fails = session.result(throwing("fails", "Throwable"));
+    let caught_then_throws = session.result(throwing("caught_then_throws", "RuntimeException"));
+    let caught_then_nothing = session.result(throwing("caught_then_nothing", "RuntimeException"));
+
+    assert_eq!(kinds(&fails), vec![FailureKind::Assertion]);
+    assert_eq!(kinds(&caught_then_throws), vec![FailureKind::Assertion]);
+    assert_eq!(kinds(&caught_then_nothing), vec![FailureKind::Assertion]);
+    session.quit();
+}
+
+#[test]
+fn throws_test_without_assertions_is_not_a_no_assertion_failure() {
+    let project = Project::new();
+    let mut session =
+        project.tests("#[Test] function throws_it(): void { throw new \\RuntimeException(); }\n");
+
+    let result = session.result(throwing("throws_it", "RuntimeException"));
+
+    assert_eq!(result.failures, Vec::new());
+    session.quit();
+}
+
+const CASES: &str = "#[Test]\n#[Cases([[1, 1], 'two' => [2, 3], [3, 3]])]\nfunction same(int $a, int $b): void { assert_eq($a, $b); }\n";
+
+#[test]
+fn listed_cases_run_one_result_per_selected_case() {
+    let project = Project::new();
+    let mut session = project.tests(CASES);
+
+    let all = session.results(listed("same", &["0", "two", "2"], &[0, 1, 2]));
+    let some = session.results(listed("same", &["0", "two", "2"], &[1]));
+
+    let summary: Vec<(Option<usize>, bool)> = all
+        .iter()
+        .map(|r| (r.case, r.failures.is_empty()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![(Some(0), true), (Some(1), false), (Some(2), true)]
+    );
+    assert_eq!(some.len(), 1);
+    assert_eq!(some[0].case, Some(1));
+    session.quit();
+}
+
+#[test]
+fn listed_cases_whose_keys_do_not_match_the_source_are_a_mismatch() {
+    let project = Project::new();
+    let mut session = project.tests(CASES);
+
+    let replies = session.run(listed("same", &["0", "other", "2"], &[0]));
+
+    assert!(
+        matches!(replies.as_slice(), [Reply::Mismatch { .. }]),
+        "{replies:?}"
+    );
+    session.quit();
+}
+
+#[test]
+fn listed_cases_whose_values_cannot_be_built_are_each_a_data_failure() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test]\n#[Cases(['a' => [new Missing()], 'b' => [1]])]\nfunction t(mixed $v): void { assert_true(true); }\n",
+    );
+
+    let results = session.results(listed("t", &["a", "b"], &[0, 1]));
+
+    let summary: Vec<(Option<usize>, Vec<FailureKind>)> =
+        results.iter().map(|r| (r.case, kinds(r))).collect();
+    assert_eq!(
+        summary,
+        vec![
+            (Some(0), vec![FailureKind::Data]),
+            (Some(1), vec![FailureKind::Data])
+        ]
+    );
+    session.quit();
+}
+
+#[test]
+fn cases_from_reports_the_cases_before_running_each_of_them() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function provider(): iterable { yield 'one' => [1, 1]; yield [2, 3]; yield 'three' => [3, 3]; }\n\
+         #[Test]\n#[CasesFrom('provider')]\nfunction same(int $a, int $b): void { assert_eq($a, $b); }\n",
+    );
+
+    let replies = session.run(from("same", "provider"));
+
+    let Reply::Cases { labels } = &replies[0] else {
+        panic!("{replies:?}");
+    };
+    assert_eq!(
+        labels,
+        &vec![b"one".to_vec(), b"1".to_vec(), b"three".to_vec()]
+    );
+    let results: Vec<(Option<usize>, bool)> = replies[1..]
+        .iter()
+        .map(|reply| match reply {
+            Reply::Result(r) => (r.case, r.failures.is_empty()),
+            reply => panic!("{reply:?}"),
+        })
+        .collect();
+    assert_eq!(
+        results,
+        vec![(Some(0), true), (Some(1), false), (Some(2), true)]
+    );
+    session.quit();
+}
+
+#[test]
+fn cases_from_function_is_looked_up_in_the_test_namespace_and_then_as_a_qualified_name() {
+    let project = Project::new();
+    project.file(
+        "global.php",
+        "<?php\nfunction global_provider(): array { return [[1]]; }\n",
+    );
+    let mut session = project.tests(
+        "require __DIR__ . '/global.php';\n\
+         function local(): array { return ['local' => [1]]; }\n\
+         #[Test]\n#[CasesFrom('local')]\nfunction a(int $v): void { assert_eq(1, $v); }\n\
+         #[Test]\n#[CasesFrom('global_provider')]\nfunction b(int $v): void { assert_eq(1, $v); }\n\
+         #[Test]\n#[CasesFrom('\\T\\local')]\nfunction c(int $v): void { assert_eq(1, $v); }\n",
+    );
+
+    for (function, provider) in [
+        ("a", "local"),
+        ("b", "global_provider"),
+        ("c", "\\T\\local"),
+    ] {
+        let results = session.results(from(function, provider));
+        assert_eq!(results.len(), 1, "{function}");
+        assert_eq!(results[0].failures, Vec::new(), "{function}: {results:?}");
+    }
+    session.quit();
+}
+
+#[test]
+fn cases_from_problems_are_one_data_failure_without_a_case() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function throws(): iterable { throw new \\RuntimeException('データ'); }\n\
+         function not_iterable(): int { return 1; }\n\
+         function not_an_array(): array { return [[1], 2]; }\n\
+         function empty_cases(): array { return []; }\n\
+         function duplicated(): iterable { yield 'k' => [1]; yield 'k' => [2]; }\n\
+         function throws_while_yielding(): iterable { yield [1]; throw new \\RuntimeException('途中'); }\n\
+         #[Test]\n#[CasesFrom('x')]\nfunction t(int $v): void { assert_true(true); }\n",
+    );
+
+    for provider in [
+        "missing",
+        "throws",
+        "not_iterable",
+        "not_an_array",
+        "empty_cases",
+        "duplicated",
+        "throws_while_yielding",
+    ] {
+        let replies = session.run(from("t", provider));
+        let [Reply::Result(result)] = replies.as_slice() else {
+            panic!("{provider}: {replies:?}");
+        };
+        assert_eq!(result.case, None, "{provider}");
+        assert_eq!(kinds(result), vec![FailureKind::Data], "{provider}");
+    }
+    session.quit();
+}
+
+#[test]
+fn cases_from_failure_place_is_where_the_exception_was_thrown_or_absent_when_not_found() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function throws(): iterable { throw new \\RuntimeException('データ'); }\n\
+         #[Test]\n#[CasesFrom('x')]\nfunction t(int $v): void { assert_true(true); }\n",
+    );
+
+    let thrown = session.results(from("t", "throws"));
+    let missing = session.results(from("t", "missing"));
+
+    assert!(thrown[0].failures[0].place.is_some());
+    assert_eq!(missing[0].failures[0].place, None);
+    session.quit();
+}
+
+#[test]
+fn cases_from_case_whose_size_does_not_fit_the_parameters_fails_alone() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function provider(): array { return ['ok' => [1, 1], 'short' => [1], 'long' => [1, 1, 1], 'optional' => [1, 1]]; }\n\
+         #[Test]\n#[CasesFrom('provider')]\nfunction t(int $a, int $b, int $c = 0): void { assert_true(true); }\n",
+    );
+
+    let results = session.results(from("t", "provider"));
+
+    let summary: Vec<Vec<FailureKind>> = results.iter().map(kinds).collect();
+    assert_eq!(
+        summary,
+        vec![vec![], vec![FailureKind::Data], vec![], vec![]]
+    );
+    session.quit();
+}
+
+#[test]
+fn cases_from_generator_is_read_to_the_end_before_the_first_case_and_outside_the_test() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{ORDER}\
+         function provider(): iterable {{ Log::$entries[] = 'yield 1'; echo 'from provider'; $a = []; $a['x']; yield [1]; Log::$entries[] = 'yield 2'; yield [2]; }}\n\
+         #[Test]\n#[CasesFrom('provider')]\nfunction t(int $v): void {{ Log::$entries[] = \"case {{$v}}\"; assert_true(true); }}\n\
+         #[Test] function check(): void {{ assert_eq(['yield 1', 'yield 2', 'case 1', 'case 2'], Log::$entries); }}\n"
+    ));
+
+    let results = session.results(from("t", "provider"));
+    let check = session.result(test("check"));
+
+    assert!(results.iter().all(|r| r.failures.is_empty()), "{results:?}");
+    assert_eq!(check.failures, Vec::new(), "{check:?}");
+    assert_eq!(session.warnings().len(), 1);
+    assert!(!session.warnings()[0].in_test);
+    session.quit();
+    assert!(project.worker_output().contains("from provider"));
+}
+
+#[test]
+fn cases_from_keys_that_are_neither_strings_nor_integers_use_the_position() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function provider(): iterable { yield 1.5 => [1]; yield new \\stdClass() => [2]; yield 'name' => [3]; }\n\
+         #[Test]\n#[CasesFrom('provider')]\nfunction t(int $v): void { assert_true(true); }\n",
+    );
+
+    let replies = session.run(from("t", "provider"));
+
+    let Reply::Cases { labels } = &replies[0] else {
+        panic!("{replies:?}");
+    };
+    assert_eq!(
+        labels,
+        &vec![b"0".to_vec(), b"1".to_vec(), b"name".to_vec()]
+    );
+    session.quit();
+}
+
+#[test]
+fn output_outside_tests_goes_to_the_worker_output_and_not_to_the_result() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\necho 'from bootstrap';\n"),
+        true,
+        "echo 'at load';\n#[Test] function t(): void { fwrite(STDOUT, 'direct'); fail('x'); }\n",
+    );
+
+    let result = session.result(test("t"));
+    session.quit();
+
+    assert_eq!(result.output, Vec::<u8>::new());
+    let output = project.worker_output();
+    for expected in ["from bootstrap", "at load", "direct"] {
+        assert!(output.contains(expected), "{expected}: {output}");
+    }
+}
+
+#[test]
+fn worker_without_a_bootstrap_runs_tests() {
+    let project = Project::new();
+    let mut session = project.tests("#[Test] function t(): void { assert_true(true); }\n");
+
+    let result = session.result(test("t"));
+
+    assert_eq!(result.failures, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn exception_thrown_while_loading_is_reported() {
+    let project = Project::new();
+    let file = project.file(
+        "broken.php",
+        "<?php\nthrow new \\RuntimeException('読み込み');\n",
+    );
+    let mut worker = project.start(1);
+    worker
+        .send(&Command::Init {
+            bootstrap: None,
+            fail_on_warning: true,
+        })
+        .unwrap();
+    assert_eq!(worker.receive().unwrap(), Reply::Ready);
+
+    worker.send(&Command::Load(file)).unwrap();
+    let reply = worker.receive().unwrap();
+
+    let Reply::LoadFailed { message } = reply else {
+        panic!("{reply:?}");
+    };
+    assert!(String::from_utf8_lossy(&message).contains("読み込み"));
+    worker.quit().unwrap();
+}
+
+#[test]
+fn worker_that_exits_during_a_test_is_reported_with_its_last_output() {
+    let project = Project::new();
+    let mut session = project
+        .tests("#[Test] function exits(): void { fwrite(STDERR, 'last words'); exit(3); }\n");
+
+    session.worker.send(&Command::Run(test("exits"))).unwrap();
+    let error = session.worker.receive().unwrap_err();
+
+    let WorkerError::Exited { status, output } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(status.and_then(|s| s.code()), Some(3));
+    assert!(String::from_utf8_lossy(&output).contains("last words"));
+}

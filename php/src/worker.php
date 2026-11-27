@@ -1,0 +1,526 @@
+<?php
+
+declare(strict_types=1);
+
+// php ワーカーの処理: 本体とのやり取り、エラーハンドラ、テスト1件の実行。
+
+namespace Ptest\Internal;
+
+/** 本体との接続。メッセージは、長さ(4バイト、ビッグエンディアン)と serialize() した内容。 */
+final class Channel
+{
+    /** @param resource $socket */
+    private function __construct(private $socket)
+    {
+    }
+
+    public static function open(string $address, string $token): self
+    {
+        $socket = @stream_socket_client("tcp://{$address}", $code, $message, 30);
+        if ($socket === false) {
+            fwrite(STDERR, "ptest: 本体に接続できません({$address}: {$message})\n");
+            exit(70);
+        }
+        stream_set_blocking($socket, true);
+        stream_set_timeout($socket, 86400 * 365);
+        $channel = new self($socket);
+        $channel->send(['type' => 'hello', 'token' => $token, 'pid' => getmypid()]);
+        return $channel;
+    }
+
+    /** @param array<string, mixed> $message */
+    public function send(array $message): void
+    {
+        $body = serialize($message);
+        $frame = pack('N', strlen($body)) . $body;
+        $written = 0;
+        while ($written < strlen($frame)) {
+            $count = @fwrite($this->socket, substr($frame, $written));
+            if ($count === false || $count === 0) {
+                // 本体が接続を閉じた。続けても結果を受け取る相手がいない
+                exit(70);
+            }
+            $written += $count;
+        }
+    }
+
+    /** @return array<string, mixed> */
+    public function receive(): array
+    {
+        $length = unpack('N', $this->read(4))[1];
+        $message = unserialize($this->read($length), ['allowed_classes' => false]);
+        if (!is_array($message)) {
+            fwrite(STDERR, "ptest: 本体から読めないメッセージが届きました\n");
+            exit(70);
+        }
+        return $message;
+    }
+
+    private function read(int $length): string
+    {
+        $data = '';
+        while (strlen($data) < $length) {
+            $chunk = @fread($this->socket, $length - strlen($data));
+            if ($chunk === false || ($chunk === '' && feof($this->socket))) {
+                exit(70);
+            }
+            $data .= $chunk;
+        }
+        return $data;
+    }
+}
+
+/** PHP のエラー(warning、notice、deprecation)の扱い。 */
+final class Errors
+{
+    private const WARNINGS = E_WARNING | E_USER_WARNING | E_NOTICE | E_USER_NOTICE;
+    private const DEPRECATIONS = E_DEPRECATED | E_USER_DEPRECATED;
+    public const HANDLED = self::WARNINGS | self::DEPRECATIONS;
+
+    public static bool $failOnWarning = true;
+
+    /** テストの外で使うハンドラ。warning と deprecation を数えて本体に知らせる。 */
+    public static function outside(): \Closure
+    {
+        return static function (int $type, string $message, string $file = '', int $line = 0): bool {
+            if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
+                return false;
+            }
+            Worker::notice(self::isDeprecation($type) ? 'deprecation' : 'warning', self::describe($type, $message), $file, $line, false);
+            return true;
+        };
+    }
+
+    /** テストの中で使うハンドラ。warning と notice はテストの失敗にし、deprecation は数える。 */
+    public static function inside(TestRun $test): \Closure
+    {
+        return static function (int $type, string $message, string $file = '', int $line = 0) use ($test): bool {
+            if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
+                return false;
+            }
+            $text = self::describe($type, $message);
+            if (self::isDeprecation($type)) {
+                Worker::notice('deprecation', $text, $file, $line, true);
+            } elseif (self::$failOnWarning) {
+                $test->record(['kind' => 'warning', 'message' => $text, 'file' => $file, 'line' => $line]);
+            } else {
+                Worker::notice('warning', $text, $file, $line, true);
+            }
+            return true;
+        };
+    }
+
+    private static function isDeprecation(int $type): bool
+    {
+        return (self::DEPRECATIONS & $type) !== 0;
+    }
+
+    private static function describe(int $type, string $message): string
+    {
+        $label = match ($type) {
+            E_WARNING => 'Warning',
+            E_USER_WARNING => 'User Warning',
+            E_NOTICE => 'Notice',
+            E_USER_NOTICE => 'User Notice',
+            E_DEPRECATED => 'Deprecated',
+            E_USER_DEPRECATED => 'User Deprecated',
+            default => 'Error',
+        };
+        return "{$label}: {$message}";
+    }
+
+    /** `$handler` が今のハンドラになるまで、テストの中で積まれたハンドラを外す。 */
+    public static function restore(?callable $handler): void
+    {
+        for ($i = 0; $i < 10000 && get_error_handler() !== $handler; $i++) {
+            if (get_error_handler() === null) {
+                // テストが外しすぎた。元のハンドラを付け直す
+                set_error_handler($handler);
+                return;
+            }
+            restore_error_handler();
+        }
+    }
+}
+
+/** 本体の指示を受けて実行する。 */
+final class Worker
+{
+    /** 次にグローバルのスコープで読み込むファイル。 */
+    public static string $file = '';
+
+    private static Channel $channel;
+
+    /** 今読み込んでいるのが準備ファイルか。 */
+    private static bool $loadingBootstrap = false;
+
+    public static function connect(): void
+    {
+        $address = (string) getenv('PTEST_CONNECT');
+        $token = (string) getenv('PTEST_TOKEN');
+        // テストから見える環境に、やり取りの情報を残さない
+        foreach (['PTEST_CONNECT', 'PTEST_TOKEN'] as $name) {
+            putenv($name);
+            unset($_ENV[$name], $_SERVER[$name]);
+        }
+        self::$channel = Channel::open($address, $token);
+        set_error_handler(Errors::outside(), Errors::HANDLED);
+    }
+
+    /** @internal */
+    public static function notice(string $kind, string $message, string $file, int $line, bool $inTest): void
+    {
+        self::$channel->send([
+            'type' => 'notice',
+            'kind' => $kind,
+            'message' => $message,
+            'file' => $file,
+            'line' => $line,
+            'in_test' => $inTest,
+        ]);
+    }
+
+    /**
+     * 本体の指示を受けて処理する。グローバルのスコープで読み込むファイルがあれば、`$file` に入れて
+     * true を返す。終了の指示なら false を返す。
+     */
+    public static function nextFile(): bool
+    {
+        while (true) {
+            $message = self::$channel->receive();
+            switch ($message['type']) {
+                case 'init':
+                    Errors::$failOnWarning = (bool) $message['fail_on_warning'];
+                    if ($message['bootstrap'] === null) {
+                        self::$channel->send(['type' => 'ready']);
+                        break;
+                    }
+                    self::$loadingBootstrap = true;
+                    self::$file = (string) $message['bootstrap'];
+                    return true;
+                case 'load':
+                    self::$loadingBootstrap = false;
+                    self::$file = (string) $message['file'];
+                    return true;
+                case 'run':
+                    (new TestFunction($message))->run(self::$channel);
+                    self::$channel->send(['type' => 'done']);
+                    break;
+                case 'quit':
+                    return false;
+                default:
+                    fwrite(STDERR, "ptest: 知らない指示 {$message['type']} が届きました\n");
+                    exit(70);
+            }
+        }
+    }
+
+    public static function fileLoaded(): void
+    {
+        self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
+    }
+
+    public static function fileFailed(\Throwable $error): void
+    {
+        self::$channel->send([
+            'type' => 'load_failed',
+            'message' => Trace::describe($error) . ' (' . $error->getFile() . ':' . $error->getLine() . ')',
+        ]);
+    }
+}
+
+/** 本体が指示したテスト関数1つ。組があれば、組ごとに実行する。 */
+final class TestFunction
+{
+    private string $function;
+    /** @var list<string> */
+    private array $beforeEach;
+    private ?string $throws;
+    /** @var array<string, mixed> */
+    private array $cases;
+
+    /** @param array<string, mixed> $message */
+    public function __construct(array $message)
+    {
+        $this->function = (string) $message['function'];
+        $this->beforeEach = array_values(array_map('strval', $message['before_each']));
+        $this->throws = $message['throws'] === null ? null : (string) $message['throws'];
+        $this->cases = $message['cases'];
+    }
+
+    public function run(Channel $channel): void
+    {
+        if (!function_exists($this->function)) {
+            $channel->send(['type' => 'mismatch', 'message' => "テスト関数 {$this->function} が宣言されていません"]);
+            return;
+        }
+        switch ($this->cases['kind']) {
+            case 'none':
+                $channel->send($this->result(null, $this->execute([])));
+                return;
+            case 'listed':
+                $this->runListed($channel);
+                return;
+            case 'from':
+                $this->runFrom($channel);
+                return;
+        }
+    }
+
+    private function runListed(Channel $channel): void
+    {
+        /** @var list<string> $labels */
+        $labels = array_values($this->cases['labels']);
+        $selected = array_values($this->cases['selected']);
+        try {
+            $attributes = (new \ReflectionFunction($this->function))->getAttributes(\Ptest\Cases::class);
+            $cases = $attributes[0]->newInstance()->cases;
+        } catch (\Throwable $error) {
+            // 組の値を作れなかった。対象の組を1件ずつ、データの準備の失敗にする
+            $failure = Runtime::exceptionFailure('data', $error);
+            $failure['message'] = '#[Cases] の組の値を作れません: ' . $failure['message'];
+            foreach ($selected as $index) {
+                $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
+            }
+            return;
+        }
+        $rows = array_values($cases);
+        if (self::labels($cases) !== $labels) {
+            $channel->send([
+                'type' => 'mismatch',
+                'message' => "{$this->function} の #[Cases] の組のキーが、本体がソースから読んだものと違います",
+            ]);
+            return;
+        }
+        foreach ($selected as $index) {
+            $channel->send($this->result($index, $this->execute(array_values($rows[$index]))));
+        }
+    }
+
+    private function runFrom(Channel $channel): void
+    {
+        $start = hrtime(true);
+        $cases = $this->provide((string) $this->cases['function']);
+        if (isset($cases['failure'])) {
+            $failure = $cases['failure'];
+            $channel->send($this->result(null, [
+                'failures' => [$failure],
+                'duration_ns' => hrtime(true) - $start,
+                'output' => '',
+            ]));
+            return;
+        }
+        $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
+        $reflection = new \ReflectionFunction($this->function);
+        foreach ($cases['rows'] as $index => $row) {
+            $count = count($row);
+            $tooFew = $count < $reflection->getNumberOfRequiredParameters();
+            $tooMany = !$reflection->isVariadic() && $count > $reflection->getNumberOfParameters();
+            if ($tooFew || $tooMany) {
+                $failure = [
+                    'kind' => 'data',
+                    'message' => "組の要素の数({$count})が、テスト関数の引数(必須 "
+                        . $reflection->getNumberOfRequiredParameters() . '、全部で '
+                        . $reflection->getNumberOfParameters() . ')に合いません',
+                ];
+                $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
+                continue;
+            }
+            $channel->send($this->result($index, $this->execute(array_values($row))));
+        }
+    }
+
+    /**
+     * `#[CasesFrom]` の関数を呼んで、組を全て読み切る。テストの外として扱う。
+     *
+     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>}|array{failure: array<string, mixed>}
+     */
+    private function provide(string $name): array
+    {
+        $namespace = str_contains($this->function, '\\') ? substr($this->function, 0, strrpos($this->function, '\\')) : '';
+        $candidates = $namespace !== '' && !str_starts_with($name, '\\') ? ["{$namespace}\\{$name}"] : [];
+        $candidates[] = ltrim($name, '\\');
+        $provider = null;
+        foreach ($candidates as $candidate) {
+            if (function_exists($candidate)) {
+                $provider = $candidate;
+                break;
+            }
+        }
+        $fail = static fn (string $message): array => ['failure' => ['kind' => 'data', 'message' => $message]];
+        if ($provider === null) {
+            return $fail("#[CasesFrom] の関数 {$name} が見つかりません");
+        }
+        $labels = [];
+        $rows = [];
+        $seen = [];
+        try {
+            $data = $provider();
+            if (!is_array($data) && !$data instanceof \Traversable) {
+                return $fail("#[CasesFrom] の関数 {$provider} が、配列でも繰り返せるものでもない値(" . get_debug_type($data) . ')を返しました');
+            }
+            $position = 0;
+            foreach ($data as $key => $row) {
+                if (!is_array($row)) {
+                    return $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
+                }
+                if (is_string($key)) {
+                    if (isset($seen[$key])) {
+                        return $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$key} の組を2回返しました");
+                    }
+                    $seen[$key] = true;
+                    $labels[] = $key;
+                } else {
+                    $labels[] = (string) $position;
+                }
+                $rows[] = $row;
+                $position++;
+            }
+        } catch (\Throwable $error) {
+            $failure = Runtime::exceptionFailure('data', $error);
+            $failure['message'] = "#[CasesFrom] の関数 {$provider} が例外を投げました: " . $failure['message'];
+            return ['failure' => $failure];
+        }
+        if ($rows === []) {
+            return $fail("#[CasesFrom] の関数 {$provider} が組を1つも返しませんでした");
+        }
+        return ['labels' => $labels, 'rows' => $rows];
+    }
+
+    /**
+     * 組ごとの ID の `[キー]` の中身。文字列のキーはそのまま、それ以外は並びの位置。
+     *
+     * @param array<array-key, mixed> $cases
+     * @return list<string>
+     */
+    private static function labels(array $cases): array
+    {
+        $labels = [];
+        $position = 0;
+        foreach ($cases as $key => $_) {
+            $labels[] = is_string($key) ? $key : (string) $position;
+            $position++;
+        }
+        return $labels;
+    }
+
+    /**
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, output: string} $outcome
+     * @return array<string, mixed>
+     */
+    private function result(?int $case, array $outcome): array
+    {
+        return [
+            'type' => 'result',
+            'case' => $case,
+            'failures' => $outcome['failures'],
+            'duration_ns' => $outcome['duration_ns'],
+            'output' => $outcome['failures'] === [] ? '' : $outcome['output'],
+        ];
+    }
+
+    /**
+     * テスト1件を、前準備、本体、片付けの順に実行する。
+     *
+     * @param list<mixed> $arguments
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, output: string}
+     */
+    private function execute(array $arguments): array
+    {
+        $start = hrtime(true);
+        $test = Runtime::begin();
+        $outside = get_error_handler();
+        set_error_handler(Errors::inside($test), Errors::HANDLED);
+        ob_start();
+        $level = ob_get_level();
+
+        $test->phase = Phase::Setup;
+        $setupPassed = true;
+        foreach ($this->beforeEach as $function) {
+            try {
+                $function();
+            } catch (\Throwable $error) {
+                if (!$test->isRecorded($error)) {
+                    $test->record(Runtime::exceptionFailure('setup', $error));
+                }
+                $setupPassed = false;
+                break;
+            }
+        }
+
+        if ($setupPassed) {
+            $test->phase = Phase::Body;
+            $thrown = null;
+            try {
+                ($this->function)(...$arguments);
+            } catch (\Throwable $error) {
+                $thrown = $error;
+            }
+            $this->judgeBody($test, $thrown);
+        }
+
+        $test->phase = Phase::Cleanup;
+        while (($cleanup = array_pop($test->cleanups)) !== null) {
+            try {
+                $cleanup();
+            } catch (\Throwable $error) {
+                if (!$test->isRecorded($error)) {
+                    $test->record(Runtime::exceptionFailure('cleanup', $error));
+                }
+            }
+        }
+
+        $output = self::collectOutput($level);
+        Errors::restore($outside);
+        Runtime::end();
+
+        if ($setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
+            $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
+        }
+        return ['failures' => $test->failures, 'duration_ns' => hrtime(true) - $start, 'output' => $output];
+    }
+
+    private function judgeBody(TestRun $test, ?\Throwable $thrown): void
+    {
+        if ($thrown !== null && $test->isRecorded($thrown)) {
+            return;
+        }
+        if ($this->throws === null) {
+            if ($thrown !== null) {
+                $test->record(Runtime::exceptionFailure('exception', $thrown));
+            }
+            return;
+        }
+        // #[Throws] のテストで検証が失敗していれば、検証の失敗だけを記録する
+        foreach ($test->failures as $failure) {
+            if ($failure['kind'] === 'assertion') {
+                return;
+            }
+        }
+        if ($thrown === null) {
+            $test->record(['kind' => 'exception', 'message' => "#[Throws] の {$this->throws} を期待しましたが、何も投げられませんでした"]);
+        } elseif (!$thrown instanceof $this->throws) {
+            $failure = Runtime::exceptionFailure('exception', $thrown);
+            $failure['message'] = "#[Throws] の {$this->throws} を期待しましたが、別の例外が投げられました: " . $failure['message'];
+            $test->record($failure);
+        }
+    }
+
+    /** テストの間に標準出力に書かれた内容。テストが開いたままにした出力のバッファも閉じて含める。 */
+    private static function collectOutput(int $level): string
+    {
+        $inner = [];
+        while (ob_get_level() > $level) {
+            $content = ob_get_clean();
+            if ($content === false) {
+                break;
+            }
+            $inner[] = $content;
+        }
+        $output = '';
+        if (ob_get_level() === $level) {
+            $output = (string) ob_get_clean();
+        }
+        return $output . implode('', array_reverse($inner));
+    }
+}

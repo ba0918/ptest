@@ -16,6 +16,9 @@ pub const PTEST_DIR: &str = ".ptest";
 /// ライブラリの入口のファイル。書き出したディレクトリからの相対パス。
 pub const ENTRY: &str = "ptest.php";
 
+/// php ワーカーとして起動するファイル。書き出したディレクトリからの相対パス。
+pub const WORKER: &str = "worker.php";
+
 /// 埋め込んだファイル。`php/` からの相対パスと内容。
 const FILES: &[(&str, &str)] = &[
     ("ptest.php", include_str!("../../../php/ptest.php")),
@@ -39,6 +42,11 @@ const FILES: &[(&str, &str)] = &[
         "src/functions.php",
         include_str!("../../../php/src/functions.php"),
     ),
+    (
+        "src/worker.php",
+        include_str!("../../../php/src/worker.php"),
+    ),
+    ("worker.php", include_str!("../../../php/worker.php")),
 ];
 
 /// ライブラリを書き出せなかった。
