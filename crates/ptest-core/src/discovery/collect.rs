@@ -16,7 +16,9 @@ use php_lexer::{Lexer, TokenKind};
 use php_rs_parser::source_map::SourceMap;
 use php_rs_parser::{ParseOptions, PhpVersion};
 
-use super::attribute::{ArgError, AttrArgs, AttrKind, CaseFact, CaseKey, read_args};
+use super::attribute::{
+    ArgError, AttrArgs, AttrKind, CaseFact, CaseKey, in_ptest_namespace, read_args,
+};
 use crate::php_version::SyntaxVersion;
 
 /// 1つのファイルから集めた情報。
@@ -30,6 +32,8 @@ pub struct Facts {
     pub attributes: Vec<AttributeFact>,
     /// 名前の最後の部分が ptest の属性と同じなのに、`Ptest` の属性に解決されない属性。書いた順。
     pub lookalikes: Vec<LookalikeFact>,
+    /// `Ptest` の名前空間に解決されるのに、ptest の属性のどれでもない属性。書いた順。
+    pub unknown_ptest: Vec<UnknownPtestFact>,
 }
 
 /// 宣言がどこにあるか。
@@ -110,6 +114,15 @@ pub struct LookalikeFact {
     pub class: String,
     /// 書いた名前の最初の部分が、`use` で取り込んだクラスの名前か。
     pub imported: bool,
+    /// 属性の名前のある行。
+    pub line: u32,
+}
+
+/// `Ptest` の名前空間に解決されるのに、ptest の属性のどれでもない属性1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownPtestFact {
+    /// 解決したクラス名(先頭の `\` なし)。
+    pub class: String,
     /// 属性の名前のある行。
     pub line: u32,
 }
@@ -717,6 +730,12 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 }),
             };
             self.facts.attributes.push(fact);
+        } else if in_ptest_namespace(&class) {
+            let fact = UnknownPtestFact {
+                class,
+                line: self.line(attribute.span.start),
+            };
+            self.facts.unknown_ptest.push(fact);
         } else {
             self.record_lookalike(&attribute.name, class, attribute.span.start);
         }

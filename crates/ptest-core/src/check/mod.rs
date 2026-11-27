@@ -52,6 +52,7 @@ pub fn check(
     for (file, facts) in parsed(discovery) {
         problems.extend(attributes::attribute_problems(file, facts));
     }
+    problems.extend(lookalikes::unknown_ptest_problems(discovery));
     // 読めないファイルがあると宣言されたクラスが分からないので、誤りと決められない
     if !has_syntax_errors {
         problems.extend(lookalikes::lookalike_problems(discovery));
@@ -963,6 +964,48 @@ mod tests {
                 project.check(&[], None)
             );
         }
+    }
+
+    #[test]
+    fn attribute_in_the_ptest_namespace_that_is_not_a_ptest_attribute_is_an_attribute_error() {
+        for source in [
+            "use Ptest\\Tset;\n#[Tset] function t(): void {}\n",
+            "#[\\Ptest\\AfterEach] function t(): void {}\n",
+            "#[Ptest\\Skipp('x')] function t(): void {}\n",
+            "use Ptest\\Attributes\\Test;\n#[Test] function t(): void {}\n",
+            "namespace N;\nuse PTEST\\Deep\\Inner as I;\n#[I] function t(): void {}\n",
+            // テストのディレクトリで宣言していても、ptest の名前空間には置けない
+            "namespace Ptest;\nclass Mine {}\n#[Mine] function t(): void {}\n",
+        ] {
+            let problems = unimported_problems(source);
+
+            assert_eq!(
+                kinds(&problems),
+                vec![ProblemKind::Attribute],
+                "{source}: {problems:?}"
+            );
+            let line = 2 + source.lines().position(|l| l.contains("#[")).unwrap() as u32;
+            assert_eq!(
+                problems[0].locations,
+                vec![at("tests/t.php", line)],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn attribute_in_the_ptest_namespace_is_an_error_even_while_a_file_cannot_be_parsed() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                "<?php\nuse Ptest\\Tset;\n#[Tset] function t(): void {}\n",
+            )
+            .file("tests/b.php", "<?php\n$x = ;\n");
+
+        let mut found = kinds(&project.problems());
+        found.sort();
+
+        assert_eq!(found, vec![ProblemKind::Syntax, ProblemKind::Attribute]);
     }
 
     #[test]

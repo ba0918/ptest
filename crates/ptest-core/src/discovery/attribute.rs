@@ -58,6 +58,13 @@ impl AttrKind {
     }
 }
 
+/// 解決済みのクラス名(先頭の `\` なし)が、`Ptest` の名前空間(下の名前空間を含む)にあるか。
+/// PHP と同じく大文字と小文字を区別しない。
+pub fn in_ptest_namespace(name: &str) -> bool {
+    name.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Ptest\\"))
+}
+
 /// 読み取った属性の引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttrArgs {
