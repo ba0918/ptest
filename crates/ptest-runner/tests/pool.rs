@@ -1,0 +1,242 @@
+//! 複数の php ワーカーを起動してファイルを配り、結果を集める。
+
+use std::fs;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
+use ptest_runner::protocol::{CasesRequest, TestRequest};
+use ptest_runner::worker::{CollectedOutput, WorkerConfig, WorkerError};
+
+struct Project {
+    dir: tempfile::TempDir,
+    output: Arc<CollectedOutput>,
+}
+
+impl Project {
+    fn new() -> Self {
+        Project {
+            dir: tempfile::tempdir().expect("一時ディレクトリを作れる"),
+            output: Arc::new(CollectedOutput::default()),
+        }
+    }
+
+    /// テスト関数 `functions` を持つテストファイルを書き、その実行の内容を返す。
+    fn job(&self, name: &str, body: &str, functions: &[&str]) -> FileJob {
+        let file = self.dir.path().join(format!("{name}.php"));
+        fs::write(
+            &file,
+            format!("<?php\nnamespace {name};\nuse Ptest\\Test;\nuse function Ptest\\assert_true;\n{body}"),
+        )
+        .expect("ファイルを書ける");
+        FileJob {
+            file,
+            tests: functions
+                .iter()
+                .map(|f| TestRequest {
+                    function: format!("{name}\\{f}"),
+                    before_each: Vec::new(),
+                    throws: None,
+                    cases: CasesRequest::None,
+                })
+                .collect(),
+        }
+    }
+
+    fn config(&self, workers: usize) -> PoolConfig {
+        let library =
+            ptest_runner::library::export(self.dir.path()).expect("ライブラリを書き出せる");
+        PoolConfig {
+            worker: WorkerConfig {
+                php: "php".to_owned(),
+                root: self.dir.path().to_path_buf(),
+                library,
+                output: Arc::clone(&self.output) as Arc<_>,
+            },
+            bootstrap: None,
+            fail_on_warning: true,
+            workers: NonZeroUsize::new(workers).expect("1 以上"),
+        }
+    }
+}
+
+/// `ptest_worker` の値を記録して成功するテストを、`count` 件持つファイルの中身。
+fn recording_tests(count: usize) -> (String, Vec<String>) {
+    let functions: Vec<String> = (0..count).map(|i| format!("t{i}")).collect();
+    let body = functions
+        .iter()
+        .map(|f| format!("#[Test] function {f}(): void {{ assert_true(getenv('PTEST_WORKER') !== false); }}\n"))
+        .collect();
+    (body, functions)
+}
+
+#[test]
+fn tests_of_a_file_all_run_on_the_same_worker_in_the_order_written() {
+    let project = Project::new();
+    let (body, functions) = recording_tests(3);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let jobs: Vec<FileJob> = (0..4)
+        .map(|i| project.job(&format!("F{i}"), &body, &functions))
+        .collect();
+
+    let mut results = Vec::new();
+    let workers = pool::run(&project.config(2), jobs, &mut |event| {
+        if let Event::Result {
+            worker,
+            file,
+            test,
+            result,
+        } = event
+        {
+            assert_eq!(result.failures, Vec::new());
+            results.push((file, test, worker));
+        }
+    })
+    .expect("全て実行できる");
+
+    assert_eq!(workers, 2);
+    assert_eq!(results.len(), 12);
+    for file in 0..4 {
+        let of_file: Vec<(usize, usize)> = results
+            .iter()
+            .filter(|r| r.0 == file)
+            .map(|r| (r.1, r.2))
+            .collect();
+        let tests: Vec<usize> = of_file.iter().map(|r| r.0).collect();
+        assert_eq!(tests, vec![0, 1, 2], "{file}");
+        assert!(of_file.iter().all(|r| r.1 == of_file[0].1), "{of_file:?}");
+        assert!([1, 2].contains(&of_file[0].1));
+    }
+}
+
+#[test]
+fn no_more_workers_than_files_are_started_and_their_numbers_differ() {
+    let project = Project::new();
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let jobs: Vec<FileJob> = (0..2)
+        .map(|i| project.job(&format!("F{i}"), &body, &functions))
+        .collect();
+
+    let mut numbers = Vec::new();
+    let workers = pool::run(&project.config(8), jobs, &mut |event| {
+        if let Event::Result { worker, .. } = event {
+            numbers.push(worker);
+        }
+    })
+    .expect("全て実行できる");
+
+    assert_eq!(workers, 2);
+    numbers.sort_unstable();
+    assert_eq!(numbers, vec![1, 2]);
+}
+
+#[test]
+fn nothing_to_run_starts_no_worker() {
+    let project = Project::new();
+
+    let workers = pool::run(&project.config(4), Vec::new(), &mut |_| {}).expect("何もしない");
+
+    assert_eq!(workers, 0);
+}
+
+#[test]
+fn results_reach_the_caller_while_the_worker_is_still_running() {
+    let project = Project::new();
+    let marker = project.dir.path().join("first-result-received");
+    let marker_text = marker.to_str().expect("UTF-8").replace('\'', "\\'");
+    // 2件目は、呼び出し側が1件目の結果を受け取って印のファイルを作るまで待つ
+    let job = project.job(
+        "F",
+        &format!(
+            "#[Test] function first(): void {{ assert_true(true); }}\n\
+             #[Test] function second(): void {{ for ($i = 0; $i < 500 && !file_exists('{marker_text}'); $i++) {{ usleep(10000); }} assert_true(file_exists('{marker_text}')); }}\n"
+        ),
+        &["first", "second"],
+    );
+
+    let mut results = Vec::new();
+    pool::run(&project.config(1), vec![job], &mut |event| {
+        if let Event::Result { result, .. } = event {
+            fs::write(&marker, "").expect("印を書ける");
+            results.push(result);
+        }
+    })
+    .expect("全て実行できる");
+
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[1].failures, Vec::new(), "{:?}", results[1]);
+}
+
+#[test]
+fn test_that_calls_exit_stops_the_run_and_leaves_no_worker_process() {
+    let project = Project::new();
+    let pid_file = project.dir.path().join("pid");
+    let pid_text = pid_file.to_str().expect("UTF-8").replace('\'', "\\'");
+    let exits = project.job(
+        "Exits",
+        &format!("#[Test] function exits(): void {{ file_put_contents('{pid_text}', (string) getmypid()); echo 'last words'; exit(3); }}\n"),
+        &["exits"],
+    );
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let other = project.job("Other", &body, &functions);
+
+    let stopped = pool::run(&project.config(1), vec![exits, other], &mut |_| {}).unwrap_err();
+
+    let StopReason::Worker(WorkerError::Exited { output, .. }) = &stopped.reason else {
+        panic!("{stopped:?}");
+    };
+    assert!(String::from_utf8_lossy(output).contains("last words"));
+    let running = stopped.running.expect("実行中のテストが分かる");
+    assert_eq!((running.file, running.test), (0, 0));
+    let pid = fs::read_to_string(&pid_file).expect("pid が書かれている");
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "php のプロセス {pid} が残っている"
+    );
+}
+
+#[test]
+fn stopping_one_worker_stops_the_others_without_leaving_processes() {
+    let project = Project::new();
+    let pid_file = project.dir.path().join("slow-pid");
+    let pid_text = pid_file.to_str().expect("UTF-8").replace('\'', "\\'");
+    let slow = project.job(
+        "Slow",
+        &format!("#[Test] function slow(): void {{ file_put_contents('{pid_text}', (string) getmypid()); sleep(30); assert_true(true); }}\n"),
+        &["slow"],
+    );
+    let exits = project.job(
+        "Exits",
+        &format!("#[Test] function exits(): void {{ while (!file_exists('{pid_text}')) {{ usleep(10000); }} exit(1); }}\n"),
+        &["exits"],
+    );
+
+    let started = std::time::Instant::now();
+    let stopped = pool::run(&project.config(2), vec![slow, exits], &mut |_| {});
+
+    assert!(stopped.is_err());
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    let pid = fs::read_to_string(&pid_file).expect("pid が書かれている");
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "php のプロセス {pid} が残っている"
+    );
+}
+
+#[test]
+fn output_written_outside_tests_reaches_the_output_sink() {
+    let project = Project::new();
+    let job = project.job(
+        "F",
+        "echo 'loaded and printed';\n#[Test] function t(): void { assert_true(true); }\n",
+        &["t"],
+    );
+
+    pool::run(&project.config(1), vec![job], &mut |_| {}).expect("全て実行できる");
+
+    let output = String::from_utf8_lossy(&project.output.of(1)).into_owned();
+    assert!(output.contains("loaded and printed"), "{output}");
+}
