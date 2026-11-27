@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 
 use php_ast::ast::{
     Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
-    FunctionDecl, Ident, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
+    FunctionDecl, Ident, Name, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
 };
 use php_ast::resolve::{NameContext, NameResolver, ResolvedName};
 use php_ast::visitor::{
@@ -28,6 +28,8 @@ pub struct Facts {
     pub class_likes: Vec<ClassLikeFact>,
     /// `Ptest` の属性が付いている全ての場所。書いた順。
     pub attributes: Vec<AttributeFact>,
+    /// 名前の最後の部分が ptest の属性と同じなのに、`Ptest` の属性に解決されない属性。書いた順。
+    pub lookalikes: Vec<LookalikeFact>,
 }
 
 /// 宣言がどこにあるか。
@@ -97,6 +99,19 @@ pub struct AttributeFact {
     pub line: u32,
     /// 引数。書ける式でなければ、その理由。
     pub args: Result<AttrArgs, ArgError>,
+}
+
+/// 名前の最後の部分が ptest の属性と同じなのに、`Ptest` の属性に解決されない属性1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookalikeFact {
+    /// 名前の最後の部分と同じ名前の、ptest の属性。
+    pub kind: AttrKind,
+    /// 解決したクラス名(先頭の `\` なし)。
+    pub class: String,
+    /// 書いた名前の最初の部分が、`use` で取り込んだクラスの名前か。
+    pub imported: bool,
+    /// 属性の名前のある行。
+    pub line: u32,
 }
 
 /// 解析に失敗した位置と説明。
@@ -482,6 +497,36 @@ impl Collector<'_> {
         }
     }
 
+    /// `Ptest` の属性に解決されなかった属性が、名前の最後の部分で ptest の属性に似ていれば記録する。
+    fn record_lookalike(&mut self, name: &Name<'_, '_>, class: String, offset: u32) {
+        let parts = name.parts_slice();
+        let Some(kind) = parts
+            .last()
+            .and_then(|last| AttrKind::from_short_name(last))
+        else {
+            return;
+        };
+        let through_import = matches!(
+            name.kind(),
+            php_ast::ast::NameKind::Unqualified | php_ast::ast::NameKind::Qualified
+        );
+        let imported = through_import
+            && parts.first().is_some_and(|first| {
+                self.imports.iter().any(|import| {
+                    import.kind == NameKind::Class
+                        && import.scope == self.scope
+                        && import.local.eq_ignore_ascii_case(first)
+                })
+            });
+        let fact = LookalikeFact {
+            kind,
+            class,
+            imported,
+            line: self.line(offset),
+        };
+        self.facts.lookalikes.push(fact);
+    }
+
     /// `target` の中を、属性の対象を `target` にして歩く。
     fn within<T>(&mut self, target: Target, body: bool, walk: impl FnOnce(&mut Self) -> T) -> T {
         self.targets.push(target);
@@ -649,9 +694,10 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
         let resolved = self
             .resolver
             .resolve_name(&attribute.name, NameContext::Class);
-        if let ResolvedName::Fqn(name) = resolved
-            && let Some(kind) = AttrKind::from_class_name(&name)
-        {
+        let ResolvedName::Fqn(class) = resolved else {
+            return walk_attribute(self, attribute);
+        };
+        if let Some(kind) = AttrKind::from_class_name(&class) {
             // 属性を付けられる宣言は全て対象を積んでから歩くので、空なら関数以外の何かに付いている
             let target = self
                 .targets
@@ -671,6 +717,8 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 }),
             };
             self.facts.attributes.push(fact);
+        } else {
+            self.record_lookalike(&attribute.name, class, attribute.span.start);
         }
         walk_attribute(self, attribute)
     }

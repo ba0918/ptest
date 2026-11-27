@@ -47,6 +47,11 @@ impl AttrKind {
         if !namespace.eq_ignore_ascii_case("Ptest") {
             return None;
         }
+        AttrKind::from_short_name(short)
+    }
+
+    /// 名前空間を除いた名前から属性を決める。大文字と小文字を区別しない。
+    pub fn from_short_name(short: &str) -> Option<AttrKind> {
         AttrKind::ALL
             .into_iter()
             .find(|kind| kind.name().eq_ignore_ascii_case(short))

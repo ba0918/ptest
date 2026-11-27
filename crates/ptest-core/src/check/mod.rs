@@ -1,6 +1,7 @@
 //! 集めた情報から実行前のエラーを判定し、対象のテストを選ぶ。
 
 mod attributes;
+mod lookalikes;
 mod select;
 
 use std::collections::HashMap;
@@ -50,6 +51,10 @@ pub fn check(
     problems.extend(duplicate_problems(discovery));
     for (file, facts) in parsed(discovery) {
         problems.extend(attributes::attribute_problems(file, facts));
+    }
+    // 読めないファイルがあると宣言されたクラスが分からないので、誤りと決められない
+    if !has_syntax_errors {
+        problems.extend(lookalikes::lookalike_problems(discovery));
     }
     let (scopes, path_problems) = select::scopes(root, test_dirs, selection.paths);
     let has_path_problems = !path_problems.is_empty();
@@ -904,6 +909,96 @@ mod tests {
     #[test]
     fn test_on_a_constant_is_an_attribute_error() {
         assert_attribute_error("#[Test]\nconst X = 1;\n");
+    }
+
+    /// `use` の無いファイル1つの実行前のエラー。
+    fn unimported_problems(source: &str) -> Vec<Problem> {
+        Project::new()
+            .file("tests/t.php", &format!("<?php\n{source}"))
+            .problems()
+    }
+
+    #[test]
+    fn ptest_attribute_name_that_does_not_resolve_to_ptest_is_an_attribute_error_at_the_attribute()
+    {
+        for source in [
+            "namespace Tests\\X;\n#[Test] function t(): void {}\n",
+            "#[Test] function t(): void {}\n",
+            "namespace N;\n#[test] function t(): void {}\n",
+            "namespace N;\n#[Foo\\Test] function t(): void {}\n",
+            "namespace N;\n#[\\Other\\Skip('x')] function t(): void {}\n",
+            "namespace N;\nuse Other\\Test;\nnamespace M;\n#[Test] function t(): void {}\n",
+            "namespace N;\nclass C {\n#[Test] public function m(): void {}\n}\n",
+        ] {
+            let problems = unimported_problems(source);
+
+            assert_eq!(
+                kinds(&problems),
+                vec![ProblemKind::Attribute],
+                "{source}: {problems:?}"
+            );
+            let line = 2 + source.lines().position(|l| l.contains("#[")).unwrap() as u32;
+            assert_eq!(
+                problems[0].locations,
+                vec![at("tests/t.php", line)],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn ptest_attribute_name_imported_from_elsewhere_with_use_is_not_an_error() {
+        for source in [
+            "namespace N;\nuse Other\\Lib\\Test;\n#[Test] function t(): void {}\n",
+            "namespace N;\nuse Other\\Thing as Test;\n#[Test] function t(): void {}\n",
+            "namespace N;\nuse Other\\Foo;\n#[Foo\\Test] function t(): void {}\n",
+            "namespace N;\nuse Other\\FOO;\n#[foo\\test] function t(): void {}\n",
+            "namespace N;\n#[\\Ptest\\Test] function t(): void {}\n",
+        ] {
+            let project = Project::new().file("tests/t.php", &format!("<?php\n{source}"));
+
+            assert!(
+                project.check(&[], None).is_ok(),
+                "{source}: {:?}",
+                project.check(&[], None)
+            );
+        }
+    }
+
+    #[test]
+    fn ptest_attribute_name_of_a_class_declared_in_the_test_directories_is_not_an_error() {
+        let project = Project::new()
+            .file("tests/global.php", "<?php\n#[Test] function g(): void {}\n")
+            .file(
+                "tests/n.php",
+                "<?php\nnamespace N;\n#[Foo\\Skip] function n(): void {}\n",
+            )
+            .file(
+                "tests/same.php",
+                "<?php\nnamespace S;\nclass Test {}\n#[Test] function s(): void {}\n",
+            )
+            .file("tests/support/a.php", "<?php\nclass TEST {}\n")
+            .file(
+                "tests/support/b.php",
+                "<?php\nnamespace n\\foo;\nclass skip {}\n",
+            );
+
+        assert_eq!(project.check(&[], None), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn ptest_attribute_name_is_not_judged_while_a_file_cannot_be_parsed() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                "<?php\nnamespace N;\n#[Test] function t(): void {}\n",
+            )
+            .file(
+                "tests/b.php",
+                "<?php\nnamespace N;\nclass Test {}\n$x = ;\n",
+            );
+
+        assert_eq!(kinds(&project.problems()), vec![ProblemKind::Syntax]);
     }
 
     /// 権限を無視できる利用者(root など)では読めない状況を作れないので、そのときは `false`。
