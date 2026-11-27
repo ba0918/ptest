@@ -203,8 +203,8 @@ struct Declared {
 }
 
 /// PHP がコンパイルを拒否する、取り込みと宣言の名前の重なりのうち、ソースで最初に分かるもの。
-/// PHP と同じく、クラス類と関数は順序と大文字小文字を問わず、定数は `use const` の後の宣言だけを、
-/// 大文字小文字を区別して比べる。取り込んだのが宣言した名前そのものなら重なりにしない。
+/// PHP と同じく、クラス類と関数は順序と大文字小文字を問わず比べ、取り込んだのが宣言した名前
+/// そのものなら重なりにしない。定数は名前の大文字小文字を区別し、順序で比べ方が変わる。
 fn first_import_collision(imports: &[Import], names: &[Declared]) -> Option<SyntaxError> {
     let mut found: Option<(u32, SyntaxError)> = None;
     for import in imports {
@@ -217,10 +217,15 @@ fn first_import_collision(imports: &[Import], names: &[Declared]) -> Option<Synt
                     import.local.eq_ignore_ascii_case(&declared.name)
                         && !import.target.eq_ignore_ascii_case(&declared.qualified_name)
                 }
+                // PHP は、定数の宣言が後なら取り込んだ名前と完全に一致するかを見る。取り込みが後なら、
+                // 名前空間を小文字にした名前で宣言を探すので、名前空間に大文字があると重なりに気付かない
+                NameKind::Const if import.offset < declared.offset => {
+                    import.local == declared.name && import.target != declared.qualified_name
+                }
                 NameKind::Const => {
-                    import.offset < declared.offset
-                        && import.local == declared.name
-                        && !same_constant(&import.target, &declared.qualified_name)
+                    import.local == declared.name
+                        && !has_uppercase_namespace(&declared.qualified_name)
+                        && !import.target.eq_ignore_ascii_case(&declared.qualified_name)
                 }
             };
             if !collides {
@@ -243,15 +248,11 @@ fn first_import_collision(imports: &[Import], names: &[Declared]) -> Option<Synt
     found.map(|(_, error)| error)
 }
 
-/// 定数の名前が同じか。名前空間の部分は大文字小文字を区別せず、定数の名前は区別する。
-fn same_constant(a: &str, b: &str) -> bool {
-    let split = |name: &str| -> (String, String) {
-        match name.rsplit_once('\\') {
-            Some((namespace, short)) => (namespace.to_ascii_lowercase(), short.to_owned()),
-            None => (String::new(), name.to_owned()),
-        }
-    };
-    split(a) == split(b)
+/// 名前空間込みの名前の、名前空間の部分に大文字があるか。
+fn has_uppercase_namespace(qualified_name: &str) -> bool {
+    qualified_name
+        .rsplit_once('\\')
+        .is_some_and(|(namespace, _)| namespace.bytes().any(|b| b.is_ascii_uppercase()))
 }
 
 /// 集めた情報から、ファイルのテストを書いた順に並べる。
@@ -1106,6 +1107,12 @@ function variadic(int $a, int ...$rest): void {}
             ("namespace N;\nuse O\\{const X};\nconst X = 1;\n", 3),
             ("namespace N;\nuse const O\\X;\nconst A = 1,\n  X = 2;\n", 3),
             ("use const Y as X;\nconst X = 1;\n", 2),
+            ("namespace N;\nuse const n\\X;\nconst X = 1;\n", 3),
+            ("const X = 1;\nuse const O\\X;\n", 2),
+            ("const X = 1;\nuse const O\\Y as X;\n", 2),
+            ("namespace n;\nconst X = 1;\nuse const O\\X;\n", 3),
+            ("namespace n\\sub;\nconst X = 1;\nuse const O\\X;\n", 3),
+            ("namespace { const X = 1; use const O\\X; }\n", 1),
             ("namespace N;\nuse P\\X;\nclass X {}\nclass X {}\n", 3),
         ] {
             let error =
@@ -1133,6 +1140,14 @@ function variadic(int $a, int ...$rest): void {}
             "namespace N;\nuse const O\\X;\nconst x = 1;\n",
             "namespace N;\nuse const O\\x;\nconst X = 1;\n",
             "namespace N;\nuse const N\\X;\nconst X = 1;\n",
+            "namespace N;\nuse const N\\x;\nconst X = 1;\n",
+            "namespace N;\nuse function n\\A;\nfunction a() {}\n",
+            "namespace Ab;\nconst X = 1;\nuse const O\\X;\n",
+            "namespace n\\Sub;\nconst X = 1;\nuse const O\\X;\n",
+            "namespace n;\nconst x = 1;\nuse const O\\X;\n",
+            "namespace n;\nconst X = 1;\nuse const N\\X;\n",
+            "namespace n;\nconst X = 1;\nuse const n\\x as X;\n",
+            "const X = 1;\nuse const O\\x;\n",
             "namespace N;\nuse const O\\X;\ndefine('N\\X', 1);\n",
             "namespace N;\nuse O\\X;\nconst X = 1;\n",
             "namespace N;\nuse function O\\X;\nconst X = 1;\n",
