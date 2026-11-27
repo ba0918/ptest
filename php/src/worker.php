@@ -167,18 +167,24 @@ final class Errors
     }
 
     /**
-     * `begin()` が積んだハンドラと、テストがその上に積んだハンドラを外す。
+     * `begin()` が積んだハンドラと、テストがその上に積んだハンドラを外す。1つ外すごとに `$release` に
+     * 渡して実行させる(テストが残したハンドラはそこで捨てられ、デストラクタが例外を投げることがある)。
      *
      * @param \WeakReference<\Closure> $lower
+     * @param \Closure(\Closure(): void): void $release
      */
-    public static function end(\WeakReference $lower): void
+    public static function end(\WeakReference $lower, \Closure $release): void
     {
         // 下の1つへの参照はハンドラの積み重ねだけが持つので、テストに外されていれば既に無く、
         // 積み重ねは開始前の状態以下になっている
         for ($i = 0; $i < 10000 && ($handler = $lower->get()) !== null; $i++) {
-            $top = get_error_handler();
-            restore_error_handler();
-            if ($top === $handler) {
+            $reached = false;
+            $release(static function () use ($handler, &$reached): void {
+                $top = get_error_handler();
+                restore_error_handler();
+                $reached = $top === $handler;
+            });
+            if ($reached) {
                 return;
             }
         }
@@ -565,8 +571,12 @@ final class TestFunction
             $thrown = null;
         });
 
-        $output = Output::end();
-        Errors::end($lowerHandler);
+        // テストが残したバッファのコールバックとエラーハンドラも、片付けの区間の中で捨てる
+        $release = static function (\Closure $step) use ($test): void {
+            self::inCleanup($test, $step);
+        };
+        $output = Output::end($release);
+        Errors::end($lowerHandler, $release);
         error_reporting($reporting);
         Runtime::end();
 
@@ -665,12 +675,16 @@ final class Output
         ob_start(self::$current->handle(...));
     }
 
-    /** テストの間に書かれた内容。 */
-    public static function end(): string
+    /**
+     * テストの間に書かれた内容。
+     *
+     * @param \Closure(\Closure(): void): void $release `Capture::finish()` に渡す
+     */
+    public static function end(\Closure $release): string
     {
         $capture = self::$current;
         self::$current = null;
-        return $capture === null ? '' : $capture->finish();
+        return $capture === null ? '' : $capture->finish($release);
     }
 }
 
@@ -713,18 +727,30 @@ final class Capture
     /**
      * テストが開いたままにしたバッファは閉じて、その内容も含める。閉じられないバッファがあれば、内容を
      * 読むだけにして、それより下は閉じない。ptest のバッファが残っていれば閉じる。
+     *
+     * テストのバッファは1つ閉じるごとに `$release` に渡して実行させる(コールバックがそこで捨てられ、
+     * デストラクタが例外を投げることがある)。
+     *
+     * @param \Closure(\Closure(): void): void $release
      */
-    public function finish(): string
+    public function finish(\Closure $release): string
     {
         $inner = [];
-        while (ob_get_level() > $this->below) {
-            if ($this->open && ob_get_level() === $this->below + 1) {
+        while (($level = ob_get_level()) > $this->below) {
+            if ($this->open && $level === $this->below + 1) {
                 ob_end_flush();
                 break;
             }
             $status = ob_get_status();
             $inner[] = (string) ob_get_contents();
-            if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0 || !ob_end_clean()) {
+            if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
+                break;
+            }
+            // デストラクタが投げると ob_end_clean() の戻り値は受け取れないので、閉じたかは深さで見る
+            $release(static function (): void {
+                ob_end_clean();
+            });
+            if (ob_get_level() >= $level) {
                 break;
             }
         }

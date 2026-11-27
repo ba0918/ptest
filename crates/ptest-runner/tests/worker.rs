@@ -1660,3 +1660,42 @@ fn cleanup_and_context_called_from_a_registered_cleanup_still_work() {
     assert_eq!(order.failures, Vec::new(), "{order:?}");
     session.quit();
 }
+
+/// 呼び出せて、捨てられるときに例外を投げるクラス。エラーハンドラと出力のバッファのコールバックに使う。
+const CALLABLE_THROWS_ON_DESTRUCT: &str = "final class Handler { public function __invoke(mixed ...$args): mixed { return is_string($args[0]) ? $args[0] : false; } public function __destruct() { throw new \\RuntimeException('destructor'); } }\n";
+
+#[test]
+fn exception_from_the_destructor_of_an_error_handler_left_by_the_test_is_a_failure_of_that_test() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{CALLABLE_THROWS_ON_DESTRUCT}\
+         #[Test] function leaves_handler(): void {{ set_error_handler(new Handler()); assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let leaves = session.result(test("leaves_handler"));
+    let next = session.result(test("next"));
+
+    assert_eq!(kinds(&leaves), vec![FailureKind::Cleanup], "{leaves:?}");
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+}
+
+#[test]
+fn exception_from_the_destructor_of_an_output_callback_left_by_the_test_is_a_failure_of_that_test()
+{
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{CALLABLE_THROWS_ON_DESTRUCT}\
+         #[Test] function leaves_buffer(): void {{ ob_start(new Handler()); assert_true(true); }}\n\
+         #[Test] function next(): void {{ echo 'next output'; fail('x'); }}\n"
+    ));
+
+    let leaves = session.result(test("leaves_buffer"));
+    let next = session.result(test("next"));
+
+    assert_eq!(kinds(&leaves), vec![FailureKind::Cleanup], "{leaves:?}");
+    assert_eq!(kinds(&next), vec![FailureKind::Assertion], "{next:?}");
+    assert_eq!(next.output, b"next output", "{next:?}");
+    session.quit();
+}
