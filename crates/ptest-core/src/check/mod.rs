@@ -291,7 +291,7 @@ mod tests {
 
         fn check(&self, paths: &[&str], filter: Option<&str>) -> Result<Vec<String>, Vec<Problem>> {
             let dirs = [PathBuf::from("tests")];
-            let discovery = discover(self.root(), &dirs, SyntaxVersion::Php85);
+            let discovery = discover(self.root(), &dirs, SyntaxVersion::Php85).unwrap();
             let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
             let selection = Selection {
                 paths: &paths,
@@ -999,7 +999,7 @@ mod tests {
         )
         .unwrap();
         let dirs = [PathBuf::from("tests")];
-        let discovery = discover(project.root(), &dirs, SyntaxVersion::Php85);
+        let discovery = discover(project.root(), &dirs, SyntaxVersion::Php85).unwrap();
         for (path, shown) in [
             (&b"tests/caf\xE9.php"[..], "tests/caf\\xE9.php"),
             (&b"tests/d\xE9"[..], "tests/d\\xE9"),

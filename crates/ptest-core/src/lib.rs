@@ -22,7 +22,7 @@ pub fn list_tests(
 ) -> Result<Vec<SelectedTest>, Vec<Problem>> {
     let config = config::load(root, cpu_count)?;
     let syntax = php_version::syntax_version_of(&config.php, root).map_err(|p| vec![p])?;
-    let discovery = discovery::discover(root, &config.tests, syntax);
+    let discovery = discovery::discover(root, &config.tests, syntax).map_err(|p| vec![p])?;
     check::check(
         root,
         &config.tests,

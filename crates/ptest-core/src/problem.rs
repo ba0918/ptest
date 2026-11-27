@@ -12,6 +12,8 @@ pub enum ProblemKind {
     Attribute,
     Filter,
     Usage,
+    /// 本体が続けられなくなった場合。
+    Internal,
 }
 
 impl ProblemKind {
@@ -25,6 +27,7 @@ impl ProblemKind {
             ProblemKind::Attribute => "attribute",
             ProblemKind::Filter => "filter",
             ProblemKind::Usage => "usage",
+            ProblemKind::Internal => "internal",
         }
     }
 }

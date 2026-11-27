@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::php_version::SyntaxVersion;
+use crate::problem::{Problem, ProblemKind};
 use attribute::AttrKind;
 use collect::{Facts, SyntaxError, Target, TestInfo};
 use files::{SourceFile, WalkError};
@@ -75,19 +76,36 @@ pub struct Discovery {
 /// だった。それに余裕を持たせる。確保は使った分だけなので、浅いファイルでは小さく済む。
 const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 
-/// `root` の `test_dirs` 以下の PHP ファイルを全て解析する。
-pub fn discover(root: &Path, test_dirs: &[PathBuf], syntax: SyntaxVersion) -> Discovery {
+/// `root` の `test_dirs` 以下の PHP ファイルを全て解析する。解析用のスレッドを作れなければ、本体が
+/// 続けられない問題を返す。
+pub fn discover(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    syntax: SyntaxVersion,
+) -> Result<Discovery, Problem> {
     let (sources, walk_errors) = files::php_files(root, test_dirs);
     let files = std::thread::scope(|scope| {
         let parsing = std::thread::Builder::new()
             .stack_size(PARSE_STACK_BYTES)
             .spawn_scoped(scope, || parse_all(sources, syntax))
-            .expect("解析用のスレッドを作れる");
-        parsing
+            .map_err(|error| thread_problem(&error))?;
+        Ok(parsing
             .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    });
-    Discovery { files, walk_errors }
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })?;
+    Ok(Discovery { files, walk_errors })
+}
+
+/// 解析用のスレッドを作れなかったときの問題。現在のスレッドで解析すると、深い入れ子でスタックが
+/// 尽きてプロセスが落ちるので、代わりに解析することはしない。
+fn thread_problem(error: &std::io::Error) -> Problem {
+    Problem::new(
+        ProblemKind::Internal,
+        format!(
+            "ファイルの解析に使うスレッドを作れませんでした({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+        ),
+        Vec::new(),
+    )
 }
 
 fn parse_all(sources: Vec<SourceFile>, syntax: SyntaxVersion) -> Vec<DiscoveredFile> {
@@ -140,7 +158,9 @@ mod tests {
     }
 
     fn discover_tests(root: &Path) -> Vec<DiscoveredFile> {
-        discover(root, &[PathBuf::from("tests")], SyntaxVersion::Php85).files
+        discover(root, &[PathBuf::from("tests")], SyntaxVersion::Php85)
+            .unwrap()
+            .files
     }
 
     #[test]
