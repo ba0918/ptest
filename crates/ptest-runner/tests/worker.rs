@@ -1160,3 +1160,21 @@ fn builtin_values_with_different_contents_are_not_equal_and_equal_ones_are() {
     assert_eq!(session.warnings(), Vec::<&Notice>::new());
     session.quit();
 }
+
+#[test]
+fn cases_from_string_key_that_equals_the_position_of_another_case_is_one_data_failure() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function provider(): iterable { yield [1]; yield [2]; yield '1' => [3]; }\n\
+         #[Test]\n#[CasesFrom('provider')]\nfunction t(int $v): void { assert_true(true); }\n",
+    );
+
+    let replies = session.run(from("t", "provider"));
+
+    let [Reply::Result(result)] = replies.as_slice() else {
+        panic!("{replies:?}");
+    };
+    assert_eq!(result.case, None);
+    assert_eq!(kinds(result), vec![FailureKind::Data]);
+    session.quit();
+}

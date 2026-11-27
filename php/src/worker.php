@@ -374,15 +374,13 @@ final class TestFunction
                 if (!is_array($row)) {
                     return $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
                 }
-                if (is_string($key)) {
-                    if (isset($seen[$key])) {
-                        return $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$key} の組を2回返しました");
-                    }
-                    $seen[$key] = true;
-                    $labels[] = $key;
-                } else {
-                    $labels[] = (string) $position;
+                // 文字列のキーと並びの位置は、どちらも ID の [キー] になるので、まとめて重複を調べる
+                $label = is_string($key) ? $key : (string) $position;
+                if (isset($seen[$label])) {
+                    return $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
                 }
+                $seen[$label] = true;
+                $labels[] = $label;
                 $rows[] = $row;
                 $position++;
             }
