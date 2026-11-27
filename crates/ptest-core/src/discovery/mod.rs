@@ -64,12 +64,15 @@ pub fn discover(root: &Path, test_dirs: &[PathBuf], syntax: SyntaxVersion) -> Di
     let files = sources
         .into_iter()
         .map(|file| {
-            let content = match fs::read(&file.absolute) {
-                Ok(bytes) => match collect::collect(&String::from_utf8_lossy(&bytes), syntax) {
-                    Ok(facts) => FileContent::Parsed(facts),
-                    Err(error) => FileContent::Syntax(error),
+            let content = match &file.unreadable {
+                Some(reason) => FileContent::Unreadable(reason.clone()),
+                None => match fs::read(&file.absolute) {
+                    Ok(bytes) => match collect::collect(&String::from_utf8_lossy(&bytes), syntax) {
+                        Ok(facts) => FileContent::Parsed(facts),
+                        Err(error) => FileContent::Syntax(error),
+                    },
+                    Err(error) => FileContent::Unreadable(error.to_string()),
                 },
-                Err(error) => FileContent::Unreadable(error.to_string()),
             };
             DiscoveredFile { file, content }
         })

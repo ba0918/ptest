@@ -13,6 +13,8 @@ pub struct SourceFile {
     pub absolute: PathBuf,
     /// リンクを解決した実体のパス。同じファイルかどうかの判定に使う。
     pub real: PathBuf,
+    /// 探す途中で、読める通常のファイルではないと分かった理由(リンク切れ、リンクの循環など)。
+    pub unreadable: Option<String>,
 }
 
 /// 探す途中で読めなかったディレクトリ。
@@ -25,6 +27,8 @@ pub struct WalkError {
 
 /// `dirs`(`root` からの相対パス)以下の、拡張子が `.php` のファイルを、パスのバイト列の昇順に返す。
 /// ディレクトリへのシンボリックリンクはたどらない。実体が同じファイルは1回だけ返す。
+/// 拡張子が `.php` でリンクの先が通常のファイルでないもの(ディレクトリを除く)と、種類を取得できない
+/// 項目も、`unreadable` に理由を入れて返す。
 pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkError>) {
     let root = normalize(root);
     let mut found = Vec::new();
@@ -66,18 +70,42 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<W
             }
         };
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                found.push(unreadable(root, path, error.to_string()));
+                continue;
+            }
         };
         if file_type.is_dir() {
             walk(root, &path, found, errors);
-        } else if path.extension().is_some_and(|e| e == "php") && path.is_file() {
-            found.push(SourceFile {
-                path: display_path(root, &path),
-                real: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
-                absolute: path,
-            });
+        } else if path.extension().is_some_and(|e| e == "php") {
+            // リンクをたどった先で判定する。通常のファイルでないものは、読むと止まりうるので開かない
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.is_file() => found.push(SourceFile {
+                    path: display_path(root, &path),
+                    real: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
+                    absolute: path,
+                    unreadable: None,
+                }),
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => found.push(unreadable(
+                    root,
+                    path,
+                    "通常のファイルではありません".to_owned(),
+                )),
+                Err(error) => found.push(unreadable(root, path, error.to_string())),
+            }
         }
+    }
+}
+
+fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
+    SourceFile {
+        path: display_path(root, &path),
+        real: path.clone(),
+        absolute: path,
+        unreadable: Some(reason),
     }
 }
 

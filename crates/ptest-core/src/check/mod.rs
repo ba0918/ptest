@@ -137,7 +137,9 @@ fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
             )),
             FileContent::Unreadable(error) => problems.push(Problem::new(
                 ProblemKind::Syntax,
-                format!("{path} を読めません({error})。読み取りの権限を確認してください。"),
+                format!(
+                    "{path} を読めません({error})。読み取りの権限と、リンクならその先を確認してください。"
+                ),
                 vec![location(file, 1)],
             )),
         }
@@ -826,6 +828,57 @@ mod tests {
 
         assert_eq!(kinds(&problems), vec![ProblemKind::Syntax]);
         assert_eq!(problems[0].locations, vec![at("tests/secret.php", 1)]);
+    }
+
+    #[test]
+    fn php_link_that_does_not_lead_to_a_file_is_reported_as_a_syntax_error() {
+        let project = Project::new().file("tests/ok.php", "<?php\n");
+        let tests = project.root().join("tests");
+        std::os::unix::fs::symlink(tests.join("missing.php"), tests.join("dangling.php")).unwrap();
+        std::os::unix::fs::symlink(tests.join("loop_b.php"), tests.join("loop_a.php")).unwrap();
+        std::os::unix::fs::symlink(tests.join("loop_a.php"), tests.join("loop_b.php")).unwrap();
+
+        let problems = project.problems();
+
+        assert_eq!(
+            kinds(&problems),
+            vec![ProblemKind::Syntax; 3],
+            "{problems:?}"
+        );
+        let locations: Vec<_> = problems.iter().flat_map(|p| p.locations.clone()).collect();
+        assert_eq!(
+            locations,
+            vec![
+                at("tests/dangling.php", 1),
+                at("tests/loop_a.php", 1),
+                at("tests/loop_b.php", 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn php_entry_that_is_not_a_regular_file_is_reported_without_being_read() {
+        let project = Project::new();
+        let fifo = project.root().join("tests/pipe.php");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+
+        let problems = project.problems();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax], "{problems:?}");
+        assert_eq!(problems[0].locations, vec![at("tests/pipe.php", 1)]);
+    }
+
+    #[test]
+    fn directory_and_link_to_a_directory_named_php_are_not_reported() {
+        let project = Project::new().file("tests/dir.php/a.txt", "");
+        let tests = project.root().join("tests");
+        std::os::unix::fs::symlink(tests.join("dir.php"), tests.join("link.php")).unwrap();
+
+        assert_eq!(project.check(&[], None), Ok(Vec::new()));
     }
 
     #[test]
