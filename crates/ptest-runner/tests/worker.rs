@@ -1699,3 +1699,114 @@ fn exception_from_the_destructor_of_an_output_callback_left_by_the_test_is_a_fai
     assert_eq!(next.output, b"next output", "{next:?}");
     session.quit();
 }
+
+/// 捨てられるときに、作るときに渡した名前の例外を投げるクラス。
+const NAMED_THROWS_ON_DESTRUCT: &str = "final class Named { public function __construct(public string $name) {} public function __destruct() { throw new \\RuntimeException($this->name); } }\n";
+
+#[test]
+fn exception_from_the_destructor_of_a_case_not_selected_is_reported_outside_the_test_and_the_run_continues()
+ {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{NAMED_THROWS_ON_DESTRUCT}\
+         #[Test] #[Cases(['a' => [1], 'b' => [new Named('not selected')]])] function listed_rows(mixed $value): void {{ assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let listed_rows = session.results(listed("listed_rows", &["a", "b"], &[0]));
+    let next = session.result(test("next"));
+
+    assert_eq!(listed_rows.len(), 1, "{listed_rows:?}");
+    assert_eq!(listed_rows[0].failures, Vec::new(), "{listed_rows:?}");
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+    assert!(
+        project.worker_output().contains("not selected"),
+        "{}",
+        project.worker_output()
+    );
+}
+
+#[test]
+fn exception_from_the_destructor_of_a_case_whose_size_does_not_fit_is_reported_outside_the_test_and_the_run_continues()
+ {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{NAMED_THROWS_ON_DESTRUCT}\
+         function rows(): array {{ return [[1], [new Named('does not fit'), 2]]; }}\n\
+         #[Test] #[CasesFrom('rows')] function from_rows(mixed $value): void {{ assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let from_rows = session.results(from("from_rows", "rows"));
+    let next = session.result(test("next"));
+
+    assert_eq!(
+        from_rows.iter().map(kinds).collect::<Vec<_>>(),
+        vec![vec![], vec![FailureKind::Data]],
+        "{from_rows:?}"
+    );
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+    assert!(
+        project.worker_output().contains("does not fit"),
+        "{}",
+        project.worker_output()
+    );
+}
+
+#[test]
+fn exception_from_the_destructor_of_cases_read_before_a_wrong_one_is_reported_outside_the_test_and_the_run_continues()
+ {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{NAMED_THROWS_ON_DESTRUCT}\
+         function rows(): array {{ return [[new Named('read before')], 'not a case']; }}\n\
+         #[Test] #[CasesFrom('rows')] function from_rows(mixed $value): void {{ assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let from_rows = session.results(from("from_rows", "rows"));
+    let next = session.result(test("next"));
+
+    assert_eq!(
+        from_rows.iter().map(kinds).collect::<Vec<_>>(),
+        vec![vec![FailureKind::Data]],
+        "{from_rows:?}"
+    );
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+    assert!(
+        project.worker_output().contains("read before"),
+        "{}",
+        project.worker_output()
+    );
+}
+
+#[test]
+fn exception_from_the_destructor_of_values_a_generator_yielded_before_a_wrong_case_is_reported_outside_the_test_and_the_run_continues()
+ {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{NAMED_THROWS_ON_DESTRUCT}\
+         function rows(): \\Generator {{ yield [new Named('read before')]; yield new Named('not a case'); }}\n\
+         #[Test] #[CasesFrom('rows')] function from_rows(mixed $value): void {{ assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let from_rows = session.results(from("from_rows", "rows"));
+    let next = session.result(test("next"));
+
+    assert_eq!(
+        from_rows.iter().map(kinds).collect::<Vec<_>>(),
+        vec![vec![FailureKind::Data]],
+        "{from_rows:?}"
+    );
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+    assert!(
+        project.worker_output().contains("not a case"),
+        "{}",
+        project.worker_output()
+    );
+}

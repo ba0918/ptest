@@ -354,6 +354,10 @@ final class TestFunction
             $arguments = self::take($rows, $index);
             $channel->send($this->result($index, $this->execute($arguments)));
         }
+        // 選ばれなかった組
+        self::discardUnused(static function () use (&$rows): void {
+            $rows = [];
+        });
     }
 
     private function runFrom(Channel $channel): void
@@ -387,7 +391,9 @@ final class TestFunction
                     'file' => (string) $reflection->getFileName(),
                     'line' => (int) $reflection->getStartLine(),
                 ];
-                unset($rows[$index]);
+                self::discardUnused(static function () use (&$rows, $index): void {
+                    unset($rows[$index]);
+                });
                 $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
                 continue;
             }
@@ -441,30 +447,50 @@ final class TestFunction
         $labels = [];
         $rows = [];
         $seen = [];
+        $failure = null;
         try {
             $data = $provider();
             if (!is_array($data) && !$data instanceof \Traversable) {
-                return $fail("#[CasesFrom] の関数 {$provider} が、配列でも繰り返せるものでもない値(" . get_debug_type($data) . ')を返しました');
-            }
-            $position = 0;
-            foreach ($data as $key => $row) {
-                if (!is_array($row)) {
-                    return $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
+                $failure = $fail("#[CasesFrom] の関数 {$provider} が、配列でも繰り返せるものでもない値(" . get_debug_type($data) . ')を返しました');
+            } else {
+                $position = 0;
+                foreach ($data as $key => $row) {
+                    if (!is_array($row)) {
+                        $failure = $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
+                        break;
+                    }
+                    // 文字列のキーと並びの位置は、どちらも ID の [キー] になるので、まとめて重複を調べる
+                    $label = is_string($key) ? $key : (string) $position;
+                    if (isset($seen[$label])) {
+                        $failure = $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
+                        break;
+                    }
+                    $seen[$label] = true;
+                    $labels[] = $label;
+                    $rows[] = $row;
+                    $position++;
                 }
-                // 文字列のキーと並びの位置は、どちらも ID の [キー] になるので、まとめて重複を調べる
-                $label = is_string($key) ? $key : (string) $position;
-                if (isset($seen[$label])) {
-                    return $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
-                }
-                $seen[$label] = true;
-                $labels[] = $label;
-                $rows[] = $row;
-                $position++;
             }
         } catch (\Throwable $error) {
             $failure = Runtime::exceptionFailure('data', $error);
             $failure['message'] = "#[CasesFrom] の関数 {$provider} が例外を投げました: " . $failure['message'];
-            return ['failure' => $failure];
+            $failure = ['failure' => $failure];
+        }
+        if ($failure !== null) {
+            // 誤りより前に読んだ組と、関数が返した値は、テストの引数にならない。1つが投げても残りを捨てる
+            self::discardUnused(static function () use (&$row): void {
+                $row = null;
+            });
+            self::discardUnused(static function () use (&$data): void {
+                $data = null;
+            });
+            self::discardUnused(static function () use (&$rows): void {
+                $rows = [];
+            });
+            self::discardUnused(static function () use (&$error): void {
+                $error = null;
+            });
+            return $failure;
         }
         if ($rows === []) {
             return $fail("#[CasesFrom] の関数 {$provider} が組を1つも返しませんでした");
@@ -593,24 +619,52 @@ final class TestFunction
      */
     private static function inCleanup(TestRun $test, \Closure $step): void
     {
-        $caught = self::attempt($test, $step);
+        self::guarded($step, static function (\Throwable $error) use ($test): void {
+            if (!$test->isRecorded($error)) {
+                $test->record(Runtime::exceptionFailure('cleanup', $error));
+            }
+        });
+    }
+
+    /**
+     * テストの引数にならなかった組の値を捨てる `$step` を、テストの外で実行する。デストラクタが投げた
+     * 例外は、テストの外の出来事として標準エラー出力に出して、続ける。
+     */
+    private static function discardUnused(\Closure $step): void
+    {
+        self::guarded($step, static function (\Throwable $error): void {
+            fwrite(STDERR, 'ptest: テストの引数にならなかった組の値を捨てるときに、例外が投げられました: ' . Trace::describe($error) . "\n");
+        });
+    }
+
+    /**
+     * `$step` を実行し、投げられた例外を `$report` に渡す。その例外もここで捨て、捨てるときに投げられた
+     * 例外も同じく扱う。捨てるたびに投げられる場合は、上限の回数で諦める。
+     *
+     * @param \Closure(\Throwable): void $report
+     */
+    private static function guarded(\Closure $step, \Closure $report): void
+    {
+        $caught = self::attempt($step, $report);
         for ($round = 0; $caught !== null && $round < 100; $round++) {
-            $caught = self::attempt($test, static function () use (&$caught): void {
+            $caught = self::attempt(static function () use (&$caught): void {
                 $caught = null;
-            });
+            }, $report);
         }
     }
 
-    /** `$step` を実行し、投げられた例外を片付けの失敗として記録して返す。 */
-    private static function attempt(TestRun $test, \Closure $step): ?\Throwable
+    /**
+     * `$step` を実行し、投げられた例外を `$report` に渡して返す。
+     *
+     * @param \Closure(\Throwable): void $report
+     */
+    private static function attempt(\Closure $step, \Closure $report): ?\Throwable
     {
         try {
             $step();
         } catch (\Throwable $error) {
             Worker::leaveIfForked();
-            if (!$test->isRecorded($error)) {
-                $test->record(Runtime::exceptionFailure('cleanup', $error));
-            }
+            $report($error);
             return $error;
         }
         Worker::leaveIfForked();
