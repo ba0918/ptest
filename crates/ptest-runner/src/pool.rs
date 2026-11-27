@@ -224,7 +224,7 @@ impl Driver<'_> {
         }
         match self.serve(config, queue, &mut worker) {
             Ok(true) => worker
-                .quit()
+                .quit_unless(&|| self.stop.load(Ordering::SeqCst))
                 .map_err(|error| self.stopped(None, StopReason::Worker(error))),
             Ok(false) => Ok(()),
             Err(mut stopped) => {

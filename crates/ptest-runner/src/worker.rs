@@ -54,8 +54,16 @@ pub enum WorkerError {
 /// 終わったワーカーの出力のうち、メッセージに含める末尾の長さ(バイト)。
 const TAIL_BYTES: usize = 4096;
 
-/// 接続が切れたワーカーが終わるのを待つ回数(5 ミリ秒ごと)。
+/// 接続が切れたワーカー、終了を指示したワーカーが終わるのを待つ回数(5 ミリ秒ごと)。過ぎたら止める。
 const EXIT_WAIT_STEPS: usize = 200;
+
+/// ワーカーが終わってから、出力を流すスレッドが読み終えるのを待つ回数(5 ミリ秒ごと)。テストが残した
+/// プロセスが出力のパイプを持っていると読み終わらないので、過ぎたら待たずに進む。
+const FORWARD_WAIT_STEPS: usize = 40;
+
+/// 返事を待つ間に、ワーカーのプロセスが終わったかを確かめる間隔。テストが残したプロセスが接続を
+/// 持っていると、ワーカーが終わっても接続が切れないため。
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 合言葉を送ってこない接続を待つ上限。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -125,24 +133,37 @@ impl Worker {
 
     /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
-        match read_message(&mut self.reader) {
+        let mut watched = Watched {
+            reader: &mut self.reader,
+            child: &mut self.process.child,
+            exited: false,
+        };
+        match read_message(&mut watched) {
             Ok(Some(value)) => Reply::from_value(&value).map_err(WorkerError::Protocol),
             Ok(None) | Err(_) => Err(self.process.exited()),
         }
     }
 
     /// 終了を指示して、終わるのを待つ。
-    pub fn quit(mut self) -> Result<(), WorkerError> {
+    pub fn quit(self) -> Result<(), WorkerError> {
+        self.quit_unless(&|| false)
+    }
+
+    /// 終了を指示して、終わるのを待つ。一定時間で終わらないか、待つ間に `abandon` が true を返したら
+    /// (実行を中止するとき)、止める。止めたときは、全ての結果を受け取った後なので、成功として扱う。
+    pub fn quit_unless(mut self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
         self.send(&Command::Quit)?;
-        let status = self.process.child.wait().map_err(WorkerError::Io)?;
+        let status = self.process.wait_exit(abandon);
+        if status.is_none() {
+            self.process.kill();
+        }
         self.process.join_forwarders();
-        if status.success() {
-            Ok(())
-        } else {
-            Err(WorkerError::Exited {
+        match status {
+            Some(status) if !status.success() => Err(WorkerError::Exited {
                 status: Some(status),
                 output: self.process.tail(),
-            })
+            }),
+            Some(_) | None => Ok(()),
         }
     }
 
@@ -217,24 +238,11 @@ impl Process {
 
     /// ワーカーが終わったときのエラー。プロセスが終わり、出力を読み終えるまで待つ。
     fn exited(&mut self) -> WorkerError {
-        let status = match self.child.try_wait() {
-            Ok(Some(status)) => Some(status),
-            // 接続が切れても、終わる途中かもしれないので少し待つ。それでも残っていれば止める
-            Ok(None) | Err(_) => {
-                let mut status = None;
-                for _ in 0..EXIT_WAIT_STEPS {
-                    std::thread::sleep(Duration::from_millis(5));
-                    if let Ok(Some(exited)) = self.child.try_wait() {
-                        status = Some(exited);
-                        break;
-                    }
-                }
-                if status.is_none() {
-                    self.kill();
-                }
-                status
-            }
-        };
+        // 接続が切れても、終わる途中かもしれないので少し待つ。それでも残っていれば止める
+        let status = self.wait_exit(&|| false);
+        if status.is_none() {
+            self.kill();
+        }
         self.join_forwarders();
         WorkerError::Exited {
             status,
@@ -242,9 +250,33 @@ impl Process {
         }
     }
 
+    /// プロセスが終わるのを、一定時間か、`abandon` が true を返すまで待つ。
+    fn wait_exit(&mut self, abandon: &dyn Fn() -> bool) -> Option<ExitStatus> {
+        for step in 0..=EXIT_WAIT_STEPS {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if step == EXIT_WAIT_STEPS || abandon() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// 出力を流すスレッドが読み終えるのを、少しだけ待つ。読み終えないスレッドは待たずに手放す
+    /// (テストが残したプロセスがパイプを閉じたときに終わる)。
     fn join_forwarders(&mut self) {
+        for _ in 0..FORWARD_WAIT_STEPS {
+            if self.forwarders.iter().all(JoinHandle::is_finished) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         for forwarder in self.forwarders.drain(..) {
-            let _ignored = forwarder.join();
+            if forwarder.is_finished() {
+                let _ignored = forwarder.join();
+            }
         }
     }
 
@@ -269,7 +301,7 @@ fn hello(stream: TcpStream, token: &[u8]) -> Option<TcpStream> {
     let value = read_message(&mut reader).ok()??;
     match Reply::from_value(&value) {
         Ok(Reply::Hello { token: sent }) if sent == token => {
-            stream.set_read_timeout(None).ok()?;
+            stream.set_read_timeout(Some(POLL_INTERVAL)).ok()?;
             Some(stream)
         }
         Ok(
@@ -284,6 +316,38 @@ fn hello(stream: TcpStream, token: &[u8]) -> Option<TcpStream> {
             | Reply::Notice(_),
         )
         | Err(_) => None,
+    }
+}
+
+/// ワーカーの返事を読む。返事が来ない間は、ワーカーのプロセスが終わったかを確かめ、終わっていて
+/// 読めるものが残っていなければ、接続が切れたものとして扱う。待つ間の時間切れでは、読みかけの
+/// メッセージを捨てずに読み続ける。
+struct Watched<'a> {
+    reader: &'a mut BufReader<TcpStream>,
+    child: &'a mut Child,
+    /// プロセスが終わったのを見たか。見た後にもう一度読んで、終わる前に書かれたものを読み残さない。
+    exited: bool,
+}
+
+impl Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.reader.read(buf) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.exited {
+                        return Ok(0);
+                    }
+                    self.exited = matches!(self.child.try_wait(), Ok(Some(_)));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
     }
 }
 

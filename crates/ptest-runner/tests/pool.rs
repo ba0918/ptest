@@ -240,3 +240,110 @@ fn output_written_outside_tests_reaches_the_output_sink() {
     let output = String::from_utf8_lossy(&project.output.of(1)).into_owned();
     assert!(output.contains("loaded and printed"), "{output}");
 }
+
+/// `release` が作られるまで(長くても 10 秒)待ち、終わるときに `ended` を作るシェルのスクリプト。
+/// テストが残したプロセスの代わり。
+const WAIT_SCRIPT: &str =
+    "i=0\nwhile [ ! -e release ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done\ntouch ended\n";
+
+/// `WAIT_SCRIPT` と同じことをする PHP のクロージャ。
+const WAIT_PHP: &str = "(static function (): void { for ($i = 0; !file_exists('release') && $i < 200; $i++) { usleep(50000); } touch('ended'); })";
+
+impl Project {
+    fn with_wait_script(self) -> Self {
+        fs::write(self.dir.path().join("wait.sh"), WAIT_SCRIPT).expect("ファイルを書ける");
+        self
+    }
+
+    /// 待っているプロセスが、待つのをやめて終わったか。
+    fn waiter_ended(&self) -> bool {
+        self.dir.path().join("ended").exists()
+    }
+
+    fn release_waiter(&self) {
+        fs::write(self.dir.path().join("release"), "").expect("ファイルを書ける");
+    }
+}
+
+#[test]
+fn process_left_by_a_test_holding_the_worker_output_does_not_keep_the_run_waiting() {
+    let project = Project::new().with_wait_script();
+    let job = project.job(
+        "F",
+        "#[Test] function t(): void { exec('sh wait.sh > /dev/null &'); assert_true(true); }\n",
+        &["t"],
+    );
+
+    let ran = pool::run(&project.config(1), vec![job], &mut |_| {});
+
+    let ended = project.waiter_ended();
+    project.release_waiter();
+    assert!(ran.is_ok(), "{ran:?}");
+    assert!(!ended, "テストが残したプロセスが終わるまで待った");
+}
+
+#[test]
+fn worker_that_exits_while_a_process_left_by_the_test_holds_its_connection_stops_the_run() {
+    let project = Project::new().with_wait_script();
+    let job = project.job(
+        "F",
+        "#[Test] function t(): void { exec('sh wait.sh > /dev/null 2>&1 &'); exit(1); }\n",
+        &["t"],
+    );
+
+    let stopped = pool::run(&project.config(1), vec![job], &mut |_| {});
+
+    let ended = project.waiter_ended();
+    project.release_waiter();
+    let Err(stopped) = stopped else {
+        panic!("中止されない");
+    };
+    assert!(
+        matches!(
+            stopped.reason,
+            StopReason::Worker(WorkerError::Exited { .. })
+        ),
+        "{stopped:?}"
+    );
+    assert!(!ended, "テストが残したプロセスが終わるまで待った");
+}
+
+#[test]
+fn stopping_the_run_does_not_wait_for_the_shutdown_functions_of_other_workers() {
+    let project = Project::new();
+    let slow = project.job(
+        "Slow",
+        &format!("#[Test] function t(): void {{ register_shutdown_function(static function (): void {{ touch('in-shutdown'); {WAIT_PHP}(); }}); assert_true(true); }}\n"),
+        &["t"],
+    );
+    // 他方のワーカーが、終了の合図を受けて shutdown 関数を実行し始めてから終わる
+    let exits = project.job(
+        "Exits",
+        "#[Test] function t(): void { while (!file_exists('in-shutdown')) { usleep(10000); } exit(1); }\n",
+        &["t"],
+    );
+
+    let stopped = pool::run(&project.config(2), vec![slow, exits], &mut |_| {});
+
+    let ended = project.waiter_ended();
+    project.release_waiter();
+    assert!(stopped.is_err());
+    assert!(!ended, "shutdown 関数が終わるまで待った");
+}
+
+#[test]
+fn worker_that_does_not_end_after_all_its_tests_is_stopped() {
+    let project = Project::new();
+    let job = project.job(
+        "F",
+        &format!("#[Test] function t(): void {{ register_shutdown_function({WAIT_PHP}); assert_true(true); }}\n"),
+        &["t"],
+    );
+
+    let ran = pool::run(&project.config(1), vec![job], &mut |_| {});
+
+    let ended = project.waiter_ended();
+    project.release_waiter();
+    assert!(ran.is_ok(), "{ran:?}");
+    assert!(!ended, "shutdown 関数が終わるまで待った");
+}
