@@ -1263,3 +1263,19 @@ fn output_is_kept_when_the_test_closes_the_ptest_buffer() {
     assert!(kinds(&result).contains(&FailureKind::Assertion));
     session.quit();
 }
+
+#[test]
+fn test_that_keeps_closing_buffers_until_none_is_left_ends_and_the_next_test_runs() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function drains(): void { echo 'x'; while (ob_get_level() > 0) { ob_end_clean(); } assert_true(true); }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+
+    let drains = session.result(test("drains"));
+    let next = session.result(test("next"));
+
+    assert!(!drains.failures.is_empty());
+    assert_eq!(next.failures, Vec::new());
+    session.quit();
+}

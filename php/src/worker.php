@@ -113,6 +113,9 @@ final class Errors
 
     private static function handle(?TestRun $test, int $type, string $message, string $file, int $line): bool
     {
+        if ($type === E_NOTICE && str_contains($message, Output::HANDLER)) {
+            Output::closeRefused();
+        }
         if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
             return false;
         }
@@ -561,26 +564,52 @@ final class Output
     /** テストの開始時に、前のテストが残した削除できないバッファに入っていた長さ。 */
     private static int $startOffset = 0;
 
+    /** ptest のバッファのハンドラの名前。PHP が、このバッファを閉じられなかったときの notice に含める。 */
+    public const HANDLER = self::class . '::handle';
+
+    /** テストの間(またはテストの外のひと続き)に、ptest のバッファを閉じようとした回数。 */
+    private static int $closeAttempts = 0;
+
     public static function start(): void
     {
-        ob_start(static function (string $buffer, int $phase): string {
-            if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
-                // プロセスが終わる(テストの途中の exit() を含む)。捕まえていた分も、ワーカーの標準出力に出す
-                $text = (self::$capturing ? self::$captured : '') . $buffer;
-                self::$captured = '';
-                return $text;
-            }
-            if (self::$capturing) {
-                self::$captured .= $buffer;
-                return '';
-            }
-            return $buffer;
-        }, 1, PHP_OUTPUT_HANDLER_STDFLAGS & ~PHP_OUTPUT_HANDLER_REMOVABLE);
+        ob_start([self::class, 'handle'], 1, PHP_OUTPUT_HANDLER_STDFLAGS & ~PHP_OUTPUT_HANDLER_REMOVABLE);
         self::$level = ob_get_level();
+    }
+
+    /** @internal ptest のバッファのハンドラ。 */
+    public static function handle(string $buffer, int $phase): string
+    {
+        if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
+            // プロセスが終わる(テストの途中の exit() を含む)。捕まえていた分も、ワーカーの標準出力に出す
+            $text = (self::$capturing ? self::$captured : '') . $buffer;
+            self::$captured = '';
+            return $text;
+        }
+        if (self::$capturing) {
+            self::$captured .= $buffer;
+            return '';
+        }
+        return $buffer;
+    }
+
+    /**
+     * ptest のバッファを閉じようとして、PHP が断った。1回目は notice のまま扱う。2回目からは例外を
+     * 投げる。`while (ob_get_level() > 0) { ob_end_clean(); }` のように、閉じられるまで繰り返す
+     * コードが終わらなくなるのを避ける。
+     */
+    public static function closeRefused(): void
+    {
+        self::$closeAttempts++;
+        if (self::$closeAttempts > 1) {
+            throw new \LogicException(
+                'ptest がテストの標準出力を捕まえるための出力のバッファは閉じられません。自分で開いたバッファだけを閉じてください'
+            );
+        }
     }
 
     public static function begin(): void
     {
+        self::$closeAttempts = 0;
         self::$captured = '';
         self::$capturing = true;
         self::$startLevel = ob_get_level();
@@ -613,6 +642,7 @@ final class Output
             $inner[] = substr((string) ob_get_contents(), self::$startOffset);
         }
         self::$capturing = false;
+        self::$closeAttempts = 0;
         $output = self::$captured;
         self::$captured = '';
         return $output . implode('', array_reverse($inner));
