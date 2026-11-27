@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 
 use php_ast::ast::{
     Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
-    FunctionDecl, NamespaceBody, Param, PropertyHook, Stmt, StmtKind,
+    FunctionDecl, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
 };
 use php_ast::resolve::{NameContext, NameResolver, ResolvedName};
 use php_ast::visitor::{
@@ -153,12 +153,105 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
         function_depth: 0,
         block_depth: 0,
         targets: Vec::new(),
+        scope: 0,
+        imports: Vec::new(),
+        names: Vec::new(),
         facts: Facts::default(),
     };
     for stmt in result.program.stmts.iter() {
         let ControlFlow::Continue(()) = collector.visit_stmt(stmt);
     }
+    if let Some(error) = first_import_collision(&collector.imports, &collector.names) {
+        return Err(error);
+    }
     Ok(collector.facts)
+}
+
+/// 名前の種類。`use`、`use function`、`use const` のそれぞれが取り込む名前に対応する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    Class,
+    Function,
+    Const,
+}
+
+/// `use` で取り込んだ名前1つ。
+struct Import {
+    kind: NameKind,
+    /// 名前空間の宣言ごとの番号。取り込みは、その宣言の中だけで効く。
+    scope: usize,
+    /// ファイルの中で使う名前(別名、無ければ取り込んだ名前の最後の部分)。
+    local: String,
+    /// 取り込んだ名前(先頭の `\` なし)。
+    target: String,
+    /// `use` の文の始まり。
+    offset: u32,
+    line: u32,
+}
+
+/// 宣言した名前1つ。
+struct Declared {
+    kind: NameKind,
+    scope: usize,
+    /// 宣言の種類の説明(クラス、関数など)。
+    what: &'static str,
+    /// 名前空間なしの名前。
+    name: String,
+    qualified_name: String,
+    offset: u32,
+    line: u32,
+}
+
+/// PHP がコンパイルを拒否する、取り込みと宣言の名前の重なりのうち、ソースで最初に分かるもの。
+/// PHP と同じく、クラス類と関数は順序と大文字小文字を問わず、定数は `use const` の後の宣言だけを、
+/// 大文字小文字を区別して比べる。取り込んだのが宣言した名前そのものなら重なりにしない。
+fn first_import_collision(imports: &[Import], names: &[Declared]) -> Option<SyntaxError> {
+    let mut found: Option<(u32, SyntaxError)> = None;
+    for import in imports {
+        for declared in names
+            .iter()
+            .filter(|d| d.kind == import.kind && d.scope == import.scope)
+        {
+            let collides = match import.kind {
+                NameKind::Class | NameKind::Function => {
+                    import.local.eq_ignore_ascii_case(&declared.name)
+                        && !import.target.eq_ignore_ascii_case(&declared.qualified_name)
+                }
+                NameKind::Const => {
+                    import.offset < declared.offset
+                        && import.local == declared.name
+                        && !same_constant(&import.target, &declared.qualified_name)
+                }
+            };
+            if !collides {
+                continue;
+            }
+            let (offset, line) = if import.offset < declared.offset {
+                (declared.offset, declared.line)
+            } else {
+                (import.offset, import.line)
+            };
+            if found.as_ref().is_none_or(|(first, _)| offset < *first) {
+                let message = format!(
+                    "{} {} の名前が、use で取り込んだ {} の名前 {} と重なっていて、PHP がこのファイルをコンパイルできません。宣言の名前を変えるか、取り込みに別の名前を付けてください",
+                    declared.what, declared.qualified_name, import.target, import.local
+                );
+                found = Some((offset, SyntaxError { line, message }));
+            }
+        }
+    }
+    found.map(|(_, error)| error)
+}
+
+/// 定数の名前が同じか。名前空間の部分は大文字小文字を区別せず、定数の名前は区別する。
+fn same_constant(a: &str, b: &str) -> bool {
+    let split = |name: &str| -> (String, String) {
+        match name.rsplit_once('\\') {
+            Some((namespace, short)) => (namespace.to_ascii_lowercase(), short.to_owned()),
+            None => (String::new(), name.to_owned()),
+        }
+    };
+    split(a) == split(b)
 }
 
 /// 集めた情報から、ファイルのテストを書いた順に並べる。
@@ -257,6 +350,11 @@ struct Collector<'a> {
     block_depth: usize,
     /// 今いる、属性を付けられる対象。
     targets: Vec<Target>,
+    /// 今いる名前空間の宣言の番号。
+    scope: usize,
+    imports: Vec<Import>,
+    /// 取り込みとの重なりを見るための、宣言した名前。
+    names: Vec<Declared>,
     facts: Facts,
 }
 
@@ -306,10 +404,12 @@ impl Collector<'_> {
             .iter()
             .rposition(|p| p.default.is_none() && !p.variadic)
             .map_or(0, |last| last + 1);
+        let line = self.function_keyword_line(stmt, function);
+        self.declare(NameKind::Function, "関数", &name, stmt.span.start, line);
         let fact = FunctionFact {
             qualified_name: self.qualified(&name),
             name,
-            line: self.function_keyword_line(stmt, function),
+            line,
             placement: self.placement(),
             params: function.params.len(),
             required_params,
@@ -320,6 +420,13 @@ impl Collector<'_> {
     }
 
     fn record_class_like(&mut self, kind: ClassLikeKind, name: &str, offset: u32) {
+        let what = match kind {
+            ClassLikeKind::Class => "クラス",
+            ClassLikeKind::Interface => "インターフェース",
+            ClassLikeKind::Trait => "トレイト",
+            ClassLikeKind::Enum => "enum",
+        };
+        self.declare(NameKind::Class, what, name, offset, self.line(offset));
         let fact = ClassLikeFact {
             kind,
             qualified_name: self.qualified(name),
@@ -327,6 +434,45 @@ impl Collector<'_> {
             placement: self.placement(),
         };
         self.facts.class_likes.push(fact);
+    }
+
+    fn declare(&mut self, kind: NameKind, what: &'static str, name: &str, offset: u32, line: u32) {
+        self.names.push(Declared {
+            kind,
+            scope: self.scope,
+            what,
+            name: name.to_owned(),
+            qualified_name: self.qualified(name),
+            offset,
+            line,
+        });
+    }
+
+    fn record_imports(&mut self, stmt: &Stmt<'_, '_>) {
+        let StmtKind::Use(declaration) = &stmt.kind else {
+            return;
+        };
+        for item in declaration.uses.iter() {
+            let kind = match item.kind.unwrap_or(declaration.kind) {
+                UseKind::Function => NameKind::Function,
+                UseKind::Const => NameKind::Const,
+                // UseKind::Normal。種類が増えたときも、クラスの取り込みとして扱う
+                _ => NameKind::Class,
+            };
+            let target = item.name.join_parts().trim_start_matches('\\').to_owned();
+            let local = match item.alias.and_then(|a| a.as_str()) {
+                Some(alias) => alias.to_owned(),
+                None => target.rsplit('\\').next().unwrap_or(&target).to_owned(),
+            };
+            self.imports.push(Import {
+                kind,
+                scope: self.scope,
+                local,
+                target,
+                offset: stmt.span.start,
+                line: self.line(stmt.span.start),
+            });
+        }
     }
 
     /// `target` の中を、属性の対象を `target` にして歩く。
@@ -351,6 +497,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
         match &stmt.kind {
             StmtKind::Namespace(namespace) => {
                 self.resolver.observe_stmt(stmt);
+                self.scope += 1;
                 if let NamespaceBody::Braced(block) = &namespace.body {
                     for inner in block.stmts.iter() {
                         self.visit_stmt(inner)?;
@@ -360,6 +507,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             }
             StmtKind::Use(_) => {
                 self.resolver.observe_stmt(stmt);
+                self.record_imports(stmt);
                 ControlFlow::Continue(())
             }
             StmtKind::Function(function) => {
@@ -396,7 +544,13 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 }
                 self.within(Target::Other("enum"), false, |this| walk_stmt(this, stmt))
             }
-            StmtKind::Const(_) => {
+            StmtKind::Const(items) => {
+                let line = self.line(stmt.span.start);
+                for item in items.iter() {
+                    if let Some(name) = item.name.as_str() {
+                        self.declare(NameKind::Const, "定数", name, stmt.span.start, line);
+                    }
+                }
                 self.within(Target::Other("定数"), false, |this| walk_stmt(this, stmt))
             }
             StmtKind::If(_)
@@ -877,6 +1031,120 @@ function variadic(int $a, int ...$rest): void {}
         .unwrap_err();
 
         assert_eq!(error.line, 3);
+    }
+
+    /// PHP 8.5 の `php -l` が拒否する組み合わせと、PHP が報告する行。
+    #[test]
+    fn declaration_whose_name_is_taken_by_an_import_is_a_syntax_error_at_the_later_line() {
+        for (source, line) in [
+            ("namespace N;\nuse Ptest\\Test;\nclass Test {}\n", 3),
+            ("namespace N;\nclass Test {}\nuse Ptest\\Test;\n", 3),
+            ("namespace N;\nuse Ptest\\Test;\nclass TEST {}\n", 3),
+            (
+                "namespace C;\nuse Other\\Thing as Thing;\nclass Thing {}\n",
+                3,
+            ),
+            ("namespace N;\nuse A\\B as Test;\nclass Test {}\n", 3),
+            ("namespace N;\nuse N\\Other as Test;\nclass Test {}\n", 3),
+            (
+                "namespace N;\nuse P\\{\n  A,\n  Test\n};\nclass Test {}\n",
+                6,
+            ),
+            (
+                "namespace N;\nclass Test {}\nuse P\\{\n  A,\n  Test\n};\n",
+                3,
+            ),
+            ("namespace N;\nuse Ptest;\nclass Ptest {}\n", 3),
+            ("namespace N;\nuse Test;\nclass Test {}\n", 3),
+            ("namespace N;\nuse P\\X;\ninterface X {}\n", 3),
+            ("namespace N;\nuse P\\X;\ntrait X {}\n", 3),
+            ("namespace N;\nuse P\\X;\nenum X {}\n", 3),
+            ("use Ptest\\Test;\nclass Test {}\n", 2),
+            ("use Foo as Bar;\nclass Bar {}\n", 2),
+            ("namespace N;\nuse P\\X;\nif (true) { class X {} }\n", 3),
+            ("namespace N;\nif (true) { class X {} }\nuse P\\X;\n", 3),
+            ("namespace N;\nuse P\\X;\nfunction f() { class X {} }\n", 3),
+            ("namespace A { use P\\X; class X {} }\n", 1),
+            (
+                "namespace N;\nuse function Other\\a;\nfunction a(): void {}\n",
+                3,
+            ),
+            (
+                "namespace N;\nfunction a(): void {}\nuse function Other\\a;\n",
+                3,
+            ),
+            (
+                "namespace N;\nuse function Other\\a;\nfunction A(): void {}\n",
+                3,
+            ),
+            (
+                "namespace N;\nuse function O\\b as a;\nfunction a(): void {}\n",
+                3,
+            ),
+            (
+                "namespace N;\nuse P\\{function a, const C};\nfunction a(): void {}\n",
+                3,
+            ),
+            (
+                "namespace N;\nuse function P\\a;\nif (true) { function a() {} }\n",
+                3,
+            ),
+            (
+                "namespace N;\nfunction g() { function a() {} }\nuse function P\\a;\n",
+                3,
+            ),
+            (
+                "namespace N;\nuse function P\\a;\nclass C { function m() { function a() {} } }\n",
+                3,
+            ),
+            (
+                "namespace N;\nuse function P\\a;\n#[Attr]\nfunction\na() {}\n",
+                4,
+            ),
+            ("use function P\\a;\nfunction a() {}\n", 2),
+            ("namespace N;\nuse const O\\X;\nconst X = 1;\n", 3),
+            ("namespace N;\nuse O\\{const X};\nconst X = 1;\n", 3),
+            ("namespace N;\nuse const O\\X;\nconst A = 1,\n  X = 2;\n", 3),
+            ("use const Y as X;\nconst X = 1;\n", 2),
+            ("namespace N;\nuse P\\X;\nclass X {}\nclass X {}\n", 3),
+        ] {
+            let error =
+                collect(&format!("<?php\n{source}"), SyntaxVersion::Php85).expect_err(source);
+
+            assert_eq!(error.line, line + 1, "{source}");
+        }
+    }
+
+    /// PHP 8.5 の `php -l` が受け付ける組み合わせ。
+    #[test]
+    fn declaration_and_import_that_php_accepts_are_not_an_error() {
+        for source in [
+            "namespace N;\nuse N\\Test;\nclass Test {}\n",
+            "namespace N;\nclass Test {}\nuse N\\Test;\n",
+            "namespace N;\nuse n\\TEST;\nclass Test {}\n",
+            "namespace N;\nuse N\\Test as Test;\nclass Test {}\n",
+            "namespace N;\nuse \\N\\Test;\nclass Test {}\n",
+            "use Test;\nclass Test {}\n",
+            "namespace N;\nuse function P\\x;\nclass X {}\n",
+            "namespace N;\nuse P\\a;\nfunction a(): void {}\n",
+            "namespace N;\nuse const P\\a;\nfunction a(): void {}\n",
+            "namespace N;\nuse function N\\a;\nfunction a(): void {}\n",
+            "namespace N;\nconst X = 1;\nuse const O\\X;\n",
+            "namespace N;\nuse const O\\X;\nconst x = 1;\n",
+            "namespace N;\nuse const O\\x;\nconst X = 1;\n",
+            "namespace N;\nuse const N\\X;\nconst X = 1;\n",
+            "namespace N;\nuse const O\\X;\ndefine('N\\X', 1);\n",
+            "namespace N;\nuse O\\X;\nconst X = 1;\n",
+            "namespace N;\nuse function O\\X;\nconst X = 1;\n",
+            "namespace A;\nuse P\\X;\nnamespace B;\nclass X {}\n",
+            "namespace A { use P\\X; }\nnamespace A { class X {} }\n",
+            "namespace A;\nuse P\\X;\nnamespace A;\nclass X {}\n",
+            "namespace N;\nuse P\\X;\n$a = new class {};\n",
+        ] {
+            let result = collect(&format!("<?php\n{source}"), SyntaxVersion::Php85);
+
+            assert!(result.is_ok(), "{source}: {result:?}");
+        }
     }
 
     #[test]
