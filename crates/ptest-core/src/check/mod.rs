@@ -923,7 +923,6 @@ mod tests {
             "#[Test] function t(): void {}\n",
             "namespace N;\n#[test] function t(): void {}\n",
             "namespace N;\n#[Foo\\Test] function t(): void {}\n",
-            "namespace N;\n#[\\Other\\Skip('x')] function t(): void {}\n",
             "namespace N;\nuse Other\\Test;\nnamespace M;\n#[Test] function t(): void {}\n",
             "namespace N;\nclass C {\n#[Test] public function m(): void {}\n}\n",
         ] {
@@ -944,12 +943,14 @@ mod tests {
     }
 
     #[test]
-    fn ptest_attribute_name_imported_from_elsewhere_with_use_is_not_an_error() {
+    fn ptest_attribute_name_imported_with_use_or_written_in_full_is_not_an_error() {
         for source in [
             "namespace N;\nuse Other\\Lib\\Test;\n#[Test] function t(): void {}\n",
             "namespace N;\nuse Other\\Thing as Test;\n#[Test] function t(): void {}\n",
             "namespace N;\nuse Other\\Foo;\n#[Foo\\Test] function t(): void {}\n",
             "namespace N;\nuse Other\\FOO;\n#[foo\\test] function t(): void {}\n",
+            "namespace N;\n#[\\Other\\Skip('x')] function t(): void {}\n",
+            "namespace N;\n#[namespace\\Skip('x')] function t(): void {}\n",
             "namespace N;\n#[\\Ptest\\Test] function t(): void {}\n",
         ] {
             let project = Project::new().file("tests/t.php", &format!("<?php\n{source}"));

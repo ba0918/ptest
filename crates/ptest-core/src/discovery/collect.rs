@@ -545,18 +545,21 @@ impl Collector<'_> {
         else {
             return;
         };
-        let through_import = matches!(
+        // 完全修飾名と `namespace\` で始まる名前は、書いた人がクラスを名指ししている。`use` の書き忘れ
+        // ではないので、対象にしない。
+        if !matches!(
             name.kind(),
             php_ast::ast::NameKind::Unqualified | php_ast::ast::NameKind::Qualified
-        );
-        let imported = through_import
-            && parts.first().is_some_and(|first| {
-                self.imports.iter().any(|import| {
-                    import.kind == NameKind::Class
-                        && import.scope == self.scope
-                        && import.local.eq_ignore_ascii_case(first)
-                })
-            });
+        ) {
+            return;
+        }
+        let imported = parts.first().is_some_and(|first| {
+            self.imports.iter().any(|import| {
+                import.kind == NameKind::Class
+                    && import.scope == self.scope
+                    && import.local.eq_ignore_ascii_case(first)
+            })
+        });
         let fact = LookalikeFact {
             kind,
             class,
