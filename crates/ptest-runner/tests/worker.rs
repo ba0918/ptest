@@ -1178,3 +1178,17 @@ fn cases_from_string_key_that_equals_the_position_of_another_case_is_one_data_fa
     assert_eq!(kinds(result), vec![FailureKind::Data]);
     session.quit();
 }
+
+#[test]
+fn context_returns_the_same_instance_for_a_class_and_its_alias() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Box {}\nclass_alias(Box::class, 'T\\\\Alias');\n\
+         #[Test] function t(): void { \\Ptest\\assert_same(context(Box::class), context('T\\\\Alias')); }\n",
+    );
+
+    let result = session.result(test("t"));
+
+    assert_eq!(result.failures, Vec::new());
+    session.quit();
+}

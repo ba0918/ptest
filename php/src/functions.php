@@ -131,6 +131,8 @@ function cleanup(callable $fn): void
 function context(string $class): object
 {
     $test = Runtime::inTest('Ptest\context()');
-    $key = strtolower(ltrim($class, '\\'));
+    // class_alias() の別名は、元のクラスの名前にまとめる。無いクラスは、下の new でエラーにする
+    $name = class_exists($class) ? (new \ReflectionClass($class))->getName() : ltrim($class, '\\');
+    $key = strtolower($name);
     return $test->contexts[$key] ??= new $class();
 }
