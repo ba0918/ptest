@@ -1225,3 +1225,41 @@ fn warning_after_the_test_removed_the_ptest_handler_still_fails_that_test() {
     assert_eq!(session.warnings(), Vec::<&Notice>::new());
     session.quit();
 }
+
+#[test]
+fn buffer_that_cannot_be_removed_left_by_a_test_does_not_stop_the_next_tests() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function leaves(): void { ob_start(null, 0, 0); echo 'stuck'; assert_true(false); }\n\
+         #[Test] function next(): void { echo 'next output'; fail('x'); }\n",
+    );
+
+    let leaves = session.result(test("leaves"));
+    let next = session.result(test("next"));
+
+    assert_eq!(kinds(&leaves), vec![FailureKind::Assertion]);
+    assert!(String::from_utf8_lossy(&leaves.output).contains("stuck"));
+    assert_eq!(kinds(&next), vec![FailureKind::Assertion]);
+    let next_output = String::from_utf8_lossy(&next.output).into_owned();
+    assert!(next_output.contains("next output"), "{next_output}");
+    assert!(!next_output.contains("stuck"), "{next_output}");
+    session.quit();
+}
+
+#[test]
+fn output_is_kept_when_the_test_closes_the_ptest_buffer() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n",
+    );
+
+    let result = session.result(test("closes"));
+
+    let output = String::from_utf8_lossy(&result.output).into_owned();
+    assert!(
+        output.contains("before") && output.contains("after"),
+        "{output}"
+    );
+    assert!(kinds(&result).contains(&FailureKind::Assertion));
+    session.quit();
+}

@@ -170,6 +170,7 @@ final class Worker
         }
         self::$channel = Channel::open($address, $token);
         set_error_handler(Errors::outside(), Errors::HANDLED);
+        Output::start();
     }
 
     /** @internal */
@@ -445,8 +446,7 @@ final class TestFunction
         $outside = get_error_handler();
         $reporting = error_reporting();
         set_error_handler(Errors::inside($test), Errors::HANDLED);
-        ob_start();
-        $level = ob_get_level();
+        Output::begin();
 
         $test->phase = Phase::Setup;
         $setupPassed = true;
@@ -484,7 +484,7 @@ final class TestFunction
             }
         }
 
-        $output = self::collectOutput($level);
+        $output = Output::end();
         Errors::restore($outside);
         error_reporting($reporting);
         Runtime::end();
@@ -520,22 +520,78 @@ final class TestFunction
             $test->record($failure);
         }
     }
+}
 
-    /** テストの間に標準出力に書かれた内容。テストが開いたままにした出力のバッファも閉じて含める。 */
-    private static function collectOutput(int $level): string
+/**
+ * テストの標準出力の捕まえ方。ワーカーの起動時に、テストが閉じられない出力のバッファを1つ開き、
+ * 書かれた内容を、テストの間はコールバックで受け取って取っておき、テストの外ではそのまま流す。
+ * テストがこのバッファを閉じたり flush したりしても、内容は失われない。
+ */
+final class Output
+{
+    /** ptest のバッファの深さ。 */
+    private static int $level = 0;
+    private static bool $capturing = false;
+    private static string $captured = '';
+    /** テストの開始時の深さ。 */
+    private static int $startLevel = 0;
+    /** テストの開始時に、前のテストが残した削除できないバッファに入っていた長さ。 */
+    private static int $startOffset = 0;
+
+    public static function start(): void
+    {
+        ob_start(static function (string $buffer, int $phase): string {
+            if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
+                // プロセスが終わる(テストの途中の exit() を含む)。捕まえていた分も、ワーカーの標準出力に出す
+                $text = (self::$capturing ? self::$captured : '') . $buffer;
+                self::$captured = '';
+                return $text;
+            }
+            if (self::$capturing) {
+                self::$captured .= $buffer;
+                return '';
+            }
+            return $buffer;
+        }, 1, PHP_OUTPUT_HANDLER_STDFLAGS & ~PHP_OUTPUT_HANDLER_REMOVABLE);
+        self::$level = ob_get_level();
+    }
+
+    public static function begin(): void
+    {
+        self::$captured = '';
+        self::$capturing = true;
+        self::$startLevel = ob_get_level();
+        self::$startOffset = self::$startLevel > self::$level ? strlen((string) ob_get_contents()) : 0;
+    }
+
+    /**
+     * テストの間に書かれた内容。テストが開いたままにしたバッファは閉じて、その内容も含める。
+     * 削除できないバッファは、内容を読むだけにして閉じるのを諦める。
+     */
+    public static function end(): string
     {
         $inner = [];
-        while (ob_get_level() > $level) {
+        $stuck = false;
+        while (ob_get_level() > self::$startLevel) {
+            $status = ob_get_status();
+            if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
+                $inner[] = (string) ob_get_contents();
+                $stuck = true;
+                break;
+            }
             $content = ob_get_clean();
             if ($content === false) {
                 break;
             }
             $inner[] = $content;
         }
-        $output = '';
-        if (ob_get_level() === $level) {
-            $output = (string) ob_get_clean();
+        if (!$stuck && ob_get_level() === self::$startLevel && self::$startLevel > self::$level) {
+            // 前のテストが残した削除できないバッファの、このテストの分
+            $inner[] = substr((string) ob_get_contents(), self::$startOffset);
         }
+        self::$capturing = false;
+        $output = self::$captured;
+        self::$captured = '';
         return $output . implode('', array_reverse($inner));
     }
 }
