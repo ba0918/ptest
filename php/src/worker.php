@@ -305,7 +305,8 @@ final class TestFunction
         }
         switch ($this->cases['kind']) {
             case 'none':
-                $channel->send($this->result(null, $this->execute([])));
+                $arguments = [];
+                $channel->send($this->result(null, $this->execute($arguments)));
                 return;
             case 'listed':
                 $this->runListed($channel);
@@ -334,7 +335,9 @@ final class TestFunction
             return;
         }
         $rows = array_values($cases);
-        if (self::labels($cases) !== $labels) {
+        $matches = self::labels($cases) === $labels;
+        unset($cases);
+        if (!$matches) {
             $channel->send([
                 'type' => 'mismatch',
                 'message' => "{$this->function} の #[Cases] の組のキーが、本体がソースから読んだものと違います",
@@ -342,7 +345,8 @@ final class TestFunction
             return;
         }
         foreach ($selected as $index) {
-            $channel->send($this->result($index, $this->execute(array_values($rows[$index]))));
+            $arguments = self::take($rows, $index);
+            $channel->send($this->result($index, $this->execute($arguments)));
         }
     }
 
@@ -360,9 +364,11 @@ final class TestFunction
             return;
         }
         $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
+        $rows = $cases['rows'];
+        unset($cases);
         $reflection = new \ReflectionFunction($this->function);
-        foreach ($cases['rows'] as $index => $row) {
-            $count = count($row);
+        foreach (array_keys($rows) as $index) {
+            $count = count($rows[$index]);
             $tooFew = $count < $reflection->getNumberOfRequiredParameters();
             $tooMany = !$reflection->isVariadic() && $count > $reflection->getNumberOfParameters();
             if ($tooFew || $tooMany) {
@@ -375,11 +381,27 @@ final class TestFunction
                     'file' => (string) $reflection->getFileName(),
                     'line' => (int) $reflection->getStartLine(),
                 ];
+                unset($rows[$index]);
                 $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
                 continue;
             }
-            $channel->send($this->result($index, $this->execute(array_values($row))));
+            $arguments = self::take($rows, $index);
+            $channel->send($this->result($index, $this->execute($arguments)));
         }
+    }
+
+    /**
+     * 組 `$index` の値を、組の並びから取り出して返す。テストに渡した値を、ptest がそのテストの片付けの
+     * 後まで持ち続けないようにする。
+     *
+     * @param array<int, array<array-key, mixed>> $rows
+     * @return list<mixed>
+     */
+    private static function take(array &$rows, int $index): array
+    {
+        $row = $rows[$index];
+        unset($rows[$index]);
+        return array_values($row);
     }
 
     /**
@@ -479,10 +501,15 @@ final class TestFunction
     /**
      * テスト1件を、前準備、本体、片付けの順に実行する。
      *
+     * テストの状態(入れ物、片付けのクロージャ、組の値、投げられた例外)は、片付けの区間の中で捨てる。
+     * デストラクタの warning と出力はそのテストのものになり、デストラクタが投げた例外は片付けの失敗に
+     * なる。組の値は参照で受け取り、ここで捨てる(値で受け取ると、Xdebug などが引数として持ち続ける)。
+     * 循環参照などで、捨てても解放されないオブジェクトのデストラクタは、いつ動くか保証しない。
+     *
      * @param list<mixed> $arguments
      * @return array{failures: list<array<string, mixed>>, duration_ns: int, output: string}
      */
-    private function execute(array $arguments): array
+    private function execute(array &$arguments): array
     {
         $start = hrtime(true);
         $test = Runtime::begin();
@@ -492,13 +519,14 @@ final class TestFunction
 
         $test->phase = Phase::Setup;
         $setupPassed = true;
+        $thrown = null;
         foreach ($this->beforeEach as $function) {
             try {
                 $function();
-            } catch (\Throwable $error) {
+            } catch (\Throwable $thrown) {
                 Worker::leaveIfForked();
-                if (!$test->isRecorded($error)) {
-                    $test->record(Runtime::exceptionFailure('setup', $error));
+                if (!$test->isRecorded($thrown)) {
+                    $test->record(Runtime::exceptionFailure('setup', $thrown));
                 }
                 $setupPassed = false;
                 break;
@@ -508,27 +536,31 @@ final class TestFunction
 
         if ($setupPassed) {
             $test->phase = Phase::Body;
-            $thrown = null;
             try {
                 ($this->function)(...$arguments);
-            } catch (\Throwable $error) {
-                $thrown = $error;
+            } catch (\Throwable $thrown) {
             }
             Worker::leaveIfForked();
             $this->judgeBody($test, $thrown);
         }
 
         $test->phase = Phase::Cleanup;
-        while (($cleanup = array_pop($test->cleanups)) !== null) {
-            try {
+        while ($test->cleanups !== []) {
+            // 片付けのクロージャは、呼んだ後にここで捨てる
+            self::inCleanup($test, static function () use ($test): void {
+                $cleanup = array_pop($test->cleanups);
                 $cleanup();
-            } catch (\Throwable $error) {
-                if (!$test->isRecorded($error)) {
-                    $test->record(Runtime::exceptionFailure('cleanup', $error));
-                }
-            }
-            Worker::leaveIfForked();
+            });
         }
+        self::inCleanup($test, static function () use ($test): void {
+            $test->contexts = [];
+        });
+        self::inCleanup($test, static function () use (&$arguments): void {
+            $arguments = [];
+        });
+        self::inCleanup($test, static function () use (&$thrown): void {
+            $thrown = null;
+        });
 
         $output = Output::end();
         Errors::end($lowerHandler);
@@ -539,6 +571,20 @@ final class TestFunction
             $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
         }
         return ['failures' => $test->failures, 'duration_ns' => hrtime(true) - $start, 'output' => $output];
+    }
+
+    /** 片付けの区間で `$step` を実行し、投げられた例外を片付けの失敗にする。 */
+    private static function inCleanup(TestRun $test, \Closure $step): void
+    {
+        try {
+            $step();
+        } catch (\Throwable $error) {
+            Worker::leaveIfForked();
+            if (!$test->isRecorded($error)) {
+                $test->record(Runtime::exceptionFailure('cleanup', $error));
+            }
+        }
+        Worker::leaveIfForked();
     }
 
     private function judgeBody(TestRun $test, ?\Throwable $thrown): void

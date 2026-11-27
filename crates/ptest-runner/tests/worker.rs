@@ -1459,3 +1459,78 @@ fn test_that_keeps_closing_buffers_until_none_is_left_ends_and_passes() {
     assert!(String::from_utf8_lossy(&next.output).contains("next output"));
     session.quit();
 }
+
+/// 捨てられるときに例外を投げるクラス。
+const THROWS_ON_DESTRUCT: &str = "final class Bomb { public function __destruct() { throw new \\RuntimeException('destructor'); } }\n";
+
+#[test]
+fn exception_from_the_destructor_of_a_context_value_is_a_cleanup_failure_and_the_next_test_runs() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{THROWS_ON_DESTRUCT}\
+         #[Test] function holds(): void {{ context(Bomb::class); assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let holds = session.result(test("holds"));
+    let next = session.result(test("next"));
+
+    assert_eq!(kinds(&holds), vec![FailureKind::Cleanup], "{holds:?}");
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+}
+
+#[test]
+fn warning_and_output_from_the_destructor_of_a_context_value_belong_to_the_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Warns { public function __destruct() { echo 'from destructor'; $a = []; $a['missing']; } }\n\
+         #[Test] function holds(): void { context(Warns::class); assert_true(true); }\n",
+    );
+
+    let holds = session.result(test("holds"));
+
+    assert_eq!(kinds(&holds), vec![FailureKind::Warning], "{holds:?}");
+    assert!(
+        String::from_utf8_lossy(&holds.output).contains("from destructor"),
+        "{holds:?}"
+    );
+    assert!(
+        session.notices.iter().all(|n| n.in_test),
+        "{:?}",
+        session.notices
+    );
+    session.quit();
+    assert!(!project.worker_output().contains("from destructor"));
+}
+
+#[test]
+fn exception_from_the_destructor_of_a_cleanup_closure_or_a_case_value_is_a_cleanup_failure_of_that_test()
+ {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{THROWS_ON_DESTRUCT}\
+         #[Test] function in_cleanup(): void {{ $held = new Bomb(); cleanup(static function () use ($held): void {{}}); assert_true(true); }}\n\
+         function rows(): array {{ return [[new Bomb()], [new Bomb()]]; }}\n\
+         #[Test] #[CasesFrom('rows')] function from_rows(Bomb $value): void {{ assert_true(true); }}\n\
+         #[Test] #[Cases([[new Bomb()], [new Bomb()]])] function listed_rows(Bomb $value): void {{ assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let in_cleanup = session.result(test("in_cleanup"));
+    let from_rows = session.results(from("from_rows", "rows"));
+    let listed_rows = session.results(listed("listed_rows", &["0", "1"], &[0, 1]));
+    let next = session.result(test("next"));
+
+    assert_eq!(
+        kinds(&in_cleanup),
+        vec![FailureKind::Cleanup],
+        "{in_cleanup:?}"
+    );
+    for result in from_rows.iter().chain(&listed_rows) {
+        assert_eq!(kinds(result), vec![FailureKind::Cleanup], "{result:?}");
+    }
+    assert_eq!((from_rows.len(), listed_rows.len()), (2, 2));
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+}
