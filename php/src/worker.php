@@ -10,8 +10,19 @@ namespace Ptest\Internal;
 final class Channel
 {
     /** @param resource $socket */
-    private function __construct(private $socket)
+    private function __construct(private $socket, private int $pid)
     {
+    }
+
+    /**
+     * テストが fork した子のプロセスが ptest の処理に戻ってきたら、接続に読み書きせず、次の処理にも
+     * 進まずに終わる。子が書くと、親の結果と混ざり、別のテストの結果として届いてしまう。
+     */
+    public function leaveIfForked(): void
+    {
+        if (getmypid() !== $this->pid) {
+            exit(0);
+        }
     }
 
     public static function open(string $address, string $token): self
@@ -23,7 +34,7 @@ final class Channel
         }
         stream_set_blocking($socket, true);
         stream_set_timeout($socket, 86400 * 365);
-        $channel = new self($socket);
+        $channel = new self($socket, getmypid());
         $channel->send(['type' => 'hello', 'token' => $token, 'pid' => getmypid()]);
         return $channel;
     }
@@ -31,6 +42,7 @@ final class Channel
     /** @param array<string, mixed> $message */
     public function send(array $message): void
     {
+        $this->leaveIfForked();
         $body = serialize($message);
         $frame = pack('N', strlen($body)) . $body;
         $written = 0;
@@ -47,6 +59,7 @@ final class Channel
     /** @return array<string, mixed> */
     public function receive(): array
     {
+        $this->leaveIfForked();
         $length = unpack('N', $this->read(4))[1];
         $message = unserialize($this->read($length), ['allowed_classes' => false]);
         if (!is_array($message)) {
@@ -171,6 +184,12 @@ final class Worker
         self::$channel = Channel::open($address, $token);
         set_error_handler(Errors::outside(), Errors::HANDLED);
         Output::start();
+    }
+
+    /** テストのコードから戻ったところで呼ぶ。fork した子なら、片付けなどを実行せずに終わる。 */
+    public static function leaveIfForked(): void
+    {
+        self::$channel->leaveIfForked();
     }
 
     /** @internal */
@@ -454,12 +473,14 @@ final class TestFunction
             try {
                 $function();
             } catch (\Throwable $error) {
+                Worker::leaveIfForked();
                 if (!$test->isRecorded($error)) {
                     $test->record(Runtime::exceptionFailure('setup', $error));
                 }
                 $setupPassed = false;
                 break;
             }
+            Worker::leaveIfForked();
         }
 
         if ($setupPassed) {
@@ -470,6 +491,7 @@ final class TestFunction
             } catch (\Throwable $error) {
                 $thrown = $error;
             }
+            Worker::leaveIfForked();
             $this->judgeBody($test, $thrown);
         }
 
@@ -482,6 +504,7 @@ final class TestFunction
                     $test->record(Runtime::exceptionFailure('cleanup', $error));
                 }
             }
+            Worker::leaveIfForked();
         }
 
         $output = Output::end();
