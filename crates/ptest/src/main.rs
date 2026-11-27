@@ -124,6 +124,9 @@ fn run_run(args: &RunArgs) -> ExitCode {
             }
         }
         Err(problem) => {
+            if args.format == Format::Text {
+                write_all(&mut std::io::stdout().lock(), &text.failures());
+            }
             report_problems(&[problem], args.format);
             ExitCode::from(EXIT_PRE_RUN_ERROR)
         }
@@ -194,8 +197,8 @@ impl TextReporter {
         }
     }
 
-    /// 実行が終わった後に出す内容。
-    fn finish(&self, summary: &run::Summary) -> String {
+    /// それまでに出た deprecation(`--verbose` のとき)と、失敗したテスト。実行を中止したときも出す。
+    fn failures(&self) -> String {
         let mut text = String::new();
         if self.verbose && !self.deprecations.is_empty() {
             text.push('\n');
@@ -205,6 +208,12 @@ impl TextReporter {
             text.push('\n');
             text.push_str(&output::failed_test_text(outcome));
         }
+        text
+    }
+
+    /// 実行が終わった後に出す内容。
+    fn finish(&self, summary: &run::Summary) -> String {
+        let mut text = self.failures();
         text.push('\n');
         text.push_str(&output::summary_text(summary));
         text

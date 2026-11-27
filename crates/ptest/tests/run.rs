@@ -608,3 +608,17 @@ fn text_without_a_terminal_has_no_line_rewriting_control_characters() {
         "{stdout:?}"
     );
 }
+
+#[test]
+fn text_abort_still_shows_the_tests_that_failed_before_it() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function fails_first(): void { fail('先'); }\n#[Test] function exits(): void { exit(1); }\n",
+    );
+
+    let (stdout, stderr, code) = text(&project, &[]);
+
+    assert!(stdout.contains("T\\A\\fails_first"), "{stdout}");
+    assert!(stderr.contains("T\\A\\exits"), "{stderr}");
+    assert_eq!(code, Some(2));
+}
