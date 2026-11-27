@@ -404,7 +404,9 @@ impl ReplyCheck {
             Expected::Single
             | Expected::Listed(_)
             | Expected::FromUnknown
-            | Expected::FromKnown(_) => Err("組の一覧が、来るはずのない場面で届きました".to_owned()),
+            | Expected::FromKnown(_) => {
+                Err("組の一覧が、来るはずのない場面で届きました".to_owned())
+            }
         }
     }
 
@@ -475,7 +477,11 @@ mod tests {
         assert!(twice.result(None).is_err());
 
         assert!(ReplyCheck::new(&CasesRequest::None).done().is_err());
-        assert!(ReplyCheck::new(&CasesRequest::None).result(Some(0)).is_err());
+        assert!(
+            ReplyCheck::new(&CasesRequest::None)
+                .result(Some(0))
+                .is_err()
+        );
         assert!(ReplyCheck::new(&CasesRequest::None).cases(1).is_err());
     }
 
