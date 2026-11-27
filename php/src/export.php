@@ -136,20 +136,25 @@ final class Export
         return $result;
     }
 
-    /** @param array<array-key, mixed> $value */
-    private function array(array $value, int $depth): void
+    /**
+     * @param array<array-key, mixed> $value
+     * @param int|null $total 要素の数。`$value` が先頭の一部だけのときに、全体の数を渡す
+     */
+    private function array(array $value, int $depth, ?int $total = null): void
     {
+        $total ??= count($value);
         if ($value === []) {
             $this->emit('[]');
             return;
         }
         if ($depth >= self::MAX_DEPTH) {
-            $this->emit('[/* ' . count($value) . ' 件 */]');
+            $this->emit('[/* ' . $total . ' 件 */]');
             return;
         }
         $list = array_is_list($value);
         $this->emit('[');
         $written = 0;
+        $noted = false;
         foreach ($value as $key => $item) {
             if ($this->full) {
                 return;
@@ -158,7 +163,8 @@ final class Export
                 $this->emit(', ');
             }
             if ($written === self::MAX_ITEMS) {
-                $this->emit('/* 他 ' . (count($value) - self::MAX_ITEMS) . ' 件 */');
+                $this->emit('/* 他 ' . ($total - self::MAX_ITEMS) . ' 件 */');
+                $noted = true;
                 break;
             }
             if (!$list) {
@@ -167,6 +173,9 @@ final class Export
             }
             $this->export($item, $depth + 1);
             $written++;
+        }
+        if ($total > $written && !$noted) {
+            $this->emit(', /* 他 ' . ($total - $written) . ' 件 */');
         }
         $this->emit(']');
     }
@@ -177,14 +186,50 @@ final class Export
      */
     private static function date(\DateTimeInterface $value, string $class): string
     {
-        $builtin = $value instanceof \DateTimeImmutable ? \DateTimeImmutable::class : \DateTime::class;
-        try {
-            $text = (new \ReflectionMethod($builtin, 'format'))->invoke($value, 'Y-m-d H:i:s.u e');
-        } catch (\Throwable $error) {
-            return $class . ' /* 日時を読めません: ' . $error::class . ' */';
+        $text = self::dateText($value);
+        if ($text instanceof \Throwable) {
+            return $class . ' /* 日時を読めません: ' . $text::class . ' */';
         }
         [$date, $time, $zone] = explode(' ', $text, 3);
         return 'new ' . $class . "('{$date} {$time}', new \\DateTimeZone('{$zone}'))";
+    }
+
+    /** 日時の `Y-m-d H:i:s.u e`。書けなければ、そのときの例外。 */
+    private static function dateText(\DateTimeInterface $value): string|\Throwable
+    {
+        $builtin = $value instanceof \DateTimeImmutable ? \DateTimeImmutable::class : \DateTime::class;
+        try {
+            return (string) (new \ReflectionMethod($builtin, 'format'))->invoke($value, 'Y-m-d H:i:s.u e');
+        } catch (\Throwable $error) {
+            return $error;
+        }
+    }
+
+    /**
+     * 等しさの判定が比べるプロパティ。先頭の `MAX_ITEMS` 個だけを、書くときのキーにして返す。キーは
+     * プロパティの名前にする。親クラスの private などで同じ名前が2つ以上あれば、区別できるよう、それらは
+     * 宣言したクラスを含むキー("\0クラス名\0名前"、"\0*\0名前")のままにする。
+     *
+     * @return array{0: array<array-key, mixed>, 1: int} 先頭のプロパティと、プロパティの数
+     */
+    private static function properties(object $value): array
+    {
+        $properties = ObjectState::properties($value);
+        $entries = [];
+        $names = [];
+        foreach ($properties as $key => $item) {
+            if (count($entries) === self::MAX_ITEMS) {
+                break;
+            }
+            $name = is_string($key) && str_starts_with($key, "\0") ? substr($key, strrpos($key, "\0") + 1) : $key;
+            $entries[] = [$key, $name, $item];
+            $names[$name] = ($names[$name] ?? 0) + 1;
+        }
+        $shown = [];
+        foreach ($entries as [$key, $name, $item]) {
+            $shown[$names[$name] === 1 ? $name : $key] = $item;
+        }
+        return [$shown, count($properties)];
     }
 
     private function object(object $value, int $depth): void
@@ -202,10 +247,6 @@ final class Export
             $this->emit('function () {' . $where . ' }');
             return;
         }
-        if ($value instanceof \DateTimeInterface) {
-            $this->emit(self::date($value, $class));
-            return;
-        }
         $id = spl_object_id($value);
         if (isset($this->path[$id])) {
             $this->emit($class . ' /* 循環 */');
@@ -215,18 +256,32 @@ final class Export
             $this->emit($class . '::__set_state([/* 省略 */])');
             return;
         }
-        $this->path[$id] = true;
-        $properties = [];
-        foreach ((array) $value as $key => $item) {
-            // private と protected のキーは "\0クラス名\0名前" の形なので、名前だけにする
-            $name = is_string($key) && str_starts_with($key, "\0")
-                ? substr($key, strrpos($key, "\0") + 1)
-                : $key;
-            $properties[$name] = $item;
+        [$properties, $count] = self::properties($value);
+        // 等しさの判定と同じく、日時は日時の値とプロパティ、組み込みのクラスの状態が見えるものは
+        // その状態とプロパティを書く。状態が見えないものは、同じインスタンスかで比べるので、それが分かる
+        // ようにする
+        $note = '';
+        if ($value instanceof \DateTimeInterface) {
+            if ($count === 0) {
+                $this->emit(self::date($value, $class));
+                return;
+            }
+            $text = self::dateText($value);
+            $properties = ['format()' => $text instanceof \Throwable ? '日時を読めません: ' . $text::class : $text] + $properties;
+            $count++;
+        } else {
+            $state = ObjectState::builtin($value);
+            if (is_array($state)) {
+                $properties = ['__serialize()' => $state] + $properties;
+                $count++;
+            } elseif ($state === false) {
+                $note = " /* 中身を読めないクラス。インスタンス #{$id} */";
+            }
         }
+        $this->path[$id] = true;
         $this->emit($class . '::__set_state(');
-        $this->array($properties, $depth);
-        $this->emit(')');
+        $this->array($properties, $depth, $count);
+        $this->emit(')' . $note);
         unset($this->path[$id]);
     }
 }

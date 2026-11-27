@@ -1534,3 +1534,41 @@ fn exception_from_the_destructor_of_a_cleanup_closure_or_a_case_value_is_a_clean
     assert_eq!(next.failures, Vec::new(), "{next:?}");
     session.quit();
 }
+
+#[test]
+fn expected_and_actual_of_values_that_are_not_equal_differ() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{BUILTIN_PAIRS}\
+         class Base {{ private int $v; public function __construct(int $v) {{ $this->v = $v; }} }}\n\
+         final class Kid extends Base {{ private int $v; public function __construct(int $base, int $own) {{ parent::__construct($base); $this->v = $own; }} }}\n\
+         function shown(): array {{ return different() + [\n\
+             'same private name, parent differs' => [new Kid(1, 5), new Kid(2, 5)],\n\
+             'same private name, child differs' => [new Kid(5, 1), new Kid(5, 2)],\n\
+         ]; }}\n"
+    ));
+
+    let replies = session.run(from("compare", "shown"));
+
+    let Some(Reply::Cases { labels }) = replies.first() else {
+        panic!("{replies:?}");
+    };
+    let same_text: Vec<String> = replies[1..]
+        .iter()
+        .filter_map(|reply| {
+            let Reply::Result(result) = reply else {
+                panic!("{reply:?}");
+            };
+            let failure = &result.failures[0];
+            (failure.expected == failure.actual).then(|| {
+                format!(
+                    "{}: {}",
+                    String::from_utf8_lossy(&labels[result.case.expect("組がある")]),
+                    String::from_utf8_lossy(failure.expected.as_deref().unwrap_or_default())
+                )
+            })
+        })
+        .collect();
+    assert_eq!(same_text, Vec::<String>::new());
+    session.quit();
+}

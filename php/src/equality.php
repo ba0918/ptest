@@ -58,8 +58,8 @@ final class Equality
         if ($a instanceof \DateTimeInterface) {
             return self::sameInstant($a, $b) && $this->compareProperties($a, $b);
         }
-        $stateA = self::builtinState($a);
-        $stateB = self::builtinState($b);
+        $stateA = ObjectState::builtin($a);
+        $stateB = ObjectState::builtin($b);
         if ($stateA === false || $stateB === false) {
             // ptest から状態が見えない。同じインスタンスでなければ等しくない
             return false;
@@ -68,13 +68,9 @@ final class Equality
         return $this->compare($stateA, $stateB) && $this->compareProperties($a, $b);
     }
 
-    /**
-     * 全てのプロパティ(親クラスの private のもの、動的に足したものを含む。未初期化のものは含まない)。
-     * 配列への変換と違い、ArrayObject などの中身や日時の値は含まない。
-     */
     private function compareProperties(object $a, object $b): bool
     {
-        return $this->compare(get_mangled_object_vars($a), get_mangled_object_vars($b));
+        return $this->compare(ObjectState::properties($a), ObjectState::properties($b));
     }
 
     /** 日時は PHP の `==` で比べる。比べられない(親のコンストラクタを呼んでいない)ものは等しくない。 */
@@ -86,6 +82,25 @@ final class Equality
             return false;
         }
     }
+}
+
+/**
+ * オブジェクトの状態の取り出し方。等しさの判定と、expected と actual の文字列の両方が使い、
+ * 判定が比べる状態と、文字列に出す状態を同じにする。
+ */
+final class ObjectState
+{
+    /**
+     * 全てのプロパティ(親クラスの private のもの、動的に足したものを含む。未初期化のものは含まない)。
+     * キーは、private と protected では宣言したクラスを含む形("\0クラス名\0名前"、"\0*\0名前")。
+     * 配列への変換と違い、ArrayObject などの中身や日時の値は含まない。
+     *
+     * @return array<array-key, mixed>
+     */
+    public static function properties(object $value): array
+    {
+        return get_mangled_object_vars($value);
+    }
 
     /**
      * プロパティの他に組み込みのクラスが持つ状態。組み込みのクラスを継承していなければ、プロパティの他に
@@ -94,7 +109,7 @@ final class Equality
      *
      * @return array<array-key, mixed>|null|false
      */
-    private static function builtinState(object $value): array|null|false
+    public static function builtin(object $value): array|null|false
     {
         $builtin = new \ReflectionClass($value);
         while (!$builtin->isInternal()) {
