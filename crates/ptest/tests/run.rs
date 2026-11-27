@@ -407,6 +407,25 @@ fn worker_that_ends_without_a_result_gives_the_earlier_lines_then_one_internal_e
 }
 
 #[test]
+fn worker_that_ends_with_a_nonzero_status_after_returning_every_result_does_not_stop_the_run() {
+    let project = Project::new().tests(
+        "A",
+        "register_shutdown_function(static function (): void { exit(3); });\n\
+         #[Test] function passes(): void { assert_true(true); }\n\
+         #[Test] function fails(): void { fail('理由'); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose"]);
+
+    assert_eq!(of_type(&lines, "test").len(), 2, "{lines:?}");
+    assert!(of_type(&lines, "error").is_empty(), "{lines:?}");
+    let summary = summary(&lines);
+    assert_eq!(summary["passed"], 1);
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn warnings_not_made_failures_are_counted_in_the_summary() {
     let project = Project::new()
         .file("ptest.toml", "fail_on_warning = false\n")

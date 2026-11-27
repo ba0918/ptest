@@ -150,21 +150,15 @@ impl Worker {
     }
 
     /// 終了を指示して、終わるのを待つ。一定時間で終わらないか、待つ間に `abandon` が true を返したら
-    /// (実行を中止するとき)、止める。止めたときは、全ての結果を受け取った後なので、成功として扱う。
+    /// (実行を中止するとき)、止める。終了を指示するのは全ての結果を受け取った後なので、終わり方
+    /// (止めたか、終了の状態が 0 以外か)にかかわらず成功として扱う。
     pub fn quit_unless(mut self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
         self.send(&Command::Quit)?;
-        let status = self.process.wait_exit(abandon);
-        if status.is_none() {
+        if self.process.wait_exit(abandon).is_none() {
             self.process.kill();
         }
         self.process.join_forwarders();
-        match status {
-            Some(status) if !status.success() => Err(WorkerError::Exited {
-                status: Some(status),
-                output: self.process.tail(),
-            }),
-            Some(_) | None => Ok(()),
-        }
+        Ok(())
     }
 
     /// ワーカーを止める。止まるまで待つ。
