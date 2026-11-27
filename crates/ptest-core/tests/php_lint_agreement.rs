@@ -202,6 +202,14 @@ fn handwritten() -> Vec<(String, Vec<u8>)> {
             "duplicate_function_case",
             b"<?php\nfunction f() {}\nfunction F() {}\n",
         ),
+        (
+            "duplicate_class_same_file",
+            b"<?php\nclass A {}\nclass A {}\n",
+        ),
+        (
+            "duplicate_function_in_branches",
+            b"<?php\nif (PHP_OS === 'x') {\n    function f() {}\n} else {\n    function f() {}\n}\n",
+        ),
         ("pipe_operator", b"<?php\n$a = 'x' |> strlen(...);\n"),
         (
             "property_hooks",
