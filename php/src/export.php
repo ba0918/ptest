@@ -70,7 +70,8 @@ final class Export
             is_string($value) => $this->emit(self::string($value)),
             is_array($value) => $this->array($value, $depth),
             is_object($value) => $this->object($value, $depth),
-            default => $this->emit(get_debug_type($value)),
+            // リソースは同じリソースかで比べるので、番号を添えて区別できるようにする
+            default => $this->emit(get_debug_type($value) . ' /* #' . get_resource_id($value) . ' */'),
         };
     }
 
@@ -240,11 +241,12 @@ final class Export
             return;
         }
         if ($value instanceof \Closure) {
+            // クロージャは同じインスタンスかで比べるので、同じ場所で作ったものも区別できるようにする
             $function = new \ReflectionFunction($value);
             $where = $function->getFileName() === false
                 ? ''
-                : ' /* ' . $function->getFileName() . ':' . $function->getStartLine() . ' */';
-            $this->emit('function () {' . $where . ' }');
+                : $function->getFileName() . ':' . $function->getStartLine() . '、';
+            $this->emit('function () { /* ' . $where . 'インスタンス #' . spl_object_id($value) . ' */ }');
             return;
         }
         $id = spl_object_id($value);

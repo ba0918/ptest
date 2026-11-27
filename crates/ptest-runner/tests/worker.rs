@@ -1545,7 +1545,10 @@ fn expected_and_actual_of_values_that_are_not_equal_differ() {
          function shown(): array {{ return different() + [\n\
              'same private name, parent differs' => [new Kid(1, 5), new Kid(2, 5)],\n\
              'same private name, child differs' => [new Kid(5, 1), new Kid(5, 2)],\n\
-         ]; }}\n"
+             'closures made on the same line' => closures(),\n\
+             'resources' => [fopen('php://memory', 'r'), fopen('php://memory', 'r')],\n\
+         ]; }}\n\
+         function closures(): array {{ $made = []; for ($i = 0; $i < 2; $i++) {{ $made[] = static fn () => $i; }} return $made; }}\n"
     ));
 
     let replies = session.run(from("compare", "shown"));
