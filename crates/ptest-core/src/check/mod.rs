@@ -262,6 +262,11 @@ mod tests {
             self
         }
 
+        fn file_bytes(self, relative: &str, bytes: &[u8]) -> Self {
+            fs::write(self.root().join(relative), bytes).unwrap();
+            self
+        }
+
         fn check(&self, paths: &[&str], filter: Option<&str>) -> Result<Vec<String>, Vec<Problem>> {
             let dirs = [PathBuf::from("tests")];
             let discovery = discover(self.root(), &dirs, SyntaxVersion::Php85);
@@ -652,6 +657,47 @@ mod tests {
             assert_eq!(problems.len(), 1, "{case}: {problems:?}");
             assert_eq!(problems[0].locations, vec![at("tests/t.php", 4)], "{case}");
         }
+    }
+
+    #[test]
+    fn attribute_value_that_is_not_utf8_is_an_attribute_error_at_the_attribute() {
+        let header: &[u8] = b"<?php\nuse Ptest\\{Cases, CasesFrom, Skip, Test, Throws};\n";
+        for body in [
+            &b"#[Test(\"caf\\xE9\")]\nfunction t(): void {}\n"[..],
+            b"#[Test, Skip(\"\\377\")]\nfunction t(): void {}\n",
+            b"#[Test, CasesFrom(\"r\\xE9\")]\nfunction t(int $a): void {}\n",
+            b"#[Test, Cases([\"k\\xE9\" => [1]])]\nfunction t(int $a): void {}\n",
+            b"#[Test, Cases([\"k\\xE9\" => [1], \"k\\xE8\" => [2]])]\nfunction t(int $a): void {}\n",
+            b"#[Test('caf\xE9')]\nfunction t(): void {}\n",
+            b"#[Test, Cases(['k\xE9' => [1]])]\nfunction t(int $a): void {}\n",
+            b"#[Test, Throws(\\E\xE9::class)]\nfunction t(): void {}\n",
+        ] {
+            let shown = String::from_utf8_lossy(body);
+            let project = Project::new().file_bytes("tests/t.php", &[header, body].concat());
+
+            let problems = project.problems();
+
+            assert_eq!(kinds(&problems), vec![ProblemKind::Attribute], "{shown}: {problems:?}");
+            assert_eq!(problems[0].locations, vec![at("tests/t.php", 3)], "{shown}");
+            assert!(!problems[0].message.contains('\u{FFFD}'), "{shown}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn comments_inside_attribute_arguments_are_not_read() {
+        let project = Project::new().file_bytes(
+            "tests/t.php",
+            b"<?php\nnamespace N;\nuse Ptest\\{Cases, Test, Throws};\n#[Test, Throws(\\E /* \xE9 */ ::class)] function t(): void {}\n#[Test, Throws(\\E::/* \xE9 */class)] function u(): void {}\n#[Test, Cases([- /* \xE9 */ 1 => [1]])] function c(int $a): void {}\n",
+        );
+
+        assert_eq!(
+            project.check(&[], None),
+            Ok(vec![
+                "N\\t".to_owned(),
+                "N\\u".to_owned(),
+                "N\\c[0]".to_owned()
+            ])
+        );
     }
 
     #[test]

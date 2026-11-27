@@ -3,6 +3,7 @@
 pub mod attribute;
 pub mod collect;
 pub mod files;
+pub mod source;
 
 use std::fs;
 use std::path::{Path, PathBuf};

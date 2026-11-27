@@ -1,9 +1,10 @@
 //! ptest の属性の種類と、その引数の読み取り。
 
 use php_ast::ast::{
-    Arg, ArgKind, ArrayElement, ArrayElementKind, Attribute, Expr, ExprKind, Name, StringPart,
-    UnaryPrefixOp,
+    Arg, ArgKind, ArrayElement, ArrayElementKind, Attribute, Expr, ExprKind, Name, UnaryPrefixOp,
 };
+
+use super::source::{NotUtf8, Source, StringError};
 
 /// `Ptest` 名前空間の属性。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -114,13 +115,31 @@ pub enum ArgError {
     CaseSpread,
     /// 組の要素にキーが書かれている。
     CaseElementKey,
+    /// ptest が読む値(文字列、クラス名)が UTF-8 として正しくない。
+    NotUtf8,
+}
+
+impl From<NotUtf8> for ArgError {
+    fn from(NotUtf8: NotUtf8) -> Self {
+        ArgError::NotUtf8
+    }
+}
+
+/// そのまま書いた文字列の値。文字列でなければ `not_literal` の誤りにする。
+fn string(source: &Source, expr: &Expr<'_, '_>, not_literal: ArgError) -> Result<String, ArgError> {
+    source.string(expr).map_err(|error| match error {
+        StringError::NotLiteral => not_literal,
+        StringError::NotUtf8 => ArgError::NotUtf8,
+    })
 }
 
 /// 属性の引数を読む。仕様の「書ける式」でなければ、その理由を返す。
-/// `resolve_class` は、ソースに書かれたクラス名を、名前空間と `use` で解決する。
+/// 値は全て `source` から取り出す。`resolve_class` は、ソースに書かれたクラス名を、名前空間と
+/// `use` で解決する。
 pub fn read_args(
     kind: AttrKind,
     attribute: &Attribute<'_, '_>,
+    source: &Source,
     resolve_class: &dyn Fn(&Name<'_, '_>) -> Option<String>,
 ) -> Result<AttrArgs, ArgError> {
     let values = positional_values(&attribute.args)?;
@@ -128,7 +147,7 @@ pub fn read_args(
         AttrKind::Test => match values.as_slice() {
             [] => Ok(AttrArgs::Test { name: None }),
             [name] => Ok(AttrArgs::Test {
-                name: Some(literal_string(name).ok_or(ArgError::NotString)?),
+                name: Some(string(source, name, ArgError::NotString)?),
             }),
             _ => Err(ArgError::Count),
         },
@@ -138,25 +157,31 @@ pub fn read_args(
         },
         AttrKind::Skip => match values.as_slice() {
             [] => Ok(AttrArgs::Skip(None)),
-            [reason] => Ok(AttrArgs::Skip(Some(
-                literal_string(reason).ok_or(ArgError::NotString)?,
-            ))),
+            [reason] => Ok(AttrArgs::Skip(Some(string(
+                source,
+                reason,
+                ArgError::NotString,
+            )?))),
             _ => Err(ArgError::Count),
         },
         AttrKind::CasesFrom => match values.as_slice() {
-            [function] => Ok(AttrArgs::CasesFrom(
-                literal_string(function).ok_or(ArgError::NotString)?,
-            )),
+            [function] => Ok(AttrArgs::CasesFrom(string(
+                source,
+                function,
+                ArgError::NotString,
+            )?)),
             _ => Err(ArgError::Count),
         },
         AttrKind::Throws => match values.as_slice() {
-            [class] => Ok(AttrArgs::Throws(
-                class_constant(class, resolve_class).ok_or(ArgError::NotClassName)?,
-            )),
+            [class] => Ok(AttrArgs::Throws(class_constant(
+                class,
+                source,
+                resolve_class,
+            )?)),
             _ => Err(ArgError::Count),
         },
         AttrKind::Cases => match values.as_slice() {
-            [cases] => read_cases(cases).map(AttrArgs::Cases),
+            [cases] => read_cases(cases, source).map(AttrArgs::Cases),
             _ => Err(ArgError::Count),
         },
     }
@@ -165,37 +190,45 @@ pub fn read_args(
 /// `クラス名::class` を解決したクラス名。
 fn class_constant(
     expr: &Expr<'_, '_>,
+    source: &Source,
     resolve_class: &dyn Fn(&Name<'_, '_>) -> Option<String>,
-) -> Option<String> {
+) -> Result<String, ArgError> {
     let ExprKind::ClassConstAccess(access) = &expr.kind else {
-        return None;
+        return Err(ArgError::NotClassName);
     };
-    let (ExprKind::Name(class), ExprKind::Identifier(member)) =
+    let (ExprKind::Name(class), ExprKind::Identifier(_)) =
         (&access.class.kind, &access.member.kind)
     else {
-        return None;
+        return Err(ArgError::NotClassName);
     };
-    if !member.as_str().eq_ignore_ascii_case("class") {
-        return None;
+    if !source
+        .token(access.member.span)?
+        .eq_ignore_ascii_case("class")
+    {
+        return Err(ArgError::NotClassName);
     }
-    resolve_class(class)
+    source.token(class.span())?;
+    resolve_class(class).ok_or(ArgError::NotClassName)
 }
 
 /// `#[Cases]` の引数(組の配列)を読む。
-fn read_cases(expr: &Expr<'_, '_>) -> Result<Vec<CaseFact>, ArgError> {
+fn read_cases(expr: &Expr<'_, '_>, source: &Source) -> Result<Vec<CaseFact>, ArgError> {
     let ExprKind::Array(elements) = &expr.kind else {
         return Err(ArgError::CasesNotArray);
     };
-    elements.iter().map(read_case).collect()
+    elements
+        .iter()
+        .map(|element| read_case(element, source))
+        .collect()
 }
 
-fn read_case(element: &ArrayElement<'_, '_>) -> Result<CaseFact, ArgError> {
+fn read_case(element: &ArrayElement<'_, '_>, source: &Source) -> Result<CaseFact, ArgError> {
     let ArrayElementKind::Value(value) = &element.kind else {
         return Err(ArgError::CasesSpread);
     };
     let key = match &element.key {
         None => CaseKey::Implicit,
-        Some(key) => case_key(key).ok_or(ArgError::CaseKey)?,
+        Some(key) => case_key(key, source)?,
     };
     let ExprKind::Array(items) = &value.kind else {
         return Err(ArgError::CaseNotArray);
@@ -216,18 +249,18 @@ fn read_case(element: &ArrayElement<'_, '_>) -> Result<CaseFact, ArgError> {
 }
 
 /// 組のキー。PHP と同じく、整数として解釈される文字列は整数のキーにする。
-fn case_key(expr: &Expr<'_, '_>) -> Option<CaseKey> {
+fn case_key(expr: &Expr<'_, '_>, source: &Source) -> Result<CaseKey, ArgError> {
     match &expr.kind {
-        ExprKind::Int(value) => Some(CaseKey::Int(*value)),
+        ExprKind::Int(value) => Ok(CaseKey::Int(*value)),
         ExprKind::UnaryPrefix(prefix) if prefix.op == UnaryPrefixOp::Negate => {
             match prefix.operand.kind {
-                ExprKind::Int(value) => Some(CaseKey::Int(-value)),
-                _ => None,
+                ExprKind::Int(value) => Ok(CaseKey::Int(-value)),
+                _ => Err(ArgError::CaseKey),
             }
         }
         _ => {
-            let text = literal_string(expr)?;
-            Some(match integer_string(&text) {
+            let text = string(source, expr, ArgError::CaseKey)?;
+            Ok(match integer_string(&text) {
                 Some(value) => CaseKey::Int(value),
                 None => CaseKey::Str(text),
             })
@@ -260,20 +293,4 @@ fn positional_values<'a, 'arena, 'src>(
             }
         })
         .collect()
-}
-
-/// そのまま書いた文字列(式や埋め込みを含まないもの)の値。
-pub fn literal_string(expr: &Expr<'_, '_>) -> Option<String> {
-    match &expr.kind {
-        ExprKind::String(value) => Some(String::from_utf8_lossy(value.as_bytes()).into_owned()),
-        ExprKind::Nowdoc { value, .. } => Some((*value).to_owned()),
-        ExprKind::Heredoc { parts, .. } => parts
-            .iter()
-            .map(|part| match part {
-                StringPart::Literal(text) => Some(String::from_utf8_lossy(text.as_bytes())),
-                _ => None,
-            })
-            .collect(),
-        _ => None,
-    }
 }
