@@ -426,6 +426,27 @@ fn worker_that_ends_with_a_nonzero_status_after_returning_every_result_does_not_
 }
 
 #[test]
+fn assertion_on_a_large_nested_value_is_reported_within_a_small_memory_limit() {
+    let project = Project::new().tests(
+        "A",
+        "ini_set('memory_limit', '32M');\n\
+         #[Test] function nested(): void { $value = 1; for ($i = 0; $i < 6; $i++) { $value = array_fill(0, 50, $value); } assert_eq($value, null); }\n\
+         #[Test] function after(): void { assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    let tests = of_type(&lines, "test");
+    assert_eq!(tests.len(), 1, "{lines:?}");
+    assert_eq!(tests[0]["id"], "T\\A\\nested");
+    assert_eq!(tests[0]["failures"][0]["kind"], "assertion", "{lines:?}");
+    let summary = summary(&lines);
+    assert_eq!(summary["passed"], 1);
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn warnings_not_made_failures_are_counted_in_the_summary() {
     let project = Project::new()
         .file("ptest.toml", "fail_on_warning = false\n")

@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 // 検証の失敗に添える expected と actual の文字列。PHP のコードとして読める形にし、深さと長さを切り詰める。
+// 全体の長さの上限は、書いている途中で確かめ、上限に達したらそれ以上たどらない。作る文字列と使う
+// メモリが、値の大きさではなく上限で決まるようにするため。
 
 namespace Ptest\Internal;
 
@@ -17,34 +19,58 @@ final class Export
     /** 全体の長さ(バイト)の上限。 */
     private const MAX_TOTAL = 20000;
 
+    /** 書いた文字列。 */
+    private string $text = '';
+
+    /** 全体の長さの上限に達し、書くのをやめたか。 */
+    private bool $full = false;
+
+    /** @var array<int, true> たどっている途中のオブジェクト */
+    private array $path = [];
+
+    private function __construct()
+    {
+    }
+
     /** 利用者のコードが例外を投げても、例外を外に出さない。 */
     public static function value(mixed $value): string
     {
-        $path = [];
+        $export = new self();
         try {
-            $text = self::export($value, 0, $path);
+            $export->export($value, 0);
         } catch (\Throwable $error) {
-            $text = get_debug_type($value) . ' /* 文字列にできません: ' . $error::class . ' */';
+            return get_debug_type($value) . ' /* 文字列にできません: ' . $error::class . ' */';
         }
-        if (strlen($text) > self::MAX_TOTAL) {
-            $omitted = strlen($text) - self::MAX_TOTAL;
-            $text = substr($text, 0, self::MAX_TOTAL) . " /* 後ろの {$omitted} バイトを省略 */";
-        }
-        return $text;
+        return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
     }
 
-    /** @param array<int, true> $path たどっている途中のオブジェクト */
-    private static function export(mixed $value, int $depth, array &$path): string
+    /** `$piece` を書き足す。入りきらなければ書かずに、上限に達したことにする。 */
+    private function emit(string $piece): void
     {
-        return match (true) {
-            $value === null => 'null',
-            is_bool($value) => $value ? 'true' : 'false',
-            is_int($value) => (string) $value,
-            is_float($value) => self::float($value),
-            is_string($value) => self::string($value),
-            is_array($value) => self::array($value, $depth, $path),
-            is_object($value) => self::object($value, $depth, $path),
-            default => get_debug_type($value),
+        if ($this->full) {
+            return;
+        }
+        if (strlen($this->text) + strlen($piece) > self::MAX_TOTAL) {
+            $this->full = true;
+            return;
+        }
+        $this->text .= $piece;
+    }
+
+    private function export(mixed $value, int $depth): void
+    {
+        if ($this->full) {
+            return;
+        }
+        match (true) {
+            $value === null => $this->emit('null'),
+            is_bool($value) => $this->emit($value ? 'true' : 'false'),
+            is_int($value) => $this->emit((string) $value),
+            is_float($value) => $this->emit(self::float($value)),
+            is_string($value) => $this->emit(self::string($value)),
+            is_array($value) => $this->array($value, $depth),
+            is_object($value) => $this->object($value, $depth),
+            default => $this->emit(get_debug_type($value)),
         };
     }
 
@@ -110,29 +136,39 @@ final class Export
         return $result;
     }
 
-    /**
-     * @param array<array-key, mixed> $value
-     * @param array<int, true> $path
-     */
-    private static function array(array $value, int $depth, array &$path): string
+    /** @param array<array-key, mixed> $value */
+    private function array(array $value, int $depth): void
     {
         if ($value === []) {
-            return '[]';
+            $this->emit('[]');
+            return;
         }
         if ($depth >= self::MAX_DEPTH) {
-            return '[/* ' . count($value) . ' 件 */]';
+            $this->emit('[/* ' . count($value) . ' 件 */]');
+            return;
         }
         $list = array_is_list($value);
-        $items = [];
+        $this->emit('[');
+        $written = 0;
         foreach ($value as $key => $item) {
-            if (count($items) === self::MAX_ITEMS) {
-                $items[] = '/* 他 ' . (count($value) - self::MAX_ITEMS) . ' 件 */';
+            if ($this->full) {
+                return;
+            }
+            if ($written > 0) {
+                $this->emit(', ');
+            }
+            if ($written === self::MAX_ITEMS) {
+                $this->emit('/* 他 ' . (count($value) - self::MAX_ITEMS) . ' 件 */');
                 break;
             }
-            $text = self::export($item, $depth + 1, $path);
-            $items[] = $list ? $text : self::export($key, $depth + 1, $path) . ' => ' . $text;
+            if (!$list) {
+                $this->export($key, $depth + 1);
+                $this->emit(' => ');
+            }
+            $this->export($item, $depth + 1);
+            $written++;
         }
-        return '[' . implode(', ', $items) . ']';
+        $this->emit(']');
     }
 
     /**
@@ -151,31 +187,35 @@ final class Export
         return 'new ' . $class . "('{$date} {$time}', new \\DateTimeZone('{$zone}'))";
     }
 
-    /** @param array<int, true> $path */
-    private static function object(object $value, int $depth, array &$path): string
+    private function object(object $value, int $depth): void
     {
         $class = '\\' . $value::class;
         if ($value instanceof \UnitEnum) {
-            return $class . '::' . $value->name;
+            $this->emit($class . '::' . $value->name);
+            return;
         }
         if ($value instanceof \Closure) {
             $function = new \ReflectionFunction($value);
             $where = $function->getFileName() === false
                 ? ''
                 : ' /* ' . $function->getFileName() . ':' . $function->getStartLine() . ' */';
-            return 'function () {' . $where . ' }';
+            $this->emit('function () {' . $where . ' }');
+            return;
         }
         if ($value instanceof \DateTimeInterface) {
-            return self::date($value, $class);
+            $this->emit(self::date($value, $class));
+            return;
         }
         $id = spl_object_id($value);
-        if (isset($path[$id])) {
-            return $class . ' /* 循環 */';
+        if (isset($this->path[$id])) {
+            $this->emit($class . ' /* 循環 */');
+            return;
         }
         if ($depth >= self::MAX_DEPTH) {
-            return $class . '::__set_state([/* 省略 */])';
+            $this->emit($class . '::__set_state([/* 省略 */])');
+            return;
         }
-        $path[$id] = true;
+        $this->path[$id] = true;
         $properties = [];
         foreach ((array) $value as $key => $item) {
             // private と protected のキーは "\0クラス名\0名前" の形なので、名前だけにする
@@ -184,8 +224,9 @@ final class Export
                 : $key;
             $properties[$name] = $item;
         }
-        $text = $class . '::__set_state(' . self::array($properties, $depth, $path) . ')';
-        unset($path[$id]);
-        return $text;
+        $this->emit($class . '::__set_state(');
+        $this->array($properties, $depth);
+        $this->emit(')');
+        unset($this->path[$id]);
     }
 }
