@@ -8,57 +8,113 @@ namespace Ptest\Internal;
 
 final class Equality
 {
-    public static function equals(mixed $expected, mixed $actual): bool
-    {
-        $comparing = [];
-        return self::compare($expected, $actual, $comparing);
-    }
-
     /**
      * @param array<string, true> $comparing 比べている途中のオブジェクトの組。循環して同じ組に戻ったら、
      *                                       等しいと仮定する(等しくない部分があれば、そこで偽になる)。
+     * @param list<mixed> $states 比べるために作った状態。比べ終わるまで残し、中のオブジェクトの ID が
+     *                            別のオブジェクトに使い回されて、比べている途中の組と取り違えないようにする。
      */
-    private static function compare(mixed $a, mixed $b, array &$comparing): bool
+    private function __construct(private array $comparing = [], private array $states = [])
+    {
+    }
+
+    public static function equals(mixed $expected, mixed $actual): bool
+    {
+        return (new self())->compare($expected, $actual);
+    }
+
+    private function compare(mixed $a, mixed $b): bool
     {
         if (is_array($a)) {
             if (!is_array($b) || count($a) !== count($b)) {
                 return false;
             }
             foreach ($a as $key => $value) {
-                if (!array_key_exists($key, $b) || !self::compare($value, $b[$key], $comparing)) {
+                if (!array_key_exists($key, $b) || !$this->compare($value, $b[$key])) {
                     return false;
                 }
             }
             return true;
         }
         if (is_object($a)) {
-            if (!is_object($b)) {
-                return false;
-            }
-            if ($a === $b) {
-                return true;
-            }
-            if ($a::class !== $b::class || $a instanceof \Closure || $a instanceof \UnitEnum) {
-                return false;
-            }
-            $pair = spl_object_id($a) . ':' . spl_object_id($b);
-            if (isset($comparing[$pair])) {
-                return true;
-            }
-            $comparing[$pair] = true;
-            if (self::isBuiltinWithoutProperties($a)) {
-                return $a == $b;
-            }
-            // 配列への変換は、親クラスの private のもの、動的に足したものを含む全てのプロパティを、
-            // 宣言したクラスで区別したキーで持つ。未初期化のプロパティは含まれない。
-            return self::compare((array) $a, (array) $b, $comparing);
+            return is_object($b) && $this->compareObjects($a, $b);
         }
         return $a === $b;
     }
 
-    /** 状態をプロパティとして持たない組み込みのクラス(日時など)か。 */
-    public static function isBuiltinWithoutProperties(object $value): bool
+    private function compareObjects(object $a, object $b): bool
     {
-        return !$value instanceof \stdClass && (new \ReflectionClass($value))->isInternal();
+        if ($a === $b) {
+            return true;
+        }
+        if ($a::class !== $b::class || $a instanceof \Closure || $a instanceof \UnitEnum) {
+            return false;
+        }
+        $pair = spl_object_id($a) . ':' . spl_object_id($b);
+        if (isset($this->comparing[$pair])) {
+            return true;
+        }
+        $this->comparing[$pair] = true;
+        if ($a instanceof \DateTimeInterface) {
+            return self::sameInstant($a, $b) && $this->compareProperties($a, $b);
+        }
+        $stateA = self::builtinState($a);
+        $stateB = self::builtinState($b);
+        if ($stateA === false || $stateB === false) {
+            // ptest から状態が見えない。同じインスタンスでなければ等しくない
+            return false;
+        }
+        $this->states[] = [$stateA, $stateB];
+        return $this->compare($stateA, $stateB) && $this->compareProperties($a, $b);
+    }
+
+    /**
+     * 全てのプロパティ(親クラスの private のもの、動的に足したものを含む。未初期化のものは含まない)。
+     * 配列への変換と違い、ArrayObject などの中身や日時の値は含まない。
+     */
+    private function compareProperties(object $a, object $b): bool
+    {
+        return $this->compare(get_mangled_object_vars($a), get_mangled_object_vars($b));
+    }
+
+    /** 日時は PHP の `==` で比べる。比べられない(親のコンストラクタを呼んでいない)ものは等しくない。 */
+    private static function sameInstant(\DateTimeInterface $a, \DateTimeInterface $b): bool
+    {
+        try {
+            return $a == $b;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * プロパティの他に組み込みのクラスが持つ状態。組み込みのクラスを継承していなければ、プロパティの他に
+     * 状態は無い(null)。組み込みのクラスが `__serialize()` を持てば、利用者のクラスの上書きを通さずに
+     * その結果を状態にする。それ以外は、状態を全てプロパティに持つクラスだけ null、状態が見えなければ false。
+     *
+     * @return array<array-key, mixed>|null|false
+     */
+    private static function builtinState(object $value): array|null|false
+    {
+        $builtin = new \ReflectionClass($value);
+        while (!$builtin->isInternal()) {
+            $parent = $builtin->getParentClass();
+            if ($parent === false) {
+                return null;
+            }
+            $builtin = $parent;
+        }
+        if ($builtin->hasMethod('__serialize')) {
+            try {
+                $state = $builtin->getMethod('__serialize')->invoke($value);
+            } catch (\Throwable) {
+                return false;
+            }
+            return is_array($state) ? $state : false;
+        }
+        if ($value instanceof \stdClass || $value instanceof \Throwable) {
+            return null;
+        }
+        return false;
     }
 }

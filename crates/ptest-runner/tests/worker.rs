@@ -1057,3 +1057,106 @@ fn assertion_failure_is_recorded_even_when_turning_the_values_into_text_throws()
     assert_eq!(kinds(&result), vec![FailureKind::Assertion], "{result:?}");
     session.quit();
 }
+
+/// 組み込みのクラスとその子クラスの値の組。`different` は中身が違い、`equal` は中身が同じ。
+const BUILTIN_PAIRS: &str = r#"
+final class MyArray extends \ArrayObject { public function __serialize(): array { return []; } }
+final class MyStack extends \SplStack {}
+final class MyDate extends \DateTimeImmutable { public int $tag = 0; }
+final class MyError extends \RuntimeException { public int $extra = 0; }
+function stack(\SplDoublyLinkedList $list, mixed ...$values): \SplDoublyLinkedList { foreach ($values as $v) { $list->push($v); } return $list; }
+function heap(\SplHeap $heap, mixed ...$values): \SplHeap { foreach ($values as $v) { $heap->insert($v); } return $heap; }
+function queue(mixed $value): \SplPriorityQueue { $q = new \SplPriorityQueue(); $q->insert($value, 1); return $q; }
+function storage(mixed $data): \SplObjectStorage { static $key = null; $key ??= new \stdClass(); $s = new \SplObjectStorage(); $s[$key] = $data; return $s; }
+function dom(string $xml): \DOMDocument { $d = new \DOMDocument(); $d->loadXML($xml); return $d; }
+function weak(mixed $value): \WeakMap { static $key = null; $key ??= new \stdClass(); $m = new \WeakMap(); $m[$key] = $value; return $m; }
+function gen(): \Generator { yield 1; }
+function period(string $interval): \DatePeriod { return new \DatePeriod(new \DateTimeImmutable('2020-01-01'), new \DateInterval($interval), 2); }
+function error(string $message): \Throwable { return new \RuntimeException($message); }
+function my_error(int $extra): \Throwable { $e = new MyError('m'); $e->extra = $extra; return $e; }
+function tagged(int $tag): MyDate { $d = new MyDate('2020-01-01'); $d->tag = $tag; return $d; }
+function looped(int $value): \ArrayObject { $a = new \ArrayObject([$value]); $a['self'] = $a; return $a; }
+function different(): array {
+    return [
+        'ArrayObject int and string' => [new \ArrayObject([1]), new \ArrayObject(['1'])],
+        'ArrayObject zero and null' => [new \ArrayObject([0]), new \ArrayObject([null])],
+        'ArrayIterator' => [new \ArrayIterator([1]), new \ArrayIterator([2])],
+        'SplStack' => [stack(new \SplStack(), 1), stack(new \SplStack(), 2)],
+        'SplQueue' => [stack(new \SplQueue(), 1), stack(new \SplQueue(), '1')],
+        'SplDoublyLinkedList' => [stack(new \SplDoublyLinkedList(), 1), stack(new \SplDoublyLinkedList(), 1, 2)],
+        'SplFixedArray' => [\SplFixedArray::fromArray([1]), \SplFixedArray::fromArray([2])],
+        'SplMinHeap' => [heap(new \SplMinHeap(), 1), heap(new \SplMinHeap(), 2)],
+        'SplMaxHeap' => [heap(new \SplMaxHeap(), 1), heap(new \SplMaxHeap(), 2)],
+        'SplPriorityQueue' => [queue('a'), queue('b')],
+        'SplObjectStorage' => [storage(1), storage(2)],
+        'DOMDocument' => [dom('<a/>'), dom('<b/>')],
+        'WeakMap' => [weak(1), weak(2)],
+        'Generator' => [gen(), gen()],
+        'DateInterval' => [new \DateInterval('P1D'), new \DateInterval('P2D')],
+        'DateTimeZone' => [new \DateTimeZone('UTC'), new \DateTimeZone('+00:00')],
+        'DatePeriod' => [period('P1D'), period('P2D')],
+        'DatePeriod in a list' => [[period('P1D'), period('P1D')], [period('P1D'), period('P2D')]],
+        'exception' => [error('a'), error('b')],
+        'ArrayObject subclass overriding __serialize' => [new MyArray([1]), new MyArray([2])],
+        'SplStack subclass' => [stack(new MyStack(), 1), stack(new MyStack(), 2)],
+        'DateTimeImmutable subclass property' => [tagged(1), tagged(2)],
+        'exception subclass property' => [my_error(1), my_error(2)],
+        'cycle' => [looped(1), looped(2)],
+    ];
+}
+function equal(): array {
+    $weak = weak(1);
+    return [
+        'ArrayObject' => [new \ArrayObject([1]), new \ArrayObject([1])],
+        'SplStack' => [stack(new \SplStack(), 1), stack(new \SplStack(), 1)],
+        'SplObjectStorage' => [storage(1), storage(1)],
+        'DateInterval' => [new \DateInterval('P1D'), new \DateInterval('P1D')],
+        'DateTimeZone' => [new \DateTimeZone('UTC'), new \DateTimeZone('UTC')],
+        'DatePeriod' => [period('P1D'), period('P1D')],
+        'exception' => [error('a'), error('a')],
+        'DateTimeImmutable subclass' => [tagged(1), tagged(1)],
+        'same WeakMap' => [$weak, $weak],
+        'cycle' => [looped(1), looped(1)],
+    ];
+}
+#[Test]
+#[CasesFrom('x')]
+function compare(mixed $a, mixed $b): void { assert_eq($a, $b); }
+"#;
+
+#[test]
+fn builtin_values_with_different_contents_are_not_equal_and_equal_ones_are() {
+    let project = Project::new();
+    let mut session = project.tests(BUILTIN_PAIRS);
+
+    let different = session.run(from("compare", "different"));
+    let equal = session.run(from("compare", "equal"));
+
+    let summary = |replies: &[Reply]| -> Vec<(String, Vec<FailureKind>)> {
+        let Some(Reply::Cases { labels }) = replies.first() else {
+            panic!("{replies:?}");
+        };
+        replies[1..]
+            .iter()
+            .map(|reply| match reply {
+                Reply::Result(result) => (
+                    String::from_utf8_lossy(&labels[result.case.expect("組がある")]).into_owned(),
+                    kinds(result),
+                ),
+                reply => panic!("{reply:?}"),
+            })
+            .collect()
+    };
+    let wrong_different: Vec<_> = summary(&different)
+        .into_iter()
+        .filter(|(_, kinds)| kinds != &vec![FailureKind::Assertion])
+        .collect();
+    let wrong_equal: Vec<_> = summary(&equal)
+        .into_iter()
+        .filter(|(_, kinds)| !kinds.is_empty())
+        .collect();
+    assert_eq!(wrong_different, Vec::new());
+    assert_eq!(wrong_equal, Vec::new());
+    assert_eq!(session.warnings(), Vec::<&Notice>::new());
+    session.quit();
+}
