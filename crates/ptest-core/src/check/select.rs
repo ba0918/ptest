@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::discovery::files::{SourceFile, resolve};
-use crate::problem::{Problem, ProblemKind};
+use crate::problem::{Problem, ProblemKind, path_text};
 
 /// 引数に指定したパス1つが指す範囲。
 #[derive(Debug, Clone)]
@@ -41,7 +41,7 @@ pub fn scopes(root: &Path, test_dirs: &[PathBuf], paths: &[PathBuf]) -> (Vec<Sco
                 ProblemKind::Filter,
                 format!(
                     "指定したパス {} がありません。テストのディレクトリの中のファイルかディレクトリを指定してください。",
-                    path.display()
+                    path_text(path)
                 ),
                 Vec::new(),
             ));
@@ -54,12 +54,12 @@ pub fn scopes(root: &Path, test_dirs: &[PathBuf], paths: &[PathBuf]) -> (Vec<Sco
         if inside {
             scopes.push(scope);
         } else {
-            let names: Vec<String> = test_dirs.iter().map(|d| d.display().to_string()).collect();
+            let names: Vec<String> = test_dirs.iter().map(|d| path_text(d)).collect();
             problems.push(Problem::new(
                 ProblemKind::Filter,
                 format!(
                     "指定したパス {} はテストのディレクトリ({})の外にあります。テストのディレクトリの中のファイルかディレクトリを指定してください。",
-                    path.display(),
+                    path_text(path),
                     names.join("、")
                 ),
                 Vec::new(),

@@ -47,8 +47,14 @@ pub struct Problem {
 
 /// 出力に書くパスの文字列。UTF-8 として正しくないバイトは、1バイトずつ `\xHH` で表す。
 pub fn path_text(path: &Path) -> String {
+    bytes_text(path.as_os_str().as_encoded_bytes())
+}
+
+/// 出力に書く、UTF-8 とは限らないバイト列の文字列。UTF-8 として正しくないバイトは、1バイトずつ
+/// `\xHH` で表す。
+pub fn bytes_text(bytes: &[u8]) -> String {
     let mut text = String::new();
-    for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+    for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
         for byte in chunk.invalid() {
             text.push_str(&format!("\\x{byte:02X}"));

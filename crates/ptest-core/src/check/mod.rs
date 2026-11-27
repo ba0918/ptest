@@ -82,11 +82,7 @@ pub fn check(
 fn nothing_selected(selection: &Selection<'_>) -> Problem {
     let mut given = Vec::new();
     if !selection.paths.is_empty() {
-        let paths: Vec<String> = selection
-            .paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect();
+        let paths: Vec<String> = selection.paths.iter().map(|p| path_text(p)).collect();
         given.push(format!("パス {}", paths.join("、")));
     }
     if let Some(filter) = selection.filter {
@@ -987,6 +983,39 @@ mod tests {
             project.check(&["shortcut/../t.php"], None),
             Ok(vec!["in_t".to_owned()])
         );
+    }
+
+    #[test]
+    fn path_argument_that_is_not_utf8_is_shown_with_its_invalid_bytes_escaped() {
+        use std::os::unix::ffi::OsStrExt;
+        let project = Project::new().file(
+            "tests/t.php",
+            &format!("{TEST_USE}#[Test] function t(): void {{}}\n"),
+        );
+        fs::create_dir(
+            project
+                .root()
+                .join(std::ffi::OsStr::from_bytes(b"tests/d\xE9")),
+        )
+        .unwrap();
+        let dirs = [PathBuf::from("tests")];
+        let discovery = discover(project.root(), &dirs, SyntaxVersion::Php85);
+        for (path, shown) in [
+            (&b"tests/caf\xE9.php"[..], "tests/caf\\xE9.php"),
+            (&b"tests/d\xE9"[..], "tests/d\\xE9"),
+        ] {
+            let paths = [PathBuf::from(std::ffi::OsStr::from_bytes(path))];
+            let selection = Selection {
+                paths: &paths,
+                filter: None,
+            };
+
+            let problems = check(project.root(), &dirs, &discovery, &selection).unwrap_err();
+
+            assert_eq!(kinds(&problems), vec![ProblemKind::Filter], "{problems:?}");
+            assert!(problems[0].message.contains(shown), "{problems:?}");
+            assert!(!problems[0].message.contains('\u{FFFD}'), "{problems:?}");
+        }
     }
 
     #[test]

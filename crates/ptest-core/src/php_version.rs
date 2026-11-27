@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::problem::{Problem, ProblemKind};
+use crate::problem::{Problem, ProblemKind, bytes_text};
 
 /// 解析に使う PHP の構文バージョン。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,7 +41,7 @@ pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Proble
             output.status
         )));
     }
-    let version = String::from_utf8_lossy(&output.stdout);
+    let version = bytes_text(&output.stdout);
     match syntax_for_version(&version) {
         Some(Ok(syntax)) => Ok(syntax),
         Some(Err(TooOld)) => Err(unavailable(format!(
@@ -49,7 +49,7 @@ pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Proble
             version.trim()
         ))),
         None => Err(unavailable(format!(
-            "バージョンとして読めない出力です: {:?}",
+            "バージョンとして読めない出力です: 「{}」",
             version.trim()
         ))),
     }
@@ -109,6 +109,15 @@ mod tests {
 
         assert_eq!(problem.kind, ProblemKind::Php);
         assert!(problem.message.contains("8.4.30"), "{problem:?}");
+    }
+
+    #[test]
+    fn version_output_that_is_not_utf8_is_shown_with_its_invalid_bytes_escaped() {
+        let problem = syntax_version_of(&fixture("not_utf8"), &here()).unwrap_err();
+
+        assert_eq!(problem.kind, ProblemKind::Php);
+        assert!(problem.message.contains("8.4.\\xE9"), "{problem:?}");
+        assert!(!problem.message.contains('\u{FFFD}'), "{problem:?}");
     }
 
     #[test]
