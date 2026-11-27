@@ -1,0 +1,18 @@
+[package]
+name = "ptest-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+php-ast = "0.29.1"
+php-lexer = "0.29.1"
+php-rs-parser = "0.29.1"
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

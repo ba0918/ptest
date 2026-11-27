@@ -6,3 +6,5 @@
 /poc/build/
 # PoC: 測定結果(まとめたものは docs/notes/poc/ に置く)
 /poc/results/
+# Rust のビルド出力
+/target/
