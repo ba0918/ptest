@@ -111,25 +111,43 @@ fn tests_of_a_file_all_run_on_the_same_worker_in_the_order_written() {
 }
 
 #[test]
-fn no_more_workers_than_files_are_started_and_their_numbers_differ() {
+fn no_more_workers_than_files_are_started_and_workers_running_at_once_have_different_numbers() {
     let project = Project::new();
-    let (body, functions) = recording_tests(1);
-    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    // 自分の番号の印を、他に同じ番号で動いているテストが無いときだけ作れる。どのワーカーがどのファイルを
+    // 取っても、2つが同時に動いている間に印を持っていられるよう、他方のテストが動き出すまで(長くても
+    // 2 秒)待つ
     let jobs: Vec<FileJob> = (0..2)
-        .map(|i| project.job(&format!("F{i}"), &body, &functions))
+        .map(|i| {
+            project.job(
+                &format!("F{i}"),
+                &format!(
+                    "#[Test] function t(): void {{\n\
+                       $mark = 'worker-' . getenv('PTEST_WORKER');\n\
+                       $claimed = @fopen($mark, 'x');\n\
+                       touch('running-F{i}');\n\
+                       for ($n = 0; $n < 200 && !(file_exists('running-F0') && file_exists('running-F1')); $n++) {{ usleep(10000); }}\n\
+                       if ($claimed !== false) {{ fclose($claimed); unlink($mark); }}\n\
+                       assert_true($claimed !== false);\n\
+                     }}\n"
+                ),
+                &["t"],
+            )
+        })
         .collect();
 
-    let mut numbers = Vec::new();
+    let mut results = Vec::new();
     let workers = pool::run(&project.config(8), jobs, &mut |event| {
-        if let Event::Result { worker, .. } = event {
-            numbers.push(worker);
+        if let Event::Result { result, .. } = event {
+            results.push(result);
         }
     })
     .expect("全て実行できる");
 
     assert_eq!(workers, 2);
-    numbers.sort_unstable();
-    assert_eq!(numbers, vec![1, 2]);
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert_eq!(result.failures, Vec::new(), "{result:?}");
+    }
 }
 
 #[test]
@@ -210,7 +228,7 @@ fn stopping_one_worker_stops_the_others_without_leaving_processes() {
     );
     let exits = project.job(
         "Exits",
-        &format!("#[Test] function exits(): void {{ while (!file_exists('{pid_text}')) {{ usleep(10000); }} exit(1); }}\n"),
+        &format!("#[Test] function exits(): void {{ for ($i = 0; $i < 1000 && !file_exists('{pid_text}'); $i++) {{ usleep(10000); }} exit(1); }}\n"),
         &["exits"],
     );
 
@@ -311,23 +329,37 @@ fn worker_that_exits_while_a_process_left_by_the_test_holds_its_connection_stops
 #[test]
 fn stopping_the_run_does_not_wait_for_the_shutdown_functions_of_other_workers() {
     let project = Project::new();
-    let slow = project.job(
-        "Slow",
-        &format!("#[Test] function t(): void {{ register_shutdown_function(static function (): void {{ touch('in-shutdown'); {WAIT_PHP}(); }}); assert_true(true); }}\n"),
+    // どのワーカーも、終わるときに shutdown 関数で待つ。exit() するワーカーだけは待たない
+    let bootstrap = project.dir.path().join("bootstrap.php");
+    fs::write(
+        &bootstrap,
+        format!("<?php\nregister_shutdown_function(static function (): void {{ if (!empty($GLOBALS['exiting'])) {{ return; }} touch('in-shutdown'); {WAIT_PHP}(); }});\n"),
+    )
+    .expect("ファイルを書ける");
+    let passes = project.job(
+        "Passes",
+        "#[Test] function t(): void { assert_true(true); }\n",
         &["t"],
     );
-    // 他方のワーカーが、終了の合図を受けて shutdown 関数を実行し始めてから終わる
+    // どちらのファイルをどのワーカーが取っても、他方のワーカーは配るファイルが無くなって終わりに向かう。
+    // そのワーカーが shutdown 関数を実行し始めてから(長くても 10 秒待って)終わる
     let exits = project.job(
         "Exits",
-        "#[Test] function t(): void { while (!file_exists('in-shutdown')) { usleep(10000); } exit(1); }\n",
+        "#[Test] function t(): void { for ($i = 0; $i < 1000 && !file_exists('in-shutdown'); $i++) { usleep(10000); } $GLOBALS['exiting'] = true; exit(1); }\n",
         &["t"],
     );
+    let mut config = project.config(2);
+    config.bootstrap = Some(bootstrap);
 
-    let stopped = pool::run(&project.config(2), vec![slow, exits], &mut |_| {});
+    let stopped = pool::run(&config, vec![passes, exits], &mut |_| {});
 
     let ended = project.waiter_ended();
     project.release_waiter();
     assert!(stopped.is_err());
+    assert!(
+        project.dir.path().join("in-shutdown").exists(),
+        "他方のワーカーが shutdown 関数を実行する前に止まった"
+    );
     assert!(!ended, "shutdown 関数が終わるまで待った");
 }
 
