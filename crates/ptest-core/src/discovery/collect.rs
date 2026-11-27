@@ -211,6 +211,14 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
             message: "PHP のコードの外に短い開始タグ <? があります。php の short_open_tag の設定によってはコードとして読まれるので、<?php と書いてください".to_owned(),
         });
     }
+    // 短い開始タグは上で弾いたので、ここまで来たファイルの `<?` は `<?php` か `<?=` である。1つも無ければ、
+    // ファイル全体が PHP のコードの外の文字で、中に書いた関数や属性は php にも ptest にも読まれない。
+    if !source.contains("<?") {
+        return Err(SyntaxError {
+            line: 1,
+            message: "開始タグ <?php がありません。このファイルは PHP のコードとして読まれないので、先頭に <?php を書いてください".to_owned(),
+        });
+    }
     if let Some(error) = first_import_collision(&collector.imports, &collector.names) {
         return Err(error);
     }
@@ -1345,6 +1353,20 @@ use Ptest\\{Cases, Test};
             let error = collect(source, SyntaxVersion::Php85).unwrap_err();
 
             assert_eq!(error.line, line, "{source}");
+        }
+    }
+
+    #[test]
+    fn file_without_any_open_tag_is_a_syntax_error_at_its_first_line() {
+        for source in [
+            "use Ptest\\Test;\n#[Test] function t(): void {}\n",
+            "#[\\Ptest\\Test] function t(): void {}\n",
+            "just text\n",
+            "",
+        ] {
+            let error = collect(source, SyntaxVersion::Php85).unwrap_err();
+
+            assert_eq!(error.line, 1, "{source}");
         }
     }
 
