@@ -27,7 +27,10 @@ final class Channel
 
     public static function open(string $address, string $token): self
     {
-        $socket = @stream_socket_client("tcp://{$address}", $code, $message, 30);
+        // 小さいメッセージ(結果と、テスト関数の終わり)を続けて送るので、Nagle のアルゴリズムで送るのを
+        // 待たせない。待たせると、本体の遅延 ACK と重なり、メッセージごとに数十ミリ秒止まる
+        $context = stream_context_create(['socket' => ['tcp_nodelay' => true]]);
+        $socket = @stream_socket_client("tcp://{$address}", $code, $message, 30, STREAM_CLIENT_CONNECT, $context);
         if ($socket === false) {
             fwrite(STDERR, "ptest: 本体に接続できません({$address}: {$message})\n");
             exit(70);

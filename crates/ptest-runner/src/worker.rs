@@ -302,6 +302,8 @@ fn hello(stream: TcpStream, token: &[u8]) -> Option<TcpStream> {
     match Reply::from_value(&value) {
         Ok(Reply::Hello { token: sent }) if sent == token => {
             stream.set_read_timeout(Some(POLL_INTERVAL)).ok()?;
+            // 小さいメッセージを送るたびに、Nagle のアルゴリズムで相手の ACK を待たないようにする
+            stream.set_nodelay(true).ok()?;
             Some(stream)
         }
         Ok(
