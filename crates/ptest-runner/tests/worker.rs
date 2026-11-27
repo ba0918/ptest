@@ -1227,6 +1227,40 @@ fn warning_after_the_test_removed_the_ptest_handler_still_fails_that_test() {
 }
 
 #[test]
+fn test_that_removes_the_ptest_handler_down_to_the_bootstrap_handler_fails_with_a_warning() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\nset_error_handler(static fn () => true);\n"),
+        true,
+        "#[Test] function restores(): void { restore_error_handler(); $a = []; $a['x']; assert_true(true); }\n\
+         #[Test] function warns(): void { $a = []; $a['y']; assert_true(true); }\n\
+         #[Test] function quiet(): void { assert_true(true); }\n",
+    );
+
+    let restores = session.result(test("restores"));
+    let warns = session.result(test("warns"));
+    let quiet = session.result(test("quiet"));
+
+    assert_eq!(kinds(&restores), vec![FailureKind::Warning]);
+    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
+    assert_eq!(quiet.failures, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn test_that_removes_the_ptest_handler_without_a_warning_passes_when_the_bootstrap_set_none() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function restores(): void { restore_error_handler(); assert_true(true); }\n",
+    );
+
+    let restores = session.result(test("restores"));
+
+    assert_eq!(restores.failures, Vec::new());
+    session.quit();
+}
+
+#[test]
 fn buffer_that_cannot_be_removed_left_by_a_test_does_not_stop_the_next_tests() {
     let project = Project::new();
     let mut session = project.tests(
