@@ -967,6 +967,29 @@ mod tests {
     }
 
     #[test]
+    fn path_argument_with_a_parent_after_a_link_selects_what_the_os_reaches() {
+        let project = Project::new()
+            .file(
+                "tests/t.php",
+                &format!("{TEST_USE}#[Test] function in_t(): void {{}}\n"),
+            )
+            .file(
+                "tests/deep/d.php",
+                "<?php\nnamespace D;\nuse Ptest\\Test;\n#[Test] function in_d(): void {}\n",
+            );
+        std::os::unix::fs::symlink(
+            project.root().join("tests/deep"),
+            project.root().join("shortcut"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            project.check(&["shortcut/../t.php"], None),
+            Ok(vec!["in_t".to_owned()])
+        );
+    }
+
+    #[test]
     fn attribute_in_the_ptest_namespace_that_is_not_a_ptest_attribute_is_an_attribute_error() {
         for source in [
             "use Ptest\\Tset;\n#[Tset] function t(): void {}\n",

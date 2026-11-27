@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::discovery::files::{SourceFile, normalize};
+use crate::discovery::files::{SourceFile, resolve};
 use crate::problem::{Problem, ProblemKind};
 
 /// 引数に指定したパス1つが指す範囲。
@@ -24,15 +24,15 @@ impl Scope {
 
 /// 引数のパスを、テストのディレクトリの中の範囲にする。存在しないパスと外のパスは絞り込みの誤り。
 pub fn scopes(root: &Path, test_dirs: &[PathBuf], paths: &[PathBuf]) -> (Vec<Scope>, Vec<Problem>) {
-    let root = normalize(root);
+    let root = resolve(root);
     let dirs: Vec<Scope> = test_dirs
         .iter()
-        .map(|dir| scope_of(&normalize(&root.join(dir))))
+        .map(|dir| scope_of(&resolve(&root.join(dir))))
         .collect();
     let mut scopes = Vec::new();
     let mut problems = Vec::new();
     for path in paths {
-        let absolute = normalize(&root.join(path));
+        let absolute = resolve(&root.join(path));
         if fs::metadata(&absolute).is_err() {
             problems.push(Problem::new(
                 ProblemKind::Filter,

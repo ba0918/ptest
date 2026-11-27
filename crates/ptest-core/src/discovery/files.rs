@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 pub struct SourceFile {
     /// 出力に使うパス。プロジェクトのルートからの相対パス、外にあれば絶対パス。
     pub path: PathBuf,
-    /// `.` と `..` を取り除いた絶対パス(リンクは解決しない)。
+    /// `.` と `..` を取り除いた絶対パス(`..` の前でないリンクは解決しない)。
     pub absolute: PathBuf,
     /// リンクを解決した実体のパス。同じファイルかどうかの判定に使う。
     pub real: PathBuf,
@@ -34,11 +34,11 @@ pub struct WalkError {
 /// 項目も、`unreadable` に理由を入れて返す。`dirs` より下のパスが UTF-8 として正しくないファイルも、
 /// `utf8_path` を偽にして返す。
 pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkError>) {
-    let root = normalize(root);
+    let root = resolve(root);
     let mut found = Vec::new();
     let mut errors = Vec::new();
     for dir in dirs {
-        let top = normalize(&root.join(dir));
+        let top = resolve(&root.join(dir));
         let start = found.len();
         walk(&root, &top, &mut found, &mut errors);
         for file in &mut found[start..] {
@@ -138,21 +138,33 @@ pub fn display_path(root: &Path, absolute: &Path) -> PathBuf {
         .map_or_else(|_| absolute.to_path_buf(), Path::to_path_buf)
 }
 
-/// `.` と `..` を、ファイルシステムを見ずに取り除く。
-pub fn normalize(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
+/// `.` と `..` を、OS と同じ規則で取り除く。`..` は、それまでの部分のリンクを解決した先の親を指す。
+/// 書いたままの形で親に移っても同じ場所なら、書いたままの形を使う(出力のパスを、書いたとおりの
+/// 相対パスに保つため)。それまでの部分がディレクトリとして存在しなければ、OS と同じく存在しない
+/// パスになるよう `..` を残す。`..` の前でないリンクは解決しない。
+pub fn resolve(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
+            Component::ParentDir => match fs::canonicalize(&resolved) {
+                Ok(real) if real.is_dir() => {
+                    let real_parent = real
+                        .parent()
+                        .map_or_else(|| real.clone(), Path::to_path_buf);
+                    let mut written = resolved.clone();
+                    written.pop();
+                    let same = fs::canonicalize(&written).is_ok_and(|w| w == real_parent);
+                    resolved = if same { written } else { real_parent };
+                }
+                Ok(_) | Err(_) => resolved.push(component),
+            },
             Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
-                normalized.push(component);
+                resolved.push(component);
             }
         }
     }
-    normalized
+    resolved
 }
 
 #[cfg(test)]
@@ -233,6 +245,25 @@ mod tests {
 
         let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
         assert_eq!(paths, vec![PathBuf::from("tests/unit/a.php")]);
+    }
+
+    #[test]
+    fn parent_after_a_link_in_the_configured_directory_is_the_parent_of_the_link_target() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "other/tests/intended.php", "");
+        write(dir.path(), "other/deep/keep.txt", "");
+        write(dir.path(), "tests/unrelated.php", "");
+        std::os::unix::fs::symlink(dir.path().join("other/deep"), dir.path().join("alias"))
+            .unwrap();
+
+        let (files, errors) = php_files(dir.path(), &[PathBuf::from("alias/../tests")]);
+
+        assert!(errors.is_empty(), "{errors:?}");
+        let names: Vec<_> = files
+            .iter()
+            .map(|f| f.path.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, vec!["intended.php"]);
     }
 
     #[test]
