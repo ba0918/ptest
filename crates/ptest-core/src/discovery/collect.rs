@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 
 use php_ast::ast::{
     Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
-    FunctionDecl, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
+    FunctionDecl, Ident, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
 };
 use php_ast::resolve::{NameContext, NameResolver, ResolvedName};
 use php_ast::visitor::{
@@ -381,21 +381,22 @@ impl Collector<'_> {
         line_of(self.lines, offset)
     }
 
-    /// 文の先頭から関数名までの間にある、最後の `function` キーワードの行。
-    fn function_keyword_line(&self, stmt: &Stmt<'_, '_>, function: &FunctionDecl<'_, '_>) -> u32 {
-        let name_start = function.name.span.start;
+    /// 文の先頭から名前までの間にある、最後の `keyword` の行。属性や修飾子の行ではなく、PHP が
+    /// 宣言の行として報告する行になる。
+    fn keyword_line(&self, stmt: &Stmt<'_, '_>, name: Ident<'_>, keyword: TokenKind) -> u32 {
+        let name_start = name.span.start;
         let mut lexer = Lexer::new_at(self.source, stmt.span.start as usize);
-        let mut keyword = name_start;
+        let mut found = name_start;
         loop {
             let token = lexer.next_token();
             if token.kind == TokenKind::Eof || token.span.start >= name_start {
                 break;
             }
-            if token.kind == TokenKind::Function {
-                keyword = token.span.start;
+            if token.kind == keyword {
+                found = token.span.start;
             }
         }
-        self.line(keyword)
+        self.line(found)
     }
 
     fn record_function(&mut self, stmt: &Stmt<'_, '_>, function: &FunctionDecl<'_, '_>) -> usize {
@@ -405,7 +406,7 @@ impl Collector<'_> {
             .iter()
             .rposition(|p| p.default.is_none() && !p.variadic)
             .map_or(0, |last| last + 1);
-        let line = self.function_keyword_line(stmt, function);
+        let line = self.keyword_line(stmt, function.name, TokenKind::Function);
         self.declare(NameKind::Function, "関数", &name, stmt.span.start, line);
         let fact = FunctionFact {
             qualified_name: self.qualified(&name),
@@ -420,14 +421,19 @@ impl Collector<'_> {
         self.facts.functions.len() - 1
     }
 
-    fn record_class_like(&mut self, kind: ClassLikeKind, name: &str, offset: u32) {
-        let what = match kind {
-            ClassLikeKind::Class => "クラス",
-            ClassLikeKind::Interface => "インターフェース",
-            ClassLikeKind::Trait => "トレイト",
-            ClassLikeKind::Enum => "enum",
+    fn record_class_like(&mut self, kind: ClassLikeKind, stmt: &Stmt<'_, '_>, ident: Ident<'_>) {
+        let Some(name) = ident.as_str() else {
+            return;
         };
-        self.declare(NameKind::Class, what, name, offset, self.line(offset));
+        let offset = stmt.span.start;
+        let (what, keyword) = match kind {
+            ClassLikeKind::Class => ("クラス", TokenKind::Class),
+            ClassLikeKind::Interface => ("インターフェース", TokenKind::Interface),
+            ClassLikeKind::Trait => ("トレイト", TokenKind::Trait),
+            ClassLikeKind::Enum => ("enum", TokenKind::Enum_),
+        };
+        let keyword_line = self.keyword_line(stmt, ident, keyword);
+        self.declare(NameKind::Class, what, name, offset, keyword_line);
         let fact = ClassLikeFact {
             kind,
             qualified_name: self.qualified(name),
@@ -516,33 +522,27 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 self.within(Target::Function(index), true, |this| walk_stmt(this, stmt))
             }
             StmtKind::Class(class) => {
-                if let Some(name) = class.name.and_then(|n| n.as_str()) {
-                    self.record_class_like(ClassLikeKind::Class, name, stmt.span.start);
+                if let Some(name) = class.name {
+                    self.record_class_like(ClassLikeKind::Class, stmt, name);
                 }
                 self.within(Target::Other("クラス"), false, |this| {
                     walk_stmt(this, stmt)
                 })
             }
             StmtKind::Interface(interface) => {
-                if let Some(name) = interface.name.as_str() {
-                    self.record_class_like(ClassLikeKind::Interface, name, stmt.span.start);
-                }
+                self.record_class_like(ClassLikeKind::Interface, stmt, interface.name);
                 self.within(Target::Other("インターフェース"), false, |this| {
                     walk_stmt(this, stmt)
                 })
             }
             StmtKind::Trait(declaration) => {
-                if let Some(name) = declaration.name.as_str() {
-                    self.record_class_like(ClassLikeKind::Trait, name, stmt.span.start);
-                }
+                self.record_class_like(ClassLikeKind::Trait, stmt, declaration.name);
                 self.within(Target::Other("トレイト"), false, |this| {
                     walk_stmt(this, stmt)
                 })
             }
             StmtKind::Enum(declaration) => {
-                if let Some(name) = declaration.name.as_str() {
-                    self.record_class_like(ClassLikeKind::Enum, name, stmt.span.start);
-                }
+                self.record_class_like(ClassLikeKind::Enum, stmt, declaration.name);
                 self.within(Target::Other("enum"), false, |this| walk_stmt(this, stmt))
             }
             StmtKind::Const(items) => {
@@ -1102,6 +1102,11 @@ function variadic(int $a, int ...$rest): void {}
                 "namespace N;\nuse function P\\a;\n#[Attr]\nfunction\na() {}\n",
                 4,
             ),
+            (
+                "namespace N;\nuse P\\Test;\n#[Attr]\nfinal\nclass\nTest {}\n",
+                5,
+            ),
+            ("namespace N;\nuse P\\X;\n#[Attr]\nenum\nX {}\n", 4),
             ("use function P\\a;\nfunction a() {}\n", 2),
             ("namespace N;\nuse const O\\X;\nconst X = 1;\n", 3),
             ("namespace N;\nuse O\\{const X};\nconst X = 1;\n", 3),
