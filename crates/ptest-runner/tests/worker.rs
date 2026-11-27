@@ -1208,3 +1208,20 @@ fn error_reporting_changed_by_a_test_does_not_hide_warnings_of_the_next_test() {
     assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
     session.quit();
 }
+
+#[test]
+fn warning_after_the_test_removed_the_ptest_handler_still_fails_that_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function restores(): void { restore_error_handler(); $a = []; $a['x']; assert_true(true); }\n\
+         #[Test] function warns(): void { $a = []; $a['y']; assert_true(true); }\n",
+    );
+
+    let restores = session.result(test("restores"));
+    let warns = session.result(test("warns"));
+
+    assert_eq!(kinds(&restores), vec![FailureKind::Warning]);
+    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
+    assert_eq!(session.warnings(), Vec::<&Notice>::new());
+    session.quit();
+}

@@ -79,15 +79,14 @@ final class Errors
 
     public static bool $failOnWarning = true;
 
-    /** テストの外で使うハンドラ。warning と deprecation を数えて本体に知らせる。 */
+    /**
+     * テストの外で使うハンドラ。warning と deprecation を数えて本体に知らせる。テストが ptest のハンドラを
+     * 外してこのハンドラが受け取った場合は、テストの中のものとして扱う。
+     */
     public static function outside(): \Closure
     {
         return static function (int $type, string $message, string $file = '', int $line = 0): bool {
-            if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
-                return false;
-            }
-            Worker::notice(self::isDeprecation($type) ? 'deprecation' : 'warning', self::describe($type, $message), $file, $line, false);
-            return true;
+            return self::handle(Runtime::$test, $type, $message, $file, $line);
         };
     }
 
@@ -95,19 +94,25 @@ final class Errors
     public static function inside(TestRun $test): \Closure
     {
         return static function (int $type, string $message, string $file = '', int $line = 0) use ($test): bool {
-            if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
-                return false;
-            }
-            $text = self::describe($type, $message);
-            if (self::isDeprecation($type)) {
-                Worker::notice('deprecation', $text, $file, $line, true);
-            } elseif (self::$failOnWarning) {
-                $test->record(['kind' => 'warning', 'message' => $text, 'file' => $file, 'line' => $line]);
-            } else {
-                Worker::notice('warning', $text, $file, $line, true);
-            }
-            return true;
+            return self::handle($test, $type, $message, $file, $line);
         };
+    }
+
+    private static function handle(?TestRun $test, int $type, string $message, string $file, int $line): bool
+    {
+        if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
+            return false;
+        }
+        $text = self::describe($type, $message);
+        $kind = self::isDeprecation($type) ? 'deprecation' : 'warning';
+        if ($test === null) {
+            Worker::notice($kind, $text, $file, $line, false);
+        } elseif ($kind === 'warning' && self::$failOnWarning) {
+            $test->record(['kind' => 'warning', 'message' => $text, 'file' => $file, 'line' => $line]);
+        } else {
+            Worker::notice($kind, $text, $file, $line, true);
+        }
+        return true;
     }
 
     private static function isDeprecation(int $type): bool
