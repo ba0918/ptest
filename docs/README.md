@@ -17,6 +17,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [出力](spec/output.md):失敗の種別、JSONL 形式、text 形式、集計
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
 - [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
+- [テストの実行(正常な経路)の実装計画](plans/test-run.md)
 
 ### PoC
 
