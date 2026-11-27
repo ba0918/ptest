@@ -1,0 +1,551 @@
+//! 検証の関数、片付け、入れ物を、書き出したライブラリを読み込んだ php で確かめる。
+//! テストの中の状態は、ライブラリの内部の入口(`Ptest\Internal\Runtime`)で直接作る。
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use serde_json::Value;
+
+const PRELUDE: &str = r#"
+use Ptest\Internal\{Phase, Runtime};
+use function Ptest\{assert_eq, assert_false, assert_ne, assert_no_exception, assert_null, assert_same,
+    assert_throws, assert_true, cleanup, context, fail};
+
+function out(mixed $value): void
+{
+    echo json_encode($value, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), "\n";
+}
+
+/** `$body` をテスト本体として実行し、記録された失敗などを返す。 */
+function in_test(callable $body, Phase $phase = Phase::Body): array
+{
+    $test = Runtime::begin();
+    $test->phase = $phase;
+    $thrown = null;
+    $returned = null;
+    try {
+        $returned = $body();
+    } catch (\Throwable $error) {
+        $thrown = $error::class;
+    }
+    Runtime::end();
+    return [
+        'failures' => $test->failures,
+        'assertions' => $test->assertions,
+        'thrown' => $thrown,
+        'returned' => $returned,
+    ];
+}
+
+/** 値の組それぞれについて、assert_eq が失敗を記録しなかったか。 */
+function eq_results(array $pairs): array
+{
+    $results = [];
+    foreach ($pairs as $name => [$expected, $actual]) {
+        $results[$name] = in_test(static fn () => assert_eq($expected, $actual))['failures'] === [];
+    }
+    return $results;
+}
+"#;
+
+struct Php {
+    _dir: tempfile::TempDir,
+    script: PathBuf,
+}
+
+/// ライブラリを書き出し、`declarations`(ファイルの最上位に書く宣言)と `main` を実行する。
+fn php(declarations: &str, main: &str) -> Php {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let library = ptest_runner::library::export(dir.path()).expect("ライブラリを書き出せる");
+    let entry = library.join("ptest.php");
+    let script = dir.path().join("script.php");
+    let entry = entry.to_str().expect("一時ディレクトリのパスは UTF-8");
+    fs::write(
+        &script,
+        format!("<?php\ndeclare(strict_types=1);\nrequire '{entry}';\n{PRELUDE}\n{declarations}\n{main}\n"),
+    )
+    .expect("スクリプトを書ける");
+    Php { _dir: dir, script }
+}
+
+impl Php {
+    /// 標準出力の各行を JSON として読む。
+    fn lines(&self) -> Vec<Value> {
+        let output = Command::new("php")
+            .arg(&self.script)
+            .output()
+            .expect("php を起動できる");
+        let stdout = String::from_utf8(output.stdout).expect("標準出力は UTF-8");
+        assert!(
+            output.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+            .collect()
+    }
+
+    fn line(&self) -> Value {
+        let mut lines = self.lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        lines.remove(0)
+    }
+}
+
+/// 値の組の名前ごとの結果のうち、`expected` と違うもの。
+fn unexpected(results: &Value, expected: bool) -> Vec<String> {
+    results
+        .as_object()
+        .expect("結果は名前ごとのオブジェクト")
+        .iter()
+        .filter(|(_, v)| v.as_bool() != Some(expected))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
+const VALUE_CLASSES: &str = r#"
+final class Money { public function __construct(public int $amount) {} }
+final class Other { public function __construct(public int $amount) {} }
+class Base { private int $secret; public function __construct(int $secret) { $this->secret = $secret; } }
+final class Child extends Base { private int $own; public function __construct(int $secret, int $own) { parent::__construct($secret); $this->own = $own; } }
+final class Lazy { public int $value; }
+final class Node { public ?Node $next = null; public function __construct(public int $value) {} }
+#[\AllowDynamicProperties]
+final class Bag {}
+enum Suit { case Hearts; case Spades; }
+"#;
+
+#[test]
+fn values_of_the_confirmations_are_equal() {
+    let results = php(
+        VALUE_CLASSES,
+        r#"
+$cycle = function (int $value): Node { $node = new Node($value); $node->next = $node; return $node; };
+$lazy = new Lazy();
+$set = new Lazy(); $set->value = 1;
+$closure = static fn () => 1;
+$bag1 = new Bag(); $bag1->x = 1; $bag2 = new Bag(); $bag2->x = 1;
+out(eq_results([
+    'int' => [1, 1],
+    'array order' => [['a' => 1, 'b' => 2], ['b' => 2, 'a' => 1]],
+    'nested array order' => [['x' => ['a' => 1, 'b' => [1, 2]]], ['x' => ['b' => [1, 2], 'a' => 1]]],
+    'value object' => [new Money(100), new Money(100)],
+    'string' => ['a', 'a'],
+    'null' => [null, null],
+    'float' => [1.5, 1.5],
+    'private and parent private' => [new Child(1, 2), new Child(1, 2)],
+    'dynamic properties' => [$bag1, $bag2],
+    'both uninitialized' => [new Lazy(), new Lazy()],
+    'cycle' => [$cycle(1), $cycle(1)],
+    'same closure' => [$closure, $closure],
+    'date' => [new DateTimeImmutable('2020-01-01 00:00:00', new DateTimeZone('UTC')), new DateTimeImmutable('2020-01-01 09:00:00', new DateTimeZone('Asia/Tokyo'))],
+    'enum' => [Suit::Hearts, Suit::Hearts],
+    'object in array' => [[new Money(1)], [new Money(1)]],
+]));
+"#,
+    )
+    .line();
+
+    assert_eq!(unexpected(&results, true), Vec::<String>::new());
+}
+
+#[test]
+fn values_of_the_counterexamples_are_not_equal() {
+    let results = php(
+        VALUE_CLASSES,
+        r#"
+$cycle = function (int $value): Node { $node = new Node($value); $node->next = $node; return $node; };
+$set = new Lazy(); $set->value = 1;
+$bag1 = new Bag(); $bag1->x = 1; $bag2 = new Bag(); $bag2->y = 1;
+out(eq_results([
+    'int and string' => [1, '1'],
+    'zero and string' => [0, 'a'],
+    'list order' => [[1, 2], [2, 1]],
+    'int and float' => [1, 1.0],
+    'null and false' => [null, false],
+    'missing key' => [['a' => 1], ['a' => 1, 'b' => null]],
+    'other class' => [new Money(100), new Other(100)],
+    'other amount' => [new Money(100), new Money(200)],
+    'parent private differs' => [new Child(1, 2), new Child(9, 2)],
+    'own private differs' => [new Child(1, 2), new Child(1, 9)],
+    'dynamic properties differ' => [$bag1, $bag2],
+    'one uninitialized' => [new Lazy(), $set],
+    'cycle differs' => [$cycle(1), $cycle(2)],
+    'other closure' => [static fn () => 1, static fn () => 1],
+    'other date' => [new DateTimeImmutable('2020-01-01'), new DateTimeImmutable('2020-01-02')],
+    'date classes' => [new DateTimeImmutable('2020-01-01'), new DateTime('2020-01-01')],
+    'enum' => [Suit::Hearts, Suit::Spades],
+    'array and object' => [['amount' => 1], new Money(1)],
+]));
+"#,
+    )
+    .line();
+
+    assert_eq!(unexpected(&results, false), Vec::<String>::new());
+}
+
+#[test]
+fn assert_ne_fails_on_equal_values_and_passes_on_different_ones() {
+    let result = php(
+        VALUE_CLASSES,
+        r#"
+out([
+    'equal' => in_test(static fn () => assert_ne(new Money(1), new Money(1)))['failures'] !== [],
+    'different' => in_test(static fn () => assert_ne(1, '1'))['failures'] === [],
+]);
+"#,
+    )
+    .line();
+
+    assert_eq!(result["equal"], true);
+    assert_eq!(result["different"], true);
+}
+
+#[test]
+fn assert_same_compares_instances_and_otherwise_strict_identity() {
+    let result = php(
+        VALUE_CLASSES,
+        r#"
+$money = new Money(1);
+$passes = static fn (callable $body): bool => in_test($body)['failures'] === [];
+out([
+    'same instance' => $passes(static fn () => assert_same($money, $money)),
+    'equal instances' => $passes(static fn () => assert_same(new Money(1), new Money(1))),
+    'same int' => $passes(static fn () => assert_same(1, 1)),
+    'int and float' => $passes(static fn () => assert_same(1, 1.0)),
+]);
+"#,
+    )
+    .line();
+
+    assert_eq!(result["same instance"], true);
+    assert_eq!(result["equal instances"], false);
+    assert_eq!(result["same int"], true);
+    assert_eq!(result["int and float"], false);
+}
+
+#[test]
+fn assert_true_false_and_null_accept_only_that_exact_value() {
+    let result = php(
+        "",
+        r#"
+$passes = static fn (callable $body): bool => in_test($body)['failures'] === [];
+out([
+    'true' => $passes(static fn () => assert_true(true)),
+    'one' => $passes(static fn () => assert_true(1)),
+    'false' => $passes(static fn () => assert_false(false)),
+    'zero' => $passes(static fn () => assert_false(0)),
+    'null' => $passes(static fn () => assert_null(null)),
+    'empty string' => $passes(static fn () => assert_null('')),
+    'no exception' => $passes(static fn () => assert_no_exception()),
+    'fail' => $passes(static fn () => fail('理由')),
+]);
+"#,
+    )
+    .line();
+
+    let expected = serde_json::json!({
+        "true": true, "one": false, "false": true, "zero": false,
+        "null": true, "empty string": false, "no exception": true, "fail": false,
+    });
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn caught_assertion_failure_stays_recorded() {
+    let result = php(
+        "",
+        r#"
+out(in_test(static function (): void {
+    try {
+        assert_eq(1, 2);
+    } catch (\Throwable) {
+    }
+}));
+"#,
+    )
+    .line();
+
+    assert_eq!(result["thrown"], Value::Null);
+    let failures = result["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["kind"], "assertion");
+}
+
+#[test]
+fn failure_record_has_the_call_site_values_and_trace_without_ptest_functions() {
+    let result = php(
+        "function helper(): void\n{\n    assert_eq(['a' => 1], ['a' => 2], 'メッセージ');\n}\n",
+        "out(in_test(static fn () => helper()));\n",
+    )
+    .line();
+
+    assert_eq!(result["thrown"], "Ptest\\AssertionFailed");
+    let failure = &result["failures"][0];
+    assert_eq!(failure["kind"], "assertion");
+    assert!(
+        failure["message"].as_str().unwrap().contains("メッセージ"),
+        "{failure}"
+    );
+    assert!(
+        failure["file"].as_str().unwrap().ends_with("script.php"),
+        "{failure}"
+    );
+    // helper() の中の assert_eq の行
+    let line = failure["line"].as_u64().unwrap();
+    let trace = failure["trace"].as_array().unwrap();
+    assert_eq!(trace[0]["line"].as_u64(), Some(line), "{failure}");
+    assert_eq!(trace[0]["function"], "helper");
+    assert!(
+        trace
+            .iter()
+            .all(|frame| frame["file"].as_str().unwrap().ends_with("script.php")),
+        "{failure}"
+    );
+    assert!(failure["expected"].as_str().unwrap().contains("1"));
+    assert!(failure["actual"].as_str().unwrap().contains("2"));
+}
+
+#[test]
+fn only_comparing_assertions_have_expected_and_actual() {
+    let lines = php(
+        "",
+        r#"
+foreach ([
+    static fn () => assert_eq(1, 2),
+    static fn () => assert_ne(1, 1),
+    static fn () => assert_same(1, 2),
+    static fn () => assert_true(false),
+    static fn () => assert_false(true),
+    static fn () => assert_null(1),
+    static fn () => assert_throws(\RuntimeException::class, static fn () => null),
+    static fn () => fail('x'),
+] as $body) {
+    $failure = in_test($body)['failures'][0];
+    out([array_key_exists('expected', $failure), array_key_exists('actual', $failure)]);
+}
+"#,
+    )
+    .lines();
+
+    let has: Vec<bool> = lines.iter().map(|l| l[0] == true && l[1] == true).collect();
+    assert_eq!(
+        has,
+        vec![true, true, true, false, false, false, false, false]
+    );
+}
+
+#[test]
+fn assert_throws_returns_the_exception_of_the_class_or_a_subclass() {
+    let result = php(
+        "",
+        r#"
+$result = in_test(static function (): string {
+    $error = assert_throws(\LogicException::class, static fn () => throw new \InvalidArgumentException('中身'));
+    return $error::class . ':' . $error->getMessage();
+});
+out($result);
+"#,
+    )
+    .line();
+
+    assert_eq!(result["failures"], serde_json::json!([]));
+    assert_eq!(result["returned"], "InvalidArgumentException:中身");
+}
+
+#[test]
+fn assert_throws_fails_when_nothing_or_another_class_is_thrown() {
+    let lines = php(
+        "",
+        r#"
+out(in_test(static fn () => assert_throws(\LogicException::class, static fn () => null)));
+out(in_test(static fn () => assert_throws(\LogicException::class, static fn () => throw new \RuntimeException('別'))));
+"#,
+    )
+    .lines();
+
+    for line in &lines {
+        assert_eq!(line["failures"].as_array().unwrap().len(), 1, "{line}");
+        assert_eq!(line["failures"][0]["kind"], "assertion");
+        assert_eq!(line["thrown"], "Ptest\\AssertionFailed");
+    }
+    let other = lines[1]["failures"][0]["message"].as_str().unwrap();
+    assert!(
+        other.contains("RuntimeException") && other.contains("別"),
+        "{other}"
+    );
+}
+
+#[test]
+fn assertion_failure_inside_assert_throws_is_an_assertion_failure_not_the_expected_exception() {
+    let result = php(
+        "",
+        "out(in_test(static fn () => assert_throws(\\Throwable::class, static fn () => assert_eq(1, 2))));\n",
+    )
+    .line();
+
+    assert_eq!(result["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(result["failures"][0]["kind"], "assertion");
+    assert_eq!(result["thrown"], "Ptest\\AssertionFailed");
+}
+
+#[test]
+fn assertions_are_counted_only_in_the_test_body() {
+    let result = php(
+        "",
+        r#"
+out([
+    'body' => in_test(static function (): void { assert_true(true); assert_no_exception(); })['assertions'],
+    'setup' => in_test(static fn () => assert_true(true), Phase::Setup)['assertions'],
+    'cleanup' => in_test(static fn () => assert_true(true), Phase::Cleanup)['assertions'],
+]);
+"#,
+    )
+    .line();
+
+    assert_eq!(
+        result,
+        serde_json::json!({"body": 2, "setup": 0, "cleanup": 0})
+    );
+}
+
+#[test]
+fn assertion_failure_in_setup_or_cleanup_has_that_kind() {
+    let result = php(
+        "",
+        r#"
+out([
+    in_test(static fn () => assert_true(false), Phase::Setup)['failures'][0]['kind'],
+    in_test(static fn () => assert_true(false), Phase::Cleanup)['failures'][0]['kind'],
+]);
+"#,
+    )
+    .line();
+
+    assert_eq!(result, serde_json::json!(["setup", "cleanup"]));
+}
+
+#[test]
+fn cleanup_and_context_outside_a_test_are_errors() {
+    let result = php(
+        "final class Box { public int $value = 0; }\n",
+        r#"
+$errors = [];
+foreach ([static fn () => cleanup(static fn () => null), static fn () => context(Box::class)] as $call) {
+    try {
+        $call();
+        $errors[] = null;
+    } catch (\Throwable $error) {
+        $errors[] = $error::class;
+    }
+}
+out($errors);
+"#,
+    )
+    .line();
+
+    assert_eq!(
+        result,
+        serde_json::json!(["LogicException", "LogicException"])
+    );
+}
+
+#[test]
+fn context_is_one_instance_per_class_within_a_test_and_new_in_the_next() {
+    let result = php(
+        "final class Box { public int $value = 0; }\n",
+        r#"
+$first = in_test(static function (): array {
+    context(Box::class)->value = 5;
+    return [context(Box::class)->value, context('\Box') === context(Box::class)];
+})['returned'];
+$second = in_test(static fn () => context(Box::class)->value)['returned'];
+$anonymous = in_test(static function (): bool {
+    $class = (new class { public int $n = 0; })::class;
+    context($class)->n = 3;
+    return context($class)->n === 3;
+})['returned'];
+out([$first, $second, $anonymous]);
+"#,
+    )
+    .line();
+
+    assert_eq!(result, serde_json::json!([[5, true], 0, true]));
+}
+
+#[test]
+fn context_of_a_class_whose_constructor_needs_arguments_throws() {
+    let result = php(
+        "final class NeedsArgument { public function __construct(public int $n) {} }\n",
+        "out(in_test(static fn () => context(NeedsArgument::class)));\n",
+    )
+    .line();
+
+    assert_eq!(result["thrown"], "ArgumentCountError");
+}
+
+#[test]
+fn cleanup_registers_callables_on_the_running_test() {
+    let result = php(
+        "",
+        r#"
+$test = Runtime::begin();
+cleanup(static fn () => 'a');
+cleanup(static fn () => 'b');
+Runtime::end();
+out(array_map(static fn (callable $fn) => $fn(), $test->cleanups));
+"#,
+    )
+    .line();
+
+    assert_eq!(result, serde_json::json!(["a", "b"]));
+}
+
+#[test]
+fn expected_and_actual_are_php_like_and_cut_short() {
+    let lines = php(
+        VALUE_CLASSES,
+        r#"
+$cycle = new Node(1); $cycle->next = $cycle;
+$deep = []; for ($i = 0; $i < 20; $i++) { $deep = [$deep]; }
+foreach ([
+    ['list' => [1, 'a'], 'map' => ['k' => true]],
+    new Money(100),
+    $cycle,
+    str_repeat('x', 100000),
+    range(1, 1000),
+    $deep,
+    "改行\nと\xE9",
+] as $value) {
+    $failure = in_test(static fn () => assert_eq($value, null))['failures'][0];
+    out($failure['expected']);
+}
+"#,
+    )
+    .lines();
+
+    let texts: Vec<&str> = lines.iter().map(|l| l.as_str().unwrap()).collect();
+    assert!(
+        texts[0].contains("'list'") && texts[0].contains("'a'"),
+        "{}",
+        texts[0]
+    );
+    assert!(
+        texts[1].contains("Money") && texts[1].contains("100"),
+        "{}",
+        texts[1]
+    );
+    assert!(texts[2].contains("Node"), "{}", texts[2]);
+    for text in &texts[3..6] {
+        assert!(text.len() < 30000, "{}", text.len());
+    }
+    // 制御文字と UTF-8 として正しくないバイトは、エスケープで書く
+    assert!(
+        texts[6].contains("\\n") && texts[6].contains("\\xE9"),
+        "{}",
+        texts[6]
+    );
+}

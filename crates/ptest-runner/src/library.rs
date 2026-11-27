@@ -23,6 +23,22 @@ const FILES: &[(&str, &str)] = &[
         "src/attributes.php",
         include_str!("../../../php/src/attributes.php"),
     ),
+    (
+        "src/runtime.php",
+        include_str!("../../../php/src/runtime.php"),
+    ),
+    (
+        "src/equality.php",
+        include_str!("../../../php/src/equality.php"),
+    ),
+    (
+        "src/export.php",
+        include_str!("../../../php/src/export.php"),
+    ),
+    (
+        "src/functions.php",
+        include_str!("../../../php/src/functions.php"),
+    ),
 ];
 
 /// ライブラリを書き出せなかった。
