@@ -438,6 +438,7 @@ final class TestFunction
         $start = hrtime(true);
         $test = Runtime::begin();
         $outside = get_error_handler();
+        $reporting = error_reporting();
         set_error_handler(Errors::inside($test), Errors::HANDLED);
         ob_start();
         $level = ob_get_level();
@@ -480,6 +481,7 @@ final class TestFunction
 
         $output = self::collectOutput($level);
         Errors::restore($outside);
+        error_reporting($reporting);
         Runtime::end();
 
         if ($setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {

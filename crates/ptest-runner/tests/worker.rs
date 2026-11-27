@@ -1192,3 +1192,19 @@ fn context_returns_the_same_instance_for_a_class_and_its_alias() {
     assert_eq!(result.failures, Vec::new());
     session.quit();
 }
+
+#[test]
+fn error_reporting_changed_by_a_test_does_not_hide_warnings_of_the_next_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function quiet(): void { error_reporting(0); assert_true(true); }\n\
+         #[Test] function warns(): void { $a = []; $a['x']; assert_true(true); }\n",
+    );
+
+    let quiet = session.result(test("quiet"));
+    let warns = session.result(test("warns"));
+
+    assert_eq!(quiet.failures, Vec::new());
+    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
+    session.quit();
+}
