@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use php_ast::Span;
 use php_ast::ast::{
     Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
     FunctionDecl, Ident, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
@@ -18,7 +17,6 @@ use php_rs_parser::source_map::SourceMap;
 use php_rs_parser::{ParseOptions, PhpVersion};
 
 use super::attribute::{ArgError, AttrArgs, AttrKind, CaseFact, CaseKey, read_args};
-use super::source::{NotUtf8, Source};
 use crate::php_version::SyntaxVersion;
 
 /// 1つのファイルから集めた情報。
@@ -137,21 +135,11 @@ fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
     }
 }
 
-/// ファイルのバイト列を解析して情報を集める。宣言、名前空間、`use` の名前に UTF-8 として正しく
-/// ないバイトがあれば、その位置の誤りを返す。
-pub fn collect_bytes(bytes: &[u8], syntax: SyntaxVersion) -> Result<Facts, SyntaxError> {
-    collect_source(&Source::from_bytes(bytes), syntax)
-}
-
 /// ソースを解析して情報を集める。解析できなければ、最初の誤りの位置を返す。
 pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError> {
-    collect_source(&Source::from(source), syntax)
-}
-
-fn collect_source(source: &Source, syntax: SyntaxVersion) -> Result<Facts, SyntaxError> {
     let arena = php_rs_parser::bumpalo::Bump::new();
     let options = ParseOptions::default().version(parser_version(syntax));
-    let result = php_rs_parser::parse_arena_with(&arena, source.text(), &options);
+    let result = php_rs_parser::parse_arena_with(&arena, source, &options);
     if let Some(error) = result.errors.first() {
         return Err(SyntaxError {
             line: line_of(&result.source_map, error.span().start),
@@ -168,17 +156,10 @@ fn collect_source(source: &Source, syntax: SyntaxVersion) -> Result<Facts, Synta
         scope: 0,
         imports: Vec::new(),
         names: Vec::new(),
-        first_invalid_name: None,
         facts: Facts::default(),
     };
     for stmt in result.program.stmts.iter() {
         let ControlFlow::Continue(()) = collector.visit_stmt(stmt);
-    }
-    if let Some(at) = collector.first_invalid_name {
-        return Err(SyntaxError {
-            line: collector.line(at),
-            message: "名前空間、use、関数・クラス・定数の名前に、UTF-8 として正しくないバイトがあります。ファイルを UTF-8 で書いてください".to_owned(),
-        });
     }
     if let Some(error) = first_import_collision(&collector.imports, &collector.names) {
         return Err(error);
@@ -361,7 +342,7 @@ fn line_of(lines: &SourceMap, offset: u32) -> u32 {
 }
 
 struct Collector<'a> {
-    source: &'a Source,
+    source: &'a str,
     lines: &'a SourceMap,
     resolver: NameResolver,
     /// 今いる関数・メソッド・クロージャの本体の深さ。
@@ -375,8 +356,6 @@ struct Collector<'a> {
     imports: Vec<Import>,
     /// 取り込みとの重なりを見るための、宣言した名前。
     names: Vec<Declared>,
-    /// UTF-8 として正しくない名前のうち、最初のものの位置。
-    first_invalid_name: Option<u32>,
     facts: Facts,
 }
 
@@ -406,7 +385,7 @@ impl Collector<'_> {
     /// 宣言の行として報告する行になる。
     fn keyword_line(&self, stmt: &Stmt<'_, '_>, name: Ident<'_>, keyword: TokenKind) -> u32 {
         let name_start = name.span.start;
-        let mut lexer = Lexer::new_at(self.source.text(), stmt.span.start as usize);
+        let mut lexer = Lexer::new_at(self.source, stmt.span.start as usize);
         let mut found = name_start;
         loop {
             let token = lexer.next_token();
@@ -421,7 +400,7 @@ impl Collector<'_> {
     }
 
     fn record_function(&mut self, stmt: &Stmt<'_, '_>, function: &FunctionDecl<'_, '_>) -> usize {
-        let name = self.name(function.name.span);
+        let name = function.name.or_error().to_owned();
         let required_params = function
             .params
             .iter()
@@ -443,10 +422,9 @@ impl Collector<'_> {
     }
 
     fn record_class_like(&mut self, kind: ClassLikeKind, stmt: &Stmt<'_, '_>, ident: Ident<'_>) {
-        if ident.as_str().is_none() {
+        let Some(name) = ident.as_str() else {
             return;
-        }
-        let name = &self.name(ident.span);
+        };
         let offset = stmt.span.start;
         let (what, keyword) = match kind {
             ClassLikeKind::Class => ("クラス", TokenKind::Class),
@@ -465,43 +443,6 @@ impl Collector<'_> {
         self.facts.class_likes.push(fact);
     }
 
-    /// 名前の字句の文字列。UTF-8 として正しくなければ、その位置を覚えて空の名前を返す
-    /// (そのときファイルは誤りになるので、空の名前が外に出ることはない)。
-    fn name(&mut self, span: Span) -> String {
-        match self.source.token(span) {
-            Ok(text) => text.to_owned(),
-            Err(NotUtf8) => {
-                if self
-                    .first_invalid_name
-                    .is_none_or(|first| span.start < first)
-                {
-                    self.first_invalid_name = Some(span.start);
-                }
-                String::new()
-            }
-        }
-    }
-
-    /// `start` から `end` までの、コメントでない字句を名前として確かめる。
-    fn check_name_tokens(&mut self, start: u32, end: u32) {
-        let mut lexer = Lexer::new_at(self.source.text(), start as usize);
-        loop {
-            let token = lexer.next_token();
-            if token.kind == TokenKind::Eof || token.span.start >= end {
-                break;
-            }
-            if !matches!(
-                token.kind,
-                TokenKind::LineComment
-                    | TokenKind::HashComment
-                    | TokenKind::BlockComment
-                    | TokenKind::DocComment
-            ) {
-                self.name(Span::new(token.span.start, token.span.end));
-            }
-        }
-    }
-
     fn declare(&mut self, kind: NameKind, what: &'static str, name: &str, offset: u32, line: u32) {
         self.names.push(Declared {
             kind,
@@ -518,23 +459,16 @@ impl Collector<'_> {
         let StmtKind::Use(declaration) = &stmt.kind else {
             return;
         };
-        // まとめた取り込み(`use A\{B, C}`)の共通の部分は、どの項目の範囲にも入らない
-        if let Some(first) = declaration.uses.first() {
-            self.check_name_tokens(stmt.span.start, first.name.span().start);
-        }
         for item in declaration.uses.iter() {
-            self.name(item.name.span());
-            let alias = item.alias.map(|alias| self.name(alias.span));
             let kind = match item.kind.unwrap_or(declaration.kind) {
                 UseKind::Function => NameKind::Function,
                 UseKind::Const => NameKind::Const,
                 // UseKind::Normal。種類が増えたときも、クラスの取り込みとして扱う
                 _ => NameKind::Class,
             };
-            // まとめた取り込みでは、共通の部分と項目をつないだ名前になる。どちらの字句も上で確かめた
             let target = item.name.join_parts().trim_start_matches('\\').to_owned();
-            let local = match alias {
-                Some(alias) => alias,
+            let local = match item.alias.and_then(|a| a.as_str()) {
+                Some(alias) => alias.to_owned(),
                 None => target.rsplit('\\').next().unwrap_or(&target).to_owned(),
             };
             self.imports.push(Import {
@@ -571,9 +505,6 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             StmtKind::Namespace(namespace) => {
                 self.resolver.observe_stmt(stmt);
                 self.scope += 1;
-                if let Some(name) = &namespace.name {
-                    self.name(name.span());
-                }
                 if let NamespaceBody::Braced(block) = &namespace.body {
                     for inner in block.stmts.iter() {
                         self.visit_stmt(inner)?;
@@ -617,8 +548,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             StmtKind::Const(items) => {
                 let line = self.line(stmt.span.start);
                 for item in items.iter() {
-                    if item.name.as_str().is_some() {
-                        let name = &self.name(item.name.span);
+                    if let Some(name) = item.name.as_str() {
                         self.declare(NameKind::Const, "定数", name, stmt.span.start, line);
                     }
                 }
@@ -732,7 +662,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 kind,
                 target,
                 line: self.line(attribute.span.start),
-                args: read_args(kind, attribute, self.source, &|name| match self
+                args: read_args(kind, attribute, &|name| match self
                     .resolver
                     .resolve_name(name, NameContext::Class)
                 {
@@ -1237,92 +1167,19 @@ function variadic(int $a, int ...$rest): void {}
         }
     }
 
-    fn collect_raw(source: &[u8]) -> Result<Facts, SyntaxError> {
-        collect_bytes(source, SyntaxVersion::Php85)
-    }
-
-    #[test]
-    fn bytes_that_are_not_utf8_in_a_declared_or_imported_name_are_a_syntax_error_at_that_line() {
-        let header = b"<?php\nnamespace N;\nuse Ptest\\Test;\n";
-        for (body, line) in [
-            (&b"\nfunction f\xE9(): void {}\n"[..], 5),
-            (b"class C\xE9 {}\n", 4),
-            (b"interface I\xE9 {}\n", 4),
-            (b"const K\xE9 = 1;\n", 4),
-            (b"use Other\\A\xE9;\n", 4),
-            (b"use Other\\A as B\xE9;\n", 4),
-            (b"use function Other\\f\xE9;\n", 4),
-            (b"use Other\xE9\\{A};\n", 4),
-            (b"use Other\\ /* \xE9 */ {A\xE9};\n", 4),
-        ] {
-            let source = [&header[..], body].concat();
-
-            let error = collect_raw(&source).expect_err(&String::from_utf8_lossy(body));
-
-            assert_eq!(error.line, line, "{}", String::from_utf8_lossy(body));
-        }
-        let namespace = collect_raw(b"<?php\n\nnamespace N\xE9;\nfunction f(): void {}\n");
-        assert_eq!(namespace.map_err(|e| e.line), Err(3));
-    }
-
-    #[test]
-    fn names_that_differ_only_in_bytes_that_are_not_utf8_are_reported_not_compared() {
-        let php_accepts = collect_raw(b"<?php\nnamespace N;\nuse P\\A\xE9;\nclass A\xE8 {}\n");
-        let php_rejects = collect_raw(b"<?php\nnamespace N\xE9;\nuse N\xE8\\A;\nclass A {}\n");
-
-        assert_eq!(php_accepts.map_err(|e| e.line), Err(3));
-        assert_eq!(php_rejects.map_err(|e| e.line), Err(2));
-    }
-
-    #[test]
-    fn bytes_that_are_not_utf8_elsewhere_are_not_an_error() {
-        let source = b"<?php
-namespace N;
-use Ptest\\{Cases, Test};
-// comment \xE9
-/* block \xE9 */
-#[Test] function t(): void { $s = \"\xE9\"; echo '\xE8'; }
-#[Test, Cases([[\"\xE9\"]])] function c(string $a): void {}
-#[\\Other\\Attr('\xE9')] function helper(): void {}
-use /* \xE9 */ Other\\{A};
-";
-
-        let result = collect_raw(source);
-
-        let ids: Vec<_> = tests_in(&result.unwrap())
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
-        assert_eq!(ids, vec!["N\\t", "N\\c"]);
-    }
-
     #[test]
     fn string_values_that_decode_to_valid_utf8_are_read_whatever_their_escapes() {
-        let tests = tests_in(
-            &collect_raw(
-                b"<?php
+        let tests = tests_in(&facts(
+            "<?php
 use Ptest\\{Cases, Test};
 #[Test(\"caf\\xC3\\xA9\")] function a(): void {}
 #[Test(\"caf\\u{e9}\")] function b(): void {}
-#[Test('\xEF\xBF\xBD')] function c(): void {}
-#[Test, Cases([[\"\\xE9\"], [\"\xE9\"]])] function d(string $s): void {}
+#[Test, Cases([[\"\\xE9\"]])] function d(string $s): void {}
 ",
-            )
-            .unwrap(),
-        );
+        ));
 
         let names: Vec<_> = tests.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["café", "café", "\u{FFFD}", "d"]);
-    }
-
-    #[test]
-    fn replacement_character_written_in_valid_utf8_is_an_ordinary_name() {
-        let valid = collect_raw("<?php\nfunction a\u{FFFD}(): void {}\n".as_bytes());
-        let with_invalid_comment =
-            collect_raw(b"<?php\n// \xE9\nfunction a\xEF\xBF\xBD(): void {}\n");
-
-        assert_eq!(valid.unwrap().functions[0].name, "a\u{FFFD}");
-        assert_eq!(with_invalid_comment.unwrap().functions[0].name, "a\u{FFFD}");
+        assert_eq!(names, vec!["café", "café", "d"]);
     }
 
     #[test]

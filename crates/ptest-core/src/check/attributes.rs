@@ -317,7 +317,7 @@ fn arg_error_text(kind: AttrKind, error: ArgError) -> String {
         }
         ArgError::CaseSpread => "組の中に、展開や参照は使えません".to_owned(),
         ArgError::NotUtf8 => {
-            "表示名、理由、関数名、クラス名、組のキーは、エスケープを解釈した後の値も UTF-8 として正しい文字列で書いてください".to_owned()
+            "表示名、理由、関数名、組のキーは、エスケープを解釈した後の値も UTF-8 として正しい文字列で書いてください".to_owned()
         }
         ArgError::CaseElementKey => {
             "組の要素にキーは書けません。キーを付けずに、引数の順に並べてください".to_owned()

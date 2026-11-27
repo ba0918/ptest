@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::discovery::collect::{Facts, Placement};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
-use crate::problem::{Location, Problem, ProblemKind};
+use crate::problem::{Location, Problem, ProblemKind, path_text};
 
 /// 引数で指定した絞り込み。
 #[derive(Debug, Clone, Copy)]
@@ -106,7 +106,10 @@ fn parsed(discovery: &Discovery) -> impl Iterator<Item = (&DiscoveredFile, &Fact
         .iter()
         .filter_map(|file| match &file.content {
             FileContent::Parsed(facts) => Some((file, facts)),
-            FileContent::Syntax(_) | FileContent::Unreadable(_) => None,
+            FileContent::Syntax(_)
+            | FileContent::NotUtf8 { .. }
+            | FileContent::PathNotUtf8
+            | FileContent::Unreadable(_) => None,
         })
 }
 
@@ -117,14 +120,14 @@ fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
         .map(|error| {
             let message = format!(
                 "ディレクトリ {} を読めません({})。読み取りの権限を確認してください。",
-                error.path.display(),
+                path_text(&error.path),
                 error.message
             );
             Problem::new(ProblemKind::Syntax, message, Vec::new())
         })
         .collect();
     for file in &discovery.files {
-        let path = file.file.path.display();
+        let path = path_text(&file.file.path);
         match &file.content {
             FileContent::Parsed(_) => {}
             FileContent::Syntax(error) => problems.push(Problem::new(
@@ -134,6 +137,20 @@ fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
                     error.message
                 ),
                 vec![location(file, error.line)],
+            )),
+            FileContent::NotUtf8 { line } => problems.push(Problem::new(
+                ProblemKind::Syntax,
+                format!(
+                    "{path} は UTF-8 として正しくないバイトを含んでいます。ファイルを UTF-8 で保存してください。UTF-8 でないバイトが必要な文字列は、\\xE9 のようなエスケープで書いてください。"
+                ),
+                vec![location(file, *line)],
+            )),
+            FileContent::PathNotUtf8 => problems.push(Problem::new(
+                ProblemKind::Syntax,
+                format!(
+                    "{path} のパスは UTF-8 として正しくありません。ファイル名とディレクトリ名を UTF-8 にしてください。"
+                ),
+                vec![location(file, 1)],
             )),
             FileContent::Unreadable(error) => problems.push(Problem::new(
                 ProblemKind::Syntax,
@@ -262,7 +279,10 @@ mod tests {
             self
         }
 
-        fn file_bytes(self, relative: &str, bytes: &[u8]) -> Self {
+        /// `relative` は、UTF-8 として正しくないバイトも書けるようにバイト列で受け取る。
+        fn file_bytes(self, relative: &[u8], bytes: &[u8]) -> Self {
+            use std::os::unix::ffi::OsStrExt;
+            let relative = std::ffi::OsStr::from_bytes(relative);
             fs::write(self.root().join(relative), bytes).unwrap();
             self
         }
@@ -668,13 +688,9 @@ mod tests {
             b"#[Test, CasesFrom(\"r\\xE9\")]\nfunction t(int $a): void {}\n",
             b"#[Test, Cases([\"k\\xE9\" => [1]])]\nfunction t(int $a): void {}\n",
             b"#[Test, Cases([\"k\\xE9\" => [1], \"k\\xE8\" => [2]])]\nfunction t(int $a): void {}\n",
-            b"#[Test('caf\xE9')]\nfunction t(): void {}\n",
-            b"#[Test, Cases(['k\xE9' => [1]])]\nfunction t(int $a): void {}\n",
-            b"#[Test, Throws(\\E\xE9::class)]\nfunction t(): void {}\n",
-            b"#[Test(\"caf\\xC3\xA9\")]\nfunction t(): void {}\n",
         ] {
             let shown = String::from_utf8_lossy(body);
-            let project = Project::new().file_bytes("tests/t.php", &[header, body].concat());
+            let project = Project::new().file_bytes(b"tests/t.php", &[header, body].concat());
 
             let problems = project.problems();
 
@@ -685,48 +701,52 @@ mod tests {
     }
 
     #[test]
-    fn heredoc_and_nowdoc_labels_are_not_part_of_the_value() {
-        let project = Project::new().file_bytes(
-            "tests/t.php",
-            b"<?php\nnamespace N;\nuse Ptest\\Test;\n#[Test(<<<X\xE9\n  ok\n  X\xE9)]\nfunction h(): void {}\n#[Test(<<<'Y\xE9'\n  ok\n  Y\xE9)]\nfunction n(): void {}\n",
-        );
-
-        assert_eq!(
-            project.check(&[], None),
-            Ok(vec!["N\\h".to_owned(), "N\\n".to_owned()])
-        );
-    }
-
-    #[test]
-    fn raw_byte_that_is_not_utf8_in_a_heredoc_body_is_an_attribute_error() {
-        let project = Project::new().file_bytes(
-            "tests/t.php",
-            b"<?php\nuse Ptest\\Test;\n#[Test(<<<X\n  o\xE9k\n  X)]\nfunction h(): void {}\n",
-        );
+    fn file_that_is_not_utf8_is_one_syntax_error_and_left_out_of_other_checks() {
+        let project = Project::new()
+            .file_bytes(
+                b"tests/a.php",
+                b"<?php\nfunction same(): void {}\n/* \xE9 */\n#[\\Ptest\\Skip] function s(): void {}\n",
+            )
+            .file("tests/b.php", "<?php\nfunction same(): void {}\n");
 
         let problems = project.problems();
 
-        assert_eq!(
-            kinds(&problems),
-            vec![ProblemKind::Attribute],
-            "{problems:?}"
-        );
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax], "{problems:?}");
+        assert_eq!(problems[0].locations, vec![at("tests/a.php", 3)]);
     }
 
     #[test]
-    fn comments_inside_attribute_arguments_are_not_read() {
-        let project = Project::new().file_bytes(
+    fn php_file_whose_path_is_not_utf8_is_one_syntax_error_and_left_out_of_other_checks() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let project = Project::new()
+            .file_bytes(b"tests/b.php", b"<?php\nfunction same(): void {}\n")
+            .file_bytes(b"tests/caf\xE9.php", b"<?php\nfunction same(): void {}\n");
+
+        let problems = project.problems();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Syntax], "{problems:?}");
+        let path = PathBuf::from(OsStr::from_bytes(b"tests/caf\xE9.php"));
+        assert_eq!(
+            problems[0].locations,
+            vec![Location {
+                file: path,
+                line: 1
+            }]
+        );
+        assert!(!problems[0].message.contains('\u{FFFD}'), "{problems:?}");
+    }
+
+    #[test]
+    fn replacement_character_written_in_valid_utf8_is_an_ordinary_character() {
+        let project = Project::new().file(
             "tests/t.php",
-            b"<?php\nnamespace N;\nuse Ptest\\{Cases, Test, Throws};\n#[Test, Throws(\\E /* \xE9 */ ::class)] function t(): void {}\n#[Test, Throws(\\E::/* \xE9 */class)] function u(): void {}\n#[Test, Cases([- /* \xE9 */ 1 => [1]])] function c(int $a): void {}\n",
+            "<?php\nnamespace N;\nuse Ptest\\Test;\n// \u{FFFD}\n#[Test('\u{FFFD}')] function a\u{FFFD}(): void {}\n",
         );
 
         assert_eq!(
             project.check(&[], None),
-            Ok(vec![
-                "N\\t".to_owned(),
-                "N\\u".to_owned(),
-                "N\\c[0]".to_owned()
-            ])
+            Ok(vec!["N\\a\u{FFFD}".to_owned()])
         );
     }
 

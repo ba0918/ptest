@@ -297,6 +297,35 @@ fn text_errors_go_to_standard_error() {
 }
 
 #[test]
+fn path_that_is_not_utf8_is_shown_with_its_invalid_bytes_escaped() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let project = Project::new();
+    fs::write(
+        project
+            .dir
+            .path()
+            .join(OsStr::from_bytes(b"tests/caf\xE9.php")),
+        format!("{HEADER}#[Test] function t(): void {{}}\n"),
+    )
+    .expect("ファイルを書ける");
+
+    let (lines, code) = project.jsonl(&[]);
+    let text = project.run(&[]);
+
+    assert_eq!(code, Some(2));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["kind"], "syntax");
+    assert_eq!(
+        lines[0]["locations"],
+        serde_json::json!([{"file": "tests/caf\\xE9.php", "line": 1}])
+    );
+    let stderr = String::from_utf8(text.stderr).expect("標準エラー出力は UTF-8");
+    assert!(stderr.contains("tests/caf\\xE9.php"), "{stderr}");
+    assert!(!stderr.contains('\u{FFFD}'), "{stderr}");
+}
+
+#[test]
 fn text_list_shows_name_place_before_each_isolated_skip_and_cases_from() {
     let project = Project::new().file(
         "tests/t.php",

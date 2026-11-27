@@ -15,6 +15,8 @@ pub struct SourceFile {
     pub real: PathBuf,
     /// 探す途中で、読める通常のファイルではないと分かった理由(リンク切れ、リンクの循環など)。
     pub unreadable: Option<String>,
+    /// テストのディレクトリからのパス(ファイル名と途中のディレクトリ名)が UTF-8 として正しいか。
+    pub utf8_path: bool,
 }
 
 /// 探す途中で読めなかったディレクトリ。
@@ -26,15 +28,25 @@ pub struct WalkError {
 }
 
 /// `dirs`(`root` からの相対パス)以下の、拡張子が `.php` のファイルを、パスのバイト列の昇順に返す。
-/// ディレクトリへのシンボリックリンクはたどらない。実体が同じファイルは1回だけ返す。
+/// ディレクトリへのシンボリックリンクはたどらない。実体が同じファイルは1回だけ返す(パスが UTF-8 として
+/// 正しくない項目は除く)。
 /// 拡張子が `.php` でリンクの先が通常のファイルでないもの(ディレクトリを除く)と、種類を取得できない
-/// 項目も、`unreadable` に理由を入れて返す。
+/// 項目も、`unreadable` に理由を入れて返す。`dirs` より下のパスが UTF-8 として正しくないファイルも、
+/// `utf8_path` を偽にして返す。
 pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkError>) {
     let root = normalize(root);
     let mut found = Vec::new();
     let mut errors = Vec::new();
     for dir in dirs {
-        walk(&root, &normalize(&root.join(dir)), &mut found, &mut errors);
+        let top = normalize(&root.join(dir));
+        let start = found.len();
+        walk(&root, &top, &mut found, &mut errors);
+        for file in &mut found[start..] {
+            file.utf8_path = file
+                .absolute
+                .strip_prefix(&top)
+                .is_ok_and(|below| below.to_str().is_some());
+        }
     }
     found.sort_by(|a: &SourceFile, b: &SourceFile| {
         a.path
@@ -42,8 +54,16 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
             .as_encoded_bytes()
             .cmp(b.path.as_os_str().as_encoded_bytes())
     });
+    // パスの正しくない項目は、実体が同じでも項目ごとに報告する。そのために、正しいパスの項目とは別に数える
     let mut seen = HashSet::new();
-    found.retain(|file| seen.insert(file.real.clone()));
+    found.retain(|file| {
+        let key = if file.utf8_path {
+            &file.real
+        } else {
+            &file.absolute
+        };
+        seen.insert((file.utf8_path, key.clone()))
+    });
     (found, errors)
 }
 
@@ -87,6 +107,7 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<W
                     real: fs::canonicalize(&path).unwrap_or_else(|_| path.clone()),
                     absolute: path,
                     unreadable: None,
+                    utf8_path: true,
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => found.push(unreadable(
@@ -106,6 +127,7 @@ fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
         real: path.clone(),
         absolute: path,
         unreadable: Some(reason),
+        utf8_path: true,
     }
 }
 

@@ -3,7 +3,6 @@
 pub mod attribute;
 pub mod collect;
 pub mod files;
-pub mod source;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,6 +17,12 @@ use files::{SourceFile, WalkError};
 pub enum FileContent {
     Parsed(Facts),
     Syntax(SyntaxError),
+    /// 中身が UTF-8 として正しくない。`line` は最初の正しくないバイトの行。
+    NotUtf8 {
+        line: u32,
+    },
+    /// テストのディレクトリからのパスが UTF-8 として正しくない。中身は読まない。
+    PathNotUtf8,
     /// ファイルを読めなかった。
     Unreadable(String),
 }
@@ -37,7 +42,10 @@ impl DiscoveredFile {
                 .attributes
                 .iter()
                 .any(|a| a.kind == AttrKind::Test && matches!(a.target, Target::Function(_))),
-            FileContent::Syntax(_) | FileContent::Unreadable(_) => false,
+            FileContent::Syntax(_)
+            | FileContent::NotUtf8 { .. }
+            | FileContent::PathNotUtf8
+            | FileContent::Unreadable(_) => false,
         }
     }
 
@@ -45,7 +53,10 @@ impl DiscoveredFile {
     pub fn tests(&self) -> Vec<TestInfo> {
         match &self.content {
             FileContent::Parsed(facts) => collect::tests_in(facts),
-            FileContent::Syntax(_) | FileContent::Unreadable(_) => Vec::new(),
+            FileContent::Syntax(_)
+            | FileContent::NotUtf8 { .. }
+            | FileContent::PathNotUtf8
+            | FileContent::Unreadable(_) => Vec::new(),
         }
     }
 }
@@ -65,20 +76,40 @@ pub fn discover(root: &Path, test_dirs: &[PathBuf], syntax: SyntaxVersion) -> Di
     let files = sources
         .into_iter()
         .map(|file| {
-            let content = match &file.unreadable {
-                Some(reason) => FileContent::Unreadable(reason.clone()),
-                None => match fs::read(&file.absolute) {
-                    Ok(bytes) => match collect::collect_bytes(&bytes, syntax) {
-                        Ok(facts) => FileContent::Parsed(facts),
-                        Err(error) => FileContent::Syntax(error),
-                    },
+            let content = if !file.utf8_path {
+                FileContent::PathNotUtf8
+            } else if let Some(reason) = &file.unreadable {
+                FileContent::Unreadable(reason.clone())
+            } else {
+                match fs::read(&file.absolute) {
+                    Ok(bytes) => content_of(&bytes, syntax),
                     Err(error) => FileContent::Unreadable(error.to_string()),
-                },
+                }
             };
             DiscoveredFile { file, content }
         })
         .collect();
     Discovery { files, walk_errors }
+}
+
+/// ファイルの中身を解析する。UTF-8 として正しくなければ解析しない。
+fn content_of(bytes: &[u8], syntax: SyntaxVersion) -> FileContent {
+    match std::str::from_utf8(bytes) {
+        Ok(source) => match collect::collect(source, syntax) {
+            Ok(facts) => FileContent::Parsed(facts),
+            Err(error) => FileContent::Syntax(error),
+        },
+        Err(error) => {
+            // 解析器の行と同じく、改行(LF)で行を数える
+            let newlines = bytes[..error.valid_up_to()]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            FileContent::NotUtf8 {
+                line: u32::try_from(newlines + 1).unwrap_or(u32::MAX),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -150,21 +181,56 @@ mod tests {
     }
 
     #[test]
-    fn file_whose_name_has_bytes_that_are_not_utf8_is_kept_with_a_syntax_error() {
+    fn file_whose_content_is_not_utf8_is_not_parsed_and_gives_the_line_of_the_first_invalid_byte() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("tests")).unwrap();
         fs::write(
             dir.path().join("tests/latin1.php"),
-            b"<?php\nuse Ptest\\Test;\n#[Test] function caf\xE9(): void {}\n",
+            b"<?php\nuse Ptest\\Test;\n// caf\xE9\n#[Test] function t(): void { echo '\xE8'; }\n",
         )
         .unwrap();
 
         let files = discover_tests(dir.path());
 
-        assert!(
-            matches!(files[0].content, FileContent::Syntax(ref e) if e.line == 3),
-            "{:?}",
-            files[0].content
+        assert_eq!(files[0].content, FileContent::NotUtf8 { line: 3 });
+    }
+
+    #[test]
+    fn php_file_whose_path_is_not_utf8_is_not_read_and_other_files_are_ignored() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tests = dir.path().join("tests");
+        let named = |bytes: &[u8]| tests.join(OsStr::from_bytes(bytes));
+        fs::create_dir_all(named(b"d\xE9")).unwrap();
+        fs::write(named(b"caf\xE9.php"), "<?php\n").unwrap();
+        fs::write(named(b"d\xE9/a.php"), "<?php\n").unwrap();
+        fs::write(named(b"n\xE9.txt"), "").unwrap();
+        std::os::unix::fs::symlink(tests.join("missing.php"), named(b"l\xE9.php")).unwrap();
+        fs::write(tests.join("b.php"), "<?php\n").unwrap();
+        // 同じ実体へのリンクは、パスの順で前にあっても後にあっても報告し、正しいパスのファイルも残す
+        std::os::unix::fs::symlink(tests.join("b.php"), named(b"A\xE9.php")).unwrap();
+        std::os::unix::fs::symlink(tests.join("b.php"), named(b"z\xE9.php")).unwrap();
+
+        let files = discover_tests(dir.path());
+
+        let found: Vec<_> = files
+            .iter()
+            .map(|f| {
+                let path = f.file.path.as_os_str().as_encoded_bytes();
+                (path, f.content == FileContent::PathNotUtf8)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (&b"tests/A\xE9.php"[..], true),
+                (&b"tests/b.php"[..], false),
+                (&b"tests/caf\xE9.php"[..], true),
+                (&b"tests/d\xE9/a.php"[..], true),
+                (&b"tests/l\xE9.php"[..], true),
+                (&b"tests/z\xE9.php"[..], true),
+            ]
         );
     }
 

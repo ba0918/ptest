@@ -1,12 +1,12 @@
 //! 結果を出力の形式に合わせて文字列にする。
 
 use ptest_core::check::SelectedTest;
-use ptest_core::problem::{Location, Problem};
+use ptest_core::problem::{Location, Problem, path_text};
 use serde::Serialize;
 
 #[derive(Serialize)]
-struct LocationLine<'a> {
-    file: std::borrow::Cow<'a, str>,
+struct LocationLine {
+    file: String,
     line: u32,
 }
 
@@ -16,12 +16,12 @@ struct ErrorLine<'a> {
     line_type: &'static str,
     kind: &'static str,
     message: &'a str,
-    locations: Vec<LocationLine<'a>>,
+    locations: Vec<LocationLine>,
 }
 
-fn location_line(location: &Location) -> LocationLine<'_> {
+fn location_line(location: &Location) -> LocationLine {
     LocationLine {
-        file: location.file.to_string_lossy(),
+        file: path_text(&location.file),
         line: location.line,
     }
 }
@@ -43,7 +43,7 @@ pub fn error_text(problem: &Problem) -> String {
     for location in &problem.locations {
         text.push_str(&format!(
             "  --> {}:{}\n",
-            location.file.to_string_lossy(),
+            path_text(&location.file),
             location.line
         ));
     }
@@ -56,7 +56,7 @@ struct TestLine<'a> {
     line_type: &'static str,
     id: &'a str,
     name: &'a str,
-    file: std::borrow::Cow<'a, str>,
+    file: String,
     line: u32,
     before_each: &'a [String],
     isolated: bool,
@@ -70,7 +70,7 @@ pub fn test_line(test: &SelectedTest) -> String {
         line_type: "test",
         id: &test.id,
         name: &test.name,
-        file: test.file.to_string_lossy(),
+        file: path_text(&test.file),
         line: test.line,
         before_each: &test.before_each,
         isolated: test.isolated,
@@ -82,12 +82,7 @@ pub fn test_line(test: &SelectedTest) -> String {
 
 /// 対象のテスト1件を、`ptest list` の text 形式にする(末尾に改行を含む)。
 pub fn test_text(test: &SelectedTest) -> String {
-    let mut text = format!(
-        "{}  ({}:{})\n",
-        test.id,
-        test.file.to_string_lossy(),
-        test.line
-    );
+    let mut text = format!("{}  ({}:{})\n", test.id, path_text(&test.file), test.line);
     if test.name != test.id {
         text.push_str(&format!("    表示名: {}\n", test.name));
     }

@@ -1,6 +1,6 @@
 //! 実行前のエラーとして報告する問題。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// 問題の種類。出力の `kind` の値に対応する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,6 +43,18 @@ pub struct Problem {
     /// 問題の説明と直し方。
     pub message: String,
     pub locations: Vec<Location>,
+}
+
+/// 出力に書くパスの文字列。UTF-8 として正しくないバイトは、1バイトずつ `\xHH` で表す。
+pub fn path_text(path: &Path) -> String {
+    let mut text = String::new();
+    for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+        text.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            text.push_str(&format!("\\x{byte:02X}"));
+        }
+    }
+    text
 }
 
 impl Problem {
