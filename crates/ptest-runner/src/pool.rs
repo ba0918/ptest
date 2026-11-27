@@ -312,20 +312,29 @@ impl Driver<'_> {
             CasesRequest::Listed { selected, .. } => selected.clone(),
         };
         let mut received = 0;
+        let mut check = ReplyCheck::new(&request.cases);
         let mut running = Running {
             file,
             test,
             case: order.first().copied(),
         };
         self.send(worker, &Command::Run(request.clone()), Some(running))?;
+        let mismatch =
+            |running, reason: String| self.stopped(Some(running), StopReason::Unexpected(reason));
         loop {
             match self.receive(worker, Some(running))? {
                 Reply::Cases { labels } => {
+                    check
+                        .cases(labels.len())
+                        .map_err(|reason| mismatch(running, reason))?;
                     order = (0..labels.len()).collect();
                     running.case = order.first().copied();
                     self.event(Event::Cases { file, test, labels });
                 }
                 Reply::Result(result) => {
+                    check
+                        .result(result.case)
+                        .map_err(|reason| mismatch(running, reason))?;
                     received += 1;
                     running.case = order.get(received).copied();
                     self.event(Event::Result {
@@ -335,7 +344,10 @@ impl Driver<'_> {
                         result,
                     });
                 }
-                Reply::Done => return Ok(()),
+                Reply::Done => {
+                    check.done().map_err(|reason| mismatch(running, reason))?;
+                    return Ok(());
+                }
                 Reply::Mismatch { message } => {
                     return Err(self.stopped(Some(running), StopReason::Mismatch(message)));
                 }
@@ -346,5 +358,186 @@ impl Driver<'_> {
                 | Reply::Notice(_)) => return Err(self.unexpected(Some(running), &reply)),
             }
         }
+    }
+}
+
+/// テスト関数1つへの返事が、頼んだ内容と合うかを確かめる。合わない返事(同じテストの結果が2回届く
+/// など)をそのまま数えると、別のテストの結果として報告したり、集計が対象の件数と合わなくなったりする。
+#[derive(Debug)]
+struct ReplyCheck {
+    expected: Expected,
+    /// 届いた結果の数。
+    received: usize,
+}
+
+#[derive(Debug)]
+enum Expected {
+    /// 組の無いテスト: `case` の無い結果がちょうど1件。
+    Single,
+    /// `#[Cases]`: 本体が選んだ組の位置の順に1件ずつ。
+    Listed(Vec<usize>),
+    /// `#[CasesFrom]` で組が分かる前: 組の一覧か、組が分かる前の失敗の結果1件。
+    FromUnknown,
+    /// `#[CasesFrom]` で組が分かった後: 組ごとに1件ずつ。要素は、その組の結果が届いたか。
+    FromKnown(Vec<bool>),
+}
+
+impl ReplyCheck {
+    fn new(cases: &CasesRequest) -> ReplyCheck {
+        let expected = match cases {
+            CasesRequest::None => Expected::Single,
+            CasesRequest::Listed { selected, .. } => Expected::Listed(selected.clone()),
+            CasesRequest::From(_) => Expected::FromUnknown,
+        };
+        ReplyCheck {
+            expected,
+            received: 0,
+        }
+    }
+
+    fn cases(&mut self, count: usize) -> Result<(), String> {
+        match self.expected {
+            Expected::FromUnknown if self.received == 0 => {
+                self.expected = Expected::FromKnown(vec![false; count]);
+                Ok(())
+            }
+            Expected::Single
+            | Expected::Listed(_)
+            | Expected::FromUnknown
+            | Expected::FromKnown(_) => Err("組の一覧が、来るはずのない場面で届きました".to_owned()),
+        }
+    }
+
+    fn result(&mut self, case: Option<usize>) -> Result<(), String> {
+        let fits = match (&mut self.expected, case) {
+            (Expected::Single | Expected::FromUnknown, None) => self.received == 0,
+            (Expected::Listed(selected), Some(case)) => selected.get(self.received) == Some(&case),
+            (Expected::FromKnown(seen), Some(case)) => match seen.get_mut(case) {
+                Some(seen @ false) => {
+                    *seen = true;
+                    true
+                }
+                Some(true) | None => false,
+            },
+            (Expected::Single | Expected::FromUnknown, Some(_))
+            | (Expected::Listed(_) | Expected::FromKnown(_), None) => false,
+        };
+        if !fits {
+            return Err(format!(
+                "頼んだ内容と合わない結果が届きました(組: {case:?}、それまでに届いた結果: {} 件)",
+                self.received
+            ));
+        }
+        self.received += 1;
+        Ok(())
+    }
+
+    fn done(&self) -> Result<(), String> {
+        let complete = match &self.expected {
+            Expected::Single | Expected::FromUnknown => self.received == 1,
+            Expected::Listed(selected) => self.received == selected.len(),
+            Expected::FromKnown(seen) => seen.iter().all(|&s| s),
+        };
+        if complete {
+            Ok(())
+        } else {
+            Err(format!(
+                "結果が揃わないまま、テストの終わりが届きました(届いた結果: {} 件)",
+                self.received
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(selected: &[usize]) -> CasesRequest {
+        CasesRequest::Listed {
+            labels: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+            selected: selected.to_vec(),
+        }
+    }
+
+    fn from() -> CasesRequest {
+        CasesRequest::From("provider".to_owned())
+    }
+
+    #[test]
+    fn test_without_cases_has_exactly_one_result() {
+        let mut once = ReplyCheck::new(&CasesRequest::None);
+        assert!(once.result(None).is_ok());
+        assert!(once.done().is_ok());
+
+        let mut twice = ReplyCheck::new(&CasesRequest::None);
+        assert!(twice.result(None).is_ok());
+        assert!(twice.result(None).is_err());
+
+        assert!(ReplyCheck::new(&CasesRequest::None).done().is_err());
+        assert!(ReplyCheck::new(&CasesRequest::None).result(Some(0)).is_err());
+        assert!(ReplyCheck::new(&CasesRequest::None).cases(1).is_err());
+    }
+
+    #[test]
+    fn listed_cases_have_one_result_per_selected_case_in_order() {
+        let mut check = ReplyCheck::new(&listed(&[0, 2]));
+        assert!(check.result(Some(0)).is_ok());
+        assert!(check.result(Some(2)).is_ok());
+        assert!(check.done().is_ok());
+
+        let mut extra = ReplyCheck::new(&listed(&[0]));
+        assert!(extra.result(Some(0)).is_ok());
+        assert!(extra.result(Some(0)).is_err());
+
+        assert!(ReplyCheck::new(&listed(&[0, 2])).result(Some(2)).is_err());
+        assert!(ReplyCheck::new(&listed(&[0])).result(None).is_err());
+        let mut missing = ReplyCheck::new(&listed(&[0, 2]));
+        assert!(missing.result(Some(0)).is_ok());
+        assert!(missing.done().is_err());
+    }
+
+    #[test]
+    fn cases_from_results_are_within_the_reported_cases_without_duplicates() {
+        let mut check = ReplyCheck::new(&from());
+        assert!(check.cases(2).is_ok());
+        assert!(check.result(Some(1)).is_ok());
+        assert!(check.result(Some(0)).is_ok());
+        assert!(check.done().is_ok());
+
+        let mut duplicate = ReplyCheck::new(&from());
+        assert!(duplicate.cases(2).is_ok());
+        assert!(duplicate.result(Some(0)).is_ok());
+        assert!(duplicate.result(Some(0)).is_err());
+
+        let mut outside = ReplyCheck::new(&from());
+        assert!(outside.cases(2).is_ok());
+        assert!(outside.result(Some(2)).is_err());
+
+        let mut again = ReplyCheck::new(&from());
+        assert!(again.cases(2).is_ok());
+        assert!(again.cases(2).is_err());
+
+        let mut missing = ReplyCheck::new(&from());
+        assert!(missing.cases(2).is_ok());
+        assert!(missing.result(Some(0)).is_ok());
+        assert!(missing.done().is_err());
+    }
+
+    #[test]
+    fn cases_from_that_failed_before_its_cases_were_known_has_one_result_without_a_case() {
+        let mut failed = ReplyCheck::new(&from());
+        assert!(failed.result(None).is_ok());
+        assert!(failed.done().is_ok());
+
+        let mut then_cases = ReplyCheck::new(&from());
+        assert!(then_cases.result(None).is_ok());
+        assert!(then_cases.cases(1).is_err());
+
+        let mut twice = ReplyCheck::new(&from());
+        assert!(twice.result(None).is_ok());
+        assert!(twice.result(None).is_err());
+
+        assert!(ReplyCheck::new(&from()).result(Some(0)).is_err());
     }
 }
