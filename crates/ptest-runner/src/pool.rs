@@ -217,8 +217,10 @@ impl Driver<'_> {
         config: &PoolConfig,
         queue: &Mutex<VecDeque<(usize, FileJob)>>,
     ) -> Result<(), Stopped> {
-        let mut worker = Worker::start(&config.worker, self.number)
-            .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+        let mut worker = Worker::start_unless(&config.worker, self.number, &|| {
+            self.stop.load(Ordering::SeqCst)
+        })
+        .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
         if let Ok(stopper) = worker.stopper() {
             let _ignored = self.sender.send(Message::Started(stopper));
         }

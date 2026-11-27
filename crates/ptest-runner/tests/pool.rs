@@ -364,6 +364,53 @@ fn stopping_the_run_does_not_wait_for_the_shutdown_functions_of_other_workers() 
 }
 
 #[test]
+fn stopping_the_run_stops_a_worker_that_has_not_connected_yet() {
+    let project = Project::new();
+    let dir = project.dir.path();
+    // ワーカー 1 の php だけが、接続する前に(auto_prepend_file で)待つ
+    let prepend = dir.join("prepend.php");
+    fs::write(
+        &prepend,
+        format!("<?php\nfile_put_contents('prepend-pid', (string) getmypid());\n{WAIT_PHP}();\n"),
+    )
+    .expect("ファイルを書ける");
+    let wrapper = dir.join("php.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ \"$PTEST_WORKER\" = 1 ]; then exec php -d auto_prepend_file='{}' \"$@\"; fi\nexec php \"$@\"\n",
+            prepend.display()
+        ),
+    )
+    .expect("ファイルを書ける");
+    let mut permissions = fs::metadata(&wrapper)
+        .expect("ファイルがある")
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&wrapper, permissions).expect("実行できるようにできる");
+    // どちらのファイルを取ったワーカーも、ワーカー 1 が待ち始めてから(長くても 10 秒待って)終わる
+    let exits = "#[Test] function t(): void { for ($i = 0; $i < 1000 && !file_exists('prepend-pid'); $i++) { usleep(10000); } exit(1); }\n";
+    let jobs = vec![
+        project.job("A", exits, &["t"]),
+        project.job("B", exits, &["t"]),
+    ];
+    let mut config = project.config(2);
+    config.worker.php = wrapper.to_str().expect("UTF-8").to_owned();
+
+    let stopped = pool::run(&config, jobs, &mut |_| {});
+
+    let ended = project.waiter_ended();
+    project.release_waiter();
+    assert!(stopped.is_err());
+    assert!(!ended, "接続する前のワーカーが待ち終わるまで待った");
+    let pid = fs::read_to_string(dir.join("prepend-pid")).expect("pid が書かれている");
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "php のプロセス {pid} が残っている"
+    );
+}
+
+#[test]
 fn worker_that_does_not_end_after_all_its_tests_is_stopped() {
     let project = Project::new();
     let job = project.job(

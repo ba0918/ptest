@@ -87,6 +87,16 @@ struct Process {
 impl Worker {
     /// ワーカーを起動し、接続されるまで待つ。
     pub fn start(config: &WorkerConfig, number: usize) -> Result<Worker, WorkerError> {
+        Worker::start_unless(config, number, &|| false)
+    }
+
+    /// ワーカーを起動し、接続されるまで待つ。待つ間に `abandon` が true を返したら(実行を中止するとき)、
+    /// 接続した後のワーカーと同じく、少し待ってから止める。
+    pub fn start_unless(
+        config: &WorkerConfig,
+        number: usize,
+        abandon: &dyn Fn() -> bool,
+    ) -> Result<Worker, WorkerError> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(WorkerError::Io)?;
         let address = listener.local_addr().map_err(WorkerError::Io)?;
         let token = new_token();
@@ -110,7 +120,7 @@ impl Worker {
             tail,
             forwarders,
         };
-        let stream = process.accept(&listener, token.as_bytes())?;
+        let stream = process.accept(&listener, token.as_bytes(), abandon)?;
         let reader = BufReader::new(stream.try_clone().map_err(WorkerError::Io)?);
         Ok(Worker {
             process,
@@ -204,8 +214,14 @@ impl Process {
         command
     }
 
-    /// 合言葉を送ってきた接続を受け付ける。その前に php が終わったら、そのことを返す。
-    fn accept(&mut self, listener: &TcpListener, token: &[u8]) -> Result<TcpStream, WorkerError> {
+    /// 合言葉を送ってきた接続を受け付ける。その前に php が終わるか、`abandon` が true を返したら、
+    /// 終わるのを少し待ち(終わらなければ止めて)、終わったことを返す。
+    fn accept(
+        &mut self,
+        listener: &TcpListener,
+        token: &[u8],
+        abandon: &dyn Fn() -> bool,
+    ) -> Result<TcpStream, WorkerError> {
         listener.set_nonblocking(true).map_err(WorkerError::Io)?;
         loop {
             match listener.accept() {
@@ -215,7 +231,7 @@ impl Process {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if self.child.try_wait().map_err(WorkerError::Io)?.is_some() {
+                    if abandon() || self.child.try_wait().map_err(WorkerError::Io)?.is_some() {
                         return Err(self.exited());
                     }
                     std::thread::sleep(Duration::from_millis(2));
