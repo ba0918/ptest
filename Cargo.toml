@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ptest-core", "crates/ptest"]
+members = ["crates/ptest-core", "crates/ptest-runner", "crates/ptest"]
 # poc/rust は独立した Cargo のプロジェクトで、このワークスペースに含めない
 exclude = ["poc"]
 resolver = "3"
