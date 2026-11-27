@@ -50,6 +50,10 @@ final class Equality
         if ($a::class !== $b::class || $a instanceof \Closure || $a instanceof \UnitEnum) {
             return false;
         }
+        // 初期化前の lazy object にはプロパティがまだ見えないので、比べる前に初期化する。初期化の処理が
+        // 投げた例外は、そのまま外に出す
+        ObjectState::initialize($a);
+        ObjectState::initialize($b);
         $pair = spl_object_id($a) . ':' . spl_object_id($b);
         if (isset($this->comparing[$pair])) {
             return true;
@@ -90,6 +94,18 @@ final class Equality
  */
 final class ObjectState
 {
+    /**
+     * 初期化前の lazy object(ghost と proxy)を初期化する。初期化した proxy のプロパティは、実体の
+     * プロパティとして読める。
+     */
+    public static function initialize(object $value): void
+    {
+        $class = new \ReflectionClass($value);
+        if ($class->isUninitializedLazyObject($value)) {
+            $class->initializeLazyObject($value);
+        }
+    }
+
     /**
      * 全てのプロパティ(親クラスの private のもの、動的に足したものを含む。未初期化のものは含まない)。
      * キーは、private と protected では宣言したクラスを含む形("\0クラス名\0名前"、"\0*\0名前")。

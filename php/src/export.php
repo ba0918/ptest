@@ -256,6 +256,12 @@ final class Export
             $this->emit($class . '::__set_state([/* 省略 */])');
             return;
         }
+        try {
+            ObjectState::initialize($value);
+        } catch (\Throwable $error) {
+            $this->emit($class . ' /* lazy object を初期化できません: ' . $error::class . ' */');
+            return;
+        }
         [$properties, $count] = self::properties($value);
         // 等しさの判定と同じく、日時は日時の値とプロパティ、組み込みのクラスの状態が見えるものは
         // その状態とプロパティを書く。状態が見えないものは、同じインスタンスかで比べるので、それが分かる

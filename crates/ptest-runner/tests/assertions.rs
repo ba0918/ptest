@@ -124,6 +124,9 @@ final class Node { public ?Node $next = null; public function __construct(public
 #[\AllowDynamicProperties]
 final class Bag {}
 enum Suit { case Hearts; case Spades; }
+final class Deferred { public function __construct(public int $value) {} }
+function ghost(int $value): Deferred { return (new ReflectionClass(Deferred::class))->newLazyGhost(static function (Deferred $o) use ($value): void { $o->__construct($value); }); }
+function proxy(int $value): Deferred { return (new ReflectionClass(Deferred::class))->newLazyProxy(static fn (): Deferred => new Deferred($value)); }
 "#;
 
 #[test]
@@ -152,6 +155,9 @@ out(eq_results([
     'date' => [new DateTimeImmutable('2020-01-01 00:00:00', new DateTimeZone('UTC')), new DateTimeImmutable('2020-01-01 09:00:00', new DateTimeZone('Asia/Tokyo'))],
     'enum' => [Suit::Hearts, Suit::Hearts],
     'object in array' => [[new Money(1)], [new Money(1)]],
+    'lazy ghosts' => [ghost(1), ghost(1)],
+    'lazy proxies' => [proxy(1), proxy(1)],
+    'lazy ghost and object' => [ghost(1), new Deferred(1)],
 ]));
 "#,
     )
@@ -187,6 +193,9 @@ out(eq_results([
     'date classes' => [new DateTimeImmutable('2020-01-01'), new DateTime('2020-01-01')],
     'enum' => [Suit::Hearts, Suit::Spades],
     'array and object' => [['amount' => 1], new Money(1)],
+    'lazy ghosts' => [ghost(1), ghost(2)],
+    'lazy proxies' => [proxy(1), proxy(2)],
+    'lazy ghost and object' => [ghost(1), new Deferred(2)],
 ]));
 "#,
     )
@@ -496,4 +505,38 @@ foreach ([
     // UTF-8 として正しくないバイトも、置き換え文字にせずに読める形で書く
     assert!(texts[6].contains("改行"), "{}", texts[6]);
     assert!(!texts[6].contains('\u{FFFD}'), "{}", texts[6]);
+}
+
+#[test]
+fn exception_from_initializing_a_lazy_object_is_thrown_by_assert_eq() {
+    let result = php(
+        VALUE_CLASSES,
+        r#"
+$broken = (new ReflectionClass(Deferred::class))->newLazyGhost(static function (): void { throw new RuntimeException('init'); });
+out(in_test(static fn () => assert_eq($broken, ghost(1))));
+"#,
+    )
+    .line();
+
+    assert_eq!(result["thrown"], "RuntimeException");
+    assert_eq!(result["failures"], serde_json::json!([]));
+}
+
+#[test]
+fn expected_and_actual_show_lazy_objects_with_their_initialized_values() {
+    let result = php(
+        VALUE_CLASSES,
+        "out(in_test(static fn () => assert_eq([1, ghost(31415)], [2, proxy(27182)])));\n",
+    )
+    .line();
+
+    let failure = &result["failures"][0];
+    assert!(
+        failure["expected"].as_str().unwrap().contains("31415"),
+        "{failure}"
+    );
+    assert!(
+        failure["actual"].as_str().unwrap().contains("27182"),
+        "{failure}"
+    );
 }
