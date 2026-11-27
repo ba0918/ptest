@@ -1572,3 +1572,25 @@ fn expected_and_actual_of_values_that_are_not_equal_differ() {
     assert_eq!(same_text, Vec::<String>::new());
     session.quit();
 }
+
+#[test]
+fn exception_thrown_by_a_cleanup_whose_release_throws_is_a_cleanup_failure_and_the_next_test_runs()
+{
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{THROWS_ON_DESTRUCT}\
+         final class Carrying extends \\RuntimeException {{ public ?Bomb $bomb = null; }}\n\
+         #[Test] function throws_in_cleanup(): void {{ cleanup(static function (): void {{ $e = new Carrying('cleanup'); $e->bomb = new Bomb(); throw $e; }}); assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let throws = session.result(test("throws_in_cleanup"));
+    let next = session.result(test("next"));
+
+    assert!(
+        !kinds(&throws).is_empty() && kinds(&throws).iter().all(|k| *k == FailureKind::Cleanup),
+        "{throws:?}"
+    );
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+}

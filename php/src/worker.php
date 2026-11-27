@@ -573,8 +573,23 @@ final class TestFunction
         return ['failures' => $test->failures, 'duration_ns' => hrtime(true) - $start, 'output' => $output];
     }
 
-    /** 片付けの区間で `$step` を実行し、投げられた例外を片付けの失敗にする。 */
+    /**
+     * 片付けの区間で `$step` を実行し、投げられた例外を片付けの失敗にする。その例外もここで捨てる
+     * (例外が持つオブジェクトのデストラクタが、さらに投げることがある)。捨てるたびに投げられる場合は、
+     * 上限の回数で諦める。
+     */
     private static function inCleanup(TestRun $test, \Closure $step): void
+    {
+        $caught = self::attempt($test, $step);
+        for ($round = 0; $caught !== null && $round < 100; $round++) {
+            $caught = self::attempt($test, static function () use (&$caught): void {
+                $caught = null;
+            });
+        }
+    }
+
+    /** `$step` を実行し、投げられた例外を片付けの失敗として記録して返す。 */
+    private static function attempt(TestRun $test, \Closure $step): ?\Throwable
     {
         try {
             $step();
@@ -583,8 +598,10 @@ final class TestFunction
             if (!$test->isRecorded($error)) {
                 $test->record(Runtime::exceptionFailure('cleanup', $error));
             }
+            return $error;
         }
         Worker::leaveIfForked();
+        return null;
     }
 
     private function judgeBody(TestRun $test, ?\Throwable $thrown): void
