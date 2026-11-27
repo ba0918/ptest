@@ -4,5 +4,6 @@
 pub mod library;
 pub mod pool;
 pub mod protocol;
+pub mod run;
 pub mod wire;
 pub mod worker;

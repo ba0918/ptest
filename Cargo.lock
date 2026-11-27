@@ -145,6 +145,7 @@ name = "ptest"
 version = "0.1.0"
 dependencies = [
  "ptest-core",
+ "ptest-runner",
  "serde",
  "serde_json",
  "tempfile",

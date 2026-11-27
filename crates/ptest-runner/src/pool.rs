@@ -74,6 +74,8 @@ pub struct Stopped {
     /// そのとき実行していたテスト。
     pub running: Option<Running>,
     pub reason: StopReason,
+    /// そのワーカーが最後に標準出力と標準エラー出力に出した内容。
+    pub output: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -172,6 +174,7 @@ impl Driver<'_> {
             worker: self.number,
             running,
             reason,
+            output: Vec::new(),
         }
     }
 
@@ -219,12 +222,32 @@ impl Driver<'_> {
         if let Ok(stopper) = worker.stopper() {
             let _ignored = self.sender.send(Message::Started(stopper));
         }
+        match self.serve(config, queue, &mut worker) {
+            Ok(true) => worker
+                .quit()
+                .map_err(|error| self.stopped(None, StopReason::Worker(error))),
+            Ok(false) => Ok(()),
+            Err(mut stopped) => {
+                stopped.output = worker.last_output();
+                Err(stopped)
+            }
+        }
+    }
+
+    /// 準備ファイルを読み込ませ、配られたファイルを順に実行させる。全てのファイルを終えたら true、
+    /// 止めるよう言われたら false を返す。
+    fn serve(
+        &mut self,
+        config: &PoolConfig,
+        queue: &Mutex<VecDeque<(usize, FileJob)>>,
+        worker: &mut Worker,
+    ) -> Result<bool, Stopped> {
         let init = Command::Init {
             bootstrap: config.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
         };
-        self.send(&mut worker, &init, None)?;
-        match self.receive(&mut worker, None)? {
+        self.send(worker, &init, None)?;
+        match self.receive(worker, None)? {
             Reply::Ready => {}
             Reply::LoadFailed { message } => {
                 return Err(self.stopped(None, StopReason::BootstrapFailed(message)));
@@ -233,14 +256,14 @@ impl Driver<'_> {
         }
         loop {
             if self.stop.load(Ordering::SeqCst) {
-                return Ok(());
+                return Ok(false);
             }
             let next = queue.lock().ok().and_then(|mut q| q.pop_front());
             let Some((index, job)) = next else {
                 break;
             };
-            self.send(&mut worker, &Command::Load(job.file.clone()), None)?;
-            match self.receive(&mut worker, None)? {
+            self.send(worker, &Command::Load(job.file.clone()), None)?;
+            match self.receive(worker, None)? {
                 Reply::Loaded => {}
                 Reply::LoadFailed { message } => {
                     return Err(self.stopped(
@@ -255,14 +278,12 @@ impl Driver<'_> {
             }
             for (test, request) in job.tests.iter().enumerate() {
                 if self.stop.load(Ordering::SeqCst) {
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.run_test(&mut worker, index, test, request)?;
+                self.run_test(worker, index, test, request)?;
             }
         }
-        worker
-            .quit()
-            .map_err(|error| self.stopped(None, StopReason::Worker(error)))
+        Ok(true)
     }
 
     /// テスト関数1つを実行させ、結果を呼び出し側に渡す。

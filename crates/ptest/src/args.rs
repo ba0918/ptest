@@ -1,11 +1,14 @@
 //! コマンドライン引数の読み取り。
 
 use std::ffi::{OsStr, OsString};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use ptest_core::problem::bytes_text;
 
-const USAGE: &str = "使い方: ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]";
+const USAGE: &str = "使い方:
+  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--format <text|jsonl>] [--verbose]
+  ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -23,10 +26,22 @@ pub struct ListArgs {
     pub format: Format,
 }
 
+/// `ptest run` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunArgs {
+    pub paths: Vec<PathBuf>,
+    pub filter: Option<String>,
+    /// `--workers` の値。指定が無ければ設定の値を使う。
+    pub workers: Option<NonZeroUsize>,
+    pub format: Format,
+    pub verbose: bool,
+}
+
 /// 読み取ったサブコマンド。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     List(ListArgs),
+    Run(RunArgs),
 }
 
 /// 引数の誤り。
@@ -50,23 +65,51 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err("サブコマンドがありません。".to_owned());
     };
-    if subcommand != "list" {
-        return Err(format!("知らないサブコマンド {} です。", text(subcommand)));
+    if subcommand == "list" {
+        let options = parse_options(rest, Subcommand::List)?;
+        Ok(Command::List(ListArgs {
+            paths: options.paths,
+            filter: options.filter,
+            format: options.format,
+        }))
+    } else if subcommand == "run" {
+        let options = parse_options(rest, Subcommand::Run)?;
+        Ok(Command::Run(RunArgs {
+            paths: options.paths,
+            filter: options.filter,
+            workers: options.workers,
+            format: options.format,
+            verbose: options.verbose,
+        }))
+    } else {
+        Err(format!("知らないサブコマンド {} です。", text(subcommand)))
     }
-    parse_list(rest).map(Command::List)
 }
 
-fn parse_list(args: &[OsString]) -> Result<ListArgs, String> {
-    let mut list = ListArgs {
-        paths: Vec::new(),
-        filter: None,
-        format: Format::Text,
-    };
+/// どのサブコマンドの引数を読むか。使えるオプションが違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subcommand {
+    List,
+    Run,
+}
+
+#[derive(Default)]
+struct Options {
+    paths: Vec<PathBuf>,
+    filter: Option<String>,
+    workers: Option<NonZeroUsize>,
+    format: Format,
+    verbose: bool,
+}
+
+fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
+    let mut options = Options::default();
+    let run = subcommand == Subcommand::Run;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         // パスは UTF-8 とは限らないので、そのまま使う
         if !arg.as_encoded_bytes().starts_with(b"-") {
-            list.paths.push(PathBuf::from(arg));
+            options.paths.push(PathBuf::from(arg));
             continue;
         }
         let option = text(arg);
@@ -83,21 +126,40 @@ fn parse_list(args: &[OsString]) -> Result<ListArgs, String> {
                         text(value)
                     )
                 })?;
-                list.filter = Some(filter.to_owned());
+                options.filter = Some(filter.to_owned());
             }
             "--format" => {
                 let value = value()?;
-                list.format = format_value(value).ok_or_else(|| {
+                options.format = format_value(value).ok_or_else(|| {
                     format!(
                         "--format の値 {} は使えません。text か jsonl を指定してください。",
                         text(value)
                     )
                 })?;
             }
+            "--workers" if run => {
+                let value = value()?;
+                let workers = value
+                    .to_str()
+                    .and_then(|v| v.parse::<NonZeroUsize>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "--workers の値 {} は使えません。1 以上の整数を指定してください。",
+                            text(value)
+                        )
+                    })?;
+                options.workers = Some(workers);
+            }
+            "--verbose" if run => options.verbose = true,
+            "--fail-fast" | "--coverage" if run => {
+                return Err(format!(
+                    "{option} は、この版の ptest ではまだ使えません。{option} を外して実行してください。"
+                ));
+            }
             _ => return Err(format!("知らないオプション {option} です。")),
         }
     }
-    Ok(list)
+    Ok(options)
 }
 
 /// メッセージに書く引数の文字列。UTF-8 として正しくないバイトは `\xHH` で表す。
@@ -159,10 +221,74 @@ mod tests {
     }
 
     #[test]
-    fn run_is_an_unknown_subcommand() {
-        let parsed = parse(&args(&["run"]));
+    fn unknown_subcommand_is_a_usage_error() {
+        let parsed = parse(&args(&["bogus"]));
 
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn reads_the_options_of_run() {
+        let parsed = parse(&args(&[
+            "run",
+            "tests/a",
+            "--filter",
+            "cart",
+            "--workers",
+            "3",
+            "--format",
+            "jsonl",
+            "--verbose",
+        ]));
+
+        assert_eq!(
+            parsed,
+            Ok(Command::Run(RunArgs {
+                paths: vec![PathBuf::from("tests/a")],
+                filter: Some("cart".to_owned()),
+                workers: NonZeroUsize::new(3),
+                format: Format::Jsonl,
+                verbose: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn run_without_options_uses_the_defaults() {
+        let parsed = parse(&args(&["run"]));
+
+        assert_eq!(
+            parsed,
+            Ok(Command::Run(RunArgs {
+                paths: Vec::new(),
+                filter: None,
+                workers: None,
+                format: Format::Text,
+                verbose: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn workers_below_one_or_not_a_number_is_a_usage_error() {
+        for value in ["0", "-1", "two", ""] {
+            assert!(
+                parse(&args(&["run", "--workers", value])).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn options_of_later_versions_are_usage_errors_for_now() {
+        assert!(parse(&args(&["run", "--fail-fast"])).is_err());
+        assert!(parse(&args(&["run", "--coverage"])).is_err());
+    }
+
+    #[test]
+    fn options_only_for_run_are_unknown_to_list() {
+        assert!(parse(&args(&["list", "--verbose"])).is_err());
+        assert!(parse(&args(&["list", "--workers", "2"])).is_err());
     }
 
     #[test]
@@ -217,6 +343,10 @@ mod tests {
         );
         assert_eq!(error(&["list", "--bogus"]), Format::Text);
         assert_eq!(error(&["list", "--format", "xml"]), Format::Text);
-        assert_eq!(error(&["run", "--format", "jsonl"]), Format::Jsonl);
+        assert_eq!(error(&["bogus", "--format", "jsonl"]), Format::Jsonl);
+        assert_eq!(
+            error(&["run", "--format", "jsonl", "--fail-fast"]),
+            Format::Jsonl
+        );
     }
 }

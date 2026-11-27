@@ -151,6 +151,11 @@ impl Worker {
         self.process.kill();
     }
 
+    /// ワーカーが最後に標準出力と標準エラー出力に出した内容。
+    pub fn last_output(&self) -> Vec<u8> {
+        self.process.tail()
+    }
+
     /// 別のスレッドから止めるためのもの。
     pub fn stopper(&self) -> Result<Stopper, WorkerError> {
         Ok(Stopper {
