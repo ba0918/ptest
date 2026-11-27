@@ -67,7 +67,7 @@ pub fn discover(root: &Path, test_dirs: &[PathBuf], syntax: SyntaxVersion) -> Di
             let content = match &file.unreadable {
                 Some(reason) => FileContent::Unreadable(reason.clone()),
                 None => match fs::read(&file.absolute) {
-                    Ok(bytes) => match collect::collect(&String::from_utf8_lossy(&bytes), syntax) {
+                    Ok(bytes) => match collect::collect_bytes(&bytes, syntax) {
                         Ok(facts) => FileContent::Parsed(facts),
                         Err(error) => FileContent::Syntax(error),
                     },
@@ -146,6 +146,25 @@ mod tests {
         let tests: Vec<_> = files.iter().flat_map(DiscoveredFile::tests).collect();
         assert_eq!(tests[0].before_each, vec!["setup_a"]);
         assert!(tests[1].before_each.is_empty(), "{:?}", tests[1]);
+    }
+
+    #[test]
+    fn file_whose_name_has_bytes_that_are_not_utf8_is_kept_with_a_syntax_error() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("tests")).unwrap();
+        fs::write(
+            dir.path().join("tests/latin1.php"),
+            b"<?php\nuse Ptest\\Test;\n#[Test] function caf\xE9(): void {}\n",
+        )
+        .unwrap();
+
+        let files = discover_tests(dir.path());
+
+        assert!(
+            matches!(files[0].content, FileContent::Syntax(ref e) if e.line == 3),
+            "{:?}",
+            files[0].content
+        );
     }
 
     #[test]
