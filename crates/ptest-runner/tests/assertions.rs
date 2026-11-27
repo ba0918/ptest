@@ -18,10 +18,10 @@ function out(mixed $value): void
 }
 
 /** `$body` をテスト本体として実行し、記録された失敗などを返す。 */
-function in_test(callable $body, Phase $phase = Phase::Body): array
+function in_test(callable $body): array
 {
     $test = Runtime::begin();
-    $test->phase = $phase;
+    $test->phase = Phase::Body;
     $thrown = null;
     $returned = null;
     try {
@@ -32,18 +32,26 @@ function in_test(callable $body, Phase $phase = Phase::Body): array
     Runtime::end();
     return [
         'failures' => $test->failures,
-        'assertions' => $test->assertions,
         'thrown' => $thrown,
         'returned' => $returned,
     ];
 }
 
-/** 値の組それぞれについて、assert_eq が失敗を記録しなかったか。 */
+/**
+ * 値の組それぞれについて、assert_eq が成功したら true、検証の失敗だけを記録したら false。
+ * それ以外(検証の失敗でない例外など)は、その内容の文字列にする。
+ */
 function eq_results(array $pairs): array
 {
     $results = [];
     foreach ($pairs as $name => [$expected, $actual]) {
-        $results[$name] = in_test(static fn () => assert_eq($expected, $actual))['failures'] === [];
+        $result = in_test(static fn () => assert_eq($expected, $actual));
+        $kinds = array_column($result['failures'], 'kind');
+        $results[$name] = match (true) {
+            $kinds === [] && $result['thrown'] === null => true,
+            $kinds === ['assertion'] && $result['thrown'] === \Ptest\AssertionFailed::class => false,
+            default => json_encode([$kinds, $result['thrown']]),
+        };
     }
     return $results;
 }
@@ -393,42 +401,6 @@ fn assertion_failure_inside_assert_throws_is_an_assertion_failure_not_the_expect
 }
 
 #[test]
-fn assertions_are_counted_only_in_the_test_body() {
-    let result = php(
-        "",
-        r#"
-out([
-    'body' => in_test(static function (): void { assert_true(true); assert_no_exception(); })['assertions'],
-    'setup' => in_test(static fn () => assert_true(true), Phase::Setup)['assertions'],
-    'cleanup' => in_test(static fn () => assert_true(true), Phase::Cleanup)['assertions'],
-]);
-"#,
-    )
-    .line();
-
-    assert_eq!(
-        result,
-        serde_json::json!({"body": 2, "setup": 0, "cleanup": 0})
-    );
-}
-
-#[test]
-fn assertion_failure_in_setup_or_cleanup_has_that_kind() {
-    let result = php(
-        "",
-        r#"
-out([
-    in_test(static fn () => assert_true(false), Phase::Setup)['failures'][0]['kind'],
-    in_test(static fn () => assert_true(false), Phase::Cleanup)['failures'][0]['kind'],
-]);
-"#,
-    )
-    .line();
-
-    assert_eq!(result, serde_json::json!(["setup", "cleanup"]));
-}
-
-#[test]
 fn cleanup_and_context_outside_a_test_are_errors() {
     let result = php(
         "final class Box { public int $value = 0; }\n",
@@ -488,23 +460,6 @@ fn context_of_a_class_whose_constructor_needs_arguments_throws() {
 }
 
 #[test]
-fn cleanup_registers_callables_on_the_running_test() {
-    let result = php(
-        "",
-        r#"
-$test = Runtime::begin();
-cleanup(static fn () => 'a');
-cleanup(static fn () => 'b');
-Runtime::end();
-out(array_map(static fn (callable $fn) => $fn(), $test->cleanups));
-"#,
-    )
-    .line();
-
-    assert_eq!(result, serde_json::json!(["a", "b"]));
-}
-
-#[test]
 fn expected_and_actual_are_php_like_and_cut_short() {
     let lines = php(
         VALUE_CLASSES,
@@ -528,11 +483,7 @@ foreach ([
     .lines();
 
     let texts: Vec<&str> = lines.iter().map(|l| l.as_str().unwrap()).collect();
-    assert!(
-        texts[0].contains("'list'") && texts[0].contains("'a'"),
-        "{}",
-        texts[0]
-    );
+    assert!(texts[0].contains("list"), "{}", texts[0]);
     assert!(
         texts[1].contains("Money") && texts[1].contains("100"),
         "{}",

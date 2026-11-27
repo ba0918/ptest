@@ -102,7 +102,11 @@ fn library_whose_files_were_removed_is_written_again() {
     let library = library::export(project.path()).unwrap();
 
     assert_eq!(library, first);
-    assert!(library.join("ptest.php").is_file());
+    let stdout = run_php(
+        &library,
+        "echo class_exists('Ptest\\\\Test') ? 'ok' : 'ng';\n",
+    );
+    assert_eq!(stdout, "ok");
 }
 
 #[test]

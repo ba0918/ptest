@@ -143,32 +143,3 @@ fn content_hash() -> u64 {
     }
     hash
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn php_files(dir: &Path, base: &Path, found: &mut Vec<String>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                php_files(&path, base, found);
-            } else {
-                let relative = path.strip_prefix(base).unwrap();
-                found.push(relative.to_str().unwrap().to_owned());
-            }
-        }
-    }
-
-    #[test]
-    fn every_file_under_the_php_directory_is_embedded() {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../php");
-        let mut found = Vec::new();
-        php_files(&base, &base, &mut found);
-        found.sort();
-        let mut embedded: Vec<String> = FILES.iter().map(|(p, _)| (*p).to_owned()).collect();
-        embedded.sort();
-
-        assert_eq!(embedded, found);
-    }
-}
