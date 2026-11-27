@@ -641,6 +641,18 @@ mod tests {
     }
 
     #[test]
+    fn keyed_element_in_a_case_is_an_attribute_error_at_the_cases_attribute() {
+        for case in ["[0 => 1, 0 => 2]", "['a' => 1, 'b' => 2]", "[1, 'b' => 2]"] {
+            let problems = attribute_problems(&format!(
+                "#[Test]\n#[Cases([{case}])]\nfunction t($a, $b): void {{}}\n"
+            ));
+
+            assert_eq!(problems.len(), 1, "{case}: {problems:?}");
+            assert_eq!(problems[0].locations, vec![at("tests/t.php", 4)], "{case}");
+        }
+    }
+
+    #[test]
     fn case_matching_optional_and_variadic_arguments_is_accepted() {
         let project = Project::new().file(
             "tests/t.php",

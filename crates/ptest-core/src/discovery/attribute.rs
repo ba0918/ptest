@@ -112,6 +112,8 @@ pub enum ArgError {
     CaseNotArray,
     /// 組の中に展開や参照がある。
     CaseSpread,
+    /// 組の要素にキーが書かれている。
+    CaseElementKey,
 }
 
 /// 属性の引数を読む。仕様の「書ける式」でなければ、その理由を返す。
@@ -203,6 +205,9 @@ fn read_case(element: &ArrayElement<'_, '_>) -> Result<CaseFact, ArgError> {
         .any(|item| !matches!(item.kind, ArrayElementKind::Value(_)))
     {
         return Err(ArgError::CaseSpread);
+    }
+    if items.iter().any(|item| item.key.is_some()) {
+        return Err(ArgError::CaseElementKey);
     }
     Ok(CaseFact {
         key,

@@ -316,5 +316,8 @@ fn arg_error_text(kind: AttrKind, error: ArgError) -> String {
             "組は配列をそのまま書いてください(定数や式は使えません)".to_owned()
         }
         ArgError::CaseSpread => "組の中に、展開や参照は使えません".to_owned(),
+        ArgError::CaseElementKey => {
+            "組の要素にキーは書けません。キーを付けずに、引数の順に並べてください".to_owned()
+        }
     }
 }
