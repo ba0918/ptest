@@ -1226,24 +1226,138 @@ fn warning_after_the_test_removed_the_ptest_handler_still_fails_that_test() {
     session.quit();
 }
 
+/// 準備ファイルが設定するハンドラ。受け取ったものを `$GLOBALS['boot_seen']` に残す。
+const BOOTSTRAP_HANDLER: &str = "<?php\n$GLOBALS['boot_seen'] = [];\n\
+    $GLOBALS['boot'] = static function (int $type, string $message): bool { $GLOBALS['boot_seen'][] = $message; return true; };\n\
+    set_error_handler($GLOBALS['boot']);\n";
+
+/// テストの外(`#[CasesFrom]` の関数)で、今のハンドラを残して warning を出す。
+const PROBE: &str = "function probe(): array { $GLOBALS['top'] = get_error_handler(); $a = []; $a['probe']; return [[0]]; }\n";
+
 #[test]
-fn test_that_removes_the_ptest_handler_down_to_the_bootstrap_handler_fails_with_a_warning() {
+fn test_that_removes_the_ptest_handler_once_fails_only_by_its_own_warnings_with_a_bootstrap_handler()
+ {
     let project = Project::new();
     let mut session = project.session(
-        Some("<?php\nset_error_handler(static fn () => true);\n"),
+        Some(BOOTSTRAP_HANDLER),
         true,
-        "#[Test] function restores(): void { restore_error_handler(); $a = []; $a['x']; assert_true(true); }\n\
-         #[Test] function warns(): void { $a = []; $a['y']; assert_true(true); }\n\
-         #[Test] function quiet(): void { assert_true(true); }\n",
+        &format!(
+            "{PROBE}\
+             #[Test] function restores(): void {{ restore_error_handler(); $a = []; $a['x']; assert_true(true); }}\n\
+             #[Test] function warns(): void {{ $a = []; $a['y']; assert_true(true); }}\n\
+             #[Test] function quiet(): void {{ restore_error_handler(); assert_true(true); }}\n\
+             #[Test] #[CasesFrom('probe')] function after(int $x): void {{\n\
+               assert_true($GLOBALS['top'] === $GLOBALS['boot']);\n\
+               assert_eq(1, count($GLOBALS['boot_seen']));\n\
+             }}\n"
+        ),
     );
 
     let restores = session.result(test("restores"));
     let warns = session.result(test("warns"));
     let quiet = session.result(test("quiet"));
+    let after = session.results(from("after", "probe"));
 
     assert_eq!(kinds(&restores), vec![FailureKind::Warning]);
     assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
     assert_eq!(quiet.failures, Vec::new());
+    // テストの外の warning は、準備ファイルのハンドラが受け取る
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].failures, Vec::new(), "{after:?}");
+    assert_eq!(session.notices, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn handlers_left_by_a_test_are_removed_down_to_the_bootstrap_handler() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some(BOOTSTRAP_HANDLER),
+        true,
+        &format!(
+            "{PROBE}\
+             #[Test] function leaves(): void {{\n\
+               set_error_handler($GLOBALS['boot']);\n\
+               set_error_handler(null);\n\
+               set_error_handler(static fn () => true);\n\
+               assert_true(true);\n\
+             }}\n\
+             #[Test] function warns(): void {{ $a = []; $a['y']; assert_true(true); }}\n\
+             #[Test] #[CasesFrom('probe')] function after(int $x): void {{\n\
+               assert_true($GLOBALS['top'] === $GLOBALS['boot']);\n\
+               assert_eq(1, count($GLOBALS['boot_seen']));\n\
+             }}\n"
+        ),
+    );
+
+    let leaves = session.result(test("leaves"));
+    let warns = session.result(test("warns"));
+    let after = session.results(from("after", "probe"));
+
+    assert_eq!(leaves.failures, Vec::new());
+    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].failures, Vec::new(), "{after:?}");
+    assert_eq!(session.notices, Vec::new());
+    session.quit();
+}
+
+#[test]
+fn test_that_sets_the_same_handler_as_the_bootstrap_is_not_counted_as_a_warning() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some(
+            "<?php\n$GLOBALS['boot_seen'] = [];\n\
+             function boot_h(int $type, string $message): bool { $GLOBALS['boot_seen'][] = $message; return true; }\n\
+             set_error_handler('boot_h');\n",
+        ),
+        false,
+        &format!(
+            "{PROBE}\
+             #[Test] function same(): void {{ set_error_handler('boot_h'); assert_true(true); }}\n\
+             #[Test] #[CasesFrom('probe')] function after(int $x): void {{\n\
+               assert_true($GLOBALS['top'] === 'boot_h');\n\
+               assert_eq(1, count($GLOBALS['boot_seen']));\n\
+             }}\n\
+             #[Test] function warns(): void {{ $a = []; $a['y']; assert_true(true); }}\n"
+        ),
+    );
+
+    let same = session.result(test("same"));
+    let after = session.results(from("after", "probe"));
+    assert_eq!(same.failures, Vec::new());
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].failures, Vec::new(), "{after:?}");
+    assert_eq!(session.notices, Vec::new());
+
+    let warns = session.result(test("warns"));
+    assert_eq!(warns.failures, Vec::new());
+    let warnings = session.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].in_test);
+    session.quit();
+}
+
+#[test]
+fn test_that_sets_null_like_the_bootstrap_passes_and_the_next_test_still_fails_by_its_warning() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\nset_error_handler(null);\n"),
+        true,
+        "function probe(): array { $GLOBALS['top'] = get_error_handler(); return [[0]]; }\n\
+         #[Test] function same(): void { set_error_handler(null); assert_true(true); }\n\
+         #[Test] function warns(): void { $a = []; $a['y']; assert_true(true); }\n\
+         #[Test] #[CasesFrom('probe')] function after(int $x): void { assert_true($GLOBALS['top'] === null); }\n",
+    );
+
+    let same = session.result(test("same"));
+    let warns = session.result(test("warns"));
+    let after = session.results(from("after", "probe"));
+
+    assert_eq!(same.failures, Vec::new());
+    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].failures, Vec::new(), "{after:?}");
     session.quit();
 }
 

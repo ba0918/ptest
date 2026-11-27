@@ -92,37 +92,15 @@ final class Errors
 
     public static bool $failOnWarning = true;
 
-    /** テストの外で使うハンドラ。`outside()` が作る。 */
-    private static ?\Closure $outside = null;
-
     /**
      * テストの外で使うハンドラ。warning と deprecation を数えて本体に知らせる。テストが ptest のハンドラを
      * 外してこのハンドラが受け取った場合は、テストの中のものとして扱う。
      */
     public static function outside(): \Closure
     {
-        return self::$outside ??= static function (int $type, string $message, string $file = '', int $line = 0): bool {
+        return static function (int $type, string $message, string $file = '', int $line = 0): bool {
             return self::handle(Runtime::$test, $type, $message, $file, $line);
         };
-    }
-
-    /**
-     * テストが ptest のハンドラを外して、テストの開始前のハンドラ `$before` に戻したかを調べる。それが
-     * 準備ファイルなどの ptest のものでないハンドラなら、その後の warning を ptest は受け取れないので、
-     * テストの warning として知らせる。
-     */
-    public static function checkRemoved(TestRun $test, ?callable $before): void
-    {
-        if (get_error_handler() !== $before || $before === self::$outside) {
-            return;
-        }
-        $text = 'ptest のエラーハンドラがテストの中で外され、テストの開始前のハンドラに戻ったため、'
-            . 'その後の warning を検出できません';
-        if (self::$failOnWarning) {
-            $test->record(['kind' => 'warning', 'message' => $text]);
-        } else {
-            Worker::notice('warning', $text, '', 0, true);
-        }
     }
 
     /** テストの中で使うハンドラ。warning と notice はテストの失敗にし、deprecation は数える。 */
@@ -169,16 +147,37 @@ final class Errors
         return "{$label}: {$message}";
     }
 
-    /** `$handler` が今のハンドラになるまで、テストの中で積まれたハンドラを外す。 */
-    public static function restore(?callable $handler): void
+    /**
+     * テスト1件の開始時に、今のハンドラの上に、テストの warning として扱うハンドラを2つ積む。テストが
+     * `restore_error_handler()` を1回余分に呼んでも、下の1つが受け取る。
+     *
+     * 2回以上余分に外した場合と、外した後に自分のハンドラを設定した場合は保証しない。
+     *
+     * @return \WeakReference<\Closure> 下の1つ。`end()` に渡す
+     */
+    public static function begin(TestRun $test): \WeakReference
     {
-        for ($i = 0; $i < 10000 && get_error_handler() !== $handler; $i++) {
-            if (get_error_handler() === null) {
-                // テストが外しすぎた。元のハンドラを付け直す
-                set_error_handler($handler);
+        $lower = self::inside($test);
+        set_error_handler($lower, self::HANDLED);
+        set_error_handler(self::inside($test), self::HANDLED);
+        return \WeakReference::create($lower);
+    }
+
+    /**
+     * `begin()` が積んだハンドラと、テストがその上に積んだハンドラを外す。
+     *
+     * @param \WeakReference<\Closure> $lower
+     */
+    public static function end(\WeakReference $lower): void
+    {
+        // 下の1つへの参照はハンドラの積み重ねだけが持つので、テストに外されていれば既に無く、
+        // 積み重ねは開始前の状態以下になっている
+        for ($i = 0; $i < 10000 && ($handler = $lower->get()) !== null; $i++) {
+            $top = get_error_handler();
+            restore_error_handler();
+            if ($top === $handler) {
                 return;
             }
-            restore_error_handler();
         }
     }
 }
@@ -484,9 +483,8 @@ final class TestFunction
     {
         $start = hrtime(true);
         $test = Runtime::begin();
-        $outside = get_error_handler();
         $reporting = error_reporting();
-        set_error_handler(Errors::inside($test), Errors::HANDLED);
+        $lowerHandler = Errors::begin($test);
         Output::begin();
 
         $test->phase = Phase::Setup;
@@ -530,8 +528,7 @@ final class TestFunction
         }
 
         $output = Output::end();
-        Errors::checkRemoved($test, $outside);
-        Errors::restore($outside);
+        Errors::end($lowerHandler);
         error_reporting($reporting);
         Runtime::end();
 
