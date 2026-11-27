@@ -16,9 +16,12 @@ pub struct Scope {
 }
 
 impl Scope {
-    /// ファイルがこの範囲の中にあるか。
+    /// ファイルがこの範囲の中にあるか。実体が同じなので省いたパスのどれかが中にあれば、中にあるとする。
     pub fn contains(&self, file: &SourceFile) -> bool {
-        file.absolute.starts_with(&self.absolute) || file.real.starts_with(&self.real)
+        file.real.starts_with(&self.real)
+            || std::iter::once(&file.absolute)
+                .chain(&file.aliases)
+                .any(|path| path.starts_with(&self.absolute))
     }
 }
 

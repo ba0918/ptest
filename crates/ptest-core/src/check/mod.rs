@@ -990,6 +990,20 @@ mod tests {
     }
 
     #[test]
+    fn directory_argument_selects_a_file_reached_through_a_link_inside_it() {
+        let project = Project::new().file(
+            "tests/a/x.php",
+            &format!("{TEST_USE}#[Test] function x(): void {{}}\n"),
+        );
+        fs::create_dir(project.root().join("tests/b")).unwrap();
+        std::os::unix::fs::symlink("../a/x.php", project.root().join("tests/b/link.php")).unwrap();
+
+        let through_link = Ok(vec!["x".to_owned()]);
+        assert_eq!(project.check(&["tests/b/link.php"], None), through_link);
+        assert_eq!(project.check(&["tests/b"], None), through_link);
+    }
+
+    #[test]
     fn attribute_in_the_ptest_namespace_that_is_not_a_ptest_attribute_is_an_attribute_error() {
         for source in [
             "use Ptest\\Tset;\n#[Tset] function t(): void {}\n",

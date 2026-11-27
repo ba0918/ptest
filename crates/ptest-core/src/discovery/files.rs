@@ -1,6 +1,7 @@
 //! テストのディレクトリから、解析する PHP ファイルを探す。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,6 +18,8 @@ pub struct SourceFile {
     pub unreadable: Option<String>,
     /// テストのディレクトリからのパス(ファイル名と途中のディレクトリ名)が UTF-8 として正しいか。
     pub utf8_path: bool,
+    /// 実体が同じなので1回だけ扱うために省いた、ほかのパス(`absolute` と同じ形)。
+    pub aliases: Vec<PathBuf>,
 }
 
 /// 探す途中で読めなかったディレクトリ。
@@ -28,8 +31,8 @@ pub struct WalkError {
 }
 
 /// `dirs`(`root` からの相対パス)以下の、拡張子が `.php` のファイルを、パスのバイト列の昇順に返す。
-/// ディレクトリへのシンボリックリンクはたどらない。実体が同じファイルは1回だけ返す(パスが UTF-8 として
-/// 正しくない項目は除く)。
+/// ディレクトリへのシンボリックリンクはたどらない。実体が同じファイルは1回だけ返し、省いたパスは
+/// `aliases` に入れる(パスが UTF-8 として正しくない項目は除く)。
 /// 拡張子が `.php` でリンクの先が通常のファイルでないもの(ディレクトリを除く)と、種類を取得できない
 /// 項目も、`unreadable` に理由を入れて返す。`dirs` より下のパスが UTF-8 として正しくないファイルも、
 /// `utf8_path` を偽にして返す。
@@ -55,16 +58,23 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
             .cmp(b.path.as_os_str().as_encoded_bytes())
     });
     // パスの正しくない項目は、実体が同じでも項目ごとに報告する。そのために、正しいパスの項目とは別に数える
-    let mut seen = HashSet::new();
-    found.retain(|file| {
+    let mut kept: Vec<SourceFile> = Vec::new();
+    let mut seen: HashMap<(bool, PathBuf), usize> = HashMap::new();
+    for file in found {
         let key = if file.utf8_path {
             &file.real
         } else {
             &file.absolute
         };
-        seen.insert((file.utf8_path, key.clone()))
-    });
-    (found, errors)
+        match seen.entry((file.utf8_path, key.clone())) {
+            Entry::Occupied(first) => kept[*first.get()].aliases.push(file.absolute),
+            Entry::Vacant(slot) => {
+                slot.insert(kept.len());
+                kept.push(file);
+            }
+        }
+    }
+    (kept, errors)
 }
 
 fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<WalkError>) {
@@ -108,6 +118,7 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<W
                     absolute: path,
                     unreadable: None,
                     utf8_path: true,
+                    aliases: Vec::new(),
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => found.push(unreadable(
@@ -128,6 +139,7 @@ fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
         absolute: path,
         unreadable: Some(reason),
         utf8_path: true,
+        aliases: Vec::new(),
     }
 }
 
