@@ -1043,3 +1043,17 @@ fn worker_that_exits_during_a_test_is_reported_with_its_last_output() {
     assert_eq!(status.and_then(|s| s.code()), Some(3));
     assert!(String::from_utf8_lossy(&output).contains("last words"));
 }
+
+#[test]
+fn assertion_failure_is_recorded_even_when_turning_the_values_into_text_throws() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Odd extends \\DateTimeImmutable { public function format(string $f): string { throw new \\RuntimeException('format'); } }\n\
+         #[Test] function t(): void { try { \\Ptest\\assert_same(new Odd('2020-01-01'), new Odd('2020-01-01')); } catch (\\Throwable) {} }\n",
+    );
+
+    let result = session.result(test("t"));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Assertion], "{result:?}");
+    session.quit();
+}

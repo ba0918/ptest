@@ -17,10 +17,15 @@ final class Export
     /** 全体の長さ(バイト)の上限。 */
     private const MAX_TOTAL = 20000;
 
+    /** 利用者のコードが例外を投げても、例外を外に出さない。 */
     public static function value(mixed $value): string
     {
         $path = [];
-        $text = self::export($value, 0, $path);
+        try {
+            $text = self::export($value, 0, $path);
+        } catch (\Throwable $error) {
+            $text = get_debug_type($value) . ' /* 文字列にできません: ' . $error::class . ' */';
+        }
         if (strlen($text) > self::MAX_TOTAL) {
             $omitted = strlen($text) - self::MAX_TOTAL;
             $text = substr($text, 0, self::MAX_TOTAL) . " /* 後ろの {$omitted} バイトを省略 */";
@@ -130,6 +135,22 @@ final class Export
         return '[' . implode(', ', $items) . ']';
     }
 
+    /**
+     * 日時は、利用者のクラスが上書きしたメソッドを呼ばずに、組み込みのクラスの format() で書く。
+     * 書けなければ(親のコンストラクタを呼んでいないなど)、書けなかったことが分かる形にする。
+     */
+    private static function date(\DateTimeInterface $value, string $class): string
+    {
+        $builtin = $value instanceof \DateTimeImmutable ? \DateTimeImmutable::class : \DateTime::class;
+        try {
+            $text = (new \ReflectionMethod($builtin, 'format'))->invoke($value, 'Y-m-d H:i:s.u e');
+        } catch (\Throwable $error) {
+            return $class . ' /* 日時を読めません: ' . $error::class . ' */';
+        }
+        [$date, $time, $zone] = explode(' ', $text, 3);
+        return 'new ' . $class . "('{$date} {$time}', new \\DateTimeZone('{$zone}'))";
+    }
+
     /** @param array<int, true> $path */
     private static function object(object $value, int $depth, array &$path): string
     {
@@ -145,8 +166,7 @@ final class Export
             return 'function () {' . $where . ' }';
         }
         if ($value instanceof \DateTimeInterface) {
-            return 'new ' . $class . "('" . $value->format('Y-m-d H:i:s.u') . "', new \\DateTimeZone('"
-                . $value->getTimezone()->getName() . "'))";
+            return self::date($value, $class);
         }
         $id = spl_object_id($value);
         if (isset($path[$id])) {
