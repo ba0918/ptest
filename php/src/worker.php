@@ -552,6 +552,9 @@ final class TestFunction
                 $cleanup();
             });
         }
+        // ここからは捨てるだけにする。この後のデストラクタが登録した片付けは実行されず、作った入れ物は捨てられないので、
+        // cleanup() と context() は受け付けない
+        $test->releasing = true;
         self::inCleanup($test, static function () use ($test): void {
             $test->contexts = [];
         });

@@ -1594,3 +1594,69 @@ fn exception_thrown_by_a_cleanup_whose_release_throws_is_a_cleanup_failure_and_t
     assert_eq!(next.failures, Vec::new(), "{next:?}");
     session.quit();
 }
+
+#[test]
+fn cleanup_registered_while_the_test_state_is_released_is_a_cleanup_failure_and_the_next_test_runs()
+{
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Registers { public function __destruct() { cleanup(static function (): void {}); } }\n\
+         #[Test] function from_context(): void { context(Registers::class); assert_true(true); }\n\
+         #[Test] #[Cases([[new Registers()]])] function from_case(Registers $value): void { assert_true(true); }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+
+    let from_context = session.result(test("from_context"));
+    let from_case = session.results(listed("from_case", &["0"], &[0]));
+    let next = session.result(test("next"));
+
+    assert_eq!(
+        kinds(&from_context),
+        vec![FailureKind::Cleanup],
+        "{from_context:?}"
+    );
+    assert_eq!(from_case.len(), 1, "{from_case:?}");
+    assert_eq!(
+        kinds(&from_case[0]),
+        vec![FailureKind::Cleanup],
+        "{from_case:?}"
+    );
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+}
+
+#[test]
+fn context_requested_while_the_test_state_is_released_is_a_cleanup_failure_and_creates_nothing() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Late { public static int $made = 0; public function __construct() { self::$made++; } public function __destruct() { throw new \\RuntimeException('destructor'); } }\n\
+         final class Requests { public function __destruct() { context(Late::class); } }\n\
+         #[Test] function requests(): void { context(Requests::class); assert_true(true); }\n\
+         #[Test] function none_made(): void { assert_eq(0, Late::$made); }\n",
+    );
+
+    let requests = session.result(test("requests"));
+    let none_made = session.result(test("none_made"));
+
+    assert_eq!(kinds(&requests), vec![FailureKind::Cleanup], "{requests:?}");
+    assert_eq!(none_made.failures, Vec::new(), "{none_made:?}");
+    session.quit();
+}
+
+#[test]
+fn cleanup_and_context_called_from_a_registered_cleanup_still_work() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "final class Box { public int $value = 0; }\n\
+         final class Log { public static array $entries = []; }\n\
+         #[Test] function registers(): void { context(Box::class)->value = 7; cleanup(static function (): void { Log::$entries[] = context(Box::class)->value; cleanup(static function (): void { Log::$entries[] = 'nested'; }); }); assert_true(true); }\n\
+         #[Test] function order(): void { assert_eq([7, 'nested'], Log::$entries); }\n",
+    );
+
+    let registers = session.result(test("registers"));
+    let order = session.result(test("order"));
+
+    assert_eq!(registers.failures, Vec::new(), "{registers:?}");
+    assert_eq!(order.failures, Vec::new(), "{order:?}");
+    session.quit();
+}

@@ -31,6 +31,9 @@ final class TestRun
     /** @var array<string, object> 入れ物。クラス名(小文字)ごと。 */
     public array $contexts = [];
 
+    /** テストの状態を捨てる段階に入ったか。入った後は、テストの外と同じく cleanup() と context() を受け付けない。 */
+    public bool $releasing = false;
+
     /** @var \WeakMap<\Ptest\AssertionFailed, true> 記録済みの検証の失敗。 */
     private \WeakMap $recorded;
 
@@ -87,10 +90,10 @@ final class Runtime
         return $test;
     }
 
-    /** テストの中でだけ使える関数のために、実行中のテストを返す。テストの外ではエラーにする。 */
+    /** テストの中でだけ使える関数のために、実行中のテストを返す。テストの外と、テストの状態を捨てている間はエラーにする。 */
     public static function inTest(string $function): TestRun
     {
-        if (self::$test === null) {
+        if (self::$test === null || self::$test->releasing) {
             throw new \LogicException(
                 "{$function} はテストの中(#[BeforeEach] の関数、テスト本体、片付け)でだけ呼べます"
             );
