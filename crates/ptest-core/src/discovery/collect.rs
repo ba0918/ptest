@@ -161,7 +161,8 @@ pub struct TestInfo {
     pub line: u32,
     /// 掛かる `#[BeforeEach]` の関数(名前空間込み)。実行される順。
     pub before_each: Vec<String>,
-    pub isolated: bool,
+    /// `#[Isolated]` の属性の名前のある行。付いていなければ `None`。
+    pub isolated: Option<u32>,
     /// `#[Skip]` の理由。
     pub skip_reason: Option<String>,
     /// `#[Throws]` のクラス名。
@@ -370,7 +371,7 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                 name: function.name.clone(),
                 line: function.line,
                 before_each: before_each.clone(),
-                isolated: false,
+                isolated: None,
                 skip_reason: None,
                 throws: None,
                 cases: None,
@@ -382,7 +383,7 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                     is_test = true;
                 }
                 if attribute.kind == AttrKind::Isolated {
-                    info.isolated = true;
+                    info.isolated = Some(attribute.line);
                 }
                 // 引数が書ける式でないものは、実行前のエラーとして別に報告する
                 let Ok(args) = &attribute.args else {
@@ -1083,7 +1084,7 @@ function t(): void {}
         );
 
         assert_eq!(test.skip_reason, Some("外部 API が未実装".to_owned()));
-        assert!(test.isolated);
+        assert_eq!(test.isolated, Some(5));
         assert_eq!(test.throws, Some("Domain\\Errors\\Invalid".to_owned()));
     }
 
@@ -1092,7 +1093,7 @@ function t(): void {}
         let test = only_test("<?php\nuse Ptest\\Test;\n#[Test] function t(): void {}\n");
 
         assert_eq!(test.skip_reason, None);
-        assert!(!test.isolated);
+        assert_eq!(test.isolated, None);
         assert_eq!(test.throws, None);
         assert_eq!(test.cases, None);
         assert_eq!(test.cases_from, None);

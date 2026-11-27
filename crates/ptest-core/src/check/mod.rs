@@ -7,7 +7,7 @@ mod select;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::discovery::collect::{Facts, Placement};
+use crate::discovery::collect::{Facts, Placement, TestInfo};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::problem::{Location, Problem, ProblemKind, path_text};
 
@@ -77,6 +77,143 @@ pub fn check(
         sort_problems(&mut problems);
         Err(problems)
     }
+}
+
+/// `ptest run` で実行するファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFile {
+    /// 出力に使う形のパス。
+    pub path: PathBuf,
+    /// ワーカーが読み込む絶対パス。
+    pub absolute: PathBuf,
+    /// 対象のテスト関数。書いた順。
+    pub tests: Vec<RunTest>,
+}
+
+/// `ptest run` の対象のテスト関数1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunTest {
+    /// テストの ID(`[キー]` なし)。名前空間込みの関数名でもある。
+    pub id: String,
+    pub name: String,
+    /// `function` キーワードのある行。
+    pub line: u32,
+    /// 掛かる `#[BeforeEach]` の関数(名前空間込み)。実行される順。
+    pub before_each: Vec<String>,
+    /// `#[Throws]` の、解決したクラス名。
+    pub throws: Option<String>,
+    pub skip_reason: Option<String>,
+    /// `#[Isolated]` の属性の行。
+    pub isolated: Option<u32>,
+    pub cases: RunCases,
+}
+
+/// テスト関数の組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunCases {
+    None,
+    /// `#[Cases]`。`labels` は全ての組の `[キー]` の中身、`selected` は対象の組の位置。
+    Listed {
+        labels: Vec<String>,
+        selected: Vec<usize>,
+    },
+    /// `#[CasesFrom]` の関数名(書かれたまま)。
+    From(String),
+}
+
+/// `ptest run` の実行前のエラーを判定し、実行するファイルを返す。`ptest list` と同じ判定に加えて、
+/// 対象のテスト(`#[Skip]` でないもの)に `#[Isolated]` があれば、この版ではまだ実行できないので
+/// 属性の誤りにする。
+pub fn check_for_run(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    discovery: &Discovery,
+    selection: &Selection<'_>,
+) -> Result<Vec<RunFile>, Vec<Problem>> {
+    check(root, test_dirs, discovery, selection)?;
+    let (scopes, _) = select::scopes(root, test_dirs, selection.paths);
+    let files: Vec<RunFile> = discovery
+        .files
+        .iter()
+        .filter(|file| scopes.is_empty() || scopes.iter().any(|s| s.contains(&file.file)))
+        .filter_map(|file| {
+            let tests: Vec<RunTest> = file
+                .tests()
+                .into_iter()
+                .filter_map(|test| run_test(test, selection.filter))
+                .collect();
+            (!tests.is_empty()).then(|| RunFile {
+                path: file.file.path.clone(),
+                absolute: file.file.absolute.clone(),
+                tests,
+            })
+        })
+        .collect();
+    let problems: Vec<Problem> = files
+        .iter()
+        .flat_map(|file| {
+            file.tests
+                .iter()
+                .filter(|test| test.skip_reason.is_none())
+                .filter_map(|test| {
+                    let line = test.isolated?;
+                    Some(Problem::new(
+                        ProblemKind::Attribute,
+                        format!(
+                            "{} の #[Isolated] は、この版の ptest run ではまだ実行できません。#[Isolated] を外すか、パスか --filter でこのテストを対象から外してください。",
+                            test.id
+                        ),
+                        vec![Location {
+                            file: file.path.clone(),
+                            line,
+                        }],
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if problems.is_empty() {
+        Ok(files)
+    } else {
+        Err(problems)
+    }
+}
+
+/// テスト関数を、`--filter` で絞り込んで実行の形にする。対象の組が無ければ `None`。
+fn run_test(test: TestInfo, filter: Option<&str>) -> Option<RunTest> {
+    let matches = |id: &str| filter.is_none_or(|f| id.contains(f));
+    let cases = match (&test.cases, &test.cases_from) {
+        (Some(labels), _) => {
+            let selected: Vec<usize> = labels
+                .iter()
+                .enumerate()
+                .filter(|(_, label)| matches(&format!("{}[{label}]", test.id)))
+                .map(|(index, _)| index)
+                .collect();
+            if selected.is_empty() {
+                return None;
+            }
+            RunCases::Listed {
+                labels: labels.clone(),
+                selected,
+            }
+        }
+        (None, Some(function)) => RunCases::From(function.clone()),
+        (None, None) => RunCases::None,
+    };
+    if matches!(cases, RunCases::None | RunCases::From(_)) && !matches(&test.id) {
+        return None;
+    }
+    Some(RunTest {
+        id: test.id,
+        name: test.name,
+        line: test.line,
+        before_each: test.before_each,
+        throws: test.throws,
+        skip_reason: test.skip_reason,
+        isolated: test.isolated,
+        cases,
+    })
 }
 
 fn nothing_selected(selection: &Selection<'_>) -> Problem {
@@ -235,7 +372,7 @@ fn selected_tests(file: &DiscoveredFile) -> Vec<SelectedTest> {
                 file: file.file.path.clone(),
                 line: test.line,
                 before_each: test.before_each.clone(),
-                isolated: test.isolated,
+                isolated: test.isolated.is_some(),
                 skip_reason: test.skip_reason.clone(),
                 cases_from: test.cases_from.clone(),
             };
@@ -1196,5 +1333,124 @@ mod tests {
 
         assert_eq!(kinds(&problems), vec![ProblemKind::Syntax], "{problems:?}");
         assert!(problems[0].message.contains("tests/locked"), "{problems:?}");
+    }
+
+    fn run_files(
+        project: &Project,
+        paths: &[&str],
+        filter: Option<&str>,
+    ) -> Result<Vec<RunFile>, Vec<Problem>> {
+        let dirs = [PathBuf::from("tests")];
+        let discovery = discover(project.root(), &dirs, SyntaxVersion::Php85).unwrap();
+        let paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let selection = Selection {
+            paths: &paths,
+            filter,
+        };
+        check_for_run(project.root(), &dirs, &discovery, &selection)
+    }
+
+    #[test]
+    fn run_files_carry_what_the_worker_needs() {
+        let project = Project::new().file(
+            "tests/cart.php",
+            "<?php\nnamespace Tests;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Skip, Test, Throws};\nuse Domain\\Invalid;\n\
+             #[BeforeEach] function setup(): void {}\n\
+             #[Test('表示名'), Throws(Invalid::class)] function throws(): void {}\n\
+             #[Test, Cases([[1], 'b' => [2]])] function listed(int $v): void {}\n\
+             #[Test, CasesFrom('provider')] function from(int $v): void {}\n\
+             #[Test, Skip('理由')] function skipped(): void {}\n",
+        );
+
+        let files = run_files(&project, &[], None).unwrap();
+
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.path, PathBuf::from("tests/cart.php"));
+        assert_eq!(file.absolute, project.root().join("tests/cart.php"));
+        let tests = &file.tests;
+        assert_eq!(tests.len(), 4);
+        assert_eq!(tests[0].id, "Tests\\throws");
+        assert_eq!(tests[0].name, "表示名");
+        assert_eq!(tests[0].line, 6);
+        assert_eq!(tests[0].before_each, vec!["Tests\\setup".to_owned()]);
+        assert_eq!(tests[0].throws, Some("Domain\\Invalid".to_owned()));
+        assert_eq!(tests[0].cases, RunCases::None);
+        assert_eq!(
+            tests[1].cases,
+            RunCases::Listed {
+                labels: vec!["0".to_owned(), "b".to_owned()],
+                selected: vec![0, 1],
+            }
+        );
+        assert_eq!(tests[2].cases, RunCases::From("provider".to_owned()));
+        assert_eq!(tests[3].skip_reason, Some("理由".to_owned()));
+    }
+
+    #[test]
+    fn filter_matching_some_cases_selects_only_those_and_cases_from_is_matched_without_its_key() {
+        let project = Project::new().file(
+            "tests/a.php",
+            "<?php\nuse Ptest\\{Cases, CasesFrom, Test};\n\
+             #[Test, Cases(['small' => [1], 'big' => [2], 'bigger' => [3]])] function size(int $v): void {}\n\
+             #[Test, CasesFrom('p')] function big_from(int $v): void {}\n\
+             #[Test] function other(): void {}\n",
+        );
+
+        let files = run_files(&project, &[], Some("big")).unwrap();
+
+        let tests = &files[0].tests;
+        assert_eq!(tests.len(), 2);
+        assert_eq!(
+            tests[0].cases,
+            RunCases::Listed {
+                labels: vec!["small".to_owned(), "big".to_owned(), "bigger".to_owned()],
+                selected: vec![1, 2],
+            }
+        );
+        assert_eq!(tests[1].id, "big_from");
+    }
+
+    #[test]
+    fn file_whose_tests_are_all_left_out_is_not_run() {
+        let project = Project::new()
+            .file(
+                "tests/a.php",
+                &format!("{TEST_USE}#[Test] function in_a(): void {{}}\n"),
+            )
+            .file(
+                "tests/b.php",
+                &format!("{TEST_USE}#[Test] function in_b(): void {{}}\n"),
+            );
+
+        let files = run_files(&project, &["tests/b.php"], None).unwrap();
+
+        let paths: Vec<&Path> = files.iter().map(|f| f.path.as_path()).collect();
+        assert_eq!(paths, vec![Path::new("tests/b.php")]);
+    }
+
+    #[test]
+    fn isolated_test_to_run_is_an_attribute_error_at_the_attribute() {
+        let project = Project::new().file(
+            "tests/a.php",
+            &format!("{TEST_USE}#[Test]\n#[Isolated]\nfunction alone(): void {{}}\n#[Test] function other(): void {{}}\n"),
+        );
+
+        let problems = run_files(&project, &[], None).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::Attribute]);
+        assert_eq!(problems[0].locations, vec![at("tests/a.php", 4)]);
+    }
+
+    #[test]
+    fn isolated_test_that_is_skipped_or_filtered_out_is_not_an_error() {
+        let project = Project::new().file(
+            "tests/a.php",
+            &format!("{TEST_USE}#[Test, Isolated, Skip('理由')] function skipped(): void {{}}\n#[Test, Isolated] function alone(): void {{}}\n#[Test] function other(): void {{}}\n"),
+        );
+
+        assert!(run_files(&project, &[], Some("other")).is_ok());
+        let problems = run_files(&project, &[], Some("skipped")).err();
+        assert_eq!(problems, None);
     }
 }
