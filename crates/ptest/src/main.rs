@@ -1,7 +1,7 @@
 mod args;
 mod output;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -91,16 +91,32 @@ fn run_run(args: &RunArgs) -> ExitCode {
         workers: args.workers.unwrap_or(config.workers),
         output: Arc::new(StderrSink),
     };
-    let mut reporter = JsonlReporter {
+    let mut jsonl = JsonlReporter {
         verbose: args.verbose,
     };
-    match run::run(&options, &files, &mut reporter) {
+    let mut text = TextReporter {
+        verbose: args.verbose,
+        progress: std::io::stdout().is_terminal(),
+        total: 0,
+        done: 0,
+        failed: Vec::new(),
+        deprecations: Vec::new(),
+    };
+    let reporter: &mut dyn Reporter = match args.format {
+        Format::Jsonl => &mut jsonl,
+        Format::Text => &mut text,
+    };
+    let result = run::run(&options, &files, reporter);
+    if args.format == Format::Text {
+        text.clear_progress();
+    }
+    match result {
         Ok(summary) => {
-            let line = match args.format {
+            let out = match args.format {
                 Format::Jsonl => output::summary_line(&summary) + "\n",
-                Format::Text => output::summary_line(&summary) + "\n",
+                Format::Text => text.finish(&summary),
             };
-            write_all(&mut std::io::stdout().lock(), &line);
+            write_all(&mut std::io::stdout().lock(), &out);
             if summary.failed > 0 {
                 ExitCode::from(EXIT_TEST_FAILED)
             } else {
@@ -148,6 +164,76 @@ impl Reporter for JsonlReporter {
                 &(output::deprecation_line(deprecation) + "\n"),
             );
         }
+    }
+}
+
+/// text 形式で出す。失敗したテストは最後にまとめて出し、標準出力が端末なら途中経過を書き換えながら出す。
+struct TextReporter {
+    verbose: bool,
+    /// 途中経過を出すか(標準出力が端末のときだけ)。
+    progress: bool,
+    total: usize,
+    done: usize,
+    failed: Vec<TestOutcome>,
+    deprecations: Vec<Deprecation>,
+}
+
+impl TextReporter {
+    fn show_progress(&self) {
+        if self.progress {
+            write_all(
+                &mut std::io::stdout().lock(),
+                &format!("\r\u{1b}[K{}/{} 件", self.done, self.total),
+            );
+        }
+    }
+
+    fn clear_progress(&self) {
+        if self.progress {
+            write_all(&mut std::io::stdout().lock(), "\r\u{1b}[K");
+        }
+    }
+
+    /// 実行が終わった後に出す内容。
+    fn finish(&self, summary: &run::Summary) -> String {
+        let mut text = String::new();
+        if self.verbose && !self.deprecations.is_empty() {
+            text.push('\n');
+            text.extend(self.deprecations.iter().map(output::deprecation_text));
+        }
+        for outcome in &self.failed {
+            text.push('\n');
+            text.push_str(&output::failed_test_text(outcome));
+        }
+        text.push('\n');
+        text.push_str(&output::summary_text(summary));
+        text
+    }
+}
+
+impl Reporter for TextReporter {
+    fn total(&mut self, total: usize) {
+        self.total = total;
+        self.show_progress();
+    }
+
+    fn test(&mut self, outcome: &TestOutcome) {
+        self.done += 1;
+        if self.verbose {
+            self.clear_progress();
+            write_all(
+                &mut std::io::stdout().lock(),
+                &output::test_status_text(outcome),
+            );
+        }
+        if outcome.status == Status::Failed {
+            self.failed.push(outcome.clone());
+        }
+        self.show_progress();
+    }
+
+    fn deprecation(&mut self, deprecation: &Deprecation) {
+        self.deprecations.push(deprecation.clone());
     }
 }
 

@@ -243,3 +243,96 @@ pub fn deprecation_line(deprecation: &Deprecation) -> String {
     };
     serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
 }
+
+/// 失敗したテスト1件を、text 形式にする(末尾に改行を含む)。
+pub fn failed_test_text(outcome: &TestOutcome) -> String {
+    let mut text = format!("失敗: {}\n", outcome.id);
+    if outcome.name != outcome.id && !outcome.id.ends_with(&format!("\\{}", outcome.name)) {
+        text.push_str(&format!("  表示名: {}\n", outcome.name));
+    }
+    text.push_str(&format!(
+        "  場所: {}:{}\n",
+        path_text(&outcome.file),
+        outcome.line
+    ));
+    for failure in &outcome.failures {
+        text.push_str(&format!("  [{}] {}\n", failure.kind, failure.message));
+        if let Some(location) = &failure.location {
+            text.push_str(&format!(
+                "    --> {}:{}\n",
+                path_text(&location.file),
+                location.line
+            ));
+        }
+        if let Some(expected) = &failure.expected {
+            text.push_str(&format!("    期待した値: {expected}\n"));
+        }
+        if let Some(actual) = &failure.actual {
+            text.push_str(&format!("    実際の値:   {actual}\n"));
+        }
+        if let Some(trace) = failure.trace.as_ref().filter(|t| !t.is_empty()) {
+            text.push_str("    呼び出しの履歴:\n");
+            for frame in trace {
+                text.push_str(&format!(
+                    "      {}:{} {}\n",
+                    path_text(&frame.location.file),
+                    frame.location.line,
+                    frame.function
+                ));
+            }
+        }
+    }
+    if let Some(output) = &outcome.output {
+        text.push_str("  テストの標準出力:\n");
+        for line in output.lines() {
+            text.push_str(&format!("    | {line}\n"));
+        }
+    }
+    text
+}
+
+/// `--verbose` のときの、テスト1件の結果の行(末尾に改行を含む)。
+pub fn test_status_text(outcome: &TestOutcome) -> String {
+    let label = match outcome.status {
+        Status::Passed => "成功",
+        Status::Failed => "失敗",
+        Status::Skipped => "スキップ",
+    };
+    match &outcome.skip_reason {
+        Some(reason) => format!("{label}  {} ({reason})\n", outcome.id),
+        None => format!("{label}  {}\n", outcome.id),
+    }
+}
+
+/// `--verbose` のときの、deprecation 1件の行(末尾に改行を含む)。
+pub fn deprecation_text(deprecation: &Deprecation) -> String {
+    let place = deprecation
+        .location
+        .as_ref()
+        .map(|l| format!(" ({}:{})", path_text(&l.file), l.line))
+        .unwrap_or_default();
+    let test = deprecation
+        .id
+        .as_ref()
+        .map(|id| format!(" [{id}]"))
+        .unwrap_or_default();
+    format!("deprecation: {}{place}{test}\n", deprecation.message)
+}
+
+/// 集計を text 形式にする(末尾に改行を含む)。
+pub fn summary_text(summary: &Summary) -> String {
+    format!(
+        "対象 {} 件: 成功 {}、失敗 {}、スキップ {}、未実行 {}\n\
+         deprecation {} 件、失敗にしなかった warning と notice {} 件\n\
+         時間 {:.1} ms、ワーカー {}\n",
+        summary.total,
+        summary.passed,
+        summary.failed,
+        summary.skipped,
+        summary.not_run,
+        summary.deprecations,
+        summary.warnings,
+        summary.duration_ms,
+        summary.workers
+    )
+}

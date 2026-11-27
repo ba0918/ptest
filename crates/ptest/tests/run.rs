@@ -520,3 +520,91 @@ fn tests_of_each_file_run_on_one_worker_and_ptest_worker_is_its_number() {
     }
     assert_eq!(summary(&lines)["workers"], 2);
 }
+
+/// text 形式(既定)で実行し、標準出力、標準エラー出力、終了コードを返す。
+fn text(project: &Project, args: &[&str]) -> (String, String, Option<i32>) {
+    let output = project.run(args);
+    (
+        String::from_utf8(output.stdout).expect("標準出力は UTF-8"),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code(),
+    )
+}
+
+const TEXT_TESTS: &str = "#[Test] function passes(): void { assert_true(true); }\n\
+     #[Test('合計が合う')] function fails(): void { echo 'printed by test'; assert_eq(100, 250); }\n\
+     #[Test, Skip('後で')] function skipped(): void {}\n";
+
+#[test]
+fn text_shows_each_failed_test_with_its_place_values_and_output_and_the_summary() {
+    let project = Project::new().tests("A", TEXT_TESTS);
+
+    let (stdout, _, code) = text(&project, &[]);
+
+    for expected in [
+        "T\\A\\fails",
+        "合計が合う",
+        "tests/A.php:6",
+        "100",
+        "250",
+        "printed by test",
+        "assertion",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+    // 成功とスキップのテストは、--verbose が無ければ出さない
+    assert!(!stdout.contains("T\\A\\passes"), "{stdout}");
+    // 集計の件数: 対象 3、成功 1、失敗 1、スキップ 1
+    let numbers: Vec<&str> = stdout
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for count in ["3", "1"] {
+        assert!(numbers.contains(&count), "{count}: {stdout}");
+    }
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn text_with_verbose_lists_passed_and_skipped_tests() {
+    let project = Project::new().tests("A", TEXT_TESTS);
+
+    let (stdout, _, _) = text(&project, &["--verbose"]);
+
+    assert!(stdout.contains("T\\A\\passes"), "{stdout}");
+    assert!(stdout.contains("T\\A\\skipped"), "{stdout}");
+}
+
+#[test]
+fn text_pre_run_error_goes_to_stderr_and_stdout_stays_empty() {
+    let project = Project::new().file("tests/broken.php", "<?php\n$a = ;\n");
+
+    let (stdout, stderr, code) = text(&project, &[]);
+
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("tests/broken.php"), "{stderr}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn text_abort_goes_to_stderr_without_the_summary() {
+    let project = Project::new().tests("A", "#[Test] function exits(): void { exit(1); }\n");
+
+    let (stdout, stderr, code) = text(&project, &[]);
+
+    assert!(stderr.contains("T\\A\\exits"), "{stderr}");
+    assert!(!stdout.contains("T\\A\\exits"), "{stdout}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn text_without_a_terminal_has_no_line_rewriting_control_characters() {
+    let project = Project::new().tests("A", TEXT_TESTS);
+
+    let (stdout, _, _) = text(&project, &["--verbose"]);
+
+    assert!(
+        !stdout.contains('\r') && !stdout.contains('\u{1b}'),
+        "{stdout:?}"
+    );
+}
