@@ -184,10 +184,17 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
         scope: 0,
         imports: Vec::new(),
         names: Vec::new(),
+        short_tag: None,
         facts: Facts::default(),
     };
     for stmt in result.program.stmts.iter() {
         let ControlFlow::Continue(()) = collector.visit_stmt(stmt);
+    }
+    if let Some(offset) = collector.short_tag {
+        return Err(SyntaxError {
+            line: line_of(&result.source_map, offset),
+            message: "PHP のコードの外に短い開始タグ <? があります。php の short_open_tag の設定によってはコードとして読まれるので、<?php と書いてください".to_owned(),
+        });
     }
     if let Some(error) = first_import_collision(&collector.imports, &collector.names) {
         return Err(error);
@@ -384,6 +391,8 @@ struct Collector<'a> {
     imports: Vec<Import>,
     /// 取り込みとの重なりを見るための、宣言した名前。
     names: Vec<Declared>,
+    /// PHP のコードの外にある、最初の短い開始タグ `<?` の位置。
+    short_tag: Option<u32>,
     facts: Facts,
 }
 
@@ -573,6 +582,18 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             StmtKind::Use(_) => {
                 self.resolver.observe_stmt(stmt);
                 self.record_imports(stmt);
+                ControlFlow::Continue(())
+            }
+            StmtKind::InlineHtml(_) => {
+                // 字句解析は <?php と <?= でだけコードに入るので、コードの外に残った <? は全て短い開始タグ
+                // になる。short_open_tag が有効な php は、そこからをコードとして読む
+                let start = stmt.span.start as usize;
+                let text = &self.source.as_bytes()[start..stmt.span.end as usize];
+                if self.short_tag.is_none()
+                    && let Some(position) = text.windows(2).position(|pair| pair == b"<?")
+                {
+                    self.short_tag = u32::try_from(start + position).ok();
+                }
                 ControlFlow::Continue(())
             }
             StmtKind::Function(function) => {
@@ -1255,5 +1276,38 @@ use Ptest\\{Cases, Test};
 
         assert!(collect(source, SyntaxVersion::Php85).is_err());
         assert!(collect(source, SyntaxVersion::Php86).is_ok());
+    }
+
+    #[test]
+    fn short_open_tag_outside_php_code_is_a_syntax_error_at_its_line() {
+        for (source, line) in [
+            ("<?\nuse Ptest\\Test;\n#[Test] function t(): void {}\n", 1),
+            ("<?xml version=\"1.0\"?>\n<?php\nfunction f(): void {}\n", 1),
+            ("<?phpx\nfunction f(): void {}\n", 1),
+            ("<?php ?>\nhtml <?\nfunction f(): void {}\n", 2),
+            // 行コメントの中の ?> で PHP のコードが終わる
+            ("<?php\n// end ?> text\nmore <? function f(): void {}\n", 3),
+        ] {
+            let error = collect(source, SyntaxVersion::Php85).unwrap_err();
+
+            assert_eq!(error.line, line, "{source}");
+        }
+    }
+
+    #[test]
+    fn open_tags_php_reads_as_code_regardless_of_settings_and_text_in_code_are_not_short_tags() {
+        for source in [
+            "<?php\n$a = '<? x';\n// <? x\n/* <? */\n$b = <<<X\n<? x\nX;\n",
+            "<?= 1 ?>\n<?PHP\nfunction f(): void {}\n",
+            "<?Php\tfunction f(): void {}\n",
+            "<?php",
+            "<?php\n__halt_compiler(); <? data\n",
+        ] {
+            assert!(
+                collect(source, SyntaxVersion::Php85).is_ok(),
+                "{source}: {:?}",
+                collect(source, SyntaxVersion::Php85)
+            );
+        }
     }
 }
