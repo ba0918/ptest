@@ -88,14 +88,19 @@ impl Config {
 /// プロジェクトのルート `root` の設定を読む。`cpu_count` は `workers` の既定値。
 pub fn load(root: &Path, cpu_count: NonZeroUsize) -> Result<Config, Vec<Problem>> {
     let config = Config::defaults(cpu_count);
-    let (mut config, written, mut problems) = match fs::read_to_string(root.join(CONFIG_FILE)) {
+    let path = root.join(CONFIG_FILE);
+    let (mut config, written, mut problems) = match fs::read_to_string(&path) {
         Ok(text) => apply_file(config, &text),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        // リンク切れのリンクも NotFound になる。置いたのに読めない設定を、無いものとして扱わない
+        Err(error)
+            if error.kind() == ErrorKind::NotFound && fs::symlink_metadata(&path).is_err() =>
+        {
             (config, Written::default(), Vec::new())
         }
         Err(error) => {
-            let message =
-                format!("{CONFIG_FILE} を読めません({error})。読み取りの権限を確認してください。");
+            let message = format!(
+                "{CONFIG_FILE} を読めません({error})。読み取りの権限と、リンクならその先を確認してください。"
+            );
             return Err(vec![Problem::new(ProblemKind::Config, message, Vec::new())]);
         }
     };
@@ -467,6 +472,21 @@ mod tests {
             // 権限を無視できる利用者(root など)では、この状況を作れない
             return;
         }
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Config);
+    }
+
+    #[test]
+    fn config_file_that_is_a_dangling_link_is_a_config_error() {
+        let dir = project();
+        std::os::unix::fs::symlink(
+            dir.path().join("missing.toml"),
+            dir.path().join(CONFIG_FILE),
+        )
+        .unwrap();
 
         let problems = problems(&dir);
 
