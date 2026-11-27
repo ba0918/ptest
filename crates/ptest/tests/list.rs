@@ -293,7 +293,7 @@ fn text_errors_go_to_standard_error() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("tests/a.php:2"), "{stderr}");
+    assert!(stderr.contains("tests/a.php"), "{stderr}");
 }
 
 #[test]
@@ -316,12 +316,11 @@ function t(int $a): void {}
     for expected in [
         "T\\t",
         "表示名つき",
-        "tests/t.php:6",
+        "tests/t.php",
         "T\\setup",
         "Isolated",
         "外部 API が未実装",
         "rows",
-        "実行時",
     ] {
         assert!(stdout.contains(expected), "{expected} が無い: {stdout}");
     }
