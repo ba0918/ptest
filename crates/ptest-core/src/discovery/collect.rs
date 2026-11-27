@@ -1,6 +1,5 @@
 //! 1つの PHP ファイルのソースから、テストと検査に必要な情報を集める。PHP は実行しない。
 
-use std::convert::Infallible;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
@@ -163,6 +162,16 @@ fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
     }
 }
 
+/// 収集で歩く文と式の入れ子の上限。解析器は二項演算やメソッド呼び出しの長いつながりを入れ子の深さに
+/// 数えないので、収集の側でも上限を設けて、スタックが尽きる前に止める。二項演算のつながりで測ると、
+/// 1段に使うスタックはデバッグビルドで 1 KiB 未満で、上限まで歩いても `discover` のスタックに収まる。
+const MAX_WALK_DEPTH: usize = 4096;
+
+/// 収集の入れ子が上限を超えた。`offset` は超えた文か式の始まり。
+struct TooDeep {
+    offset: u32,
+}
+
 /// ソースを解析して情報を集める。解析できなければ、最初の誤りの位置を返す。
 pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError> {
     let arena = php_rs_parser::bumpalo::Bump::new();
@@ -185,10 +194,16 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
         imports: Vec::new(),
         names: Vec::new(),
         short_tag: None,
+        depth: 0,
         facts: Facts::default(),
     };
     for stmt in result.program.stmts.iter() {
-        let ControlFlow::Continue(()) = collector.visit_stmt(stmt);
+        if let ControlFlow::Break(TooDeep { offset }) = collector.visit_stmt(stmt) {
+            return Err(SyntaxError {
+                line: line_of(&result.source_map, offset),
+                message: "式や文の入れ子、または演算や呼び出しのつながりが深すぎます。式を分けて書いてください".to_owned(),
+            });
+        }
     }
     if let Some(offset) = collector.short_tag {
         return Err(SyntaxError {
@@ -393,6 +408,8 @@ struct Collector<'a> {
     names: Vec<Declared>,
     /// PHP のコードの外にある、最初の短い開始タグ `<?` の位置。
     short_tag: Option<u32>,
+    /// 今いる文と式の入れ子の深さ。
+    depth: usize,
     facts: Facts,
 }
 
@@ -549,6 +566,31 @@ impl Collector<'_> {
         self.facts.lookalikes.push(fact);
     }
 
+    /// 文か式に入る。入れ子が上限を超えたら止める。
+    fn enter(&mut self, offset: u32) -> ControlFlow<TooDeep> {
+        self.depth += 1;
+        if self.depth > MAX_WALK_DEPTH {
+            ControlFlow::Break(TooDeep { offset })
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// 左へ続く二項演算のつながり(`a . b . c` など)を、つながりの長さだけ再帰せずに、書いた順に歩く。
+    fn visit_binary_chain(&mut self, expr: &Expr<'_, '_>) -> ControlFlow<TooDeep> {
+        let mut rights = Vec::new();
+        let mut left = expr;
+        while let ExprKind::Binary(binary) = &left.kind {
+            rights.push(binary.right);
+            left = binary.left;
+        }
+        self.visit_expr(left)?;
+        for right in rights.into_iter().rev() {
+            self.visit_expr(right)?;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// `target` の中を、属性の対象を `target` にして歩く。
     fn within<T>(&mut self, target: Target, body: bool, walk: impl FnOnce(&mut Self) -> T) -> T {
         self.targets.push(target);
@@ -562,12 +604,8 @@ impl Collector<'_> {
         self.targets.pop();
         result
     }
-}
 
-impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
-    type Break = Infallible;
-
-    fn visit_stmt(&mut self, stmt: &Stmt<'arena, 'src>) -> ControlFlow<Infallible> {
+    fn visit_stmt_kind(&mut self, stmt: &Stmt<'_, '_>) -> ControlFlow<TooDeep> {
         match &stmt.kind {
             StmtKind::Namespace(namespace) => {
                 self.resolver.observe_stmt(stmt);
@@ -651,8 +689,9 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<Infallible> {
+    fn visit_expr_kind(&mut self, expr: &Expr<'_, '_>) -> ControlFlow<TooDeep> {
         match &expr.kind {
+            ExprKind::Binary(_) => self.visit_binary_chain(expr),
             ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => {
                 self.within(Target::Closure, true, |this| walk_expr(this, expr))
             }
@@ -664,11 +703,26 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             _ => walk_expr(self, expr),
         }
     }
+}
 
-    fn visit_class_member(
-        &mut self,
-        member: &ClassMember<'arena, 'src>,
-    ) -> ControlFlow<Infallible> {
+impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
+    type Break = TooDeep;
+
+    fn visit_stmt(&mut self, stmt: &Stmt<'arena, 'src>) -> ControlFlow<TooDeep> {
+        self.enter(stmt.span.start)?;
+        let result = self.visit_stmt_kind(stmt);
+        self.depth -= 1;
+        result
+    }
+
+    fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<TooDeep> {
+        self.enter(expr.span.start)?;
+        let result = self.visit_expr_kind(expr);
+        self.depth -= 1;
+        result
+    }
+
+    fn visit_class_member(&mut self, member: &ClassMember<'arena, 'src>) -> ControlFlow<TooDeep> {
         match &member.kind {
             ClassMemberKind::Method(_) => {
                 self.within(Target::Method, true, |this| walk_class_member(this, member))
@@ -687,7 +741,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
         }
     }
 
-    fn visit_enum_member(&mut self, member: &EnumMember<'arena, 'src>) -> ControlFlow<Infallible> {
+    fn visit_enum_member(&mut self, member: &EnumMember<'arena, 'src>) -> ControlFlow<TooDeep> {
         match &member.kind {
             EnumMemberKind::Method(_) => {
                 self.within(Target::Method, true, |this| walk_enum_member(this, member))
@@ -709,22 +763,19 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
         }
     }
 
-    fn visit_property_hook(
-        &mut self,
-        hook: &PropertyHook<'arena, 'src>,
-    ) -> ControlFlow<Infallible> {
+    fn visit_property_hook(&mut self, hook: &PropertyHook<'arena, 'src>) -> ControlFlow<TooDeep> {
         self.within(Target::Other("プロパティフック"), true, |this| {
             walk_property_hook(this, hook)
         })
     }
 
-    fn visit_param(&mut self, param: &Param<'arena, 'src>) -> ControlFlow<Infallible> {
+    fn visit_param(&mut self, param: &Param<'arena, 'src>) -> ControlFlow<TooDeep> {
         self.within(Target::Other("引数"), false, |this| {
             walk_param(this, param)
         })
     }
 
-    fn visit_attribute(&mut self, attribute: &Attribute<'arena, 'src>) -> ControlFlow<Infallible> {
+    fn visit_attribute(&mut self, attribute: &Attribute<'arena, 'src>) -> ControlFlow<TooDeep> {
         let resolved = self
             .resolver
             .resolve_name(&attribute.name, NameContext::Class);

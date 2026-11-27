@@ -371,3 +371,47 @@ fn syntax_follows_the_version_of_the_configured_php() {
     assert_eq!(code_newer, Some(0));
     assert_eq!(ids(&lines_newer), vec!["t"]);
 }
+
+#[test]
+fn deeply_nested_file_is_a_syntax_error_of_that_file_and_other_files_are_still_checked() {
+    let test = format!("{HEADER}#[Test] function t(): void {{}}\n");
+    for body in [
+        format!("$a = {}{};\n", "[".repeat(2000), "]".repeat(2000)),
+        format!("$a = $a{};\n", "->b".repeat(20000)),
+    ] {
+        let project = Project::new()
+            .file("tests/deep.php", &format!("{test}{body}"))
+            .file("tests/other.php", "<?php\n$x = ;\n");
+
+        let (lines, code) = project.jsonl(&[]);
+
+        assert_eq!(code, Some(2));
+        let found: Vec<_> = lines
+            .iter()
+            .map(|l| (l["kind"].as_str(), l["locations"][0]["file"].as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (Some("syntax"), Some("tests/deep.php")),
+                (Some("syntax"), Some("tests/other.php")),
+            ]
+        );
+    }
+}
+
+#[test]
+fn long_chain_of_binary_operators_is_parsed() {
+    let project = Project::new().file(
+        "tests/t.php",
+        &format!(
+            "{HEADER}#[Test] function t(): void {{}}\n$a = 1{};\n",
+            "+1".repeat(20000)
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0));
+    assert_eq!(ids(&lines), vec!["t"]);
+}

@@ -70,10 +70,28 @@ pub struct Discovery {
     pub walk_errors: Vec<WalkError>,
 }
 
+/// 解析に使うスレッドのスタックの大きさ。解析と収集は入れ子の深さだけ再帰し、スタックが尽きると
+/// プロセスが落ちる。解析器が入れ子の上限で止めるときに使うスタックは、デバッグビルドで 16 MiB 未満
+/// だった。それに余裕を持たせる。確保は使った分だけなので、浅いファイルでは小さく済む。
+const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 /// `root` の `test_dirs` 以下の PHP ファイルを全て解析する。
 pub fn discover(root: &Path, test_dirs: &[PathBuf], syntax: SyntaxVersion) -> Discovery {
     let (sources, walk_errors) = files::php_files(root, test_dirs);
-    let files = sources
+    let files = std::thread::scope(|scope| {
+        let parsing = std::thread::Builder::new()
+            .stack_size(PARSE_STACK_BYTES)
+            .spawn_scoped(scope, || parse_all(sources, syntax))
+            .expect("解析用のスレッドを作れる");
+        parsing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+    Discovery { files, walk_errors }
+}
+
+fn parse_all(sources: Vec<SourceFile>, syntax: SyntaxVersion) -> Vec<DiscoveredFile> {
+    sources
         .into_iter()
         .map(|file| {
             let content = if !file.utf8_path {
@@ -88,8 +106,7 @@ pub fn discover(root: &Path, test_dirs: &[PathBuf], syntax: SyntaxVersion) -> Di
             };
             DiscoveredFile { file, content }
         })
-        .collect();
-    Discovery { files, walk_errors }
+        .collect()
 }
 
 /// ファイルの中身を解析する。UTF-8 として正しくなければ解析しない。
