@@ -317,11 +317,14 @@ final class TestFunction
             $tooFew = $count < $reflection->getNumberOfRequiredParameters();
             $tooMany = !$reflection->isVariadic() && $count > $reflection->getNumberOfParameters();
             if ($tooFew || $tooMany) {
+                // 場所は、組を受け取るテスト関数
                 $failure = [
                     'kind' => 'data',
                     'message' => "組の要素の数({$count})が、テスト関数の引数(必須 "
                         . $reflection->getNumberOfRequiredParameters() . '、全部で '
                         . $reflection->getNumberOfParameters() . ')に合いません',
+                    'file' => (string) $reflection->getFileName(),
+                    'line' => (int) $reflection->getStartLine(),
                 ];
                 $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
                 continue;
@@ -347,10 +350,17 @@ final class TestFunction
                 break;
             }
         }
-        $fail = static fn (string $message): array => ['failure' => ['kind' => 'data', 'message' => $message]];
         if ($provider === null) {
-            return $fail("#[CasesFrom] の関数 {$name} が見つかりません");
+            return ['failure' => ['kind' => 'data', 'message' => "#[CasesFrom] の関数 {$name} が見つかりません"]];
         }
+        // 組の誤りの場所は、組を返した関数
+        $function = new \ReflectionFunction($provider);
+        $fail = static fn (string $message): array => ['failure' => [
+            'kind' => 'data',
+            'message' => $message,
+            'file' => (string) $function->getFileName(),
+            'line' => (int) $function->getStartLine(),
+        ]];
         $labels = [];
         $rows = [];
         $seen = [];

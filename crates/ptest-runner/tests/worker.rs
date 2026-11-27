@@ -886,6 +886,12 @@ fn cases_from_problems_are_one_data_failure_without_a_case() {
         };
         assert_eq!(result.case, None, "{provider}");
         assert_eq!(kinds(result), vec![FailureKind::Data], "{provider}");
+        // 場所を省くのは、関数が見つからない場合だけ
+        assert_eq!(
+            result.failures[0].place.is_some(),
+            provider != "missing",
+            "{provider}"
+        );
     }
     session.quit();
 }
@@ -921,6 +927,7 @@ fn cases_from_case_whose_size_does_not_fit_the_parameters_fails_alone() {
         summary,
         vec![vec![], vec![FailureKind::Data], vec![], vec![]]
     );
+    assert!(results[1].failures[0].place.is_some());
     session.quit();
 }
 
