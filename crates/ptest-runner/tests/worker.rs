@@ -1281,35 +1281,67 @@ fn buffer_that_cannot_be_removed_left_by_a_test_does_not_stop_the_next_tests() {
 }
 
 #[test]
-fn output_is_kept_when_the_test_closes_the_ptest_buffer() {
+fn output_written_before_the_test_closes_the_ptest_buffer_is_kept_and_later_output_goes_to_the_worker_output()
+ {
     let project = Project::new();
     let mut session = project.tests(
         "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n",
     );
 
     let result = session.result(test("closes"));
+    session.quit();
 
-    let output = String::from_utf8_lossy(&result.output).into_owned();
-    assert!(
-        output.contains("before") && output.contains("after"),
-        "{output}"
+    assert_eq!(kinds(&result), vec![FailureKind::Assertion]);
+    assert!(String::from_utf8_lossy(&result.output).contains("before"));
+    let output = project.worker_output();
+    assert!(output.contains("after"), "{output}");
+}
+
+#[test]
+fn test_that_takes_the_ptest_buffer_with_ob_get_clean_neither_warns_nor_stops() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function takes(): void { echo 'g1'; ob_get_clean(); echo 'g2'; assert_true(true); }\n",
     );
-    assert!(kinds(&result).contains(&FailureKind::Assertion));
+
+    let takes = session.result(test("takes"));
+
+    assert_eq!(takes.failures, Vec::new());
+    assert_eq!(session.notices, Vec::new());
     session.quit();
 }
 
 #[test]
-fn test_that_keeps_closing_buffers_until_none_is_left_ends_and_the_next_test_runs() {
+fn flushed_output_is_kept_and_cleaned_output_is_dropped() {
     let project = Project::new();
     let mut session = project.tests(
-        "#[Test] function drains(): void { echo 'x'; while (ob_get_level() > 0) { ob_end_clean(); } assert_true(true); }\n\
-         #[Test] function next(): void { assert_true(true); }\n",
+        "#[Test] function t(): void { echo 'gone'; ob_clean(); echo 'a'; ob_flush(); echo 'b'; fail('x'); }\n",
     );
 
+    let result = session.result(test("t"));
+
+    assert_eq!(result.output, b"ab");
+    session.quit();
+}
+
+#[test]
+fn test_that_keeps_closing_buffers_until_none_is_left_ends_and_passes() {
+    let project = Project::new();
+    // 終わらないときに検査が止まったままにならないよう、回数に上限を付ける
+    let drain = "$n = 0; while (ob_get_level() > 0) { if (++$n > 100) { throw new \\RuntimeException('終わらない'); } ob_end_clean(); }";
+    let mut session = project.tests(&format!(
+        "#[Test] function drains(): void {{ echo 'x'; {drain} assert_true(true); }}\n\
+         #[Test] function drains_with_own_handler(): void {{ set_error_handler(static fn () => true); echo 'x'; {drain} assert_true(true); }}\n\
+         #[Test] function next(): void {{ echo 'next output'; fail('x'); }}\n",
+    ));
+
     let drains = session.result(test("drains"));
+    let own = session.result(test("drains_with_own_handler"));
     let next = session.result(test("next"));
 
-    assert!(!drains.failures.is_empty());
-    assert_eq!(next.failures, Vec::new());
+    assert_eq!(drains.failures, Vec::new());
+    assert_eq!(own.failures, Vec::new());
+    assert_eq!(kinds(&next), vec![FailureKind::Assertion]);
+    assert!(String::from_utf8_lossy(&next.output).contains("next output"));
     session.quit();
 }

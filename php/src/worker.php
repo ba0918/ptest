@@ -135,9 +135,6 @@ final class Errors
 
     private static function handle(?TestRun $test, int $type, string $message, string $file, int $line): bool
     {
-        if ($type === E_NOTICE && str_contains($message, Output::HANDLER)) {
-            Output::closeRefused();
-        }
         if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
             return false;
         }
@@ -572,102 +569,101 @@ final class TestFunction
 }
 
 /**
- * テストの標準出力の捕まえ方。ワーカーの起動時に、テストが閉じられない出力のバッファを1つ開き、
- * 書かれた内容を、テストの間はコールバックで受け取って取っておき、テストの外ではそのまま流す。
- * テストがこのバッファを閉じたり flush したりしても、内容は失われない。
+ * テストの標準出力の捕まえ方。テストごとに、閉じられる普通の出力のバッファを、書かれた内容を受け取る
+ * コールバック付きで開く。テストがこのバッファを閉じたり消したりするのは妨げない。
  */
 final class Output
 {
-    /** ptest のバッファの深さ。 */
-    private static int $level = 0;
-    private static bool $capturing = false;
-    private static string $captured = '';
-    /** テストの開始時の深さ。 */
-    private static int $startLevel = 0;
-    /** テストの開始時に、前のテストが残した削除できないバッファに入っていた長さ。 */
-    private static int $startOffset = 0;
+    /** 実行中のテストのバッファ。テストの外では null。 */
+    private static ?Capture $current = null;
 
-    /** ptest のバッファのハンドラの名前。PHP が、このバッファを閉じられなかったときの notice に含める。 */
-    public const HANDLER = self::class . '::handle';
+    /** プロセスが終わるところか(shutdown 関数より後に、残っているバッファが閉じられる)。 */
+    public static bool $exiting = false;
 
-    /** テストの間(またはテストの外のひと続き)に、ptest のバッファを閉じようとした回数。 */
-    private static int $closeAttempts = 0;
-
+    /** ワーカーの起動時に1回呼ぶ。 */
     public static function start(): void
     {
-        ob_start([self::class, 'handle'], 1, PHP_OUTPUT_HANDLER_STDFLAGS & ~PHP_OUTPUT_HANDLER_REMOVABLE);
-        self::$level = ob_get_level();
-    }
-
-    /** @internal ptest のバッファのハンドラ。 */
-    public static function handle(string $buffer, int $phase): string
-    {
-        if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
-            // プロセスが終わる(テストの途中の exit() を含む)。捕まえていた分も、ワーカーの標準出力に出す
-            $text = (self::$capturing ? self::$captured : '') . $buffer;
-            self::$captured = '';
-            return $text;
-        }
-        if (self::$capturing) {
-            self::$captured .= $buffer;
-            return '';
-        }
-        return $buffer;
-    }
-
-    /**
-     * ptest のバッファを閉じようとして、PHP が断った。1回目は notice のまま扱う。2回目からは例外を
-     * 投げる。`while (ob_get_level() > 0) { ob_end_clean(); }` のように、閉じられるまで繰り返す
-     * コードが終わらなくなるのを避ける。
-     */
-    public static function closeRefused(): void
-    {
-        self::$closeAttempts++;
-        if (self::$closeAttempts > 1) {
-            throw new \LogicException(
-                'ptest がテストの標準出力を捕まえるための出力のバッファは閉じられません。自分で開いたバッファだけを閉じてください'
-            );
-        }
+        register_shutdown_function(static function (): void {
+            self::$exiting = true;
+            // テストの途中で終わる(exit() など)。テストが ptest のバッファを閉じた後なら、捕まえていた分を
+            // ここで出す。閉じていなければ、バッファが閉じられるときに出る
+            if (self::$current !== null && !self::$current->open) {
+                fwrite(STDOUT, self::$current->take());
+            }
+        });
     }
 
     public static function begin(): void
     {
-        self::$closeAttempts = 0;
-        self::$captured = '';
-        self::$capturing = true;
-        self::$startLevel = ob_get_level();
-        self::$startOffset = self::$startLevel > self::$level ? strlen((string) ob_get_contents()) : 0;
+        self::$current = new Capture(ob_get_level());
+        ob_start(self::$current->handle(...));
+    }
+
+    /** テストの間に書かれた内容。 */
+    public static function end(): string
+    {
+        $capture = self::$current;
+        self::$current = null;
+        return $capture === null ? '' : $capture->finish();
+    }
+}
+
+/** テスト1件のために開いたバッファと、そこから受け取った内容。 */
+final class Capture
+{
+    /** ptest のバッファがまだ開いているか。 */
+    public bool $open = true;
+    private string $captured = '';
+
+    /** @param int $below テストの開始時のバッファの深さ。ptest のバッファはこの1つ上にある。 */
+    public function __construct(private int $below)
+    {
+    }
+
+    /** バッファのコールバック。flush された内容は取っておき、消された内容は捨てる。 */
+    public function handle(string $buffer, int $phase): string
+    {
+        if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
+            $this->open = false;
+        }
+        if (($phase & PHP_OUTPUT_HANDLER_CLEAN) !== 0) {
+            return '';
+        }
+        if (Output::$exiting) {
+            // プロセスが終わる。捕まえていた分も、ワーカーの標準出力に出す
+            return $this->take() . $buffer;
+        }
+        $this->captured .= $buffer;
+        return '';
+    }
+
+    public function take(): string
+    {
+        $text = $this->captured;
+        $this->captured = '';
+        return $text;
     }
 
     /**
-     * テストの間に書かれた内容。テストが開いたままにしたバッファは閉じて、その内容も含める。
-     * 削除できないバッファは、内容を読むだけにして閉じるのを諦める。
+     * テストが開いたままにしたバッファは閉じて、その内容も含める。閉じられないバッファがあれば、内容を
+     * 読むだけにして、それより下は閉じない。ptest のバッファが残っていれば閉じる。
      */
-    public static function end(): string
+    public function finish(): string
     {
         $inner = [];
-        $stuck = false;
-        while (ob_get_level() > self::$startLevel) {
+        while (ob_get_level() > $this->below) {
+            if ($this->open && ob_get_level() === $this->below + 1) {
+                ob_end_flush();
+                break;
+            }
             $status = ob_get_status();
-            if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
-                $inner[] = (string) ob_get_contents();
-                $stuck = true;
+            $inner[] = (string) ob_get_contents();
+            if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0 || !ob_end_clean()) {
                 break;
             }
-            $content = ob_get_clean();
-            if ($content === false) {
-                break;
-            }
-            $inner[] = $content;
         }
-        if (!$stuck && ob_get_level() === self::$startLevel && self::$startLevel > self::$level) {
-            // 前のテストが残した削除できないバッファの、このテストの分
-            $inner[] = substr((string) ob_get_contents(), self::$startOffset);
-        }
-        self::$capturing = false;
-        self::$closeAttempts = 0;
-        $output = self::$captured;
-        self::$captured = '';
-        return $output . implode('', array_reverse($inner));
+        // 閉じられずに残った ptest のバッファは、もう使わない
+        $this->open = false;
+        return $this->take() . implode('', array_reverse($inner));
     }
 }
