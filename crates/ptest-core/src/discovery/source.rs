@@ -67,9 +67,9 @@ impl Source {
 
     /// そのまま書いた文字列(式や埋め込みを含まないもの)の、エスケープを解釈した後の値。
     pub fn string(&self, expr: &Expr<'_, '_>) -> Result<String, StringError> {
-        let decoded: Vec<u8> = match &expr.kind {
-            ExprKind::String(value) => value.as_bytes().to_vec(),
-            ExprKind::Nowdoc { value, .. } => value.as_bytes().to_vec(),
+        let (decoded, written): (Vec<u8>, Span) = match &expr.kind {
+            ExprKind::String(value) => (value.as_bytes().to_vec(), expr.span),
+            ExprKind::Nowdoc { value, .. } => (value.as_bytes().to_vec(), self.doc_body(expr.span)),
             ExprKind::Heredoc { parts, .. } => {
                 let mut bytes = Vec::new();
                 for part in parts.iter() {
@@ -78,14 +78,30 @@ impl Source {
                         _ => return Err(StringError::NotLiteral),
                     }
                 }
-                bytes
+                (bytes, self.doc_body(expr.span))
             }
             _ => return Err(StringError::NotLiteral),
         };
-        // 文字列の字句にファイルの正しくないバイトがあれば、解釈した値には置き換えた U+FFFD が入っている
-        self.token(expr.span)
+        // 値を書いた部分にファイルの正しくないバイトがあれば、解釈した値には置き換えた U+FFFD が入っている
+        self.token(written)
             .map_err(|NotUtf8| StringError::NotUtf8)?;
         String::from_utf8(decoded).map_err(|_| StringError::NotUtf8)
+    }
+}
+
+impl Source {
+    /// heredoc と nowdoc の、値を書いた部分(開始の行と終了の行の間)。ラベルは改行を含めないので、
+    /// 開始の行(`<<<ラベル`)と終了の行(字下げとラベル)は、この範囲に入らない。
+    fn doc_body(&self, span: Span) -> Span {
+        let Some(text) = self.text.get(span.start as usize..span.end as usize) else {
+            return span;
+        };
+        let start = text.find('\n').map_or(text.len(), |newline| newline + 1);
+        let end = text
+            .rfind('\n')
+            .filter(|&newline| newline >= start)
+            .unwrap_or(start);
+        Span::new(span.start + offset(start), span.start + offset(end))
     }
 }
 

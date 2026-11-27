@@ -671,6 +671,7 @@ mod tests {
             b"#[Test('caf\xE9')]\nfunction t(): void {}\n",
             b"#[Test, Cases(['k\xE9' => [1]])]\nfunction t(int $a): void {}\n",
             b"#[Test, Throws(\\E\xE9::class)]\nfunction t(): void {}\n",
+            b"#[Test(\"caf\\xC3\xA9\")]\nfunction t(): void {}\n",
         ] {
             let shown = String::from_utf8_lossy(body);
             let project = Project::new().file_bytes("tests/t.php", &[header, body].concat());
@@ -681,6 +682,35 @@ mod tests {
             assert_eq!(problems[0].locations, vec![at("tests/t.php", 3)], "{shown}");
             assert!(!problems[0].message.contains('\u{FFFD}'), "{shown}: {problems:?}");
         }
+    }
+
+    #[test]
+    fn heredoc_and_nowdoc_labels_are_not_part_of_the_value() {
+        let project = Project::new().file_bytes(
+            "tests/t.php",
+            b"<?php\nnamespace N;\nuse Ptest\\Test;\n#[Test(<<<X\xE9\n  ok\n  X\xE9)]\nfunction h(): void {}\n#[Test(<<<'Y\xE9'\n  ok\n  Y\xE9)]\nfunction n(): void {}\n",
+        );
+
+        assert_eq!(
+            project.check(&[], None),
+            Ok(vec!["N\\h".to_owned(), "N\\n".to_owned()])
+        );
+    }
+
+    #[test]
+    fn raw_byte_that_is_not_utf8_in_a_heredoc_body_is_an_attribute_error() {
+        let project = Project::new().file_bytes(
+            "tests/t.php",
+            b"<?php\nuse Ptest\\Test;\n#[Test(<<<X\n  o\xE9k\n  X)]\nfunction h(): void {}\n",
+        );
+
+        let problems = project.problems();
+
+        assert_eq!(
+            kinds(&problems),
+            vec![ProblemKind::Attribute],
+            "{problems:?}"
+        );
     }
 
     #[test]
