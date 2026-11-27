@@ -7,7 +7,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -272,7 +272,18 @@ fn hello(stream: TcpStream, token: &[u8]) -> Option<TcpStream> {
             stream.set_read_timeout(None).ok()?;
             Some(stream)
         }
-        Ok(_) | Err(_) => None,
+        Ok(
+            Reply::Hello { .. }
+            | Reply::Ready
+            | Reply::Loaded
+            | Reply::LoadFailed { .. }
+            | Reply::Cases { .. }
+            | Reply::Result(_)
+            | Reply::Done
+            | Reply::Mismatch { .. }
+            | Reply::Notice(_),
+        )
+        | Err(_) => None,
     }
 }
 
@@ -356,14 +367,5 @@ impl OutputSink for CollectedOutput {
         if let Ok(mut chunks) = self.bytes.lock() {
             chunks.push((worker, bytes.to_vec()));
         }
-    }
-}
-
-/// プロジェクトのルートからの相対パスなら、絶対パスにする。
-pub fn absolute(root: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root.join(path)
     }
 }

@@ -252,7 +252,13 @@ impl Driver<'_> {
             Reply::LoadFailed { message } => {
                 return Err(self.stopped(None, StopReason::BootstrapFailed(message)));
             }
-            reply => return Err(self.unexpected(None, &reply)),
+            reply @ (Reply::Hello { .. }
+            | Reply::Loaded
+            | Reply::Cases { .. }
+            | Reply::Result(_)
+            | Reply::Done
+            | Reply::Mismatch { .. }
+            | Reply::Notice(_)) => return Err(self.unexpected(None, &reply)),
         }
         loop {
             if self.stop.load(Ordering::SeqCst) {
@@ -274,7 +280,13 @@ impl Driver<'_> {
                         },
                     ));
                 }
-                reply => return Err(self.unexpected(None, &reply)),
+                reply @ (Reply::Hello { .. }
+                | Reply::Ready
+                | Reply::Cases { .. }
+                | Reply::Result(_)
+                | Reply::Done
+                | Reply::Mismatch { .. }
+                | Reply::Notice(_)) => return Err(self.unexpected(None, &reply)),
             }
             for (test, request) in job.tests.iter().enumerate() {
                 if self.stop.load(Ordering::SeqCst) {
