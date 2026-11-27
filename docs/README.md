@@ -18,6 +18,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
 - [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
 - [テストの実行(正常な経路)の実装計画](plans/test-run.md)
+- [テストの境界の作り直しの実装計画](plans/test-boundary.md)
 
 ### PoC
 
