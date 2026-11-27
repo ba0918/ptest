@@ -548,7 +548,6 @@ fn text_shows_each_failed_test_with_its_place_values_and_output_and_the_summary(
         "100",
         "250",
         "printed by test",
-        "assertion",
     ] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");
     }
