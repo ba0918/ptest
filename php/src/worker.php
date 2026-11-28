@@ -649,6 +649,7 @@ final class Cycles
         }, \hrtime(true));
         $output = \ob_get_level() === $level ? (string) \ob_get_clean() : '';
         \restore_error_handler();
+        Runtime::$deferred = null;
         self::$first = null;
         self::$count = 0;
         if ($problems === [] && $output === '') {

@@ -2226,6 +2226,33 @@ fn collection_still_skipped_when_the_worker_quits_is_made_and_its_destructor_fai
 }
 
 #[test]
+fn failure_of_a_test_after_a_collection_made_outside_tests_has_no_explanation() {
+    // ワーカーが、ファイルの最後の組を見分けられなかったことにする。A の省いた回収は、B を読み込む前に行う
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{WARM}{}\
+                 function rows(): array {{ return [[1], [2]]; }}\n\
+                 #[Test] #[CasesFrom('rows')] function last(int $x): void {{ assert_true(true); }}\n",
+                leaves_loop("")
+            ),
+        )
+        .tests("B", "#[Test] function fails(): void { fail('mine'); }\n");
+    use_worker_hook(
+        &project,
+        "function array_key_last(array $array): int|string|null { return null; }\n",
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let fails = test_line(&lines, "T\\B\\fails");
+    assert_eq!(fails["failures"][0]["message"], "mine", "{fails}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn test_that_collects_cycles_itself_while_collections_are_skipped_has_the_explanation_on_its_failures()
  {
     let project = Project::new().tests(
