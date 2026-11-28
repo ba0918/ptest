@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
-use ptest_runner::protocol::{CasesRequest, TestRequest};
-use ptest_runner::worker::{CollectedOutput, WorkerConfig, WorkerError};
+use ptest_runner::protocol::{CaseResult, CasesRequest, FailureKind, TestRequest};
+use ptest_runner::worker::{CollectedOutput, WorkerConfig};
 
 struct Project {
     dir: tempfile::TempDir,
@@ -187,33 +187,70 @@ fn results_reach_the_caller_while_the_worker_is_still_running() {
     assert_eq!(results[1].failures, Vec::new(), "{:?}", results[1]);
 }
 
+/// 届いた結果を (ファイル, テスト, 結果) で集める。
+fn collect_results(results: &mut Vec<(usize, usize, CaseResult)>) -> impl FnMut(Event) + '_ {
+    |event| {
+        if let Event::Result {
+            file, test, result, ..
+        } = event
+        {
+            results.push((file, test, result));
+        }
+    }
+}
+
 #[test]
-fn test_that_calls_exit_stops_the_run_and_leaves_no_worker_process() {
+fn test_that_calls_exit_is_a_crash_the_run_goes_on_and_no_worker_process_is_left() {
     let project = Project::new();
-    let pid_file = project.dir.path().join("pid");
-    let pid_text = pid_file.to_str().expect("UTF-8").replace('\'', "\\'");
+    // 終わらせるテストは、自分の php の pid を書き足してから終わる
     let exits = project.job(
         "Exits",
-        &format!("#[Test] function exits(): void {{ file_put_contents('{pid_text}', (string) getmypid()); echo 'last words'; exit(3); }}\n"),
-        &["exits"],
+        "#[Test] function exits(): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); exit(3); }\n\
+         #[Test] function after(): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); assert_true(true); }\n",
+        &["exits", "after"],
     );
     let (body, functions) = recording_tests(1);
     let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
     let other = project.job("Other", &body, &functions);
 
-    let stopped = pool::run(&project.config(1), vec![exits, other], &mut |_| {}).unwrap_err();
+    let mut results = Vec::new();
+    let workers = pool::run(
+        &project.config(1),
+        vec![exits, other],
+        &mut collect_results(&mut results),
+    )
+    .expect("中止されない");
 
-    let StopReason::Worker(WorkerError::Exited { output, .. }) = &stopped.reason else {
-        panic!("{stopped:?}");
-    };
-    assert!(String::from_utf8_lossy(output).contains("last words"));
-    let running = stopped.running.expect("実行中のテストが分かる");
-    assert_eq!((running.file, running.test), (0, 0));
-    let pid = fs::read_to_string(&pid_file).expect("pid が書かれている");
-    assert!(
-        !PathBuf::from(format!("/proc/{pid}")).exists(),
-        "php のプロセス {pid} が残っている"
-    );
+    assert_eq!(workers, 1);
+    assert_eq!(results.len(), 3, "{results:?}");
+    let failed: Vec<_> = results
+        .iter()
+        .filter(|r| !r.2.failures.is_empty())
+        .collect();
+    assert_eq!(failed.len(), 1, "{results:?}");
+    assert_eq!((failed[0].0, failed[0].1), (0, 0));
+    assert_eq!(failed[0].2.failures[0].kind, FailureKind::Crash);
+    assert_eq!(failed[0].2.failures[0].place, None);
+    let pids = fs::read_to_string(project.dir.path().join("pids")).expect("pid が書かれている");
+    let pids: Vec<&str> = pids.lines().collect();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1], "同じワーカーで続けた");
+    for pid in pids {
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "php のプロセス {pid} が残っている"
+        );
+    }
+}
+
+/// 読み込まれると、`mark` が作られるまで(長くても 10 秒)待ってから例外を投げるテストファイルの中身。
+fn load_fails_after(mark: &str) -> String {
+    format!(
+        "for ($i = 0; $i < 1000 && !file_exists('{mark}'); $i++) {{ usleep(10000); }}\n\
+         $GLOBALS['exiting'] = true;\n\
+         throw new \\RuntimeException('読み込みの失敗');\n\
+         #[Test] function t(): void {{ assert_true(true); }}\n"
+    )
 }
 
 #[test]
@@ -226,16 +263,46 @@ fn stopping_one_worker_stops_the_others_without_leaving_processes() {
         &format!("#[Test] function slow(): void {{ file_put_contents('{pid_text}', (string) getmypid()); sleep(30); assert_true(true); }}\n"),
         &["slow"],
     );
-    let exits = project.job(
-        "Exits",
-        &format!("#[Test] function exits(): void {{ for ($i = 0; $i < 1000 && !file_exists('{pid_text}'); $i++) {{ usleep(10000); }} exit(1); }}\n"),
-        &["exits"],
-    );
+    let fails = project.job("Fails", &load_fails_after(&pid_text), &["t"]);
 
     let started = std::time::Instant::now();
-    let stopped = pool::run(&project.config(2), vec![slow, exits], &mut |_| {});
+    let stopped = pool::run(&project.config(2), vec![slow, fails], &mut |_| {});
 
     assert!(stopped.is_err());
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    let pid = fs::read_to_string(&pid_file).expect("pid が書かれている");
+    assert!(
+        !PathBuf::from(format!("/proc/{pid}")).exists(),
+        "php のプロセス {pid} が残っている"
+    );
+}
+
+#[test]
+fn stopping_the_run_stops_a_worker_started_again_without_leaving_processes() {
+    let project = Project::new();
+    let pid_file = project.dir.path().join("slow-pid");
+    let pid_text = pid_file.to_str().expect("UTF-8").replace('\'', "\\'");
+    // 1件目でワーカーが終わり、2件目は作り直したワーカーで長く動く
+    let slow = project.job(
+        "Slow",
+        &format!(
+            "#[Test] function exits(): void {{ exit(1); }}\n\
+             #[Test] function slow(): void {{ file_put_contents('{pid_text}', (string) getmypid()); sleep(30); assert_true(true); }}\n"
+        ),
+        &["exits", "slow"],
+    );
+    let fails = project.job("Fails", &load_fails_after(&pid_text), &["t"]);
+
+    let started = std::time::Instant::now();
+    let stopped = pool::run(&project.config(2), vec![slow, fails], &mut |_| {});
+
+    assert!(
+        matches!(
+            stopped.as_ref().map_err(|s| &s.reason),
+            Err(StopReason::LoadFailed { .. })
+        ),
+        "{stopped:?}"
+    );
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     let pid = fs::read_to_string(&pid_file).expect("pid が書かれている");
     assert!(
@@ -301,7 +368,8 @@ fn process_left_by_a_test_holding_the_worker_output_does_not_keep_the_run_waitin
 }
 
 #[test]
-fn worker_that_exits_while_a_process_left_by_the_test_holds_its_connection_stops_the_run() {
+fn worker_that_exits_while_a_process_left_by_the_test_holds_its_connection_is_a_crash_without_waiting()
+ {
     let project = Project::new().with_wait_script();
     let job = project.job(
         "F",
@@ -309,20 +377,21 @@ fn worker_that_exits_while_a_process_left_by_the_test_holds_its_connection_stops
         &["t"],
     );
 
-    let stopped = pool::run(&project.config(1), vec![job], &mut |_| {});
+    let mut results = Vec::new();
+    let ran = pool::run(
+        &project.config(1),
+        vec![job],
+        &mut collect_results(&mut results),
+    );
 
     let ended = project.waiter_ended();
     project.release_waiter();
-    let Err(stopped) = stopped else {
-        panic!("中止されない");
-    };
-    assert!(
-        matches!(
-            stopped.reason,
-            StopReason::Worker(WorkerError::Exited { .. })
-        ),
-        "{stopped:?}"
-    );
+    assert!(ran.is_ok(), "{ran:?}");
+    let kinds: Vec<FailureKind> = results
+        .iter()
+        .flat_map(|r| r.2.failures.iter().map(|f| f.kind))
+        .collect();
+    assert_eq!(kinds, vec![FailureKind::Crash]);
     assert!(!ended, "テストが残したプロセスが終わるまで待った");
 }
 
@@ -343,15 +412,11 @@ fn stopping_the_run_does_not_wait_for_the_shutdown_functions_of_other_workers() 
     );
     // どちらのファイルをどのワーカーが取っても、他方のワーカーは配るファイルが無くなって終わりに向かう。
     // そのワーカーが shutdown 関数を実行し始めてから(長くても 10 秒待って)終わる
-    let exits = project.job(
-        "Exits",
-        "#[Test] function t(): void { for ($i = 0; $i < 1000 && !file_exists('in-shutdown'); $i++) { usleep(10000); } $GLOBALS['exiting'] = true; exit(1); }\n",
-        &["t"],
-    );
+    let fails = project.job("Fails", &load_fails_after("in-shutdown"), &["t"]);
     let mut config = project.config(2);
     config.bootstrap = Some(bootstrap);
 
-    let stopped = pool::run(&config, vec![passes, exits], &mut |_| {});
+    let stopped = pool::run(&config, vec![passes, fails], &mut |_| {});
 
     let ended = project.waiter_ended();
     project.release_waiter();
@@ -388,11 +453,11 @@ fn stopping_the_run_stops_a_worker_that_has_not_connected_yet() {
         .permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
     fs::set_permissions(&wrapper, permissions).expect("実行できるようにできる");
-    // どちらのファイルを取ったワーカーも、ワーカー 1 が待ち始めてから(長くても 10 秒待って)終わる
-    let exits = "#[Test] function t(): void { for ($i = 0; $i < 1000 && !file_exists('prepend-pid'); $i++) { usleep(10000); } exit(1); }\n";
+    // どちらのファイルを取ったワーカーも、ワーカー 1 が待ち始めてから(長くても 10 秒待って)読み込みに失敗する
+    let fails = load_fails_after("prepend-pid");
     let jobs = vec![
-        project.job("A", exits, &["t"]),
-        project.job("B", exits, &["t"]),
+        project.job("A", &fails, &["t"]),
+        project.job("B", &fails, &["t"]),
     ];
     let mut config = project.config(2);
     config.worker.php = wrapper.to_str().expect("UTF-8").to_owned();

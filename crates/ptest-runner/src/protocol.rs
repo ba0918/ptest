@@ -44,6 +44,14 @@ pub enum CasesRequest {
     },
     /// `#[CasesFrom]` のテスト。関数名は書かれたまま。
     From(String),
+    /// 組の途中でワーカーが終わった `#[CasesFrom]` のテストの続き。関数をもう1回呼び、組の `[キー]` の
+    /// 中身の並びが `labels` と同じなら `Cases` を返して、`remaining`(`labels` の中での位置)の組だけを
+    /// 実行する。違うか、呼び出しが失敗したら、`remaining` の組をデータの準備の失敗にする。
+    Again {
+        function: String,
+        labels: Vec<Vec<u8>>,
+        remaining: Vec<usize>,
+    },
 }
 
 fn path_value(path: &Path) -> Value {
@@ -86,6 +94,15 @@ impl Command {
     }
 }
 
+fn positions(items: &[usize]) -> Value {
+    Value::list(
+        items
+            .iter()
+            .map(|&i| Value::Int(i64::try_from(i).unwrap_or(i64::MAX)))
+            .collect(),
+    )
+}
+
 fn cases_value(cases: &CasesRequest) -> Value {
     match cases {
         CasesRequest::None => Value::map(vec![("kind", Value::str("none"))]),
@@ -95,19 +112,24 @@ fn cases_value(cases: &CasesRequest) -> Value {
                 "labels",
                 Value::list(labels.iter().map(Value::str).collect()),
             ),
-            (
-                "selected",
-                Value::list(
-                    selected
-                        .iter()
-                        .map(|&i| Value::Int(i64::try_from(i).unwrap_or(i64::MAX)))
-                        .collect(),
-                ),
-            ),
+            ("selected", positions(selected)),
         ]),
         CasesRequest::From(function) => Value::map(vec![
             ("kind", Value::str("from")),
             ("function", Value::str(function)),
+        ]),
+        CasesRequest::Again {
+            function,
+            labels,
+            remaining,
+        } => Value::map(vec![
+            ("kind", Value::str("again")),
+            ("function", Value::str(function)),
+            (
+                "labels",
+                Value::list(labels.iter().map(Value::str).collect()),
+            ),
+            ("remaining", positions(remaining)),
         ]),
     }
 }
@@ -125,6 +147,8 @@ pub enum Reply {
     LoadFailed { message: Vec<u8> },
     /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
     Cases { labels: Vec<Vec<u8>> },
+    /// テスト1件(組のあるテストでは組1つ)を始める。`case` は `CaseResult::case` と同じ数え方。
+    Start { case: Option<usize> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
     /// 指示されたテスト関数の全ての結果を返した。
@@ -159,6 +183,8 @@ pub enum FailureKind {
     Setup,
     Cleanup,
     Data,
+    /// ワーカーが結果を返さずに終わった。本体だけが作る。
+    Crash,
 }
 
 impl FailureKind {
@@ -172,9 +198,11 @@ impl FailureKind {
             FailureKind::Setup => "setup",
             FailureKind::Cleanup => "cleanup",
             FailureKind::Data => "data",
+            FailureKind::Crash => "crash",
         }
     }
 
+    /// ワーカーが送ってよい種別。`crash` は本体だけが作る。
     fn parse(text: &[u8]) -> Option<FailureKind> {
         [
             FailureKind::Assertion,
@@ -310,6 +338,18 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
     })
 }
 
+/// 組の位置。組の無いテストでは null。
+fn case(value: &Value) -> Result<Option<usize>, ProtocolError> {
+    match value.get("case") {
+        None | Some(Value::Null) => Ok(None),
+        Some(index) => index
+            .as_int()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| invalid("case")),
+    }
+}
+
 impl Reply {
     pub fn from_value(value: &Value) -> Result<Reply, ProtocolError> {
         let kind = bytes(value, "type")?;
@@ -334,16 +374,9 @@ impl Reply {
                     })
                     .collect::<Result<_, _>>()?,
             }),
+            b"start" => Ok(Reply::Start { case: case(value)? }),
             b"result" => {
-                let case = match value.get("case") {
-                    None | Some(Value::Null) => None,
-                    Some(index) => Some(
-                        index
-                            .as_int()
-                            .and_then(|n| usize::try_from(n).ok())
-                            .ok_or_else(|| invalid("case"))?,
-                    ),
-                };
+                let case = case(value)?;
                 let failures = value
                     .get("failures")
                     .and_then(Value::items)
@@ -472,6 +505,76 @@ mod tests {
         assert_eq!(failure.expected.as_deref(), Some(&b"1"[..]));
         assert_eq!(failure.actual, None);
         assert_eq!(failure.trace.as_ref().unwrap()[0].function, b"t");
+    }
+
+    #[test]
+    fn start_reply_is_read_with_its_case() {
+        let with_case = Value::map(vec![("type", Value::str("start")), ("case", Value::Int(1))]);
+        let without = Value::map(vec![("type", Value::str("start")), ("case", Value::Null)]);
+
+        assert_eq!(
+            Reply::from_value(&with_case),
+            Ok(Reply::Start { case: Some(1) })
+        );
+        assert_eq!(Reply::from_value(&without), Ok(Reply::Start { case: None }));
+    }
+
+    #[test]
+    fn crash_is_not_a_kind_that_a_worker_can_send() {
+        let value = Value::map(vec![
+            ("type", Value::str("result")),
+            ("case", Value::Null),
+            (
+                "failures",
+                Value::list(vec![Value::map(vec![
+                    ("kind", Value::str("crash")),
+                    ("message", Value::str("m")),
+                ])]),
+            ),
+            ("duration_ns", Value::Int(1)),
+            ("output", Value::str("")),
+        ]);
+
+        assert!(Reply::from_value(&value).is_err());
+        assert_eq!(FailureKind::Crash.as_str(), "crash");
+    }
+
+    #[test]
+    fn run_command_to_continue_cases_from_carries_the_labels_and_the_remaining_cases() {
+        let command = Command::Run(TestRequest {
+            function: "Tests\\t".to_owned(),
+            before_each: Vec::new(),
+            throws: None,
+            cases: CasesRequest::Again {
+                function: "provider".to_owned(),
+                labels: vec![b"a".to_vec(), b"b\xE9".to_vec()],
+                remaining: vec![1],
+            },
+        });
+
+        let value = command.to_value();
+
+        let cases = value.get("cases").unwrap();
+        assert_eq!(cases.get("kind"), Some(&Value::str("again")));
+        assert_eq!(cases.get("function"), Some(&Value::str("provider")));
+        assert_eq!(
+            cases
+                .get("labels")
+                .unwrap()
+                .items()
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![&Value::str("a"), &Value::str(b"b\xE9")]
+        );
+        assert_eq!(
+            cases
+                .get("remaining")
+                .unwrap()
+                .items()
+                .unwrap()
+                .collect::<Vec<_>>(),
+            vec![&Value::Int(1)]
+        );
     }
 
     #[test]

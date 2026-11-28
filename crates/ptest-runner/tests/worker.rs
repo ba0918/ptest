@@ -110,8 +110,16 @@ impl Session {
         }
     }
 
-    /// テスト関数を実行させ、`Done` までの返事を返す(`Done` は除く)。
+    /// テスト関数を実行させ、`Done` までの返事を返す(`Done` と、組の開始の知らせは除く)。
     fn run(&mut self, request: TestRequest) -> Vec<Reply> {
+        self.run_with_starts(request)
+            .into_iter()
+            .filter(|reply| !matches!(reply, Reply::Start { .. }))
+            .collect()
+    }
+
+    /// テスト関数を実行させ、`Done` までの返事を返す(`Done` は除く)。
+    fn run_with_starts(&mut self, request: TestRequest) -> Vec<Reply> {
         self.worker
             .send(&Command::Run(request))
             .expect("指示を送れる");
@@ -1162,6 +1170,10 @@ fn worker_that_exits_during_a_test_is_reported_with_its_last_output() {
         .tests("#[Test] function exits(): void { fwrite(STDERR, 'last words'); exit(3); }\n");
 
     session.worker.send(&Command::Run(test("exits"))).unwrap();
+    assert_eq!(
+        session.worker.receive().unwrap(),
+        Reply::Start { case: None }
+    );
     let error = session.worker.receive().unwrap_err();
 
     let WorkerError::Exited { status, output } = error else {
@@ -1939,4 +1951,106 @@ fn exception_from_the_destructor_of_values_a_generator_yielded_before_a_wrong_ca
         "{}",
         project.worker_output()
     );
+}
+
+#[test]
+fn start_of_each_case_is_sent_before_its_result_and_not_for_a_case_that_is_not_run() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function rows(): array { return ['ok' => [1], 'too many' => [1, 2]]; }\n\
+         #[Test] #[CasesFrom('rows')] function from_rows(int $value): void { assert_true(true); }\n",
+    );
+
+    let replies = session.run_with_starts(from("from_rows", "rows"));
+
+    let shape: Vec<(&str, Option<usize>)> = replies
+        .iter()
+        .map(|reply| match reply {
+            Reply::Cases { .. } => ("cases", None),
+            Reply::Start { case } => ("start", *case),
+            Reply::Result(result) => ("result", result.case),
+            reply => panic!("{reply:?}"),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            ("cases", None),
+            ("start", Some(0)),
+            ("result", Some(0)),
+            ("result", Some(1)),
+        ]
+    );
+    session.quit();
+}
+
+fn again(function: &str, provider: &str, labels: &[&str], remaining: &[usize]) -> TestRequest {
+    TestRequest {
+        cases: CasesRequest::Again {
+            function: provider.to_owned(),
+            labels: labels.iter().map(|l| l.as_bytes().to_vec()).collect(),
+            remaining: remaining.to_vec(),
+        },
+        ..test(function)
+    }
+}
+
+#[test]
+fn cases_from_continued_runs_only_the_remaining_cases_after_the_same_keys() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function rows(): array { return ['a' => [1], 'b' => [2], 'c' => [3]]; }\n\
+         #[Test] #[CasesFrom('rows')] function each(int $v): void { file_put_contents('ran', (string) $v, FILE_APPEND); assert_true(true); }\n",
+    );
+
+    let replies = session.run(again("each", "rows", &["a", "b", "c"], &[2]));
+
+    let Reply::Cases { labels } = &replies[0] else {
+        panic!("{replies:?}");
+    };
+    assert_eq!(labels, &vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    let results: Vec<&CaseResult> = replies[1..]
+        .iter()
+        .map(|reply| match reply {
+            Reply::Result(result) => result,
+            reply => panic!("{reply:?}"),
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].case, Some(2));
+    assert_eq!(results[0].failures, Vec::new());
+    assert_eq!(
+        fs::read_to_string(project.dir.path().join("ran")).unwrap(),
+        "3"
+    );
+    session.quit();
+}
+
+#[test]
+fn cases_from_continued_after_other_keys_fails_the_remaining_cases_without_running_them() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function rows(): array { return ['x' => [1], 'y' => [2], 'z' => [3]]; }\n\
+         #[Test] #[CasesFrom('rows')] function each(int $v): void { touch('ran'); assert_true(true); }\n",
+    );
+
+    let replies = session.run(again("each", "rows", &["a", "b", "c"], &[1, 2]));
+
+    let results: Vec<&CaseResult> = replies
+        .iter()
+        .map(|reply| match reply {
+            Reply::Result(result) => result,
+            reply => panic!("{reply:?}"),
+        })
+        .collect();
+    assert_eq!(
+        results.iter().map(|r| r.case).collect::<Vec<_>>(),
+        vec![Some(1), Some(2)]
+    );
+    for result in &results {
+        assert_eq!(kinds(result), vec![FailureKind::Data], "{result:?}");
+        assert!(result.failures[0].place.is_some(), "{result:?}");
+    }
+    assert!(!project.dir.path().join("ran").exists());
+    session.quit();
 }

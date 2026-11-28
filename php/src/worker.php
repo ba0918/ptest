@@ -312,7 +312,7 @@ final class TestFunction
         switch ($this->cases['kind']) {
             case 'none':
                 $arguments = [];
-                $channel->send($this->result(null, $this->execute($arguments)));
+                $this->runCase($channel, null, $arguments);
                 return;
             case 'listed':
                 $this->runListed($channel);
@@ -320,7 +320,22 @@ final class TestFunction
             case 'from':
                 $this->runFrom($channel);
                 return;
+            case 'again':
+                $this->runAgain($channel);
+                return;
         }
+    }
+
+    /**
+     * 組 `$case` を実行して、結果を送る。始める前に、始めることを本体に知らせる(本体は、この後に
+     * ワーカーが終わったら、この組の異常終了にする)。
+     *
+     * @param list<mixed> $arguments
+     */
+    private function runCase(Channel $channel, ?int $case, array &$arguments): void
+    {
+        $channel->send(['type' => 'start', 'case' => $case]);
+        $channel->send($this->result($case, $this->execute($arguments)));
     }
 
     private function runListed(Channel $channel): void
@@ -352,7 +367,7 @@ final class TestFunction
         }
         foreach ($selected as $index) {
             $arguments = self::take($rows, $index);
-            $channel->send($this->result($index, $this->execute($arguments)));
+            $this->runCase($channel, $index, $arguments);
         }
         // 選ばれなかった組
         self::discardUnused(static function () use (&$rows): void {
@@ -376,6 +391,61 @@ final class TestFunction
         $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
         $rows = $cases['rows'];
         unset($cases);
+        $this->runRows($channel, $rows);
+    }
+
+    /**
+     * 組の途中でワーカーが作り直された `#[CasesFrom]` のテストの続き。関数を呼び直し、組のキーの並びが
+     * 前と同じなら、組の一覧を返して、残りの組だけを実行する。違うか、呼び直しが失敗したら、残りの組を
+     * データの準備の失敗にする。
+     */
+    private function runAgain(Channel $channel): void
+    {
+        /** @var list<string> $labels */
+        $labels = array_values(array_map('strval', $this->cases['labels']));
+        /** @var list<int> $remaining */
+        $remaining = array_values(array_map('intval', $this->cases['remaining']));
+        $cases = $this->provide((string) $this->cases['function']);
+        if (isset($cases['failure'])) {
+            $failure = $cases['failure'];
+            $failure['message'] = 'ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが失敗しました: ' . $failure['message'];
+        } elseif ($cases['labels'] !== $labels) {
+            $failure = [
+                'kind' => 'data',
+                'message' => 'ワーカーを作り直した後に呼び直した #[CasesFrom] の関数が、前と違うキーの並びの組を返しました',
+            ] + $cases['place'];
+        } else {
+            $failure = null;
+        }
+        if ($failure !== null) {
+            self::discardUnused(static function () use (&$cases): void {
+                $cases = null;
+            });
+            foreach ($remaining as $index) {
+                $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
+            }
+            return;
+        }
+        $channel->send(['type' => 'cases', 'labels' => $labels]);
+        $rows = $cases['rows'];
+        unset($cases);
+        // 前のワーカーで結果を返した組の値は、テストの引数にならない
+        foreach (array_diff(array_keys($rows), $remaining) as $index) {
+            self::discardUnused(static function () use (&$rows, $index): void {
+                unset($rows[$index]);
+            });
+        }
+        $this->runRows($channel, $rows);
+    }
+
+    /**
+     * `#[CasesFrom]` の組を順に実行する。要素の数がテスト関数の引数に合わない組は、実行せずに
+     * データの準備の失敗にする。
+     *
+     * @param array<int, array<array-key, mixed>> $rows
+     */
+    private function runRows(Channel $channel, array &$rows): void
+    {
         $reflection = new \ReflectionFunction($this->function);
         foreach (array_keys($rows) as $index) {
             $count = count($rows[$index]);
@@ -398,7 +468,7 @@ final class TestFunction
                 continue;
             }
             $arguments = self::take($rows, $index);
-            $channel->send($this->result($index, $this->execute($arguments)));
+            $this->runCase($channel, $index, $arguments);
         }
     }
 
@@ -417,9 +487,9 @@ final class TestFunction
     }
 
     /**
-     * `#[CasesFrom]` の関数を呼んで、組を全て読み切る。テストの外として扱う。
+     * `#[CasesFrom]` の関数を呼んで、組を全て読み切る。テストの外として扱う。`place` は、組を返した関数の場所。
      *
-     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>}|array{failure: array<string, mixed>}
+     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}
      */
     private function provide(string $name): array
     {
@@ -495,7 +565,8 @@ final class TestFunction
         if ($rows === []) {
             return $fail("#[CasesFrom] の関数 {$provider} が組を1つも返しませんでした");
         }
-        return ['labels' => $labels, 'rows' => $rows];
+        $place = ['file' => (string) $function->getFileName(), 'line' => (int) $function->getStartLine()];
+        return ['labels' => $labels, 'rows' => $rows, 'place' => $place];
     }
 
     /**
