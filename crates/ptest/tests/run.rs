@@ -1544,6 +1544,30 @@ fn bootstrap_that_throws_stops_the_run_with_one_internal_error() {
 }
 
 #[test]
+fn output_of_a_bootstrap_or_a_test_file_that_throws_reaches_stderr_and_the_error() {
+    let bootstrap = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\necho \"bootstrap says\\n\";\nthrow new \\RuntimeException('準備ファイルの例外');\n",
+        )
+        .tests("A", "#[Test] function a(): void { fail('実行されない'); }\n");
+    let test_file = Project::new().tests(
+        "A",
+        "echo \"test file says\\n\";\nthrow new \\RuntimeException('読み込みの例外');\n#[Test] function a(): void { fail('実行されない'); }\n",
+    );
+
+    for (project, said) in [(bootstrap, "bootstrap says"), (test_file, "test file says")] {
+        let (lines, code, stderr) = project.jsonl_with_stderr(&[]);
+
+        assert_eq!(code, Some(2));
+        assert!(stderr.contains(said), "{said}: {stderr}");
+        let message = lines[0]["message"].as_str().expect("文字列");
+        assert!(message.contains(said), "{said}: {message}");
+    }
+}
+
+#[test]
 fn test_file_that_throws_while_loading_stops_the_run_with_one_internal_error() {
     let project = Project::new().tests(
         "A",

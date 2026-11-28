@@ -275,9 +275,14 @@ impl Driver<'_> {
                 .worker
                 .quit_unless(&|| self.stopping())
                 .map_err(|error| self.stopped(None, StopReason::Worker(error))),
-            (Ok(true | false), _) => Ok(()),
+            (Ok(true | false), None) => Ok(()),
+            // 実行を中止するところ。それまでに書かれたテストの外の出力は流す
+            (Ok(false), Some(mut live)) => {
+                live.worker.read_outside();
+                Ok(())
+            }
             (Err(mut stopped), live) => {
-                if let Some(live) = live {
+                if let Some(mut live) = live {
                     stopped.output = live.worker.last_output();
                 }
                 Err(stopped)
@@ -294,7 +299,7 @@ impl Driver<'_> {
             bootstrap: config.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
         };
-        let failed = |mut stopped: Stopped, worker: &Worker| {
+        let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = worker.last_output();
             stopped
         };
@@ -305,7 +310,7 @@ impl Driver<'_> {
             }),
             Ok(Reply::LoadFailed { message }) => Err(failed(
                 self.stopped(None, StopReason::BootstrapFailed(message)),
-                &worker,
+                &mut worker,
             )),
             Ok(
                 reply @ (Reply::Hello { .. }
@@ -316,8 +321,8 @@ impl Driver<'_> {
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)),
-            ) => Err(failed(self.unexpected(None, &reply), &worker)),
-            Err(stopped) => Err(failed(stopped, &worker)),
+            ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
+            Err(stopped) => Err(failed(stopped, &mut worker)),
         }
     }
 

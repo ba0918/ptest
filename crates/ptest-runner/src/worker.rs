@@ -263,9 +263,16 @@ impl Worker {
         self.process.kill();
     }
 
-    /// ワーカーが最後に標準出力と標準エラー出力に出した内容。
-    pub fn last_output(&self) -> Vec<u8> {
+    /// ワーカーが最後に標準出力と標準エラー出力に出した内容。標準出力は、その前に今読めるものを読む
+    /// (テストの外の出力は、ふだん結果を受け取ったときにしか読まないため)。
+    pub fn last_output(&mut self) -> Vec<u8> {
+        self.read_outside();
         self.process.tail()
+    }
+
+    /// 標準出力の今読めるものを読み、テストの外の出力を渡し先に渡す。ワーカーを手放す前に呼ぶ。
+    pub fn read_outside(&mut self) {
+        self.process.stdout.read_available();
     }
 
     /// 別のスレッドから止めるためのもの。
