@@ -7,6 +7,7 @@ use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ptest_core::php_version::{inspect, worker_xdebug_mode};
 use ptest_runner::worker::{CollectedOutput, Worker, WorkerConfig};
 
 /// 1回の起動で、接続を待つ上限。
@@ -33,6 +34,12 @@ fn starting_and_stopping_workers_200_times_does_not_increase_the_descriptors() {
         root: dir.path().to_path_buf(),
         library: ptest_runner::library::export(dir.path()).expect("ライブラリを書き出せる"),
         output: Arc::new(CollectedOutput::default()),
+        // 本体と同じく、develop モードを外して起動する
+        xdebug_mode: worker_xdebug_mode(
+            &inspect("php", dir.path())
+                .expect("php に問い合わせられる")
+                .xdebug_modes,
+        ),
     };
     // 最初の起動で一度だけ開くものを数えに入れない
     start_and_quit(&config);

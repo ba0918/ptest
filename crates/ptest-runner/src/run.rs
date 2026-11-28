@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
+use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
 use crate::library;
@@ -108,6 +109,8 @@ pub trait Reporter {
 pub struct RunOptions<'a> {
     pub root: &'a Path,
     pub config: &'a Config,
+    /// 設定の `php` に問い合わせて分かったこと。
+    pub php: &'a PhpFacts,
     pub workers: NonZeroUsize,
     /// ワーカーの標準出力と標準エラー出力の渡し先。
     pub output: Arc<dyn OutputSink>,
@@ -166,6 +169,8 @@ pub fn run(
                 root: options.root.to_path_buf(),
                 library,
                 output: Arc::clone(&options.output),
+                // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
+                xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
             },
             bootstrap: options
                 .config

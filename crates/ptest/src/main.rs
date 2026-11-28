@@ -77,18 +77,18 @@ fn run_run(args: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
-    let (config, files) =
-        match ptest_core::plan_run(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
-            Ok(plan) => plan,
-            Err(problems) => {
-                report_problems(&problems, args.format);
-                return ExitCode::from(EXIT_PRE_RUN_ERROR);
-            }
-        };
+    let plan = match ptest_core::plan_run(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
+        Ok(plan) => plan,
+        Err(problems) => {
+            report_problems(&problems, args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
     let options = RunOptions {
         root: &root,
-        config: &config,
-        workers: args.workers.unwrap_or(config.workers),
+        config: &plan.config,
+        php: &plan.php,
+        workers: args.workers.unwrap_or(plan.config.workers),
         output: Arc::new(StderrSink),
     };
     let mut jsonl = JsonlReporter {
@@ -106,7 +106,7 @@ fn run_run(args: &RunArgs) -> ExitCode {
         Format::Jsonl => &mut jsonl,
         Format::Text => &mut text,
     };
-    let result = run::run(&options, &files, reporter);
+    let result = run::run(&options, &plan.files, reporter);
     if args.format == Format::Text {
         text.clear_progress();
     }

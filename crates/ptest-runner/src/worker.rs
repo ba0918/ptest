@@ -34,6 +34,8 @@ pub struct WorkerConfig {
     /// 書き出したライブラリのディレクトリ。
     pub library: PathBuf,
     pub output: Arc<dyn OutputSink>,
+    /// ワーカーの環境変数 `XDEBUG_MODE` にする値。`None` なら、利用者の環境のままにする。
+    pub xdebug_mode: Option<String>,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -223,6 +225,9 @@ impl Process {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(mode) = &config.xdebug_mode {
+            command.env("XDEBUG_MODE", mode);
+        }
         command
     }
 

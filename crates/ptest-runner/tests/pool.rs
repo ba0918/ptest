@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ptest_core::php_version::{inspect, worker_xdebug_mode};
 use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
 use ptest_runner::protocol::{CaseResult, CasesRequest, FailureKind, TestRequest};
 use ptest_runner::worker::{CollectedOutput, WorkerConfig};
@@ -53,6 +54,12 @@ impl Project {
                 root: self.dir.path().to_path_buf(),
                 library,
                 output: Arc::clone(&self.output) as Arc<_>,
+                // 本体と同じく、develop モードを外して起動する
+                xdebug_mode: worker_xdebug_mode(
+                    &inspect("php", self.dir.path())
+                        .expect("php に問い合わせられる")
+                        .xdebug_modes,
+                ),
             },
             bootstrap: None,
             fail_on_warning: true,

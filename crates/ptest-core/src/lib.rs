@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use check::{RunFile, SelectedTest, Selection};
 use config::Config;
+use php_version::PhpFacts;
 use problem::Problem;
 
 /// `ptest list` の対象のテストを求める。設定の誤りと「php が使えない」は、その時点で返す。
@@ -32,6 +33,14 @@ pub fn list_tests(
     )
 }
 
+/// `ptest run` で実行するもの。
+pub struct RunPlan {
+    pub config: Config,
+    pub files: Vec<RunFile>,
+    /// 設定の `php` に問い合わせて分かったこと。
+    pub php: PhpFacts,
+}
+
 /// `ptest run` の対象のファイルを求める。実行前のエラーは `ptest list` と同じ判定に、`ptest run`
 /// だけの判定を加える。
 pub fn plan_run(
@@ -39,15 +48,15 @@ pub fn plan_run(
     cpu_count: NonZeroUsize,
     paths: &[PathBuf],
     filter: Option<&str>,
-) -> Result<(Config, Vec<RunFile>), Vec<Problem>> {
+) -> Result<RunPlan, Vec<Problem>> {
     let config = config::load(root, cpu_count)?;
-    let syntax = php_version::syntax_version_of(&config.php, root).map_err(|p| vec![p])?;
-    let discovery = discovery::discover(root, &config.tests, syntax).map_err(|p| vec![p])?;
+    let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
+    let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
     let files = check::check_for_run(
         root,
         &config.tests,
         &discovery,
         &Selection { paths, filter },
     )?;
-    Ok((config, files))
+    Ok(RunPlan { config, files, php })
 }
