@@ -1918,3 +1918,57 @@ fn test_that_closes_stdout_or_replaces_it_is_a_harness_failure_and_the_next_test
         assert_eq!(code, Some(1));
     }
 }
+
+#[test]
+fn test_that_removes_the_ptest_handler_with_a_bootstrap_handler_passes_and_the_worker_is_started_again_with_one_line_on_stderr()
+ {
+    for (name, operation) in [
+        ("once", "restore_error_handler();"),
+        (
+            "every",
+            "while (get_error_handler() !== null) { restore_error_handler(); }",
+        ),
+    ] {
+        let project = Project::new()
+            .file("ptest.toml", "bootstrap = \"bootstrap.php\"\n")
+            .file(
+                "bootstrap.php",
+                "<?php\nset_error_handler(static fn (): bool => true);\nfile_put_contents(__DIR__ . '/starts', 'x', FILE_APPEND);\n",
+            )
+            .tests(
+                "A",
+                &format!(
+                    "#[Test] function removes(): void {{ {operation} assert_true(true); }}\n\
+                     #[Test] function warns(): void {{ $a = []; $a['y']; assert_true(true); }}\n"
+                ),
+            );
+
+        let (lines, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
+
+        assert_eq!(
+            test_line(&lines, "T\\A\\removes")["status"],
+            "passed",
+            "{name}: {lines:?}"
+        );
+        assert_eq!(
+            kinds(test_line(&lines, "T\\A\\warns")),
+            vec!["warning"],
+            "{name}"
+        );
+        let reasons: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("作り直しました"))
+            .collect();
+        assert_eq!(reasons.len(), 1, "{name}: {stderr}");
+        assert!(reasons[0].contains("T\\A\\removes"), "{name}: {stderr}");
+        assert!(reasons[0].contains("エラーハンドラ"), "{name}: {stderr}");
+        // 作り直したワーカーは、準備ファイルを読み込み直す
+        assert_eq!(
+            fs::read_to_string(project.dir.path().join("starts")).expect("準備ファイルが書いた"),
+            "xx",
+            "{name}"
+        );
+        assert_eq!(consistent_summary(&lines)["workers"], 1);
+        assert_eq!(code, Some(1));
+    }
+}

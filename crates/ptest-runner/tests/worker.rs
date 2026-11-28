@@ -138,6 +138,9 @@ impl Session {
         loop {
             match self.next() {
                 Reply::Done => return replies,
+                Reply::Result(result) if result.restart => {
+                    panic!("作り直しを求めた(終わりが届かない): {result:?}")
+                }
                 reply => replies.push(reply),
             }
         }
@@ -1802,35 +1805,20 @@ const BOOTSTRAP_HANDLER: &str = "<?php\n$GLOBALS['boot_seen'] = [];\n\
 const PROBE: &str = "function probe(): array { $GLOBALS['top'] = get_error_handler(); $a = []; $a['probe']; return [[0]]; }\n";
 
 #[test]
-fn test_that_removes_the_ptest_handler_once_fails_only_by_its_own_warnings_with_a_bootstrap_handler()
+fn test_that_removes_the_ptest_handler_once_fails_only_by_its_own_warnings_and_restarts_with_a_bootstrap_handler()
  {
     let project = Project::new();
     let mut session = project.session(
         Some(BOOTSTRAP_HANDLER),
         true,
-        &format!(
-            "{PROBE}\
-             #[Test] function restores(): void {{ restore_error_handler(); $a = []; $a['x']; assert_true(true); }}\n\
-             #[Test] function warns(): void {{ $a = []; $a['y']; assert_true(true); }}\n\
-             #[Test] function quiet(): void {{ restore_error_handler(); assert_true(true); }}\n\
-             #[Test] #[CasesFrom('probe')] function after(int $x): void {{\n\
-               assert_true($GLOBALS['top'] === $GLOBALS['boot']);\n\
-               assert_eq(1, count($GLOBALS['boot_seen']));\n\
-             }}\n"
-        ),
+        "#[Test] function restores(): void { restore_error_handler(); $a = []; $a['x']; assert_true(true); }\n",
     );
 
-    let restores = session.result(test("restores"));
-    let warns = session.result(test("warns"));
-    let quiet = session.result(test("quiet"));
-    let after = session.results(from("after", "probe"));
+    let restores = session.restarting_result(test("restores"));
 
+    // 1回余分に外された後の warning も数える。準備ファイルのハンドラがあるので、元どおりにはできない
     assert_eq!(kinds(&restores), vec![FailureKind::Warning]);
-    assert_eq!(kinds(&warns), vec![FailureKind::Warning]);
-    assert_eq!(quiet.failures, Vec::new());
-    // テストの外の warning は、準備ファイルのハンドラが受け取る
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].failures, Vec::new(), "{after:?}");
+    assert!(restores.handler.is_some(), "{restores:?}");
     assert_eq!(session.notices, Vec::new());
     session.quit();
 }
@@ -2687,5 +2675,223 @@ fn test_that_closes_its_own_copies_of_stdout_passes_and_the_next_test_has_its_ow
 
     assert_eq!(copies.failures, Vec::new(), "{copies:?}");
     assert_eq!(next.output, b"next direct");
+    session.quit();
+}
+
+/// テストの中でエラーハンドラを操作する文。どれも、ptest のハンドラを外すか、テストのハンドラを残す。
+const HANDLER_OPERATIONS: [(&str, &str); 9] = [
+    ("restores once more", "restore_error_handler();"),
+    (
+        "restores twice more",
+        "restore_error_handler(); restore_error_handler();",
+    ),
+    (
+        "restores three times more",
+        "restore_error_handler(); restore_error_handler(); restore_error_handler();",
+    ),
+    (
+        "removes every handler",
+        "while (get_error_handler() !== null) { restore_error_handler(); }",
+    ),
+    (
+        "removes every handler and sets its own",
+        "while (get_error_handler() !== null) { restore_error_handler(); } set_error_handler(static fn () => true);",
+    ),
+    ("leaves its own", "set_error_handler(static fn () => true);"),
+    (
+        "leaves a hundred",
+        "for ($i = 0; $i < 100; $i++) { set_error_handler(static fn () => true); }",
+    ),
+    (
+        "keeps the previous handler in a static variable",
+        "static $kept = null; $kept = set_error_handler(static fn () => true); restore_error_handler();",
+    ),
+    (
+        "sets the previous handler again",
+        "$previous = set_error_handler(static fn () => true); set_error_handler($previous);",
+    ),
+];
+
+/// `operation` をするテスト、warning を出す次のテスト、テストの外(`#[CasesFrom]` の関数)で warning を
+/// 出すテストを、準備ファイル `bootstrap` で実行する。操作をするテストと次のテストの結果、テストの外の
+/// テストの結果を返す。ワーカーを作り直すことになったら、操作をするテストの結果だけを返す。
+fn after_handler_operation(
+    bootstrap: Option<&str>,
+    operation: &str,
+) -> (Session, CaseResult, Option<(CaseResult, CaseResult)>) {
+    let project = Project::new();
+    let mut session = project.session(
+        bootstrap,
+        true,
+        &format!(
+            "function probe(): array {{ trigger_error('outside', E_USER_WARNING); return [[0]]; }}\n\
+             #[Test] function operates(): void {{ {operation} assert_true(true); }}\n\
+             #[Test] function warns(): void {{ $a = []; $a['y']; assert_true(true); }}\n\
+             #[Test] #[CasesFrom('probe')] function after(int $x): void {{ assert_eq([], $GLOBALS['boot_seen'] ?? []); }}\n"
+        ),
+    );
+    session
+        .worker
+        .send(&Command::Run(test("operates")))
+        .expect("指示を送れる");
+    let operates = match session.next() {
+        Reply::Result(result) => result,
+        reply => panic!("{reply:?}"),
+    };
+    if operates.restart {
+        return (session, operates, None);
+    }
+    assert_eq!(session.next(), Reply::Done);
+    let warns = session.result(test("warns"));
+    let after = session.results(from("after", "probe"));
+    assert_eq!(after.len(), 1);
+    let after = after.into_iter().next().expect("1件ある");
+    (session, operates, Some((warns, after)))
+}
+
+#[test]
+fn handler_operations_of_a_test_without_a_bootstrap_handler_fail_nothing_and_keep_the_worker() {
+    for (name, operation) in HANDLER_OPERATIONS {
+        let (session, operates, rest) = after_handler_operation(None, operation);
+
+        assert_eq!(operates.failures, Vec::new(), "{name}: {operates:?}");
+        let (warns, after) = rest.unwrap_or_else(|| panic!("{name}: ワーカーの作り直しを求めた"));
+        assert_eq!(
+            kinds(&warns),
+            vec![FailureKind::Warning],
+            "{name}: {warns:?}"
+        );
+        assert_eq!(after.failures, Vec::new(), "{name}: {after:?}");
+        // テストの外の warning は ptest が受け取って数える
+        let outside: Vec<&Notice> = session
+            .warnings()
+            .into_iter()
+            .filter(|n| !n.in_test)
+            .collect();
+        assert_eq!(outside.len(), 1, "{name}: {:?}", session.notices);
+        session.quit();
+    }
+}
+
+/// 準備ファイルのハンドラ。受け取ったものを `$GLOBALS['boot_seen']` に残す。
+const RECORDING_BOOTSTRAP: &str = "<?php\n$GLOBALS['boot_seen'] = [];\n\
+    set_error_handler(static function (int $type, string $message): bool { $GLOBALS['boot_seen'][] = $message; return true; });\n";
+
+#[test]
+fn handler_operations_that_keep_the_ptest_handlers_with_a_bootstrap_handler_fail_nothing_and_keep_the_worker()
+ {
+    for (name, operation) in &HANDLER_OPERATIONS[5..] {
+        let (session, operates, rest) =
+            after_handler_operation(Some(RECORDING_BOOTSTRAP), operation);
+
+        assert_eq!(operates.failures, Vec::new(), "{name}: {operates:?}");
+        let (warns, after) = rest.unwrap_or_else(|| panic!("{name}: ワーカーの作り直しを求めた"));
+        assert_eq!(
+            kinds(&warns),
+            vec![FailureKind::Warning],
+            "{name}: {warns:?}"
+        );
+        // テストの外の warning は準備ファイルのハンドラが受け取る
+        assert_eq!(
+            kinds(&after),
+            vec![FailureKind::Assertion],
+            "{name}: {after:?}"
+        );
+        assert!(
+            after.failures[0]
+                .actual
+                .as_deref()
+                .is_some_and(|a| String::from_utf8_lossy(a).contains("outside")),
+            "{name}: {after:?}"
+        );
+        assert_eq!(session.notices, Vec::new(), "{name}");
+        session.quit();
+    }
+}
+
+#[test]
+fn handler_operations_that_remove_a_ptest_handler_with_a_bootstrap_handler_restart_the_worker_without_failing()
+ {
+    for (name, operation) in &HANDLER_OPERATIONS[..5] {
+        let (session, operates, rest) =
+            after_handler_operation(Some(RECORDING_BOOTSTRAP), operation);
+
+        assert!(rest.is_none(), "{name}: 作り直しを求めなかった");
+        assert_eq!(operates.failures, Vec::new(), "{name}: {operates:?}");
+        let reason = operates.handler.as_deref().map(String::from_utf8_lossy);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("エラーハンドラ")),
+            "{name}: {operates:?}"
+        );
+        session.quit();
+    }
+}
+
+#[test]
+fn warning_after_the_test_removed_every_handler_is_counted_until_the_end_only_for_one_extra_removal()
+ {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function once(): void { restore_error_handler(); $a = []; $a['x']; assert_true(true); }\n\
+         #[Test] function drains(): void { while (get_error_handler() !== null) { restore_error_handler(); } assert_true(true); }\n\
+         #[Test] function next(): void { $a = []; $a['y']; assert_true(true); }\n",
+    );
+
+    let once = session.result(test("once"));
+    let drains = session.result(test("drains"));
+    let next = session.result(test("next"));
+
+    assert_eq!(kinds(&once), vec![FailureKind::Warning]);
+    assert_eq!(drains.failures, Vec::new(), "{drains:?}");
+    assert_eq!(kinds(&next), vec![FailureKind::Warning]);
+    session.quit();
+}
+
+#[test]
+fn filter_of_the_bootstrap_handler_stays_after_a_test() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some(
+            "<?php\n$GLOBALS['boot_seen'] = [];\n\
+             set_error_handler(static function (int $type, string $message): bool { $GLOBALS['boot_seen'][] = $message; return true; }, E_USER_WARNING);\n",
+        ),
+        true,
+        "function probe(): array { trigger_error('warning outside', E_USER_WARNING); @trigger_error('notice outside', E_USER_NOTICE); return [[0]]; }\n\
+         #[Test] function leaves(): void { set_error_handler(static fn () => true); assert_true(true); }\n\
+         #[Test] #[CasesFrom('probe')] function after(int $x): void { assert_eq(['warning outside'], $GLOBALS['boot_seen']); }\n",
+    );
+
+    let leaves = session.result(test("leaves"));
+    let after = session.results(from("after", "probe"));
+
+    assert_eq!(leaves.failures, Vec::new());
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].failures, Vec::new(), "{after:?}");
+    session.quit();
+}
+
+#[test]
+fn destructor_warning_during_the_collection_belongs_to_the_test_with_a_bootstrap_handler() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some(RECORDING_BOOTSTRAP),
+        true,
+        &format!(
+            "{SELF_LOOP}\
+             #[Test] function leaves(): void {{ new Loop('warn'); assert_true(true); }}\n\
+             #[Test] function handler(): void {{ set_error_handler(new Loop('warn')); assert_true(true); }}\n\
+             #[Test] function seen(): void {{ assert_eq([], $GLOBALS['boot_seen']); }}\n"
+        ),
+    );
+
+    let leaves = session.result(test("leaves"));
+    let handler = session.result(test("handler"));
+    let seen = session.result(test("seen"));
+
+    assert_eq!(kinds(&leaves), vec![FailureKind::Warning], "{leaves:?}");
+    assert_eq!(kinds(&handler), vec![FailureKind::Warning], "{handler:?}");
+    assert_eq!(seen.failures, Vec::new(), "{seen:?}");
     session.quit();
 }

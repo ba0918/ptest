@@ -134,6 +134,7 @@ pub fn run(
         deprecations: 0,
         warnings: 0,
         cases_from: Vec::new(),
+        output: Arc::clone(&options.output),
     };
     state.reporter.total(state.total);
     // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない
@@ -283,6 +284,8 @@ struct State<'a> {
     warnings: usize,
     /// 組が分かった `#[CasesFrom]` のテスト: (ファイルの位置, テストの位置, 組の `[キー]` の中身)。
     cases_from: Vec<(usize, usize, Vec<String>)>,
+    /// ワーカーの標準出力と標準エラー出力の渡し先。ワーカーを作り直した理由もここに出す。
+    output: Arc<dyn OutputSink>,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -372,6 +375,15 @@ impl State<'_> {
                     case: result.case,
                 };
                 let id = self.id(job_files, running);
+                if let Some(reason) = &result.handler {
+                    // テストの失敗にはしないが、同じファイルの次のテストから static の状態が無くなるので、
+                    // 利用者が原因を追えるように出す
+                    let line = format!(
+                        "ptest: テスト {id} の後で、php ワーカー {worker} を作り直しました: {}\n",
+                        bytes_text(reason)
+                    );
+                    self.output.write(worker, line.as_bytes());
+                }
                 let (run_file, run_test) = self.target(job_files, file, test);
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
                 match outcome.status {
