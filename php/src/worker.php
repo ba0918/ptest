@@ -42,6 +42,18 @@ final class Channel
         return $channel;
     }
 
+    /**
+     * 本体に、ワーカーの標準出力のパイプを今読むよう頼む(`read_stdout`)。テストが fork した子は頼まずに
+     * 戻る(子が接続に書くと親のメッセージと混ざり、`send()` は子を終わらせるため)。子が書いた分は、
+     * 本体が一定の間隔で読む。
+     */
+    public function askToRead(): void
+    {
+        if (getmypid() === $this->pid) {
+            $this->send(['type' => 'read_stdout']);
+        }
+    }
+
     /** @param array<string, mixed> $message */
     public function send(array $message): void
     {
@@ -214,7 +226,7 @@ final class Worker
         }
         self::$channel = Channel::open($address, $token);
         set_error_handler(Errors::outside(), Errors::HANDLED);
-        Output::start($separator);
+        Output::start($separator, self::$channel);
     }
 
     /** テストのコードから戻ったところで呼ぶ。fork した子なら、片付けなどを実行せずに終わる。 */
@@ -803,6 +815,7 @@ final class TestFunction
  * 送信済み」の状態を変えないようにするためで、テストが閉じるのは妨げない。テスト1件の前後と、テスト
  * 関数の指示を受け取ってテストの外の処理を始める前には、区切りを書く(形は本体の `stdout` にある)。
  * 区切りと中継は、起動時に複製した標準出力に書く(テストが `STDOUT` を閉じても書けるように)。
+ * 中継が多く書くときは、パイプが溢れて止まらないよう、本体に読むよう頼む(`write()`)。
  */
 final class Output
 {
@@ -822,9 +835,27 @@ final class Output
     /** 中継のバッファより下にある(php の設定で開かれた)バッファの深さ。 */
     private static int $base = 0;
 
+    /**
+     * 本体が読まないまま書いてよいバイト数。超える分は区切って書き、この量に達するたびに本体に読むよう
+     * 頼む。パイプの容量(64 KiB)より小さくして、テストが書き続けても、本体が読む前にパイプが溢れて
+     * 止まらないようにする。これより少なく書くテストでは、頼まない。
+     * 16、32、48 KiB で測って、48 KiB が最も速かった(32 KiB を書くテストでは、32 KiB 以下にすると
+     * テストごとに1つ頼むことになり遅い)。
+     */
+    private const ASK_BYTES = 49152;
+
+    /**
+     * 本体が最後に標準出力を読んだ後に、ワーカーが書いたバイト数(区切りは数えない)。本体は結果を受け取ると
+     * 読むので、結果の前に書く終わりの区切りで 0 に戻す。
+     */
+    private static int $unread = 0;
+
+    private static Channel $channel;
+
     /** ワーカーの起動時に1回呼ぶ。`$nonce` は、本体が決めた区切りの乱数。 */
-    public static function start(string $nonce): void
+    public static function start(string $nonce, Channel $channel): void
     {
+        self::$channel = $channel;
         $out = @fopen('php://fd/1', 'wb');
         if ($out === false) {
             fwrite(STDERR, "ptest: 標準出力を複製できません\n");
@@ -843,7 +874,7 @@ final class Output
     public static function relay(string $buffer, int $phase): string
     {
         if ($buffer !== '' && ($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0) {
-            fwrite(self::$out, $buffer);
+            self::write($buffer);
         }
         return '';
     }
@@ -914,19 +945,46 @@ final class Output
             }
         }
         if ($inner !== []) {
-            fwrite(self::$out, implode('', array_reverse($inner)));
+            self::write(implode('', array_reverse($inner)));
+        }
+    }
+
+    /**
+     * テストの出力とテストの外の出力を書く。本体が最後に読んだ後に書いた量が `ASK_BYTES` に達するたびに、
+     * その分を書いた後で、本体に読むよう頼む(頼むのはデータの後なので、本体はそれまでのデータを読める)。
+     */
+    private static function write(string $bytes): void
+    {
+        $length = strlen($bytes);
+        if (self::$unread + $length < self::ASK_BYTES) {
+            fwrite(self::$out, $bytes);
+            self::$unread += $length;
+            return;
+        }
+        $at = 0;
+        while ($at < $length) {
+            $piece = min($length - $at, self::ASK_BYTES - self::$unread);
+            fwrite(self::$out, substr($bytes, $at, $piece));
+            $at += $piece;
+            self::$unread += $piece;
+            if (self::$unread >= self::ASK_BYTES) {
+                self::$channel->askToRead();
+                self::$unread = 0;
+            }
         }
     }
 
     /** テスト1件を終えた。終わりの区切りを書く。 */
     public static function finish(): void
     {
+        self::$unread = 0;
         fwrite(self::$out, self::$end);
     }
 
     /** テストを実行しなかった組の、空の出力の区切りを書く。 */
     public static function none(): void
     {
+        self::$unread = 0;
         fwrite(self::$out, self::$start . self::$end);
     }
 

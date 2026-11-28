@@ -419,6 +419,13 @@ impl Reply {
     }
 }
 
+/// ワーカーが、標準出力のパイプを今読むよう本体に頼むメッセージ(`read_stdout`)か。返事ではない。
+/// ワーカーは、本体が読まないまま一定の量を書くたびに、書いた後に送る(パイプの容量を超えて書いて
+/// 止まらないように)。本体は、待たずに読めるだけ読み、元の返事を待ち続ける。
+pub(crate) fn asks_to_read_stdout(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_bytes) == Some(b"read_stdout".as_slice())
+}
+
 /// 配列のキーの並び(テストで使う)。
 #[cfg(test)]
 fn keys(value: &Value) -> Vec<crate::wire::Key> {
@@ -432,6 +439,15 @@ fn keys(value: &Value) -> Vec<crate::wire::Key> {
 mod tests {
     use super::*;
     use crate::wire::Key;
+
+    #[test]
+    fn request_to_read_the_output_is_told_apart_from_the_replies() {
+        let request = Value::map(vec![("type", Value::str("read_stdout"))]);
+        let reply = Value::map(vec![("type", Value::str("done"))]);
+
+        assert!(asks_to_read_stdout(&request));
+        assert!(!asks_to_read_stdout(&reply));
+    }
 
     #[test]
     fn run_command_carries_the_cases_to_run() {

@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::library::WORKER;
-use crate::protocol::{Command, ProtocolError, Reply};
+use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
@@ -92,6 +92,8 @@ pub struct Worker {
     writer: BufWriter<TcpStream>,
     /// 結果を受け取った後に、終わりの区切りが届かなかったことがあるか。
     incomplete: bool,
+    /// ワーカーが標準出力を読むよう頼んできた回数。
+    read_requests: usize,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -178,6 +180,7 @@ impl Worker {
             reader,
             writer: BufWriter::new(stream),
             incomplete: false,
+            read_requests: 0,
         })
     }
 
@@ -199,14 +202,21 @@ impl Worker {
     /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。テスト1件の結果には、
     /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
-        let mut watched = Watched {
-            reader: &mut self.reader,
-            process: &mut self.process,
-            exited: false,
-        };
-        let value = match read_message(&mut watched) {
-            Ok(Some(value)) => value,
-            Ok(None) | Err(_) => return Err(self.process.exited()),
+        let value = loop {
+            let mut watched = Watched {
+                reader: &mut self.reader,
+                process: &mut self.process,
+                exited: false,
+            };
+            let value = match read_message(&mut watched) {
+                Ok(Some(value)) => value,
+                Ok(None) | Err(_) => return Err(self.process.exited()),
+            };
+            if !asks_to_read_stdout(&value) {
+                break value;
+            }
+            self.read_requests += 1;
+            self.process.stdout.read_available();
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
         if let Reply::Result(result) = &mut reply {
@@ -222,6 +232,12 @@ impl Worker {
             }
         }
         Ok(reply)
+    }
+
+    /// ワーカーが、標準出力のパイプを読むよう頼んできた回数(`read_stdout`)。頼むのは、本体が読まないまま
+    /// 一定の量を書いたときだけなので、書く量の少ないテストでは増えない。
+    pub fn read_requests(&self) -> usize {
+        self.read_requests
     }
 
     /// 最後にテスト関数の実行を指示した後に、ワーカーが指示を受け取ったことが、標準出力の区切りで
@@ -400,8 +416,9 @@ const PIPE_READ_BYTES: usize = 64 * 1024;
 /// 標準出力を続けて読む回数の上限(1 MiB)。
 const READS_AT_ONCE: usize = 16;
 
-/// ワーカーの標準出力。読むのは、結果を受け取ったとき、返事を待つ時間が短い上限を超えたとき、
-/// ワーカーが終わったときだけで、読むために眠って待たない(眠っている読み手を起こす書き込みは、
+/// ワーカーの標準出力。読むのは、結果を受け取ったとき、ワーカーが読むよう頼んできたとき(`read_stdout`。
+/// 本体が読まないまま一定の量を書くたびに頼む)、返事を待つ時間が短い上限を超えたとき、ワーカーが
+/// 終わったときだけで、読むために眠って待たない(眠っている読み手を起こす書き込みは、
 /// 書く側に時間がかかり、ワーカーはテストごとに区切りを書くため)。パイプに書かれた内容は、読むまで
 /// カーネルの中にあるので、ワーカーが終わっても失われない。
 struct Stdout {

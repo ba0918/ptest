@@ -391,6 +391,105 @@ fn test_that_writes_more_than_the_pipe_holds_without_a_newline_finishes_with_its
     session.quit();
 }
 
+/// 遅いテストと大きく書くテストを交互に実行する回数。
+const SLOW_THEN_LARGE_ROUNDS: usize = 10;
+
+/// 大きく書くテストにかかった時間の合計の上限。返事を待つ時間切れ(50 ミリ秒)まで本体がパイプを
+/// 読まない作りでは、遅いテストの後の大きく書くテストは、1件ごとに 50 ミリ秒以上止まる(合計で
+/// 500 ミリ秒以上)。その半分を上限にして、負荷の高いマシンでの揺れを許す。
+const SLOW_THEN_LARGE_LIMIT: Duration = Duration::from_millis(250);
+
+/// 遅いテスト(120 ミリ秒)の直後に、`large` がパイプの容量を大きく超えて書く。`large` の結果が届くまでの
+/// 時間の合計を返し、出力がそのテストのものであることを確かめる。
+fn slow_then_large(large: &str, byte: u8) -> Duration {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "#[Test] function slow(): void {{ usleep(120000); assert_true(true); }}\n\
+         #[Test] function large(): void {{ {large}; fail('x'); }}\n"
+    ));
+    let mut total = Duration::ZERO;
+    for _ in 0..SLOW_THEN_LARGE_ROUNDS {
+        session.result(test("slow"));
+        let started = Instant::now();
+        let result = session.result(test("large"));
+        total += started.elapsed();
+        assert_eq!(result.output, vec![byte; 300 * 1024]);
+    }
+    session.quit();
+    total
+}
+
+#[test]
+fn echo_far_beyond_the_pipe_right_after_a_slow_test_does_not_wait_for_the_reply_timeout() {
+    let total = slow_then_large("echo str_repeat('e', 300 * 1024)", b'e');
+
+    assert!(total < SLOW_THEN_LARGE_LIMIT, "{total:?}");
+}
+
+#[test]
+fn tests_that_write_less_than_the_request_threshold_send_no_request_to_read() {
+    let project = Project::new();
+    // 1件ずつは少なく、合わせると多い。数えるのは結果ごとに始め直す
+    let mut session = project.tests(
+        "#[Test] function small(): void { for ($i = 0; $i < 8; $i++) { echo str_repeat('s', 1000); } fail('x'); }\n",
+    );
+
+    for _ in 0..50 {
+        let result = session.result(test("small"));
+        assert_eq!(result.output, vec![b's'; 8000]);
+    }
+
+    assert_eq!(session.worker.read_requests(), 0);
+    session.quit();
+}
+
+#[test]
+fn test_that_echoes_more_than_the_pipe_holds_asks_the_main_program_to_read() {
+    let project = Project::new();
+    let mut session = project
+        .tests("#[Test] function large(): void { echo str_repeat('x', 300 * 1024); fail('x'); }\n");
+
+    let result = session.result(test("large"));
+
+    assert_eq!(result.output, vec![b'x'; 300 * 1024]);
+    // 本体が読まないまま、パイプの容量(64 KiB)を超えて書かない
+    assert!(
+        session.worker.read_requests() >= 300 / 64,
+        "{}",
+        session.worker.read_requests()
+    );
+    session.quit();
+}
+
+fn php_has_pcntl() -> bool {
+    std::process::Command::new("php")
+        .args(["-r", "exit(function_exists('pcntl_fork') ? 0 : 1);"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn child_forked_by_a_test_that_echoes_a_lot_neither_asks_to_read_nor_is_made_to_exit() {
+    if !php_has_pcntl() {
+        return;
+    }
+    let project = Project::new();
+    // 子は、書き終えてから印のファイルを作る。途中で終わらされると、ファイルが無い
+    let mut session = project.tests(
+        "#[Test] function forks(): void { $pid = pcntl_fork(); if ($pid === 0) { echo str_repeat('c', 300 * 1024); file_put_contents('child-done', 'yes'); return; } pcntl_waitpid($pid, $status); fail('x'); }\n\
+         #[Test] function after(): void { echo 'after'; fail('x'); }\n",
+    );
+
+    let forks = session.result(test("forks"));
+    let after = session.result(test("after"));
+
+    assert!(project.dir.path().join("child-done").exists());
+    assert_eq!(forks.output, vec![b'c'; 300 * 1024]);
+    assert_eq!(after.output, b"after");
+    assert_eq!(session.worker.read_requests(), 0);
+    session.quit();
+}
+
 #[test]
 fn process_left_by_a_test_that_keeps_writing_to_the_worker_output_does_not_stop_the_next_tests() {
     let project = Project::new();
