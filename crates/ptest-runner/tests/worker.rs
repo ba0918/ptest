@@ -2673,3 +2673,19 @@ fn test_that_closes_stdout_or_replaces_it_with_a_file_is_a_harness_failure_with_
         session.quit();
     }
 }
+
+#[test]
+fn test_that_closes_its_own_copies_of_stdout_passes_and_the_next_test_has_its_own_output() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function copies(): void { fclose(fopen('php://stdout', 'w')); fclose(fopen('php://fd/1', 'w')); assert_true(true); }\n\
+         #[Test] function next(): void { echo 'next'; fwrite(STDOUT, ' direct'); fail('x'); }\n",
+    );
+
+    let copies = session.result(test("copies"));
+    let next = session.result(test("next"));
+
+    assert_eq!(copies.failures, Vec::new(), "{copies:?}");
+    assert_eq!(next.output, b"next direct");
+    session.quit();
+}
