@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ptest_core::php_version::{inspect, worker_xdebug_mode};
 use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
 use ptest_runner::protocol::{CaseResult, CasesRequest, FailureKind, TestRequest};
-use ptest_runner::worker::{CollectedOutput, WorkerConfig};
+use ptest_runner::worker::{CollectedOutput, Ticker, WorkerConfig};
 
 struct Project {
     dir: tempfile::TempDir,
@@ -60,6 +60,7 @@ impl Project {
                         .expect("php に問い合わせられる")
                         .xdebug_modes,
                 ),
+                ticker: Arc::new(Ticker::start()),
             },
             bootstrap: None,
             fail_on_warning: true,

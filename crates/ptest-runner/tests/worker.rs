@@ -10,7 +10,7 @@ use ptest_core::php_version::{inspect, worker_xdebug_mode};
 use ptest_runner::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, NoticeKind, Reply, TestRequest,
 };
-use ptest_runner::worker::{CollectedOutput, Worker, WorkerConfig, WorkerError};
+use ptest_runner::worker::{CollectedOutput, Ticker, Worker, WorkerConfig, WorkerError};
 
 const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Test, Throws};\nuse function Ptest\\{assert_eq, assert_no_exception, assert_throws, assert_true, cleanup, context, fail};\n";
 
@@ -78,6 +78,7 @@ impl Project {
                     .expect("php に問い合わせられる")
                     .xdebug_modes,
             ),
+            ticker: Arc::new(Ticker::start()),
         }
     }
 
@@ -422,6 +423,14 @@ fn slow_then_large(large: &str, byte: u8) -> Duration {
 #[test]
 fn echo_far_beyond_the_pipe_right_after_a_slow_test_does_not_wait_for_the_reply_timeout() {
     let total = slow_then_large("echo str_repeat('e', 300 * 1024)", b'e');
+
+    assert!(total < SLOW_THEN_LARGE_LIMIT, "{total:?}");
+}
+
+#[test]
+fn direct_write_far_beyond_the_pipe_right_after_a_slow_test_does_not_wait_for_the_reply_timeout() {
+    // 中継を通らないので、ワーカーは読むよう頼めない
+    let total = slow_then_large("fwrite(STDOUT, str_repeat('d', 300 * 1024))", b'd');
 
     assert!(total < SLOW_THEN_LARGE_LIMIT, "{total:?}");
 }

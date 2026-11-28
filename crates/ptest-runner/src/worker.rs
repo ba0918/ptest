@@ -15,7 +15,8 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,8 @@ pub struct WorkerConfig {
     pub output: Arc<dyn OutputSink>,
     /// ワーカーの環境変数 `XDEBUG_MODE` にする値。`None` なら、利用者の環境のままにする。
     pub xdebug_mode: Option<String>,
+    /// 返事を待つ間に、ワーカーの標準出力を読むスレッド。1回の実行で1つ作り、全てのワーカーで共有する。
+    pub ticker: Arc<Ticker>,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -70,13 +73,12 @@ const EXIT_WAIT_STEPS: usize = 200;
 /// テストが残したプロセスがパイプを持っていると読み終わらないので、過ぎたら待たずに進む。
 const FORWARD_WAIT_STEPS: usize = 40;
 
-/// 返事を待つ間に、ワーカーのプロセスが終わったかを確かめ、標準出力を読む間隔の上限。テストが残した
-/// プロセスが接続を持っていると、ワーカーが終わっても接続が切れないため。
+/// 返事を待つ間に、ワーカーのプロセスが終わったかを確かめる間隔(接続の読み取りの上限時間)。テストが
+/// 残したプロセスが接続を持っていると、ワーカーが終わっても接続が切れないため。
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// 標準出力に読むものがあった後の、読む間隔。パイプの容量を超えて書くテストを待たせないよう、
-/// 書き続ける間は間隔を詰める。読むものが無ければ、`POLL_INTERVAL` まで倍にしていく。
-const BUSY_INTERVAL: Duration = Duration::from_millis(1);
+/// 結果を受け取った後、終わりの区切りが届くのを待つ間に、標準出力を読む間隔。
+const END_POLL: Duration = Duration::from_millis(1);
 
 /// 結果を受け取った後、終わりの区切りが標準出力に届くのを待つ上限。ワーカーは区切りを書いてから結果を
 /// 送るので、ふつうは待たずに届いている。
@@ -104,9 +106,9 @@ struct Process {
     tail: Arc<Mutex<Vec<u8>>>,
     /// 標準エラー出力を読むスレッド。
     forwarders: Vec<JoinHandle<()>>,
-    stdout: Stdout,
-    /// 返事を待つ間に、標準出力を読む今の間隔(接続の読み取りの上限時間にしてある)。
-    interval: Duration,
+    stdout: Arc<SharedStdout>,
+    /// `ticker` に読ませている間の登録。手放すと、`ticker` は標準出力を持たなくなる。
+    _registration: Registration,
 }
 
 impl Worker {
@@ -157,21 +159,24 @@ impl Worker {
                 return Err(WorkerError::Io(error));
             }
         };
-        let stdout = Stdout {
-            pipe,
-            splitter: Splitter::new(&nonce),
-            number,
-            output: Arc::clone(&config.output),
-            tail: Arc::clone(&tail),
-            buffer: vec![0; PIPE_READ_BYTES],
-        };
+        let stdout = Arc::new(SharedStdout {
+            stdout: Mutex::new(Stdout {
+                pipe,
+                splitter: Splitter::new(&nonce),
+                number,
+                output: Arc::clone(&config.output),
+                tail: Arc::clone(&tail),
+                buffer: vec![0; PIPE_READ_BYTES],
+            }),
+            activity: AtomicU64::new(0),
+        });
         let mut process = Process {
             number,
             child,
             tail,
             forwarders,
+            _registration: Ticker::register(&config.ticker, &stdout),
             stdout,
-            interval: POLL_INTERVAL,
         };
         let stream = process.accept(&expected, abandon)?;
         let reader = BufReader::new(stream.try_clone().map_err(WorkerError::Io)?);
@@ -190,8 +195,9 @@ impl Worker {
 
     pub fn send(&mut self, command: &Command) -> Result<(), WorkerError> {
         if let Command::Run(_) = command {
-            self.process.stdout.splitter.instructed();
+            self.process.stdout.lock().splitter.instructed();
         }
+        self.process.stdout.active();
         match write_message(&mut self.writer, &command.to_value()) {
             Ok(()) => Ok(()),
             // 書けないのは、ワーカーが終わって接続が閉じたとき
@@ -212,11 +218,12 @@ impl Worker {
                 Ok(Some(value)) => value,
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
+            self.process.stdout.active();
             if !asks_to_read_stdout(&value) {
                 break value;
             }
             self.read_requests += 1;
-            self.process.stdout.read_available();
+            self.process.stdout.lock().read_available();
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
         if let Reply::Result(result) = &mut reply {
@@ -224,7 +231,7 @@ impl Worker {
                 Some(output) => output,
                 None => {
                     self.incomplete = true;
-                    self.process.stdout.splitter.take_unfinished()
+                    self.process.stdout.lock().splitter.take_unfinished()
                 }
             };
             if !result.failures.is_empty() {
@@ -243,12 +250,12 @@ impl Worker {
     /// 最後にテスト関数の実行を指示した後に、ワーカーが指示を受け取ったことが、標準出力の区切りで
     /// 分かったか。
     pub fn received(&self) -> bool {
-        self.process.stdout.splitter.received()
+        self.process.stdout.lock().splitter.received()
     }
 
     /// ワーカーが終わった後に、結果の届かなかったテストの出力。
     pub fn crash_output(&mut self) -> Vec<u8> {
-        self.process.stdout.splitter.take_unfinished()
+        self.process.stdout.lock().splitter.take_unfinished()
     }
 
     /// 結果を受け取った後に、終わりの区切りが届かなかったことがあるか。あれば、このワーカーで続けると
@@ -280,7 +287,7 @@ impl Worker {
     }
 
     /// ワーカーが最後に標準出力と標準エラー出力に出した内容。標準出力は、その前に今読めるものを読む
-    /// (テストの外の出力は、ふだん結果を受け取ったときにしか読まないため)。
+    /// (本体が最後に読んだ後に書かれたものが、パイプに残っていることがあるため)。
     pub fn last_output(&mut self) -> Vec<u8> {
         self.read_outside();
         self.process.tail()
@@ -288,7 +295,7 @@ impl Worker {
 
     /// 標準出力の今読めるものを読み、テストの外の出力を渡し先に渡す。ワーカーを手放す前に呼ぶ。
     pub fn read_outside(&mut self) {
-        self.process.stdout.read_available();
+        self.process.stdout.lock().read_available();
     }
 
     /// 別のスレッドから止めるためのもの。
@@ -379,8 +386,11 @@ impl Process {
     /// 標準エラー出力のスレッドは待たずに手放す(テストが残したプロセスがパイプを閉じたときに終わる)。
     fn read_rest(&mut self) {
         for step in 0..=FORWARD_WAIT_STEPS {
-            let drained = self.stdout.read_available();
-            if self.stdout.pipe.is_none() && self.forwarders.iter().all(JoinHandle::is_finished) {
+            let (drained, closed) = {
+                let mut stdout = self.stdout.lock();
+                (stdout.read_available(), stdout.pipe.is_none())
+            };
+            if closed && self.forwarders.iter().all(JoinHandle::is_finished) {
                 break;
             }
             if step < FORWARD_WAIT_STEPS && drained == Drained::Nothing {
@@ -397,17 +407,6 @@ impl Process {
     fn tail(&self) -> Vec<u8> {
         self.tail.lock().map(|t| t.clone()).unwrap_or_default()
     }
-
-    /// 返事を待つ時間が今の間隔を超えた。標準出力を読み、読むものがあったかで次の間隔を決める。
-    fn waited(&mut self, socket: &TcpStream) {
-        let next = match self.stdout.read_available() {
-            Drained::Some => BUSY_INTERVAL,
-            Drained::Nothing => (self.interval * 2).min(POLL_INTERVAL),
-        };
-        if next != self.interval && socket.set_read_timeout(Some(next)).is_ok() {
-            self.interval = next;
-        }
-    }
 }
 
 /// 1回の読み取りで読むバイト数の上限。パイプの容量と同じにする。
@@ -417,10 +416,10 @@ const PIPE_READ_BYTES: usize = 64 * 1024;
 const READS_AT_ONCE: usize = 16;
 
 /// ワーカーの標準出力。読むのは、結果を受け取ったとき、ワーカーが読むよう頼んできたとき(`read_stdout`。
-/// 本体が読まないまま一定の量を書くたびに頼む)、返事を待つ時間が短い上限を超えたとき、ワーカーが
-/// 終わったときだけで、読むために眠って待たない(眠っている読み手を起こす書き込みは、
-/// 書く側に時間がかかり、ワーカーはテストごとに区切りを書くため)。パイプに書かれた内容は、読むまで
-/// カーネルの中にあるので、ワーカーが終わっても失われない。
+/// 中継が、本体が読まないまま一定の量を書くたびに頼む)、返事を待つ間に `Ticker` が読むとき、ワーカーが
+/// 終わったときで、読むために眠って待たない(眠っている読み手を起こす書き込みは、書く側に時間が
+/// かかり、ワーカーはテストごとに区切りを書くため)。パイプに書かれた内容は、読むまでカーネルの中に
+/// あるので、ワーカーが終わっても失われない。
 struct Stdout {
     /// 読むものが無ければ待たずに戻るパイプ。閉じたら `None`。
     pipe: Option<Box<dyn Read + Send>>,
@@ -479,24 +478,161 @@ impl Stdout {
         }
         drained
     }
+}
+
+/// ワーカーの標準出力と、ワーカーとのやり取りの回数。ワーカーを動かすスレッドと `Ticker` が共有する。
+struct SharedStdout {
+    stdout: Mutex<Stdout>,
+    /// 指示を送るたび、メッセージを受け取るたびに増える。`Ticker` は、これが1回の間隔の間に変わらなかった
+    /// ワーカーの標準出力だけを読む(テストを次々に実行しているワーカーのパイプは読まない)。
+    activity: AtomicU64,
+}
+
+impl SharedStdout {
+    fn lock(&self) -> MutexGuard<'_, Stdout> {
+        self.stdout.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// ワーカーと指示か返事をやり取りした。
+    fn active(&self) {
+        self.activity.fetch_add(1, Ordering::Relaxed);
+    }
 
     /// 受け取った結果のテストの出力。終わりの区切りがまだ届いていなければ、`END_WAIT` まで待つ。
-    /// 届かなければ `None`。
-    fn result_output(&mut self) -> Option<Vec<u8>> {
+    /// 届かなければ `None`。待つ間は、標準出力を手放して眠る。
+    fn result_output(&self) -> Option<Vec<u8>> {
         let started = Instant::now();
         loop {
-            if let Some(output) = self.splitter.take_finished() {
-                return Some(output);
-            }
-            if started.elapsed() > END_WAIT {
-                return None;
-            }
-            if self.read_available() == Drained::Nothing {
+            {
+                let mut stdout = self.lock();
+                if let Some(output) = stdout.splitter.take_finished() {
+                    return Some(output);
+                }
+                if started.elapsed() > END_WAIT {
+                    return None;
+                }
+                if stdout.read_available() == Drained::Some {
+                    continue;
+                }
                 // 閉じたパイプには、もう届かない
-                self.pipe.as_ref()?;
-                std::thread::sleep(BUSY_INTERVAL);
+                stdout.pipe.as_ref()?;
+            }
+            std::thread::sleep(END_POLL);
+        }
+    }
+}
+
+/// `Ticker` が目を覚ます間隔。パイプの容量を超えて書くテストは、長くてもこの間隔の2回分ほどで続けられる。
+/// 眠る時間は `thread::sleep` で決める。接続の読み取りの上限時間は、カーネルの時計の刻みに丸められて
+/// 粗く(CONFIG_HZ=250 の WSL2 で、1 ミリ秒にすると約 8 ミリ秒)、この用途に使えない。
+const TICK: Duration = Duration::from_millis(1);
+
+/// 返事を待つ間に、ワーカーの標準出力を読むスレッド。`TICK` ごとに眠りから覚め、最後のやり取りから
+/// 1回の間隔より長く経ったワーカーのパイプを、待たずに読む(パイプを読むために眠って待たない)。
+/// 中継を通らない書き込み(`fwrite(STDOUT)`、標準出力を受け継いだ子プロセス)が、パイプの容量を超えても
+/// 止まり続けないようにする。手放すと、スレッドを止めて終わるのを待つ。
+pub struct Ticker {
+    registry: Arc<Registry>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// `Ticker` が読むワーカーの標準出力。
+#[derive(Default)]
+struct Registry {
+    watched: Mutex<Vec<Watch>>,
+    next: AtomicU64,
+    stop: AtomicBool,
+}
+
+struct Watch {
+    id: u64,
+    stdout: Arc<SharedStdout>,
+    /// 前回目を覚ましたときの `activity`。
+    seen: u64,
+}
+
+impl Ticker {
+    pub fn start() -> Ticker {
+        let registry = Arc::new(Registry::default());
+        let shared = Arc::clone(&registry);
+        let thread = std::thread::spawn(move || {
+            while !shared.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(TICK);
+                shared.tick();
+            }
+        });
+        Ticker {
+            registry,
+            thread: Some(thread),
+        }
+    }
+
+    /// `stdout` を読むようにする。返した登録を手放すと、読まなくなる。登録は `ticker` を持つので、
+    /// ワーカーの設定を手放しても、ワーカーがある間はスレッドが続く。
+    fn register(ticker: &Arc<Ticker>, stdout: &Arc<SharedStdout>) -> Registration {
+        let id = ticker.registry.next.fetch_add(1, Ordering::Relaxed);
+        ticker.registry.lock().push(Watch {
+            id,
+            stdout: Arc::clone(stdout),
+            seen: stdout.activity.load(Ordering::Relaxed),
+        });
+        Registration {
+            ticker: Arc::clone(ticker),
+            id,
+        }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.registry.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ignored = thread.join();
+        }
+    }
+}
+
+impl Registry {
+    fn lock(&self) -> MutexGuard<'_, Vec<Watch>> {
+        self.watched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 前回からやり取りの無いワーカーの標準出力を読む。ワーカーを動かすスレッドが読んでいる間は、
+    /// 待たずに次へ進む。
+    fn tick(&self) {
+        for watch in self.lock().iter_mut() {
+            let now = watch.stdout.activity.load(Ordering::Relaxed);
+            if now != watch.seen {
+                watch.seen = now;
+                continue;
+            }
+            match watch.stdout.stdout.try_lock() {
+                Ok(mut stdout) => {
+                    stdout.read_available();
+                }
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    poisoned.into_inner().read_available();
+                }
+                Err(TryLockError::WouldBlock) => {}
             }
         }
+    }
+}
+
+/// `Ticker` に標準出力を読ませている間の登録。手放すと登録を消す。`Ticker` が読んでいる途中なら、
+/// 読み終えるのを待つので、手放した後には、`Ticker` は標準出力を持たない(パイプは、ワーカーを
+/// 手放したときに閉じる)。
+struct Registration {
+    ticker: Arc<Ticker>,
+    id: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.ticker
+            .registry
+            .lock()
+            .retain(|watch| watch.id != self.id);
     }
 }
 
@@ -756,7 +892,6 @@ impl Read for Watched<'_> {
                     if self.exited {
                         return Ok(0);
                     }
-                    self.process.waited(self.reader.get_ref());
                     self.exited = matches!(self.process.child.try_wait(), Ok(Some(_)));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -874,7 +1009,10 @@ mod tests {
 
     #[test]
     fn output_of_a_result_whose_end_does_not_arrive_in_a_pipe_that_stays_full_is_given_up() {
-        let mut stdout = stdout_of(AlwaysFull);
+        let stdout = SharedStdout {
+            stdout: Mutex::new(stdout_of(AlwaysFull)),
+            activity: AtomicU64::new(0),
+        };
         let started = Instant::now();
 
         let output = stdout.result_output();

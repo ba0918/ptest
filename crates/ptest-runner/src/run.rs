@@ -16,7 +16,7 @@ use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text}
 use crate::library;
 use crate::pool::{self, Event, FileJob, PoolConfig, Running, StopReason, Stopped};
 use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, Place, TestRequest};
-use crate::worker::{OutputSink, WorkerConfig, WorkerError};
+use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +171,7 @@ pub fn run(
                 output: Arc::clone(&options.output),
                 // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
                 xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
+                ticker: Arc::new(Ticker::start()),
             },
             bootstrap: options
                 .config
