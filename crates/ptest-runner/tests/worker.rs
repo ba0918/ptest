@@ -1942,42 +1942,74 @@ fn test_that_removes_the_ptest_handler_without_a_warning_passes_when_the_bootstr
 }
 
 #[test]
-fn buffer_that_cannot_be_removed_left_by_a_test_does_not_stop_the_next_tests() {
-    let project = Project::new();
-    let mut session = project.tests(
-        "#[Test] function leaves(): void { ob_start(null, 0, 0); echo 'stuck'; assert_true(false); }\n\
-         #[Test] function next(): void { echo 'next output'; fail('x'); }\n",
-    );
+fn buffer_that_cannot_be_closed_left_by_a_test_is_a_harness_failure_with_its_content_in_the_output()
+{
+    // 閉じられないバッファと、flush はできるが閉じられないバッファ
+    for flags in ["0", "PHP_OUTPUT_HANDLER_FLUSHABLE"] {
+        let project = Project::new();
+        let mut session = project.tests(&format!(
+            "#[Test] function leaves(): void {{ ob_start(null, 0, {flags}); echo 'stuck'; assert_true(false); }}\n"
+        ));
 
-    let leaves = session.result(test("leaves"));
-    let next = session.result(test("next"));
+        let leaves = session.restarting_result(test("leaves"));
 
-    assert_eq!(kinds(&leaves), vec![FailureKind::Assertion]);
-    assert!(String::from_utf8_lossy(&leaves.output).contains("stuck"));
-    assert_eq!(kinds(&next), vec![FailureKind::Assertion]);
-    let next_output = String::from_utf8_lossy(&next.output).into_owned();
-    assert!(next_output.contains("next output"), "{next_output}");
-    assert!(!next_output.contains("stuck"), "{next_output}");
-    session.quit();
+        assert_eq!(
+            kinds(&leaves),
+            vec![FailureKind::Assertion, FailureKind::Harness],
+            "{flags}: {leaves:?}"
+        );
+        assert!(
+            message(&leaves.failures[1]).contains("出力バッファ"),
+            "{leaves:?}"
+        );
+        assert_eq!(leaves.output, b"stuck", "{flags}");
+        session.quit();
+    }
 }
 
 #[test]
-fn output_written_after_the_test_closes_the_ptest_buffer_is_still_its_output() {
+fn output_written_after_the_test_closes_the_ptest_buffer_is_still_its_output_and_a_harness_failure()
+{
     let project = Project::new();
     let mut session = project.tests(
-        "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n\
+        "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n",
+    );
+
+    let result = session.restarting_result(test("closes"));
+    session.quit();
+
+    // ptest の中継のバッファを通らずに書くと、PHP は「ヘッダーは送信済み」になる
+    assert_eq!(
+        kinds(&result),
+        vec![FailureKind::Assertion, FailureKind::Harness]
+    );
+    assert!(
+        message(&result.failures[1]).contains("ヘッダー"),
+        "{result:?}"
+    );
+    assert_eq!(result.output, b"beforeafter");
+    let output = project.worker_output();
+    assert!(!output.contains("after"), "{output}");
+}
+
+#[test]
+fn test_that_closes_the_ptest_buffer_and_writes_nothing_after_passes_and_the_next_test_has_its_own_output()
+ {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function closes(): void { echo 'before'; ob_end_clean(); assert_true(true); }\n\
+         #[Test] function takes(): void { echo 'g1'; ob_get_clean(); assert_true(true); }\n\
          #[Test] function next(): void { echo 'next'; fail('x'); }\n",
     );
 
-    let result = session.result(test("closes"));
+    let closes = session.result(test("closes"));
+    let takes = session.result(test("takes"));
     let next = session.result(test("next"));
-    session.quit();
 
-    assert_eq!(kinds(&result), vec![FailureKind::Assertion]);
-    assert_eq!(result.output, b"beforeafter");
+    assert_eq!(closes.failures, Vec::new(), "{closes:?}");
+    assert_eq!(takes.failures, Vec::new(), "{takes:?}");
     assert_eq!(next.output, b"next");
-    let output = project.worker_output();
-    assert!(!output.contains("after"), "{output}");
+    session.quit();
 }
 
 #[test]
@@ -1995,15 +2027,15 @@ fn closing_a_buffer_when_none_is_left_is_a_warning_of_the_test() {
 }
 
 #[test]
-fn test_that_takes_the_ptest_buffer_with_ob_get_clean_neither_warns_nor_stops() {
+fn test_that_takes_the_ptest_buffer_with_ob_get_clean_and_writes_after_is_only_a_harness_failure() {
     let project = Project::new();
     let mut session = project.tests(
         "#[Test] function takes(): void { echo 'g1'; ob_get_clean(); echo 'g2'; assert_true(true); }\n",
     );
 
-    let takes = session.result(test("takes"));
+    let takes = session.restarting_result(test("takes"));
 
-    assert_eq!(takes.failures, Vec::new());
+    assert_eq!(kinds(&takes), vec![FailureKind::Harness], "{takes:?}");
     assert_eq!(session.notices, Vec::new());
     session.quit();
 }
@@ -2055,6 +2087,20 @@ fn test_that_keeps_closing_buffers_until_none_is_left_ends_and_passes() {
     assert_eq!(own.failures, Vec::new());
     assert_eq!(kinds(&next), vec![FailureKind::Assertion]);
     assert!(String::from_utf8_lossy(&next.output).contains("next output"));
+    session.quit();
+}
+
+#[test]
+fn test_that_closes_every_buffer_and_then_writes_is_a_harness_failure() {
+    let project = Project::new();
+    let drain = "$n = 0; while (ob_get_level() > 0) { if (++$n > 100) { throw new \\RuntimeException('終わらない'); } ob_end_clean(); }";
+    let mut session = project.tests(&format!(
+        "#[Test] function drains(): void {{ {drain} echo 'after'; assert_true(true); }}\n",
+    ));
+
+    let drains = session.restarting_result(test("drains"));
+
+    assert_eq!(kinds(&drains), vec![FailureKind::Harness], "{drains:?}");
     session.quit();
 }
 

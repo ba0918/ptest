@@ -1859,3 +1859,30 @@ fn cases_after_a_case_that_left_a_harness_failure_run_on_a_new_worker() {
     assert_eq!(consistent_summary(&lines)["total"], 3);
     assert_eq!(code, Some(1));
 }
+
+#[test]
+fn test_that_leaves_a_buffer_that_cannot_be_closed_is_a_harness_failure_and_the_next_test_has_only_its_own_output()
+ {
+    // 閉じられないバッファと、flush はできるが閉じられないバッファ
+    for flags in ["0", "PHP_OUTPUT_HANDLER_FLUSHABLE"] {
+        let project = Project::new().tests(
+            "A",
+            &format!(
+                "#[Test] function leaves(): void {{ ob_start(null, 0, {flags}); echo 'stuck'; assert_true(true); }}\n\
+                 #[Test] function next(): void {{ echo 'next'; fail('x'); }}\n"
+            ),
+        );
+
+        let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
+
+        let leaves = test_line(&lines, "T\\A\\leaves");
+        assert_eq!(kinds(leaves), vec!["harness"], "{flags}: {leaves}");
+        assert_eq!(leaves["output"], "stuck", "{flags}");
+        let next = test_line(&lines, "T\\A\\next");
+        assert_eq!(kinds(next), vec!["assertion"], "{flags}: {next}");
+        assert_eq!(next["output"], "next", "{flags}");
+        // php が終わるときに流すバッファの中身は、どのテストのものでもないので捨てる
+        assert!(!stderr.contains("stuck"), "{flags}: {stderr}");
+        assert_eq!(code, Some(1));
+    }
+}

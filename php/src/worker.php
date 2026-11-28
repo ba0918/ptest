@@ -706,7 +706,7 @@ final class TestFunction
      */
     private function execute(array &$arguments): array
     {
-        $below = Output::begin();
+        Output::begin();
         $start = hrtime(true);
         $test = Runtime::begin();
         $reporting = error_reporting();
@@ -764,14 +764,15 @@ final class TestFunction
         $release = static function (\Closure $step) use ($test): void {
             self::inCleanup($test, $step);
         };
-        Output::end($below, $release);
+        Output::end($release);
         Errors::end($lowerHandler, $release);
         error_reporting($reporting);
         $problems = [];
         if (!self::collectCycles($test)) {
-            $problems[] = '循環参照の回収が ' . self::COLLECT_ROUNDS . ' 回で終わりませんでした。デストラクタが、'
-                . '回収のたびに新しい循環参照を作っていないかを確認してください';
+            $problems[] = '循環参照の回収が ' . self::COLLECT_ROUNDS . ' 回で終わりませんでした(デストラクタが、'
+                . '回収のたびに新しい循環参照を作っていないかを確認してください)';
         }
+        array_push($problems, ...Output::restored());
         Runtime::end();
 
         if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
@@ -999,32 +1000,33 @@ final class Output
     }
 
     /**
-     * テスト1件を始める。中継のバッファが一番上に無ければ開き、開始の区切りを書く。テストの開始時の
-     * バッファの深さを返す。
+     * テスト1件を始める。開始の区切りを書く。中継のバッファは一番上にある(テストの外の処理の後は
+     * `settle()` が、テストの後は `end()` が、そうしている。できなければ、ワーカーを作り直している)。
      */
-    public static function begin(): int
+    public static function begin(): void
     {
-        if (!self::relayOnTop()) {
-            self::openRelay();
-        }
         fwrite(self::$out, self::$start);
-        return ob_get_level();
     }
 
     /**
-     * テストが開いたまま残したバッファを閉じ、その内容を出力に書く。閉じられないバッファがあれば、内容を
-     * 読むだけにして、それより下は閉じない。
+     * テストが開いたまま残したバッファを、中継のバッファが一番上になるまで閉じ、その内容を出力に書く。
+     * テストが中継のバッファを閉じていたら、開き直す。閉じられないバッファがあれば、内容を読むだけに
+     * して、それより下は閉じない(`restored()` が元どおりでないと判定する)。
      *
      * バッファは1つ閉じるごとに `$release` に渡して実行させる(コールバックがそこで捨てられ、
      * デストラクタが例外を投げることがある)。
      *
-     * @param int $below テストの開始時のバッファの深さ
      * @param \Closure(\Closure(): void): void $release
      */
-    public static function end(int $below, \Closure $release): void
+    public static function end(\Closure $release): void
     {
         $inner = [];
-        while (($level = ob_get_level()) > $below) {
+        for ($i = 0; $i < self::SETTLE_LIMIT && !self::relayOnTop(); $i++) {
+            $level = ob_get_level();
+            if ($level <= self::$base) {
+                self::openRelay();
+                break;
+            }
             $status = ob_get_status();
             $inner[] = (string) ob_get_contents();
             if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
@@ -1041,6 +1043,23 @@ final class Output
         if ($inner !== []) {
             self::write(implode('', array_reverse($inner)));
         }
+    }
+
+    /**
+     * 出力の仕組みが、テストの開始前と同じ状態か。違えば、何が違うかの説明を返す。
+     *
+     * @return list<string>
+     */
+    public static function restored(): array
+    {
+        $problems = [];
+        if (!self::relayOnTop() || ob_get_level() !== self::$base + 1) {
+            $problems[] = 'テストの開始前より深い出力バッファが残っています(閉じられないバッファを開いたままにしていないかを確認してください)';
+        }
+        if (headers_sent()) {
+            $problems[] = 'PHP が「ヘッダーは送信済み」の状態になりました(ptest の出力バッファを閉じた後に出力していないかを確認してください)';
+        }
+        return $problems;
     }
 
     /**
