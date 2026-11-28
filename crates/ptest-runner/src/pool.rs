@@ -95,6 +95,8 @@ pub enum StopReason {
     LoadFailed { file: usize, message: Vec<u8> },
     /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
     Mismatch(Vec<u8>),
+    /// テストの外の処理(`#[CasesFrom]` の関数)が、ワーカーで続けられない状態を残した。
+    Unrecoverable(Vec<u8>),
     /// ワーカーが、その場面で来るはずのない返事をした。
     Unexpected(String),
 }
@@ -304,6 +306,7 @@ impl Driver<'_> {
                 | Reply::Result(_)
                 | Reply::Done
                 | Reply::Mismatch { .. }
+                | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)),
             ) => Err(failed(self.unexpected(None, &reply), &worker)),
             Err(stopped) => Err(failed(stopped, &worker)),
@@ -367,6 +370,7 @@ impl Driver<'_> {
                 | Reply::Result(_)
                 | Reply::Done
                 | Reply::Mismatch { .. }
+                | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)) => return Err(self.unexpected(None, &reply)),
             }
         }
@@ -471,6 +475,11 @@ impl Driver<'_> {
                 Reply::Mismatch { message } => {
                     return Err(
                         self.stopped(Some(running(progress)), StopReason::Mismatch(message))
+                    );
+                }
+                Reply::Unrecoverable { message } => {
+                    return Err(
+                        self.stopped(Some(running(progress)), StopReason::Unrecoverable(message))
                     );
                 }
                 reply @ (Reply::Hello { .. }

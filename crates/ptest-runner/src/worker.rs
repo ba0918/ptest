@@ -1,21 +1,27 @@
 //! php ワーカーのプロセス1つ: 起動、接続、指示と返事のやり取り、終了。
 //!
-//! やり取りには、ループバックの TCP を使う。ワーカーの標準入力は空にし、標準出力と標準エラー出力に
-//! 出たものは、出た時点で呼び出し側の `OutputSink` に渡す(ptest はそれを標準エラー出力に流す)。
+//! やり取りには、ループバックの TCP を使う。ワーカーの標準入力は空にする。標準出力は、区切りで
+//! テストの出力とテストの外の出力に分け(`stdout`)、テストの出力は結果に添え、テストの外の出力は
+//! 呼び出し側の `OutputSink` に渡す。標準エラー出力は、出た時点で `OutputSink` に渡す(ptest は
+//! `OutputSink` に渡したものを標準エラー出力に流す)。
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::library::WORKER;
 use crate::protocol::{Command, ProtocolError, Reply};
+use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
 /// ワーカーの標準出力と標準エラー出力に出たものの渡し先。
@@ -60,13 +66,21 @@ const TAIL_BYTES: usize = 4096;
 /// 接続が切れたワーカー、終了を指示したワーカーが終わるのを待つ回数(5 ミリ秒ごと)。過ぎたら止める。
 const EXIT_WAIT_STEPS: usize = 200;
 
-/// ワーカーが終わってから、出力を流すスレッドが読み終えるのを待つ回数(5 ミリ秒ごと)。テストが残した
-/// プロセスが出力のパイプを持っていると読み終わらないので、過ぎたら待たずに進む。
+/// ワーカーが終わってから、標準出力と標準エラー出力のパイプを読み終えるのを待つ回数(5 ミリ秒ごと)。
+/// テストが残したプロセスがパイプを持っていると読み終わらないので、過ぎたら待たずに進む。
 const FORWARD_WAIT_STEPS: usize = 40;
 
-/// 返事を待つ間に、ワーカーのプロセスが終わったかを確かめる間隔。テストが残したプロセスが接続を
-/// 持っていると、ワーカーが終わっても接続が切れないため。
+/// 返事を待つ間に、ワーカーのプロセスが終わったかを確かめ、標準出力を読む間隔の上限。テストが残した
+/// プロセスが接続を持っていると、ワーカーが終わっても接続が切れないため。
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 標準出力に読むものがあった後の、読む間隔。パイプの容量を超えて書くテストを待たせないよう、
+/// 書き続ける間は間隔を詰める。読むものが無ければ、`POLL_INTERVAL` まで倍にしていく。
+const BUSY_INTERVAL: Duration = Duration::from_millis(1);
+
+/// 結果を受け取った後、終わりの区切りが標準出力に届くのを待つ上限。ワーカーは区切りを書いてから結果を
+/// 送るので、ふつうは待たずに届いている。
+const END_WAIT: Duration = Duration::from_secs(1);
 
 /// 合言葉を送ってこない接続を待つ上限。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -76,15 +90,21 @@ pub struct Worker {
     process: Process,
     reader: BufReader<TcpStream>,
     writer: BufWriter<TcpStream>,
+    /// 結果を受け取った後に、終わりの区切りが届かなかったことがあるか。
+    incomplete: bool,
 }
 
-/// ワーカーのプロセスと、その出力を読むスレッド。
+/// ワーカーのプロセスと、その出力。
 struct Process {
     /// `PTEST_WORKER` の値。
     number: usize,
     child: Child,
     tail: Arc<Mutex<Vec<u8>>>,
+    /// 標準エラー出力を読むスレッド。
     forwarders: Vec<JoinHandle<()>>,
+    stdout: Stdout,
+    /// 返事を待つ間に、標準出力を読む今の間隔(接続の読み取りの上限時間にしてある)。
+    interval: Duration,
 }
 
 impl Worker {
@@ -112,27 +132,44 @@ impl Worker {
         abandon: &dyn Fn() -> bool,
     ) -> Result<Worker, WorkerError> {
         let token = new_token();
+        let nonce = new_token();
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
         let expected = listener.expect(token.clone().into_bytes());
         let mut child = Process::command(config)
             .env("PTEST_WORKER", number.to_string())
             .env("PTEST_CONNECT", listener.address().to_string())
             .env("PTEST_TOKEN", &token)
+            .env("PTEST_SEPARATOR", &nonce)
             .spawn()
             .map_err(WorkerError::Spawn)?;
         let tail = Arc::new(Mutex::new(Vec::new()));
         let mut forwarders = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            forwarders.push(forward(Pipe::Out(stdout), number, config, &tail));
-        }
         if let Some(stderr) = child.stderr.take() {
-            forwarders.push(forward(Pipe::Err(stderr), number, config, &tail));
+            forwarders.push(forward(stderr, number, config, &tail));
         }
+        let pipe = match child.stdout.take().map(nonblocking).transpose() {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                let _ignored = child.kill();
+                let _ignored = child.wait();
+                return Err(WorkerError::Io(error));
+            }
+        };
+        let stdout = Stdout {
+            pipe,
+            splitter: Splitter::new(&nonce),
+            number,
+            output: Arc::clone(&config.output),
+            tail: Arc::clone(&tail),
+            buffer: vec![0; PIPE_READ_BYTES],
+        };
         let mut process = Process {
             number,
             child,
             tail,
             forwarders,
+            stdout,
+            interval: POLL_INTERVAL,
         };
         let stream = process.accept(&expected, abandon)?;
         let reader = BufReader::new(stream.try_clone().map_err(WorkerError::Io)?);
@@ -140,6 +177,7 @@ impl Worker {
             process,
             reader,
             writer: BufWriter::new(stream),
+            incomplete: false,
         })
     }
 
@@ -148,6 +186,9 @@ impl Worker {
     }
 
     pub fn send(&mut self, command: &Command) -> Result<(), WorkerError> {
+        if let Command::Run(_) = command {
+            self.process.stdout.splitter.instructed();
+        }
         match write_message(&mut self.writer, &command.to_value()) {
             Ok(()) => Ok(()),
             // 書けないのは、ワーカーが終わって接続が閉じたとき
@@ -155,17 +196,49 @@ impl Worker {
         }
     }
 
-    /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。
+    /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。テスト1件の結果には、
+    /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
         let mut watched = Watched {
             reader: &mut self.reader,
-            child: &mut self.process.child,
+            process: &mut self.process,
             exited: false,
         };
-        match read_message(&mut watched) {
-            Ok(Some(value)) => Reply::from_value(&value).map_err(WorkerError::Protocol),
-            Ok(None) | Err(_) => Err(self.process.exited()),
+        let value = match read_message(&mut watched) {
+            Ok(Some(value)) => value,
+            Ok(None) | Err(_) => return Err(self.process.exited()),
+        };
+        let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
+        if let Reply::Result(result) = &mut reply {
+            let output = match self.process.stdout.result_output() {
+                Some(output) => output,
+                None => {
+                    self.incomplete = true;
+                    self.process.stdout.splitter.take_unfinished()
+                }
+            };
+            if !result.failures.is_empty() {
+                result.output = output;
+            }
         }
+        Ok(reply)
+    }
+
+    /// 最後にテスト関数の実行を指示した後に、ワーカーが指示を受け取ったことが、標準出力の区切りで
+    /// 分かったか。
+    pub fn received(&self) -> bool {
+        self.process.stdout.splitter.received()
+    }
+
+    /// ワーカーが終わった後に、結果の届かなかったテストの出力。
+    pub fn crash_output(&mut self) -> Vec<u8> {
+        self.process.stdout.splitter.take_unfinished()
+    }
+
+    /// 結果を受け取った後に、終わりの区切りが届かなかったことがあるか。あれば、このワーカーで続けると
+    /// 出力が別のテストのものになるので、作り直す。
+    pub fn needs_restart(&self) -> bool {
+        self.incomplete
     }
 
     /// 終了を指示して、終わるのを待つ。
@@ -181,7 +254,7 @@ impl Worker {
         if self.process.wait_exit(abandon).is_none() {
             self.process.kill();
         }
-        self.process.join_forwarders();
+        self.process.read_rest();
         Ok(())
     }
 
@@ -258,7 +331,7 @@ impl Process {
         if status.is_none() {
             self.kill();
         }
-        self.join_forwarders();
+        self.read_rest();
         WorkerError::Exited {
             status,
             output: self.tail(),
@@ -279,14 +352,17 @@ impl Process {
         None
     }
 
-    /// 出力を流すスレッドが読み終えるのを、少しだけ待つ。読み終えないスレッドは待たずに手放す
-    /// (テストが残したプロセスがパイプを閉じたときに終わる)。
-    fn join_forwarders(&mut self) {
-        for _ in 0..FORWARD_WAIT_STEPS {
-            if self.forwarders.iter().all(JoinHandle::is_finished) {
+    /// 終わったワーカーの標準出力と標準エラー出力を、閉じるまで、少しだけ待って読む。読み終えない
+    /// 標準エラー出力のスレッドは待たずに手放す(テストが残したプロセスがパイプを閉じたときに終わる)。
+    fn read_rest(&mut self) {
+        for step in 0..=FORWARD_WAIT_STEPS {
+            let drained = self.stdout.read_available();
+            if self.stdout.pipe.is_none() && self.forwarders.iter().all(JoinHandle::is_finished) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            if step < FORWARD_WAIT_STEPS && drained == Drained::Nothing {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         for forwarder in self.forwarders.drain(..) {
             if forwarder.is_finished() {
@@ -298,6 +374,116 @@ impl Process {
     fn tail(&self) -> Vec<u8> {
         self.tail.lock().map(|t| t.clone()).unwrap_or_default()
     }
+
+    /// 返事を待つ時間が今の間隔を超えた。標準出力を読み、読むものがあったかで次の間隔を決める。
+    fn waited(&mut self, socket: &TcpStream) {
+        let next = match self.stdout.read_available() {
+            Drained::Some => BUSY_INTERVAL,
+            Drained::Nothing => (self.interval * 2).min(POLL_INTERVAL),
+        };
+        if next != self.interval && socket.set_read_timeout(Some(next)).is_ok() {
+            self.interval = next;
+        }
+    }
+}
+
+/// 1回の読み取りで読むバイト数の上限。パイプの容量と同じにする。
+const PIPE_READ_BYTES: usize = 64 * 1024;
+
+/// ワーカーの標準出力。読むのは、結果を受け取ったとき、返事を待つ時間が短い上限を超えたとき、
+/// ワーカーが終わったときだけで、読むために眠って待たない(眠っている読み手を起こす書き込みは、
+/// 書く側に時間がかかり、ワーカーはテストごとに区切りを書くため)。パイプに書かれた内容は、読むまで
+/// カーネルの中にあるので、ワーカーが終わっても失われない。
+struct Stdout {
+    /// 読むものが無ければ待たずに戻るパイプ。閉じたら `None`。
+    pipe: Option<File>,
+    splitter: Splitter,
+    number: usize,
+    output: Arc<dyn OutputSink>,
+    tail: Arc<Mutex<Vec<u8>>>,
+    buffer: Vec<u8>,
+}
+
+/// 標準出力を読んで、読むものがあったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drained {
+    Some,
+    Nothing,
+}
+
+impl Stdout {
+    /// 今読めるものを読む。1回の読み取りでパイプの容量より少なく読めたら、それで読み終えたとみなす
+    /// (読むものが無いことを確かめる読み取りを省く)。
+    fn read_available(&mut self) -> Drained {
+        let mut drained = Drained::Nothing;
+        let Stdout {
+            pipe: slot,
+            splitter,
+            number,
+            output,
+            tail,
+            buffer,
+        } = self;
+        let mut outside = |bytes: &[u8]| pass_outside(*number, output, tail, bytes);
+        while let Some(pipe) = slot {
+            match pipe.read(buffer) {
+                Ok(0) => {
+                    *slot = None;
+                    splitter.close(&mut outside);
+                }
+                Ok(count) => {
+                    drained = Drained::Some;
+                    splitter.feed(&buffer[..count], &mut outside);
+                    if count < buffer.len() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    *slot = None;
+                    splitter.close(&mut outside);
+                }
+            }
+        }
+        drained
+    }
+
+    /// 受け取った結果のテストの出力。終わりの区切りがまだ届いていなければ、`END_WAIT` まで待つ。
+    /// 届かなければ `None`。
+    fn result_output(&mut self) -> Option<Vec<u8>> {
+        let started = Instant::now();
+        loop {
+            if let Some(output) = self.splitter.take_finished() {
+                return Some(output);
+            }
+            if self.read_available() == Drained::Nothing {
+                if self.pipe.is_none() || started.elapsed() > END_WAIT {
+                    return None;
+                }
+                std::thread::sleep(BUSY_INTERVAL);
+            }
+        }
+    }
+}
+
+/// テストの外の出力を、渡し先と、終わったときのメッセージのための末尾に渡す。
+fn pass_outside(number: usize, output: &Arc<dyn OutputSink>, tail: &Mutex<Vec<u8>>, bytes: &[u8]) {
+    output.write(number, bytes);
+    if let Ok(mut tail) = tail.lock() {
+        tail.extend_from_slice(bytes);
+        let excess = tail.len().saturating_sub(TAIL_BYTES);
+        tail.drain(..excess);
+    }
+}
+
+/// パイプの読む側を、読めるものが無ければ待たずに戻るようにする。標準ライブラリには、パイプに
+/// この設定をする関数が無いので、ソケットとして包んで設定する(設定に使う ioctl の FIONBIO は、
+/// パイプにも同じく働く)。
+fn nonblocking(stdout: ChildStdout) -> io::Result<File> {
+    let socket = UnixStream::from(OwnedFd::from(stdout));
+    socket.set_nonblocking(true)?;
+    Ok(File::from(OwnedFd::from(socket)))
 }
 
 impl Drop for Process {
@@ -507,6 +693,7 @@ fn hello(stream: TcpStream) -> Option<(TcpStream, Vec<u8>)> {
             | Reply::Result(_)
             | Reply::Done
             | Reply::Mismatch { .. }
+            | Reply::Unrecoverable { .. }
             | Reply::Notice(_),
         )
         | Err(_) => None,
@@ -518,7 +705,7 @@ fn hello(stream: TcpStream) -> Option<(TcpStream, Vec<u8>)> {
 /// メッセージを捨てずに読み続ける。
 struct Watched<'a> {
     reader: &'a mut BufReader<TcpStream>,
-    child: &'a mut Child,
+    process: &'a mut Process,
     /// プロセスが終わったのを見たか。見た後にもう一度読んで、終わる前に書かれたものを読み残さない。
     exited: bool,
 }
@@ -536,7 +723,8 @@ impl Read for Watched<'_> {
                     if self.exited {
                         return Ok(0);
                     }
-                    self.exited = matches!(self.child.try_wait(), Ok(Some(_)));
+                    self.process.waited(self.reader.get_ref());
+                    self.exited = matches!(self.process.child.try_wait(), Ok(Some(_)));
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 result => return result,
@@ -561,14 +749,10 @@ fn new_token() -> String {
         .collect()
 }
 
-enum Pipe {
-    Out(ChildStdout),
-    Err(ChildStderr),
-}
-
-/// ワーカーの出力を読み続け、出た時点で渡し先に渡す。末尾は、終わったときのメッセージのために残す。
+/// ワーカーの標準エラー出力を読み続け、出た時点で渡し先に渡す。末尾は、終わったときのメッセージの
+/// ために残す。
 fn forward(
-    pipe: Pipe,
+    mut stderr: ChildStderr,
     number: usize,
     config: &WorkerConfig,
     tail: &Arc<Mutex<Vec<u8>>>,
@@ -576,23 +760,11 @@ fn forward(
     let output = Arc::clone(&config.output);
     let tail = Arc::clone(tail);
     std::thread::spawn(move || {
-        let mut reader: Box<dyn Read + Send> = match pipe {
-            Pipe::Out(out) => Box::new(out),
-            Pipe::Err(err) => Box::new(err),
-        };
         let mut buffer = [0; 8192];
         loop {
-            match reader.read(&mut buffer) {
+            match stderr.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => {
-                    let bytes = &buffer[..count];
-                    output.write(number, bytes);
-                    if let Ok(mut tail) = tail.lock() {
-                        tail.extend_from_slice(bytes);
-                        let excess = tail.len().saturating_sub(TAIL_BYTES);
-                        tail.drain(..excess);
-                    }
-                }
+                Ok(count) => pass_outside(number, &output, &tail, &buffer[..count]),
             }
         }
     })

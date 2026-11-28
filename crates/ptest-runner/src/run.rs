@@ -500,7 +500,7 @@ impl State<'_> {
                     stopped.output.clone(),
                 )
             }
-            StopReason::Mismatch(message) => (
+            StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
                 format!("{}。{during}", bytes_text(message)),
                 stopped.output.clone(),
             ),

@@ -324,14 +324,17 @@ fn nothing_but_json_lines_reach_stdout_when_tests_and_the_bootstrap_print() {
 
     // 行が全て JSON として読めたことは jsonl_with_stderr が確かめている
     assert_eq!(of_type(&lines, "test").len(), 2);
-    for expected in ["from bootstrap", "at load", "direct"] {
+    for expected in ["from bootstrap", "at load"] {
         assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    for unexpected in ["in test", "direct", "passing"] {
+        assert!(!stderr.contains(unexpected), "{unexpected}: {stderr}");
     }
     let failed = of_type(&lines, "test")
         .into_iter()
         .find(|t| t["status"] == "failed")
         .unwrap();
-    assert_eq!(failed["output"], "in test\n");
+    assert_eq!(failed["output"], "in test\ndirect\n");
     assert_eq!(code, Some(1));
 }
 

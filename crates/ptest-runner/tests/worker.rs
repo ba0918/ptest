@@ -141,6 +141,22 @@ impl Session {
         }
     }
 
+    /// テスト関数を実行させ、続けられないことを知らせる返事が届くまで待って、その説明を返す。
+    fn run_until_unrecoverable(&mut self, request: TestRequest) -> String {
+        self.worker
+            .send(&Command::Run(request))
+            .expect("指示を送れる");
+        loop {
+            match self.next() {
+                Reply::Unrecoverable { message } => {
+                    return String::from_utf8_lossy(&message).into_owned();
+                }
+                Reply::Done => panic!("続けられないことが知らされなかった"),
+                _ => {}
+            }
+        }
+    }
+
     fn results(&mut self, request: TestRequest) -> Vec<CaseResult> {
         self.run(request)
             .into_iter()
@@ -309,6 +325,173 @@ fn output_buffer_left_open_by_the_test_is_included() {
     let result = session.result(test("leaves_buffer"));
 
     assert_eq!(result.output, b"abc");
+    session.quit();
+}
+
+#[test]
+fn direct_writes_and_output_of_child_processes_are_the_output_of_the_failing_test() {
+    let project = Project::new();
+    // 記述子を渡さない proc_open の子は、ワーカーの標準出力をそのまま使う
+    let mut session = project.tests(
+        "#[Test] function t(): void { echo 'e'; fwrite(STDOUT, 'f'); $p = proc_open('printf c', [], $pipes); proc_close($p); fail('x'); }\n",
+    );
+
+    let result = session.result(test("t"));
+    session.quit();
+
+    assert_eq!(result.output, b"efc");
+    assert!(!project.worker_output().contains("efc"));
+}
+
+#[test]
+fn output_is_the_bytes_written_whether_or_not_it_ends_with_a_newline() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function line(): void { echo \"one\\ntwo\\n\"; fail('x'); }\n\
+         #[Test] function partial(): void { echo \"one\\ntwo\"; fail('x'); }\n",
+    );
+
+    let line = session.result(test("line"));
+    let partial = session.result(test("partial"));
+
+    assert_eq!(line.output, b"one\ntwo\n");
+    assert_eq!(partial.output, b"one\ntwo");
+    session.quit();
+}
+
+#[test]
+fn output_of_a_failing_test_is_not_in_the_output_of_the_next_failing_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function first(): void { echo 'first'; fail('x'); }\n\
+         #[Test] function second(): void { echo 'second'; fail('x'); }\n",
+    );
+
+    let first = session.result(test("first"));
+    let second = session.result(test("second"));
+
+    assert_eq!(first.output, b"first");
+    assert_eq!(second.output, b"second");
+    session.quit();
+}
+
+#[test]
+fn test_that_writes_more_than_the_pipe_holds_without_a_newline_finishes_with_its_output() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function large(): void { echo str_repeat('x', 1024 * 1024); fail('x'); }\n\
+         #[Test] function direct(): void { fwrite(STDOUT, str_repeat('y', 300 * 1024)); fail('x'); }\n",
+    );
+
+    let large = session.result(test("large"));
+    let direct = session.result(test("direct"));
+
+    assert_eq!(large.output, vec![b'x'; 1024 * 1024]);
+    assert_eq!(direct.output, vec![b'y'; 300 * 1024]);
+    session.quit();
+}
+
+#[test]
+fn output_after_an_echo_does_not_make_header_or_session_start_warn_in_the_next_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function prints(): void { echo 'printed'; assert_true(!headers_sent()); }\n\
+         #[Test] function sends_header(): void { header('X-Test: 1'); assert_true(true); }\n\
+         #[Test] function starts_session(): void { session_start(); session_write_close(); assert_true(true); }\n",
+    );
+
+    let prints = session.result(test("prints"));
+    let header = session.result(test("sends_header"));
+    let session_start = session.result(test("starts_session"));
+
+    assert_eq!(prints.failures, Vec::new(), "{prints:?}");
+    assert_eq!(header.failures, Vec::new(), "{header:?}");
+    assert_eq!(session_start.failures, Vec::new(), "{session_start:?}");
+    session.quit();
+}
+
+#[test]
+fn buffer_left_open_by_the_bootstrap_is_closed_and_its_content_goes_to_the_worker_output() {
+    let project = Project::new();
+    let mut session = project.session(
+        Some("<?php\nob_start();\necho 'from bootstrap';\n"),
+        true,
+        "#[Test] function t(): void { echo 'mine'; fail('x'); }\n",
+    );
+
+    let result = session.result(test("t"));
+    session.quit();
+
+    assert_eq!(result.output, b"mine");
+    assert!(project.worker_output().contains("from bootstrap"));
+}
+
+#[test]
+fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
+    let project = Project::new();
+    let bootstrap = project.file("bootstrap.php", "<?php\nob_start(null, 0, 0);\n");
+    let mut worker = project.start(1);
+
+    worker
+        .send(&Command::Init {
+            bootstrap: Some(bootstrap),
+            fail_on_warning: true,
+        })
+        .expect("指示を送れる");
+    let reply = worker.receive().expect("返事がある");
+
+    let Reply::LoadFailed { message } = reply else {
+        panic!("{reply:?}");
+    };
+    assert!(
+        String::from_utf8_lossy(&message).contains("閉じられない出力バッファ"),
+        "{}",
+        String::from_utf8_lossy(&message)
+    );
+    worker.kill();
+}
+
+#[test]
+fn buffer_left_open_by_a_cases_from_function_is_closed_outside_the_tests() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function rows(): array { ob_start(); echo 'from provider'; return [[1]]; }\n\
+         #[Test, CasesFrom('rows')] function each(int $v): void { echo 'case'; fail('x'); }\n",
+    );
+
+    let results = session.results(from("each", "rows"));
+    session.quit();
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].output, b"case");
+    assert!(project.worker_output().contains("from provider"));
+}
+
+#[test]
+fn buffer_that_cannot_be_closed_left_by_a_cases_from_function_cannot_be_continued() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function rows(): array { ob_start(null, 0, 0); return [[1]]; }\n\
+         #[Test, CasesFrom('rows')] function each(int $v): void { assert_true(true); }\n",
+    );
+
+    let replies = session.run_until_unrecoverable(from("each", "rows"));
+
+    assert!(replies.contains("閉じられない出力バッファ"), "{replies}");
+    session.worker.kill();
+}
+
+#[test]
+fn each_case_run_one_after_another_has_its_own_output() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test, Cases(['a' => ['a'], 'b' => ['b'], 'c' => ['c']])] function each(string $v): void { echo $v; fail('x'); }\n",
+    );
+
+    let results = session.results(listed("each", &["a", "b", "c"], &[0, 1, 2]));
+
+    let outputs: Vec<&[u8]> = results.iter().map(|r| r.output.as_slice()).collect();
+    assert_eq!(outputs, vec![&b"a"[..], b"b", b"c"]);
     session.quit();
 }
 
@@ -1107,7 +1290,7 @@ fn cases_from_keys_that_are_neither_strings_nor_integers_use_the_position() {
 }
 
 #[test]
-fn output_outside_tests_goes_to_the_worker_output_and_not_to_the_result() {
+fn output_outside_tests_goes_to_the_worker_output_and_a_direct_write_in_a_test_to_its_result() {
     let project = Project::new();
     let mut session = project.session(
         Some("<?php\necho 'from bootstrap';\n"),
@@ -1118,11 +1301,12 @@ fn output_outside_tests_goes_to_the_worker_output_and_not_to_the_result() {
     let result = session.result(test("t"));
     session.quit();
 
-    assert_eq!(result.output, Vec::<u8>::new());
+    assert_eq!(result.output, b"direct");
     let output = project.worker_output();
-    for expected in ["from bootstrap", "at load", "direct"] {
+    for expected in ["from bootstrap", "at load"] {
         assert!(output.contains(expected), "{expected}: {output}");
     }
+    assert!(!output.contains("direct"), "{output}");
 }
 
 #[test]
@@ -1529,20 +1713,36 @@ fn buffer_that_cannot_be_removed_left_by_a_test_does_not_stop_the_next_tests() {
 }
 
 #[test]
-fn output_written_before_the_test_closes_the_ptest_buffer_is_kept_and_later_output_goes_to_the_worker_output()
- {
+fn output_written_after_the_test_closes_the_ptest_buffer_is_still_its_output() {
     let project = Project::new();
     let mut session = project.tests(
-        "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n",
+        "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n\
+         #[Test] function next(): void { echo 'next'; fail('x'); }\n",
     );
 
     let result = session.result(test("closes"));
+    let next = session.result(test("next"));
     session.quit();
 
     assert_eq!(kinds(&result), vec![FailureKind::Assertion]);
-    assert!(String::from_utf8_lossy(&result.output).contains("before"));
+    assert_eq!(result.output, b"beforeafter");
+    assert_eq!(next.output, b"next");
     let output = project.worker_output();
-    assert!(output.contains("after"), "{output}");
+    assert!(!output.contains("after"), "{output}");
+}
+
+#[test]
+fn closing_a_buffer_when_none_is_left_is_a_warning_of_the_test() {
+    let project = Project::new();
+    // 1回目は ptest のバッファを閉じ、2回目は閉じるバッファが無い
+    let mut session = project.tests(
+        "#[Test] function closes_twice(): void { ob_end_clean(); ob_end_clean(); assert_true(true); }\n",
+    );
+
+    let result = session.result(test("closes_twice"));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Warning]);
+    session.quit();
 }
 
 #[test]
@@ -1560,10 +1760,25 @@ fn test_that_takes_the_ptest_buffer_with_ob_get_clean_neither_warns_nor_stops() 
 }
 
 #[test]
-fn flushed_output_is_kept_and_cleaned_output_is_dropped() {
+fn clean_and_flush_without_a_buffer_of_the_test_neither_drop_nor_repeat_what_was_written() {
+    let project = Project::new();
+    // テストが自分のバッファを開いていなければ、ptest のバッファに働く。そこには何も溜まっていない
+    let mut session = project.tests(
+        "#[Test] function t(): void { echo 'kept'; ob_clean(); echo 'a'; ob_flush(); echo 'b'; fail('x'); }\n",
+    );
+
+    let result = session.result(test("t"));
+
+    assert_eq!(kinds(&result), vec![FailureKind::Assertion]);
+    assert_eq!(result.output, b"keptab");
+    session.quit();
+}
+
+#[test]
+fn cleaned_output_of_a_buffer_opened_by_the_test_is_dropped() {
     let project = Project::new();
     let mut session = project.tests(
-        "#[Test] function t(): void { echo 'gone'; ob_clean(); echo 'a'; ob_flush(); echo 'b'; fail('x'); }\n",
+        "#[Test] function t(): void { ob_start(); echo 'gone'; ob_clean(); echo 'a'; ob_flush(); echo 'b'; ob_end_flush(); fail('x'); }\n",
     );
 
     let result = session.result(test("t"));

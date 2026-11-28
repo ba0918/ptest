@@ -153,6 +153,8 @@ pub enum Reply {
     Done,
     /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
     Mismatch { message: Vec<u8> },
+    /// テストの外の処理(`#[CasesFrom]` の関数)が、ワーカーで続けられない状態を残した。
+    Unrecoverable { message: Vec<u8> },
     /// deprecation か、失敗にしなかった warning と notice。
     Notice(Notice),
 }
@@ -167,7 +169,7 @@ pub struct CaseResult {
     pub failures: Vec<Failure>,
     /// 前準備の始めから片付けの終わりまでの時間(ナノ秒)。
     pub duration_ns: u64,
-    /// テストの標準出力。失敗したときだけ。
+    /// テストの標準出力。失敗したときだけ。ワーカーは送らず、本体がワーカーの標準出力から読む。
     pub output: Vec<u8>,
 }
 
@@ -381,15 +383,19 @@ impl Reply {
                     .and_then(Value::as_int)
                     .and_then(|n| u64::try_from(n).ok())
                     .ok_or_else(|| invalid("duration_ns"))?;
+                // 出力は、ワーカーの標準出力から読んで、受け取った側が添える
                 Ok(Reply::Result(CaseResult {
                     case,
                     failures,
                     duration_ns,
-                    output: bytes(value, "output")?,
+                    output: Vec::new(),
                 }))
             }
             b"done" => Ok(Reply::Done),
             b"mismatch" => Ok(Reply::Mismatch {
+                message: bytes(value, "message")?,
+            }),
+            b"unrecoverable" => Ok(Reply::Unrecoverable {
                 message: bytes(value, "message")?,
             }),
             b"notice" => {
@@ -483,7 +489,6 @@ mod tests {
                 ])]),
             ),
             ("duration_ns", Value::Int(1500)),
-            ("output", Value::str("out")),
         ]);
 
         let Reply::Result(result) = Reply::from_value(&value).unwrap() else {
@@ -513,7 +518,6 @@ mod tests {
                 ])]),
             ),
             ("duration_ns", Value::Int(1)),
-            ("output", Value::str("")),
         ]);
 
         assert!(Reply::from_value(&value).is_err());

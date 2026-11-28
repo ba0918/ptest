@@ -206,14 +206,15 @@ final class Worker
     {
         $address = (string) getenv('PTEST_CONNECT');
         $token = (string) getenv('PTEST_TOKEN');
+        $separator = (string) getenv('PTEST_SEPARATOR');
         // テストから見える環境に、やり取りの情報を残さない
-        foreach (['PTEST_CONNECT', 'PTEST_TOKEN'] as $name) {
+        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR'] as $name) {
             putenv($name);
             unset($_ENV[$name], $_SERVER[$name]);
         }
         self::$channel = Channel::open($address, $token);
         set_error_handler(Errors::outside(), Errors::HANDLED);
-        Output::start();
+        Output::start($separator);
     }
 
     /** テストのコードから戻ったところで呼ぶ。fork した子なら、片付けなどを実行せずに終わる。 */
@@ -272,6 +273,11 @@ final class Worker
 
     public static function fileLoaded(): void
     {
+        $left = Output::settle();
+        if ($left !== null) {
+            self::$channel->send(['type' => 'load_failed', 'message' => $left]);
+            return;
+        }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
     }
 
@@ -331,6 +337,7 @@ final class TestFunction
         /** @var list<string> $labels */
         $labels = array_values($this->cases['labels']);
         $selected = array_values($this->cases['selected']);
+        Output::received();
         try {
             $attributes = (new \ReflectionFunction($this->function))->getAttributes(\Ptest\Cases::class);
             $cases = $attributes[0]->newInstance()->cases;
@@ -339,7 +346,7 @@ final class TestFunction
             $failure = Runtime::exceptionFailure('data', $error);
             $failure['message'] = '#[Cases] の組の値を作れません: ' . $failure['message'];
             foreach ($selected as $index) {
-                $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
+                $this->sendUnrun($channel, $index, $failure, 0);
             }
             return;
         }
@@ -366,14 +373,13 @@ final class TestFunction
     private function runFrom(Channel $channel): void
     {
         $start = hrtime(true);
+        Output::received();
         $cases = $this->provide((string) $this->cases['function']);
+        if (!$this->settled($channel)) {
+            return;
+        }
         if (isset($cases['failure'])) {
-            $failure = $cases['failure'];
-            $channel->send($this->result(null, [
-                'failures' => [$failure],
-                'duration_ns' => hrtime(true) - $start,
-                'output' => '',
-            ]));
+            $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start);
             return;
         }
         $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
@@ -393,7 +399,11 @@ final class TestFunction
         $labels = array_values(array_map('strval', $this->cases['labels']));
         /** @var list<int> $remaining */
         $remaining = array_values(array_map('intval', $this->cases['remaining']));
+        Output::received();
         $cases = $this->provide((string) $this->cases['function']);
+        if (!$this->settled($channel)) {
+            return;
+        }
         if (isset($cases['failure'])) {
             $failure = $cases['failure'];
             $failure['message'] = 'ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが失敗しました: ' . $failure['message'];
@@ -410,7 +420,7 @@ final class TestFunction
                 $cases = null;
             });
             foreach ($remaining as $index) {
-                $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
+                $this->sendUnrun($channel, $index, $failure, 0);
             }
             return;
         }
@@ -452,7 +462,7 @@ final class TestFunction
                 self::discardUnused(static function () use (&$rows, $index): void {
                     unset($rows[$index]);
                 });
-                $channel->send($this->result($index, ['failures' => [$failure], 'duration_ns' => 0, 'output' => '']));
+                $this->sendUnrun($channel, $index, $failure, 0);
                 continue;
             }
             $arguments = self::take($rows, $index);
@@ -575,7 +585,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, output: string} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -585,8 +595,33 @@ final class TestFunction
             'case' => $case,
             'failures' => $outcome['failures'],
             'duration_ns' => $outcome['duration_ns'],
-            'output' => $outcome['failures'] === [] ? '' : $outcome['output'],
         ];
+    }
+
+    /**
+     * テストを実行せずに、組 `$case` の失敗の結果を送る。本体は結果ごとに区切りの対を読むので、
+     * 空の出力の区切りを書いてから送る。
+     *
+     * @param array<string, mixed> $failure
+     */
+    private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
+    {
+        Output::none();
+        $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs]));
+    }
+
+    /**
+     * `#[CasesFrom]` の関数が残した出力バッファを閉じる。閉じられなければ、続けられないことを本体に
+     * 知らせて、false を返す。
+     */
+    private function settled(Channel $channel): bool
+    {
+        $left = Output::settle();
+        if ($left === null) {
+            return true;
+        }
+        $channel->send(['type' => 'unrecoverable', 'message' => "#[CasesFrom] の関数が、{$left}"]);
+        return false;
     }
 
     /**
@@ -597,16 +632,18 @@ final class TestFunction
      * なる。組の値は参照で受け取り、ここで捨てる(値で受け取ると、Xdebug などが引数として持ち続ける)。
      * 循環参照などで、捨てても解放されないオブジェクトのデストラクタは、いつ動くか保証しない。
      *
+     * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
+     *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, output: string}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int}
      */
     private function execute(array &$arguments): array
     {
+        $below = Output::begin();
         $start = hrtime(true);
         $test = Runtime::begin();
         $reporting = error_reporting();
         $lowerHandler = Errors::begin($test);
-        Output::begin();
 
         $test->phase = Phase::Setup;
         $setupPassed = true;
@@ -660,7 +697,7 @@ final class TestFunction
         $release = static function (\Closure $step) use ($test): void {
             self::inCleanup($test, $step);
         };
-        $output = Output::end($release);
+        Output::end($below, $release);
         Errors::end($lowerHandler, $release);
         error_reporting($reporting);
         Runtime::end();
@@ -668,7 +705,9 @@ final class TestFunction
         if ($setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
             $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
         }
-        return ['failures' => $test->failures, 'duration_ns' => hrtime(true) - $start, 'output' => $output];
+        $duration = hrtime(true) - $start;
+        Output::finish();
+        return ['failures' => $test->failures, 'duration_ns' => $duration];
     }
 
     /**
@@ -758,102 +797,109 @@ final class TestFunction
 }
 
 /**
- * テストの標準出力の捕まえ方。テストごとに、閉じられる普通の出力のバッファを、書かれた内容を受け取る
- * コールバック付きで開く。テストがこのバッファを閉じたり消したりするのは妨げない。
+ * テストの標準出力。テストの出力は、本体がワーカーの標準出力のパイプから読む。ワーカーは溜めない。
+ *
+ * 起動時に、届いた内容をすぐに標準出力へ書く出力バッファ(中継)を開く。`echo` が PHP の「ヘッダーは
+ * 送信済み」の状態を変えないようにするためで、テストが閉じるのは妨げない。テスト1件の前後と、テスト
+ * 関数の指示を受け取ってテストの外の処理を始める前には、区切りを書く(形は本体の `stdout` にある)。
+ * 区切りと中継は、起動時に複製した標準出力に書く(テストが `STDOUT` を閉じても書けるように)。
  */
 final class Output
 {
-    /** 実行中のテストのバッファ。テストの外では null。 */
-    private static ?Capture $current = null;
+    /** 中継のバッファの、`ob_get_status()` での名前。 */
+    private const RELAY = self::class . '::relay';
 
-    /** プロセスが終わるところか(shutdown 関数より後に、残っているバッファが閉じられる)。 */
-    public static bool $exiting = false;
+    /** 中継のバッファで閉じられないバッファを探す回数の上限。 */
+    private const SETTLE_LIMIT = 1024;
 
-    /** ワーカーの起動時に1回呼ぶ。 */
-    public static function start(): void
+    /** @var resource 起動時に複製した標準出力。 */
+    private static $out;
+
+    private static string $start = '';
+    private static string $end = '';
+    private static string $received = '';
+
+    /** 中継のバッファより下にある(php の設定で開かれた)バッファの深さ。 */
+    private static int $base = 0;
+
+    /** ワーカーの起動時に1回呼ぶ。`$nonce` は、本体が決めた区切りの乱数。 */
+    public static function start(string $nonce): void
     {
-        register_shutdown_function(static function (): void {
-            self::$exiting = true;
-            // テストの途中で終わる(exit() など)。テストが ptest のバッファを閉じた後なら、捕まえていた分を
-            // ここで出す。閉じていなければ、バッファが閉じられるときに出る
-            if (self::$current !== null && !self::$current->open) {
-                fwrite(STDOUT, self::$current->take());
-            }
-        });
-    }
-
-    public static function begin(): void
-    {
-        self::$current = new Capture(ob_get_level());
-        ob_start(self::$current->handle(...));
-    }
-
-    /**
-     * テストの間に書かれた内容。
-     *
-     * @param \Closure(\Closure(): void): void $release `Capture::finish()` に渡す
-     */
-    public static function end(\Closure $release): string
-    {
-        $capture = self::$current;
-        self::$current = null;
-        return $capture === null ? '' : $capture->finish($release);
-    }
-}
-
-/** テスト1件のために開いたバッファと、そこから受け取った内容。 */
-final class Capture
-{
-    /** ptest のバッファがまだ開いているか。 */
-    public bool $open = true;
-    private string $captured = '';
-
-    /** @param int $below テストの開始時のバッファの深さ。ptest のバッファはこの1つ上にある。 */
-    public function __construct(private int $below)
-    {
-    }
-
-    /** バッファのコールバック。flush された内容は取っておき、消された内容は捨てる。 */
-    public function handle(string $buffer, int $phase): string
-    {
-        if (($phase & PHP_OUTPUT_HANDLER_FINAL) !== 0) {
-            $this->open = false;
+        $out = @fopen('php://fd/1', 'wb');
+        if ($out === false) {
+            fwrite(STDERR, "ptest: 標準出力を複製できません\n");
+            exit(70);
         }
-        if (($phase & PHP_OUTPUT_HANDLER_CLEAN) !== 0) {
-            return '';
+        self::$out = $out;
+        $prefix = "\0ptest:{$nonce}:";
+        self::$start = "{$prefix}start\n";
+        self::$end = "{$prefix}end\n";
+        self::$received = "{$prefix}received\n";
+        self::$base = ob_get_level();
+        self::openRelay();
+    }
+
+    /** 中継のバッファのコールバック。消された内容(溜まらないので、ふつうは無い)は捨てる。 */
+    public static function relay(string $buffer, int $phase): string
+    {
+        if ($buffer !== '' && ($phase & PHP_OUTPUT_HANDLER_CLEAN) === 0) {
+            fwrite(self::$out, $buffer);
         }
-        if (Output::$exiting) {
-            // プロセスが終わる。捕まえていた分も、ワーカーの標準出力に出す
-            return $this->take() . $buffer;
-        }
-        $this->captured .= $buffer;
         return '';
     }
 
-    public function take(): string
+    /**
+     * テストの外の処理(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)が、中継の
+     * バッファの上に残したバッファを閉じ、内容をテストの外の出力として流す。中継のバッファが閉じられて
+     * いたら開き直す。閉じられないバッファがあれば、その説明を返す。
+     */
+    public static function settle(): ?string
     {
-        $text = $this->captured;
-        $this->captured = '';
-        return $text;
+        for ($i = 0; $i < self::SETTLE_LIMIT && !self::relayOnTop(); $i++) {
+            $level = ob_get_level();
+            if ($level <= self::$base) {
+                self::openRelay();
+                return null;
+            }
+            $status = ob_get_status();
+            if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
+                return "閉じられない出力バッファ({$status['name']})を開いたまま残しました";
+            }
+            ob_end_flush();
+            if (ob_get_level() >= $level) {
+                return "出力バッファ({$status['name']})を開いたまま残し、閉じられませんでした";
+            }
+        }
+        return self::relayOnTop() ? null : '出力バッファを数多く開いたまま残し、閉じきれませんでした';
     }
 
     /**
-     * テストが開いたままにしたバッファは閉じて、その内容も含める。閉じられないバッファがあれば、内容を
-     * 読むだけにして、それより下は閉じない。ptest のバッファが残っていれば閉じる。
+     * テスト1件を始める。中継のバッファが一番上に無ければ開き、開始の区切りを書く。テストの開始時の
+     * バッファの深さを返す。
+     */
+    public static function begin(): int
+    {
+        if (!self::relayOnTop()) {
+            self::openRelay();
+        }
+        fwrite(self::$out, self::$start);
+        return ob_get_level();
+    }
+
+    /**
+     * テストが開いたまま残したバッファを閉じ、その内容を出力に書く。閉じられないバッファがあれば、内容を
+     * 読むだけにして、それより下は閉じない。
      *
-     * テストのバッファは1つ閉じるごとに `$release` に渡して実行させる(コールバックがそこで捨てられ、
+     * バッファは1つ閉じるごとに `$release` に渡して実行させる(コールバックがそこで捨てられ、
      * デストラクタが例外を投げることがある)。
      *
+     * @param int $below テストの開始時のバッファの深さ
      * @param \Closure(\Closure(): void): void $release
      */
-    public function finish(\Closure $release): string
+    public static function end(int $below, \Closure $release): void
     {
         $inner = [];
-        while (($level = ob_get_level()) > $this->below) {
-            if ($this->open && $level === $this->below + 1) {
-                ob_end_flush();
-                break;
-            }
+        while (($level = ob_get_level()) > $below) {
             $status = ob_get_status();
             $inner[] = (string) ob_get_contents();
             if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
@@ -867,8 +913,36 @@ final class Capture
                 break;
             }
         }
-        // 閉じられずに残った ptest のバッファは、もう使わない
-        $this->open = false;
-        return $this->take() . implode('', array_reverse($inner));
+        if ($inner !== []) {
+            fwrite(self::$out, implode('', array_reverse($inner)));
+        }
+    }
+
+    /** テスト1件を終えた。終わりの区切りを書く。 */
+    public static function finish(): void
+    {
+        fwrite(self::$out, self::$end);
+    }
+
+    /** テストを実行しなかった組の、空の出力の区切りを書く。 */
+    public static function none(): void
+    {
+        fwrite(self::$out, self::$start . self::$end);
+    }
+
+    /** テスト関数の指示を受け取り、テストの外の処理を始める。受け取りの区切りを書く。 */
+    public static function received(): void
+    {
+        fwrite(self::$out, self::$received);
+    }
+
+    private static function openRelay(): void
+    {
+        ob_start([self::class, 'relay'], 1);
+    }
+
+    private static function relayOnTop(): bool
+    {
+        return ob_get_level() > self::$base && ob_get_status()['name'] === self::RELAY;
     }
 }
