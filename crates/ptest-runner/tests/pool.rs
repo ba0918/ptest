@@ -118,6 +118,29 @@ fn tests_of_a_file_all_run_on_the_same_worker_in_the_order_written() {
 }
 
 #[test]
+fn tests_that_pass_or_fail_run_one_after_another_in_the_same_worker_process() {
+    let project = Project::new();
+    let record = "file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND);";
+    let job = project.job(
+        "F",
+        &format!(
+            "use function Ptest\\fail;\n\
+             #[Test] function passes(): void {{ {record} assert_true(true); }}\n\
+             #[Test] function fails(): void {{ {record} fail('x'); }}\n\
+             #[Test] function last(): void {{ {record} assert_true(true); }}\n"
+        ),
+        &["passes", "fails", "last"],
+    );
+
+    pool::run(&project.config(1), vec![job], &mut |_| {}).expect("全て実行できる");
+
+    let pids = fs::read_to_string(project.dir.path().join("pids")).expect("pid が書かれている");
+    let pids: Vec<&str> = pids.lines().collect();
+    assert_eq!(pids.len(), 3);
+    assert!(pids.iter().all(|p| *p == pids[0]), "{pids:?}");
+}
+
+#[test]
 fn no_more_workers_than_files_are_started_and_workers_running_at_once_have_different_numbers() {
     let project = Project::new();
     // 自分の番号の印を、他に同じ番号で動いているテストが無いときだけ作れる。どのワーカーがどのファイルを

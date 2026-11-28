@@ -404,6 +404,9 @@ impl Driver<'_> {
                 case: progress.current(),
             };
             let attempt = self.attempt(worker, file, test, request, &mut progress)?;
+            if let Attempt::Done = attempt {
+                return Ok(());
+            }
             // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
             // 手放すと止まり、最後の区切りの後に書いた内容は読まずに捨てる
             *live = None;
