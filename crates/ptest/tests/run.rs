@@ -2127,15 +2127,16 @@ fn destructor_left_while_collections_are_skipped_surfaces_at_the_last_test_of_th
 }
 
 #[test]
-fn destructor_left_while_collections_are_skipped_does_not_run_inside_the_next_test_body() {
-    // 次のテストは、自動の回収が動く数の循環参照を作る。デストラクタが本体の中で動けば、本体が失敗する
+fn destructor_left_while_collections_are_skipped_that_php_collects_inside_the_next_test_has_the_explanation()
+ {
+    // 次のテストは、PHP の自動の回収が動く数の循環参照を作る。前のテストのデストラクタは、その中で動く
     let project = Project::new().tests(
         "A",
         &format!(
             "{WARM}{}\
-             #[Test] function next(): void {{ for ($i = 0; $i < 30000; $i++) {{ $o = new \\stdClass(); $o->self = $o; }} assert_true(!file_exists('destructed')); }}\n\
+             #[Test] function next(): void {{ for ($i = 0; $i < 30000; $i++) {{ $o = new \\stdClass(); $o->self = $o; }} assert_true(true); }}\n\
              #[Test] function last(): void {{ assert_true(true); }}\n",
-            leaves_loop("file_put_contents('destructed', 'x'); fail('from destructor');")
+            leaves_loop("fail('from destructor');")
         ),
     );
 
@@ -2143,15 +2144,30 @@ fn destructor_left_while_collections_are_skipped_does_not_run_inside_the_next_te
         project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
 
     assert_eq!(test_line(&lines, "T\\A\\leaves")["status"], "passed");
-    let failed: Vec<&Value> = ["T\\A\\next", "T\\A\\last"]
-        .iter()
-        .map(|id| test_line(&lines, id))
-        .filter(|l| l["status"] == "failed")
-        .collect();
-    assert_eq!(failed.len(), 1, "{lines:?}");
-    assert_eq!(kinds(failed[0]), vec!["cleanup"], "{}", failed[0]);
-    assert_names_skipped_range(&failed[0]["failures"][0]["message"], "T\\A\\leaves");
+    let next = test_line(&lines, "T\\A\\next");
+    assert_eq!(kinds(next), vec!["assertion"], "{next}");
+    assert_names_skipped_range(&next["failures"][0]["message"], "T\\A\\leaves");
+    assert_eq!(test_line(&lines, "T\\A\\last")["status"], "passed");
     assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_that_makes_many_cycles_while_collections_are_skipped_stays_within_the_memory_limit() {
+    // 自動の回収が動かなければ、200 万個の循環参照は 64 MiB に収まらない
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "ini_set('memory_limit', '64M');\n{WARM}{}\
+             #[Test] function many(): void {{ for ($i = 0; $i < 2000000; $i++) {{ $o = new \\stdClass(); $o->self = $o; }} assert_true(true); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, _) = project.jsonl_with_env(&["--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 4, "{lines:?}");
+    assert_eq!(code, Some(0));
 }
 
 #[test]

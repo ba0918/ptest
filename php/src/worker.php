@@ -448,8 +448,9 @@ final class Worker
  * ふだんは境界ごとに回収する。テストが生き続ける大きなオブジェクトに触ると、回収はそこから届く全ての
  * オブジェクトをたどるので、何も回収しないのに時間がかかる。何も回収せずに `$slowNs` を超えた回収が
  * `$entry` 回続き、そうした回収の時間の合計がワーカーの経過時間の `$sharePercent` % を超えている間は、境界の
- * 回収を省く(省いた状態)。省いた状態では、前のテストのごみのデストラクタが次のテストの本体の中で
- * 動かないよう、PHP の自動の回収を止める。回収したときに、何かを回収したら、ふだんの状態に戻る。
+ * 回収を省く(省いた状態)。PHP の自動の回収は止めない(止めると、1件の中で大量の循環参照を作るテストが
+ * メモリ不足になる)ので、後のテストの中でそれが動くと、前のテストのごみのデストラクタがそこで動く。
+ * 回収したときに、何かを回収したら、ふだんの状態に戻る。
  *
  * 省いた状態から出るのは、境界の回収(上の条件を満たさなくなったとき、可能性のある根が `ROOTS_LIMIT`
  * 個以上溜まったとき、使っているメモリが `MEMORY_GROWTH` 以上増えたとき)と、ファイルの最後のテストと、作り直すワーカーの最後のテストで行う回収である。
@@ -503,9 +504,6 @@ final class Cycles
     private static string $latest = '';
     private static int $count = 0;
 
-    /** 省き始める前に、PHP の自動の回収が有効だったか。省いた状態から出るときに戻す。 */
-    private static bool $automatic = true;
-
     /** 省いた範囲の後に行った回収の説明。`harness` の失敗の説明に足す。 */
     private static string $lastNote = '';
 
@@ -531,17 +529,14 @@ final class Cycles
     }
 
     /**
-     * テスト1件の開始時に呼ぶ。省いた状態なら、テストが前のテストで自動の回収を有効にしていても止め、
-     * 回収の回数を覚える(テストの中で回収が動いたかを `TestRun::record()` が見る)。
+     * テスト1件の開始時に呼ぶ。省いた状態なら、回収の回数を覚える(テストの中で、PHP の自動の回収か
+     * テスト自身の回収が動いたかを `TestRun::record()` が見る。動いたら、前のテストのデストラクタが
+     * そこで動いたかもしれない)。
      */
     public static function begin(): void
     {
         if (self::$first === null) {
             return;
-        }
-        if (\gc_enabled()) {
-            self::$automatic = true;
-            \gc_disable();
         }
         Runtime::$deferred = self::describe();
         Runtime::$runs = \gc_status()['runs'];
@@ -568,8 +563,6 @@ final class Cycles
             if (self::$first === null) {
                 self::$first = $name;
                 self::$memory = \memory_get_usage();
-                self::$automatic = \gc_enabled();
-                \gc_disable();
             }
             self::$latest = $name;
             self::$count++;
@@ -653,9 +646,6 @@ final class Cycles
         self::$first = null;
         self::$count = 0;
         self::$lastNote = $note;
-        if (self::$automatic) {
-            \gc_enable();
-        }
         return $done;
     }
 
