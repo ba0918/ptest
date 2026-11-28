@@ -446,8 +446,8 @@ final class Worker
  * テストの境界での循環参照の回収。
  *
  * ふだんは境界ごとに回収する。テストが生き続ける大きなオブジェクトに触ると、回収はそこから届く全ての
- * オブジェクトをたどるので、何も回収しないのに時間がかかる。直前の回収が何も回収せずに `$slowNs` を
- * 超え、そうした回収の時間の合計がワーカーの経過時間の `$sharePercent` % を超えている間は、境界の
+ * オブジェクトをたどるので、何も回収しないのに時間がかかる。何も回収せずに `$slowNs` を超えた回収が
+ * `$entry` 回続き、そうした回収の時間の合計がワーカーの経過時間の `$sharePercent` % を超えている間は、境界の
  * 回収を省く(省いた状態)。省いた状態では、前のテストのごみのデストラクタが次のテストの本体の中で
  * 動かないよう、PHP の自動の回収を止める。回収したときに、何かを回収したら、ふだんの状態に戻る。
  *
@@ -489,8 +489,14 @@ final class Cycles
     /** 時間がかかり、何も回収しなかった回収の時間の合計。 */
     private static int $spent = 0;
 
-    /** 直前の回収の時間。何かを回収したら 0。 */
-    private static int $last = 0;
+    /**
+     * 何も回収せずに `$slowNs` を超えた回収が、続いた回数。何かを回収したか、速く終わったら 0。1回だけ
+     * 遅いのは、ワーカーが CPU を待たされただけのことがあるので、`$entry` 回続くまで省かない。
+     */
+    private static int $slowRun = 0;
+
+    /** 省き始めるのに要る、`$slowRun` の回数。 */
+    private static int $entry = 3;
 
     /** 回収を省いた最初のテスト、最後のテスト、その件数。省いていなければ `$first` が null。 */
     private static ?string $first = null;
@@ -504,14 +510,17 @@ final class Cycles
     private static string $lastNote = '';
 
     /**
-     * ワーカーの起動時に、`PTEST_COLLECT_LIMITS`(`時間:割合`)があれば、省く条件をそれにする。検査で
-     * 省いた状態を作るための設定で、テストから見える環境には残さない。
+     * ワーカーの起動時に、`PTEST_COLLECT_LIMITS`(`時間:割合` か `時間:割合:回数`)があれば、省く条件を
+     * それにする。検査で省いた状態を作るための設定で、テストから見える環境には残さない。
      */
     public static function configure(string $limits): void
     {
-        if (preg_match('/^(\d+):(\d+)$/', $limits, $match) === 1) {
+        if (preg_match('/^(\d+):(\d+)(?::(\d+))?$/', $limits, $match) === 1) {
             self::$slowNs = (int) $match[1];
             self::$sharePercent = (int) $match[2];
+            if (isset($match[3])) {
+                self::$entry = max(1, (int) $match[3]);
+            }
         }
     }
 
@@ -550,7 +559,7 @@ final class Cycles
         self::$since ??= $now;
         if (
             !$force
-            && self::$last > self::$slowNs
+            && self::$slowRun >= self::$entry
             && self::$spent * 100 > ($now - self::$since) * self::$sharePercent
             && \gc_status()['roots'] < self::ROOTS_LIMIT
             && (self::$first === null || \memory_get_usage() - self::$memory < self::MEMORY_GROWTH)
@@ -576,12 +585,9 @@ final class Cycles
             try {
                 if (\gc_collect_cycles() === 0) {
                     if ($round === 0) {
-                        self::$last = \hrtime(true) - $now;
-                        if (self::$last > self::$slowNs) {
-                            self::$spent += self::$last;
-                        }
+                        self::slow(\hrtime(true) - $now);
                     } else {
-                        self::$last = 0;
+                        self::$slowRun = 0;
                     }
                     return true;
                 }
@@ -589,8 +595,19 @@ final class Cycles
                 $failed($error);
             }
         }
-        self::$last = 0;
+        self::$slowRun = 0;
         return false;
+    }
+
+    /** 何も回収しなかった回収にかかった時間 `$ns` を、省くかどうかの判断に入れる。 */
+    private static function slow(int $ns): void
+    {
+        if ($ns > self::$slowNs) {
+            self::$spent += $ns;
+            self::$slowRun++;
+        } else {
+            self::$slowRun = 0;
+        }
     }
 
     /**
@@ -679,12 +696,9 @@ final class Cycles
             $found = true;
         }
         if ($found) {
-            self::$last = 0;
+            self::$slowRun = 0;
         } else {
-            self::$last = \hrtime(true) - $start;
-            if (self::$last > self::$slowNs) {
-                self::$spent += self::$last;
-            }
+            self::slow(\hrtime(true) - $start);
         }
         return $done;
     }

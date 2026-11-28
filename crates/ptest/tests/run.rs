@@ -2049,8 +2049,8 @@ fn test_after_one_that_closed_the_ptest_buffer_and_wrote_runs_on_a_new_worker_wi
     assert_eq!(code, Some(1));
 }
 
-/// 何も回収しなかった回収は全て時間がかかったとみなし、それ以降の境界の回収を省く設定。
-const SKIP_COLLECTIONS: [(&str, &str); 1] = [("PTEST_COLLECT_LIMITS", "0:0")];
+/// 何も回収しなかった回収は全て時間がかかったとみなし、1回でもあれば、それ以降の境界の回収を省く設定。
+const SKIP_COLLECTIONS: [(&str, &str); 1] = [("PTEST_COLLECT_LIMITS", "0:0:1")];
 
 /// 境界の回収を省き始めるための、何も残さないテスト。
 const WARM: &str = "#[Test] function warm(): void { assert_true(true); }\n";
@@ -2151,6 +2151,30 @@ fn destructor_left_while_collections_are_skipped_does_not_run_inside_the_next_te
     assert_eq!(failed.len(), 1, "{lines:?}");
     assert_eq!(kinds(failed[0]), vec!["cleanup"], "{}", failed[0]);
     assert_names_skipped_range(&failed[0]["failures"][0]["message"], "T\\A\\leaves");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn one_slow_collection_that_collected_nothing_does_not_start_skipping() {
+    // 何も回収しなかった回収を全て時間がかかったとみなしても、続かなければ省かない
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_env(
+        &["--verbose", "--workers", "1"],
+        &[("PTEST_COLLECT_LIMITS", "0:0")],
+    );
+
+    let leaves = test_line(&lines, "T\\A\\leaves");
+    assert_eq!(kinds(leaves), vec!["cleanup"], "{leaves}");
+    let message = leaves["failures"][0]["message"].as_str().expect("文字列");
+    assert!(!message.contains("省いて"), "{message}");
+    assert!(!stderr.contains("省き"), "{stderr}");
     assert_eq!(code, Some(1));
 }
 
