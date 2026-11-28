@@ -2646,3 +2646,30 @@ fn destructor_that_makes_a_new_cycle_on_every_collection_is_a_harness_failure_th
     assert!(message(harness).contains("循環参照の回収"), "{harness:?}");
     session.quit();
 }
+
+#[test]
+fn test_that_closes_stdout_or_replaces_it_with_a_file_is_a_harness_failure_with_its_output_kept() {
+    for leave in [
+        "fclose(STDOUT);",
+        "fclose(STDOUT); $GLOBALS['f'] = fopen('replaced', 'w');",
+    ] {
+        let project = Project::new();
+        let mut session = project.tests(&format!(
+            "#[Test] function closes(): void {{ echo 'before'; {leave} echo ' after'; assert_true(true); }}\n"
+        ));
+
+        let closes = session.restarting_result(test("closes"));
+
+        assert_eq!(
+            kinds(&closes),
+            vec![FailureKind::Harness],
+            "{leave}: {closes:?}"
+        );
+        assert!(
+            message(&closes.failures[0]).contains("標準出力"),
+            "{closes:?}"
+        );
+        assert_eq!(closes.output, b"before after", "{leave}");
+        session.quit();
+    }
+}

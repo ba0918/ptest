@@ -1886,3 +1886,35 @@ fn test_that_leaves_a_buffer_that_cannot_be_closed_is_a_harness_failure_and_the_
         assert_eq!(code, Some(1));
     }
 }
+
+#[test]
+fn test_that_closes_stdout_or_replaces_it_is_a_harness_failure_and_the_next_test_has_its_own_output()
+ {
+    for leave in [
+        "fclose(STDOUT);",
+        "fclose(STDOUT); $GLOBALS['f'] = fopen('replaced', 'w');",
+    ] {
+        let project = Project::new().tests(
+            "A",
+            &format!(
+                "#[Test] function closes(): void {{ {leave} assert_true(true); }}\n\
+                 #[Test] function next(): void {{ echo 'next'; fwrite(STDOUT, ' direct'); fail('x'); }}\n"
+            ),
+        );
+
+        let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+        assert_eq!(
+            kinds(test_line(&lines, "T\\A\\closes")),
+            vec!["harness"],
+            "{leave}"
+        );
+        assert_eq!(
+            test_line(&lines, "T\\A\\next")["output"],
+            "next direct",
+            "{leave}"
+        );
+        assert_eq!(consistent_summary(&lines)["total"], 2);
+        assert_eq!(code, Some(1));
+    }
+}

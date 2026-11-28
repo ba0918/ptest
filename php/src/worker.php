@@ -922,6 +922,9 @@ final class Output
     /** @var resource 起動時に複製した標準出力。 */
     private static $out;
 
+    /** 起動時の標準出力の出力先(デバイスと inode)。 */
+    private static string $target = '';
+
     private static string $start = '';
     private static string $end = '';
     private static string $received = '';
@@ -957,6 +960,7 @@ final class Output
             exit(70);
         }
         self::$out = $out;
+        self::$target = self::targetOf($out);
         $prefix = "\0ptest:{$nonce}:";
         self::$start = "{$prefix}start\n";
         self::$end = "{$prefix}end\n";
@@ -1056,6 +1060,14 @@ final class Output
         if (!self::relayOnTop() || ob_get_level() !== self::$base + 1) {
             $problems[] = 'テストの開始前より深い出力バッファが残っています(閉じられないバッファを開いたままにしていないかを確認してください)';
         }
+        // テストが STDOUT を閉じると開けず、閉じた後に別のファイルを開くと、そのファイルが標準出力になる
+        $stdout = @fopen('php://fd/1', 'wb');
+        if ($stdout === false || self::targetOf($stdout) !== self::$target) {
+            $problems[] = 'ワーカーの標準出力が、起動時と同じ出力先ではなくなりました(STDOUT を閉じていないかを確認してください)';
+        }
+        if ($stdout !== false) {
+            fclose($stdout);
+        }
         if (headers_sent()) {
             $problems[] = 'PHP が「ヘッダーは送信済み」の状態になりました(ptest の出力バッファを閉じた後に出力していないかを確認してください)';
         }
@@ -1105,6 +1117,13 @@ final class Output
     public static function received(): void
     {
         fwrite(self::$out, self::$received);
+    }
+
+    /** @param resource $stream */
+    private static function targetOf($stream): string
+    {
+        $stat = fstat($stream);
+        return $stat === false ? '' : "{$stat['dev']}:{$stat['ino']}";
     }
 
     private static function openRelay(): void
