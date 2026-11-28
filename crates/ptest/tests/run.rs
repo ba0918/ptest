@@ -1,7 +1,10 @@
 //! 一時的なプロジェクトで `ptest run` を実行して、出力と終了コードを確かめる。
 
 use std::fs;
-use std::process::{Command, Output};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -404,6 +407,255 @@ fn worker_that_ends_without_a_result_gives_the_earlier_lines_then_one_internal_e
     assert!(message.contains("last words"), "{message}");
     assert!(of_type(&lines, "summary").is_empty());
     assert_eq!(code, Some(2));
+}
+
+/// `ptest` が終わるのを待つ上限。過ぎたら止めて、テストを失敗にする。
+const RUN_LIMIT: Duration = Duration::from_secs(60);
+
+/// `command` を、標準入力を空にして実行し、終わるのを `RUN_LIMIT` まで待つ。出力はファイルに受けるので、
+/// テストが残したプロセスがパイプを持っていても待ち続けない。
+fn bounded(command: &mut Command) -> Output {
+    let logs = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let stdout = logs.path().join("stdout");
+    let stderr = logs.path().join("stderr");
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
+        .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
+        .spawn()
+        .expect("ptest のバイナリを起動できる");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("終了の状態を読める") {
+            break status;
+        }
+        if started.elapsed() > RUN_LIMIT {
+            let _ignored = child.kill();
+            let _ignored = child.wait();
+            panic!(
+                "ptest が {RUN_LIMIT:?} で終わらない: {}",
+                String::from_utf8_lossy(&fs::read(&stderr).unwrap_or_default())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: fs::read(&stdout).expect("出力を読める"),
+        stderr: fs::read(&stderr).expect("出力を読める"),
+    }
+}
+
+/// `ptest run` に渡す引数。
+const RUN_ARGS: [&str; 4] = ["run", "--format", "jsonl", "--verbose"];
+
+fn ptest_run(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command.args(RUN_ARGS).current_dir(root);
+    command
+}
+
+/// 全てのテストが通り、終了コードが 0 であること。
+fn assert_passed(output: &Output, passed: usize) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("\"passed\":{passed},")),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn environment_variables_whose_names_are_not_identifiers_and_pwd_reach_the_test_unchanged() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function sees(): void {\n\
+         $seen = [getenv('A.B'), getenv('C-D'), getenv('E F'), getenv('PWD')];\n\
+         assert_eq(['1', '2', '3', '/ptest/stale/pwd'], $seen);\n\
+         }\n",
+    );
+
+    let output = bounded(
+        ptest_run(project.dir.path())
+            .env("A.B", "1")
+            .env("C-D", "2")
+            .env("E F", "3")
+            .env("PWD", "/ptest/stale/pwd"),
+    );
+
+    assert_passed(&output, 1);
+}
+
+#[test]
+fn project_whose_absolute_root_is_longer_than_150_bytes_runs() {
+    let project = Project::new();
+    let root = project
+        .dir
+        .path()
+        .join("a".repeat(60))
+        .join("b".repeat(60))
+        .join("c".repeat(60));
+    assert!(root.as_os_str().len() > 150, "{}", root.display());
+    fs::create_dir_all(root.join("tests")).expect("ディレクトリを作れる");
+    fs::write(
+        root.join("tests/A.php"),
+        format!("{HEADER}#[Test] function passes(): void {{ assert_true(true); }}\n"),
+    )
+    .expect("ファイルを書ける");
+
+    let output = bounded(&mut ptest_run(&root));
+
+    assert_passed(&output, 1);
+}
+
+/// `.ptest/` の下にあるもの: 直下の名前と、`.ptest/lib` の直下の数。書き出したライブラリだけなら
+/// `(["lib"], 1)`。
+fn ptest_dir_contents(root: &Path) -> (Vec<String>, usize) {
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("ディレクトリを読める")
+            .map(|e| {
+                e.expect("ディレクトリを読める")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let ptest = root.join(".ptest");
+    (names(&ptest), names(&ptest.join("lib")).len())
+}
+
+/// `root` の下に、設定の `php` にする実行できるスクリプトを書き、`ptest.toml` でそれを指定する。
+fn use_php_wrapper(root: &Path, script: &str) {
+    let wrapper = root.join("bin/php.sh");
+    fs::create_dir_all(wrapper.parent().expect("親がある")).expect("ディレクトリを作れる");
+    fs::write(&wrapper, script).expect("ファイルを書ける");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    fs::write(
+        root.join("ptest.toml"),
+        format!("php = \"{}\"\n", wrapper.display()),
+    )
+    .expect("ファイルを書ける");
+}
+
+const PASSES: &str = "#[Test] function passes(): void { assert_true(true); }\n";
+
+#[test]
+fn php_setting_that_changes_the_directory_before_starting_php_runs() {
+    let project = Project::new().tests("A", PASSES);
+    use_php_wrapper(project.dir.path(), "#!/bin/sh\ncd /tmp\nexec php \"$@\"\n");
+
+    let output = bounded(&mut ptest_run(project.dir.path()));
+
+    assert_passed(&output, 1);
+}
+
+#[test]
+fn auto_prepend_file_that_changes_the_directory_runs() {
+    let project = Project::new()
+        .tests("A", PASSES)
+        .file("prepend.php", "<?php\nchdir('/');\n");
+    let prepend = project.dir.path().join("prepend.php");
+    use_php_wrapper(
+        project.dir.path(),
+        &format!(
+            "#!/bin/sh\nexec php -d auto_prepend_file='{}' \"$@\"\n",
+            prepend.display()
+        ),
+    );
+
+    let output = bounded(&mut ptest_run(project.dir.path()));
+
+    assert_passed(&output, 1);
+}
+
+#[test]
+fn umask_without_the_owner_write_bit_runs_once_the_library_is_exported() {
+    let project = Project::new().tests("A", PASSES);
+    assert_passed(&bounded(&mut ptest_run(project.dir.path())), 1);
+
+    for umask in ["0222", "0277"] {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "umask \"$0\" && exec \"$@\"", umask])
+            .arg(env!("CARGO_BIN_EXE_ptest"))
+            .args(RUN_ARGS)
+            .current_dir(project.dir.path());
+
+        let output = bounded(&mut command);
+
+        assert_passed(&output, 1);
+    }
+}
+
+/// `dir` とその下の全てのディレクトリの権限を `mode` にする。
+fn set_directory_modes(dir: &Path, mode: u32) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).expect("権限を変えられる");
+    for entry in fs::read_dir(dir).expect("ディレクトリを読める") {
+        let entry = entry.expect("ディレクトリを読める");
+        if entry.file_type().expect("種類が分かる").is_dir() {
+            set_directory_modes(&entry.path(), mode);
+        }
+    }
+}
+
+/// 手放すときに、ディレクトリを書き込めるように戻す。戻さないと一時ディレクトリを消せない。
+struct WritableAgain<'a>(&'a Path);
+
+impl Drop for WritableAgain<'_> {
+    fn drop(&mut self) {
+        set_directory_modes(self.0, 0o755);
+    }
+}
+
+#[test]
+fn read_only_ptest_directory_runs_once_the_library_is_exported() {
+    let project = Project::new().tests("A", PASSES);
+    assert_passed(&bounded(&mut ptest_run(project.dir.path())), 1);
+    let ptest = project.dir.path().join(".ptest");
+    assert_eq!(
+        ptest_dir_contents(project.dir.path()),
+        (vec!["lib".to_owned()], 1)
+    );
+    set_directory_modes(&ptest, 0o555);
+    let _restore = WritableAgain(&ptest);
+
+    let output = bounded(&mut ptest_run(project.dir.path()));
+
+    assert_passed(&output, 1);
+}
+
+#[test]
+fn php_command_and_project_paths_with_spaces_start_the_worker() {
+    let project = Project::new();
+    let root = project.dir.path().join("my project");
+    let wrapper = root.join("php bin/php wrapper.sh");
+    fs::create_dir_all(wrapper.parent().expect("親がある")).expect("ディレクトリを作れる");
+    fs::create_dir_all(root.join("tests")).expect("ディレクトリを作れる");
+    fs::write(&wrapper, "#!/bin/sh\nexec php \"$@\"\n").expect("ファイルを書ける");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    fs::write(
+        root.join("ptest.toml"),
+        format!("php = \"{}\"\n", wrapper.display()),
+    )
+    .expect("ファイルを書ける");
+    fs::write(
+        root.join("tests/A.php"),
+        format!("{HEADER}#[Test] function passes(): void {{ assert_true(true); }}\n"),
+    )
+    .expect("ファイルを書ける");
+
+    let output = bounded(&mut ptest_run(&root));
+
+    assert_passed(&output, 1);
 }
 
 #[test]
