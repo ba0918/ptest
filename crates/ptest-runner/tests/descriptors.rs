@@ -25,6 +25,21 @@ fn threads() -> usize {
         .count()
 }
 
+/// 終わったスレッドが一覧から消えるのを待つ上限。
+const THREAD_EXIT_LIMIT: Duration = Duration::from_secs(1);
+
+/// スレッドの数が `expected` になるのを、`THREAD_EXIT_LIMIT` まで待って、最後に数えた値を返す。
+fn threads_settled_at(expected: usize) -> usize {
+    let started = Instant::now();
+    loop {
+        let count = threads();
+        if count == expected || started.elapsed() > THREAD_EXIT_LIMIT {
+            return count;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn start_and_quit(config: &WorkerConfig) {
     let started = Instant::now();
     let worker = Worker::start_unless(config, 1, &|| started.elapsed() > START_LIMIT)
@@ -56,11 +71,11 @@ fn starting_and_stopping_workers_200_times_does_not_increase_the_descriptors_or_
     for _ in 0..200 {
         start_and_quit(&config);
     }
-    let threads_after = threads();
+    let threads_after = threads_settled_at(threads_before);
     // 標準出力を読むスレッドは、設定を手放すと終わる
     drop(config);
 
     assert_eq!(open_descriptors(), before);
     assert_eq!(threads_after, threads_before);
-    assert_eq!(threads(), threads_before - 1);
+    assert_eq!(threads_settled_at(threads_before - 1), threads_before - 1);
 }
