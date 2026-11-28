@@ -8,10 +8,10 @@ use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::protocol::{CaseResult, CasesRequest, Command, Notice, Reply, TestRequest};
-use crate::worker::{Stopper, Worker, WorkerConfig, WorkerError};
+use crate::worker::{Listener, Stopper, Worker, WorkerConfig, WorkerError};
 
 /// 実行の設定。
 #[derive(Clone)]
@@ -108,12 +108,20 @@ pub fn run(
     if count == 0 {
         return Ok(0);
     }
+    // 全てのワーカーが接続するか起動に失敗すると、どのスレッドも手放しているので、閉じる
+    let listener = Arc::new(Listener::new().map_err(|error| Stopped {
+        worker: 1,
+        running: None,
+        reason: StopReason::Worker(WorkerError::Io(error)),
+        output: Vec::new(),
+    })?);
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         for number in 1..=count {
             let sender = sender.clone();
+            let listener = Arc::clone(&listener);
             let (queue, stop) = (&queue, &stop);
             scope.spawn(move || {
                 let mut driver = Driver {
@@ -121,11 +129,12 @@ pub fn run(
                     sender,
                     stop,
                 };
-                if let Err(stopped) = driver.drive(config, queue) {
+                if let Err(stopped) = driver.drive(config, listener, queue) {
                     let _ignored = driver.sender.send(Message::Failed(stopped));
                 }
             });
         }
+        drop(listener);
         drop(sender);
         let mut stoppers = Vec::new();
         let mut first = None;
@@ -215,12 +224,15 @@ impl Driver<'_> {
     fn drive(
         &mut self,
         config: &PoolConfig,
+        listener: Arc<Listener>,
         queue: &Mutex<VecDeque<(usize, FileJob)>>,
     ) -> Result<(), Stopped> {
-        let mut worker = Worker::start_unless(&config.worker, self.number, &|| {
+        let started = Worker::start_on(&listener, &config.worker, self.number, &|| {
             self.stop.load(Ordering::SeqCst)
-        })
-        .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+        });
+        // テストを実行する間は、待つソケットを開いたままにしない
+        drop(listener);
+        let mut worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
         if let Ok(stopper) = worker.stopper() {
             let _ignored = self.sender.send(Message::Started(stopper));
         }

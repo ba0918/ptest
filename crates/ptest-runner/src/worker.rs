@@ -3,14 +3,14 @@
 //! やり取りには、ループバックの TCP を使う。ワーカーの標準入力は空にし、標準出力と標準エラー出力に
 //! 出たものは、出た時点で呼び出し側の `OutputSink` に渡す(ptest はそれを標準エラー出力に流す)。
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -92,18 +92,29 @@ impl Worker {
     }
 
     /// ワーカーを起動し、接続されるまで待つ。待つ間に `abandon` が true を返したら(実行を中止するとき)、
-    /// 接続した後のワーカーと同じく、少し待ってから止める。
+    /// 接続した後のワーカーと同じく、少し待ってから止める。接続は、このワーカーだけのソケットで待つ。
     pub fn start_unless(
         config: &WorkerConfig,
         number: usize,
         abandon: &dyn Fn() -> bool,
     ) -> Result<Worker, WorkerError> {
-        let listener = listen().map_err(WorkerError::Io)?;
-        let address = listener.local_addr().map_err(WorkerError::Io)?;
+        let listener = Listener::new().map_err(WorkerError::Io)?;
+        Worker::start_on(&listener, config, number, abandon)
+    }
+
+    /// `start_unless` と同じく起動する。接続は、ほかのワーカーと共有する `listener` で待つ。
+    pub fn start_on(
+        listener: &Listener,
+        config: &WorkerConfig,
+        number: usize,
+        abandon: &dyn Fn() -> bool,
+    ) -> Result<Worker, WorkerError> {
         let token = new_token();
+        // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
+        let expected = listener.expect(token.clone().into_bytes());
         let mut child = Process::command(config)
             .env("PTEST_WORKER", number.to_string())
-            .env("PTEST_CONNECT", address.to_string())
+            .env("PTEST_CONNECT", listener.address().to_string())
             .env("PTEST_TOKEN", &token)
             .spawn()
             .map_err(WorkerError::Spawn)?;
@@ -121,7 +132,7 @@ impl Worker {
             tail,
             forwarders,
         };
-        let stream = process.accept(&listener, token.as_bytes(), abandon)?;
+        let stream = process.accept(&expected, abandon)?;
         let reader = BufReader::new(stream.try_clone().map_err(WorkerError::Io)?);
         Ok(Worker {
             process,
@@ -215,30 +226,18 @@ impl Process {
         command
     }
 
-    /// 合言葉を送ってきた接続を受け付ける。その前に php が終わるか、`abandon` が true を返したら、
+    /// 合言葉を送ってきた接続を受け取る。その前に php が終わるか、`abandon` が true を返したら、
     /// 終わるのを少し待ち(終わらなければ止めて)、終わったことを返す。
     fn accept(
         &mut self,
-        listener: &TcpListener,
-        token: &[u8],
+        expected: &Expected<'_>,
         abandon: &dyn Fn() -> bool,
     ) -> Result<TcpStream, WorkerError> {
-        listener.set_nonblocking(true).map_err(WorkerError::Io)?;
-        loop {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if let Some(stream) = hello(stream, token) {
-                        return Ok(stream);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if abandon() || self.child.try_wait().map_err(WorkerError::Io)?.is_some() {
-                        return Err(self.exited());
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => return Err(WorkerError::Io(error)),
-            }
+        let child = &mut self.child;
+        let connected = expected.wait(&mut || Ok(abandon() || child.try_wait()?.is_some()));
+        match connected.map_err(WorkerError::Io)? {
+            Some(stream) => Ok(stream),
+            None => Err(self.exited()),
         }
     }
 
@@ -304,92 +303,151 @@ impl Drop for Process {
     }
 }
 
+/// ワーカーの接続を待つソケット。1回の実行で1つ作り、並んで起動するワーカーで共有する(待ち始める
+/// 処理は、環境によっては1回 10 ミリ秒ほどかかり、ワーカーごとに作ると、その数だけ直列にかかるため)。
+/// ワーカーごとに合言葉を決め、どのワーカーを待つスレッドが受け付けた接続も、`hello` の合言葉の
+/// ワーカーに渡す。手放すと閉じて、そのアドレスには接続できなくなる。
+pub struct Listener {
+    socket: TcpListener,
+    address: SocketAddr,
+    arrivals: Arrivals<TcpStream>,
+}
+
+impl Listener {
+    /// IPv6 のループバックに接続できれば `::1` で、できなければ `127.0.0.1` で待つ。環境によっては、
+    /// 127.0.0.1 の往復が ::1 より数倍遅いため。
+    pub fn new() -> io::Result<Listener> {
+        let socket = listen_where_connectable(listen_on_ipv6_loopback, || {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        })?;
+        // 受け付ける接続が無ければ待たずに戻り、自分の接続が届いたか、php が終わったかを確かめる
+        socket.set_nonblocking(true)?;
+        let address = socket.local_addr()?;
+        Ok(Listener {
+            socket,
+            address,
+            arrivals: Arrivals::default(),
+        })
+    }
+
+    /// ワーカーが接続するアドレス(`PTEST_CONNECT`)。
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// 合言葉 `token` の接続を受け取ることにする。
+    fn expect(&self, token: Vec<u8>) -> Expected<'_> {
+        self.arrivals.expect(&token);
+        Expected {
+            listener: self,
+            token,
+        }
+    }
+}
+
+/// 合言葉1つの接続を待つもの。手放すと、その合言葉の接続を受け取らなくなる(後から届いたら閉じる)。
+struct Expected<'a> {
+    listener: &'a Listener,
+    token: Vec<u8>,
+}
+
+impl Expected<'_> {
+    /// 自分の合言葉の接続が届くまで待つ。待つ間は、届いた接続を受け付けて合言葉を読み、その合言葉の
+    /// ワーカーに渡す。合言葉を読む間は何も占有しないので、何も送らない接続は、それを受け付けた
+    /// スレッドだけを(長くても `HELLO_TIMEOUT`)待たせる。受け付ける接続が無いときに `give_up` が
+    /// true を返したら、`None` を返す。
+    fn wait(&self, give_up: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<Option<TcpStream>> {
+        let Listener {
+            socket, arrivals, ..
+        } = self.listener;
+        loop {
+            if let Some(stream) = arrivals.take(&self.token) {
+                return Ok(Some(stream));
+            }
+            match socket.accept() {
+                Ok((stream, _)) => {
+                    if let Some((stream, token)) = hello(stream) {
+                        arrivals.deliver(&token, stream);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if give_up()? {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for Expected<'_> {
+    fn drop(&mut self) {
+        self.listener.arrivals.forget(&self.token);
+    }
+}
+
+/// 合言葉ごとの、届いた接続。待っている合言葉の接続だけを、1回だけ受け取る。
+struct Arrivals<S> {
+    /// 待っている合言葉と、届いてまだ取られていない接続。
+    slots: Mutex<HashMap<Vec<u8>, Option<S>>>,
+}
+
+impl<S> Default for Arrivals<S> {
+    fn default() -> Self {
+        Arrivals {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<S> Arrivals<S> {
+    fn expect(&self, token: &[u8]) {
+        self.lock().insert(token.to_vec(), None);
+    }
+
+    /// `token` を待っていて、その接続がまだ届いていなければ取っておき、true を返す。それ以外の接続は
+    /// 閉じる(手放す)。
+    fn deliver(&self, token: &[u8], stream: S) -> bool {
+        match self.lock().get_mut(token) {
+            Some(slot @ None) => {
+                *slot = Some(stream);
+                true
+            }
+            Some(Some(_)) | None => false,
+        }
+    }
+
+    /// 届いた接続を取る。取った後は、同じ合言葉の接続を受け取らない。
+    fn take(&self, token: &[u8]) -> Option<S> {
+        let mut slots = self.lock();
+        match slots.get(token) {
+            Some(Some(_)) => slots.remove(token).flatten(),
+            Some(None) | None => None,
+        }
+    }
+
+    /// 待つのをやめる。届いていた接続は閉じる。
+    fn forget(&self, token: &[u8]) {
+        self.lock().remove(token);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<Vec<u8>, Option<S>>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// `::1` で待つソケットに自分で接続して確かめるときの、接続と受け付けを待つ上限。
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
-/// このプロセスで、IPv6 のループバックに接続できるか。まだ確かめていない。
-const IPV6_UNKNOWN: u8 = 0;
-/// どれかのスレッドが確かめている。
-const IPV6_CHECKING: u8 = 1;
-/// 確かめて、接続できた。
-const IPV6_USABLE: u8 = 2;
-/// 確かめて、接続できなかった。
-const IPV6_UNUSABLE: u8 = 3;
-
-/// 確かめている間に `::1` で作ったソケットについて、結果を待つ上限。確かめるのにかかる時間
-/// (接続と受け付けで、長くても `PROBE_TIMEOUT` の 2 倍)より長くする。
-const CHECK_WAIT: Duration = Duration::from_secs(1);
-
-/// ワーカーの接続を待つソケットを作る。IPv6 のループバックに接続できれば `::1` で、できなければ
-/// `127.0.0.1` で待つ。環境によっては、127.0.0.1 の往復が ::1 より数倍遅いため。接続できるかは、
-/// 最初に作るソケット1つで確かめ、結果をこのプロセスの間覚えておく(確かめるたびに、確かめた接続が
-/// TIME_WAIT で残るため)。
-fn listen() -> io::Result<TcpListener> {
-    static IPV6: AtomicU8 = AtomicU8::new(IPV6_UNKNOWN);
-    listen_on(
-        &IPV6,
-        CHECK_WAIT,
-        listen_on_ipv6_loopback,
-        || TcpListener::bind((Ipv6Addr::LOCALHOST, 0)),
-        || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
-    )
-}
-
-/// `ipv6` の状態に従って待つ。
-///
-/// - まだ確かめていなければ、このスレッドが `checked`(`::1` で待ち、接続できることを確かめる)で
-///   待ち、結果を `ipv6` に記録する。失敗したら `ipv4` で待つ。
-/// - ほかのスレッドが確かめている間なら(ワーカーは並んで起動する)、`plain`(`::1` で待つだけ)で
-///   待ってから、結果を `wait` まで待つ。接続できなければ、または結果が出なければ、`ipv4` で待ち直す。
-///   ソケットを作るのに時間がかかる環境があるので、作るのは結果を待たずに始める。
-/// - 接続できたなら、`plain` で待つ。失敗したら、このソケットだけ `ipv4` で待つ(待てないことは
-///   接続できないことと違うので、記録は変えない)。
-/// - 接続できなかったなら、`ipv4` で待つ。
-///
-/// `ipv4` も失敗したら、そのエラーを返す。
-fn listen_on<T>(
-    ipv6: &AtomicU8,
-    wait: Duration,
-    checked: impl FnOnce() -> io::Result<T>,
-    plain: impl FnOnce() -> io::Result<T>,
+/// `ipv6`(`::1` で待ち、接続できることを確かめる)で待つ。失敗したら `ipv4` で待つ。`ipv4` も
+/// 失敗したら、そのエラーを返す。
+fn listen_where_connectable<T>(
+    ipv6: impl FnOnce() -> io::Result<T>,
     ipv4: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    let state = ipv6.compare_exchange(
-        IPV6_UNKNOWN,
-        IPV6_CHECKING,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
-    match state {
-        Ok(_) => match checked() {
-            Ok(listener) => {
-                ipv6.store(IPV6_USABLE, Ordering::Relaxed);
-                Ok(listener)
-            }
-            Err(_) => {
-                ipv6.store(IPV6_UNUSABLE, Ordering::Relaxed);
-                ipv4()
-            }
-        },
-        Err(IPV6_CHECKING) => match plain() {
-            Ok(listener) if checked_by_another(ipv6, wait) == IPV6_USABLE => Ok(listener),
-            Ok(_) | Err(_) => ipv4(),
-        },
-        Err(IPV6_USABLE) => plain().or_else(|_| ipv4()),
-        Err(_) => ipv4(),
-    }
-}
-
-/// ほかのスレッドが確かめ終わるのを、`wait` まで待つ。確かめ終えた後の状態を返す。
-fn checked_by_another(ipv6: &AtomicU8, wait: Duration) -> u8 {
-    let started = std::time::Instant::now();
-    loop {
-        let state = ipv6.load(Ordering::Relaxed);
-        if state != IPV6_CHECKING || started.elapsed() >= wait {
-            return state;
-        }
-        std::thread::sleep(Duration::from_micros(100));
-    }
+    ipv6().or_else(|_| ipv4())
 }
 
 /// `::1` で待つソケットを作り、自分で接続して受け付けられることを確かめてから返す。`::1` で待てても、
@@ -423,22 +481,21 @@ fn listen_on_ipv6_loopback() -> io::Result<TcpListener> {
     Ok(listener)
 }
 
-/// 接続の最初のメッセージが、正しい合言葉の `hello` か確かめる。
-fn hello(stream: TcpStream, token: &[u8]) -> Option<TcpStream> {
+/// 接続の最初のメッセージが `hello` なら、接続と、送ってきた合言葉を返す。
+fn hello(stream: TcpStream) -> Option<(TcpStream, Vec<u8>)> {
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(HELLO_TIMEOUT)).ok()?;
     let mut reader = &stream;
     let value = read_message(&mut reader).ok()??;
     match Reply::from_value(&value) {
-        Ok(Reply::Hello { token: sent }) if sent == token => {
+        Ok(Reply::Hello { token }) => {
             stream.set_read_timeout(Some(POLL_INTERVAL)).ok()?;
             // 小さいメッセージを送るたびに、Nagle のアルゴリズムで相手の ACK を待たないようにする
             stream.set_nodelay(true).ok()?;
-            Some(stream)
+            Some((stream, token))
         }
         Ok(
-            Reply::Hello { .. }
-            | Reply::Ready
+            Reply::Ready
             | Reply::Loaded
             | Reply::LoadFailed { .. }
             | Reply::Cases { .. }
@@ -577,201 +634,209 @@ mod tests {
         ))
     }
 
-    fn not_called(what: &str) -> impl FnOnce() -> io::Result<&'static str> {
-        let what = what.to_owned();
-        move || panic!("{what} で待とうとした")
-    }
-
-    /// 確かめている間に作ったソケットについて、結果を待つ上限。テストでは結果が既に出ているので、
-    /// 待つことはない。
-    const WAIT: Duration = Duration::from_secs(5);
-
     #[test]
-    fn listener_whose_check_succeeds_is_used_and_marks_ipv6_usable() {
-        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
+    fn ipv6_loopback_is_used_when_listening_on_it_and_connecting_to_it_succeed() {
+        let chosen = listen_where_connectable(|| Ok("ipv6"), || panic!("ipv4 で待とうとした"));
 
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            || Ok("checked"),
-            not_called("plain"),
-            not_called("ipv4"),
-        );
-
-        assert_eq!(chosen.ok(), Some("checked"));
-        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_USABLE);
+        assert_eq!(chosen.ok(), Some("ipv6"));
     }
 
     #[test]
-    fn ipv6_is_not_checked_again_after_a_check_succeeds() {
-        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
-        let first = listen_on(
-            &ipv6,
-            WAIT,
-            || Ok("checked"),
-            not_called("plain"),
-            not_called("ipv4"),
-        );
-
-        let second = listen_on(
-            &ipv6,
-            WAIT,
-            not_called("checked"),
-            || Ok("plain"),
-            not_called("ipv4"),
-        );
-
-        assert_eq!((first.ok(), second.ok()), (Some("checked"), Some("plain")));
-    }
-
-    #[test]
-    fn failed_check_listens_on_ipv4_and_marks_ipv6_unusable() {
-        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
-
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            || refused("checked"),
-            not_called("plain"),
-            || Ok("ipv4"),
-        );
+    fn ipv4_loopback_is_used_when_the_ipv6_loopback_fails() {
+        let chosen = listen_where_connectable(|| refused("ipv6"), || Ok("ipv4"));
 
         assert_eq!(chosen.ok(), Some("ipv4"));
-        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_UNUSABLE);
-    }
-
-    #[test]
-    fn ipv6_is_not_tried_once_marked_unusable() {
-        let ipv6 = AtomicU8::new(IPV6_UNUSABLE);
-
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            not_called("checked"),
-            not_called("plain"),
-            || Ok("ipv4"),
-        );
-
-        assert_eq!(chosen.ok(), Some("ipv4"));
-    }
-
-    #[test]
-    fn failed_plain_listen_on_usable_ipv6_listens_on_ipv4_and_keeps_ipv6_usable() {
-        let ipv6 = AtomicU8::new(IPV6_USABLE);
-
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            not_called("checked"),
-            || refused("plain"),
-            || Ok("ipv4"),
-        );
-
-        assert_eq!(chosen.ok(), Some("ipv4"));
-        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_USABLE);
-    }
-
-    #[test]
-    fn listener_made_during_a_check_is_kept_when_the_check_succeeds() {
-        let ipv6 = AtomicU8::new(IPV6_CHECKING);
-
-        // 別のスレッドの確認が、このソケットを作る間に成功した
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            not_called("checked"),
-            || {
-                ipv6.store(IPV6_USABLE, Ordering::Relaxed);
-                Ok("plain")
-            },
-            not_called("ipv4"),
-        );
-
-        assert_eq!(chosen.ok(), Some("plain"));
-    }
-
-    #[test]
-    fn listener_made_during_a_check_is_replaced_by_ipv4_when_the_check_fails() {
-        let ipv6 = AtomicU8::new(IPV6_CHECKING);
-
-        // 別のスレッドの確認が、このソケットを作る間に失敗した
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            not_called("checked"),
-            || {
-                ipv6.store(IPV6_UNUSABLE, Ordering::Relaxed);
-                Ok("plain")
-            },
-            || Ok("ipv4"),
-        );
-
-        assert_eq!(chosen.ok(), Some("ipv4"));
-    }
-
-    #[test]
-    fn listener_made_during_a_check_is_replaced_by_ipv4_when_no_result_comes_in_time() {
-        let ipv6 = AtomicU8::new(IPV6_CHECKING);
-
-        let chosen = listen_on(
-            &ipv6,
-            Duration::ZERO,
-            not_called("checked"),
-            || Ok("plain"),
-            || Ok("ipv4"),
-        );
-
-        assert_eq!(chosen.ok(), Some("ipv4"));
-        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_CHECKING);
     }
 
     #[test]
     fn error_of_ipv4_is_returned_when_both_fail() {
-        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
-
-        let chosen = listen_on(
-            &ipv6,
-            WAIT,
-            || refused("checked"),
-            not_called("plain"),
-            || refused("ipv4"),
-        );
+        let chosen = listen_where_connectable(|| refused("ipv6"), || refused("ipv4"));
 
         assert_eq!(chosen.map_err(|e| e.to_string()), Err("ipv4".to_owned()));
     }
 
     #[test]
-    fn only_one_of_the_listeners_made_at_the_same_time_checks_ipv6() {
-        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
-        let checks = std::sync::atomic::AtomicUsize::new(0);
+    fn connection_accepted_by_another_worker_is_taken_by_the_worker_of_its_token() {
+        let arrivals = Arrivals::default();
+        arrivals.expect(b"a");
+        arrivals.expect(b"b");
 
-        let chosen: Vec<_> = std::thread::scope(|scope| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    scope.spawn(|| {
-                        listen_on(
-                            &ipv6,
-                            WAIT,
-                            || {
-                                checks.fetch_add(1, Ordering::Relaxed);
-                                std::thread::sleep(Duration::from_millis(50));
-                                Ok("checked")
-                            },
-                            || Ok("plain"),
-                            not_called("ipv4"),
-                        )
-                        .ok()
-                    })
+        // a を待つスレッドが、b の接続を受け付けた
+        let kept = arrivals.deliver(b"b", "b の接続");
+
+        assert!(kept);
+        assert_eq!(arrivals.take(b"a"), None);
+        assert_eq!(arrivals.take(b"b"), Some("b の接続"));
+    }
+
+    #[test]
+    fn second_connection_with_a_token_is_dropped_before_and_after_the_first_is_taken() {
+        let arrivals = Arrivals::default();
+        arrivals.expect(b"a");
+        assert!(arrivals.deliver(b"a", "1つ目"));
+
+        let before = arrivals.deliver(b"a", "取られる前の2つ目");
+        let taken = arrivals.take(b"a");
+        let after = arrivals.deliver(b"a", "取られた後の2つ目");
+
+        assert_eq!((before, taken, after), (false, Some("1つ目"), false));
+        assert_eq!(arrivals.take(b"a"), None);
+    }
+
+    #[test]
+    fn connection_with_an_unknown_token_is_dropped() {
+        let arrivals = Arrivals::default();
+        arrivals.expect(b"a");
+
+        let kept = arrivals.deliver(b"x", "知らない合言葉");
+
+        assert!(!kept);
+        assert_eq!(arrivals.take(b"x"), None);
+        assert_eq!(arrivals.take(b"a"), None);
+    }
+
+    #[test]
+    fn connection_for_a_worker_that_stopped_waiting_is_dropped() {
+        let arrivals = Arrivals::default();
+        arrivals.expect(b"a");
+        assert!(arrivals.deliver(b"a", "届いていた接続"));
+
+        arrivals.forget(b"a");
+        let kept = arrivals.deliver(b"a", "後から来た接続");
+
+        assert!(!kept);
+        assert_eq!(arrivals.take(b"a"), None);
+    }
+
+    /// `listener` に接続して、合言葉 `token` の `hello` を送る。
+    fn hello_from(listener: &Listener, token: &str) -> TcpStream {
+        let mut client = TcpStream::connect(listener.address()).expect("接続できる");
+        let hello = crate::wire::Value::map(vec![
+            ("type", crate::wire::Value::str("hello")),
+            ("token", crate::wire::Value::str(token)),
+        ]);
+        write_message(&mut client, &hello).expect("送れる");
+        client
+    }
+
+    /// 待ち始めてから `limit` を過ぎたら、待つのをやめる。
+    fn within(limit: Duration) -> impl FnMut() -> io::Result<bool> {
+        let started = std::time::Instant::now();
+        move || Ok(started.elapsed() > limit)
+    }
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn is_from(stream: Option<&TcpStream>, client: &TcpStream) -> bool {
+        stream.and_then(|s| s.peer_addr().ok()) == client.local_addr().ok()
+    }
+
+    /// 本体の側が `client` の接続を閉じたか。
+    fn closed(client: &mut TcpStream) -> bool {
+        client
+            .set_read_timeout(Some(LIMIT))
+            .expect("待つ上限を決められる");
+        match client.read(&mut [0; 1]) {
+            Ok(count) => count == 0,
+            Err(error) => error.kind() == io::ErrorKind::ConnectionReset,
+        }
+    }
+
+    #[test]
+    fn connection_accepted_while_another_worker_waits_reaches_the_worker_of_its_token() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let b = listener.expect(b"b".to_vec());
+        // 受け付ける順は接続した順なので、a を待つ側が、先に b の接続を受け付ける
+        let client_b = hello_from(&listener, "b");
+        let client_a = hello_from(&listener, "a");
+
+        let of_a = a.wait(&mut within(LIMIT)).expect("待てる");
+        // b を待つ側は、受け付けずに、届いている接続を取る
+        let of_b = b.wait(&mut || Ok(true)).expect("待てる");
+
+        assert!(is_from(of_a.as_ref(), &client_a));
+        assert!(is_from(of_b.as_ref(), &client_b));
+    }
+
+    #[test]
+    fn connection_with_a_wrong_token_is_closed_and_the_worker_still_connects() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let mut wrong = hello_from(&listener, "x");
+        let client = hello_from(&listener, "a");
+
+        let stream = a.wait(&mut within(LIMIT)).expect("待てる");
+
+        assert!(is_from(stream.as_ref(), &client));
+        assert!(closed(&mut wrong));
+    }
+
+    #[test]
+    fn second_connection_with_a_used_token_is_closed_and_does_not_disturb_another_worker() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let first = hello_from(&listener, "a");
+        let of_a = a.wait(&mut within(LIMIT)).expect("待てる");
+        let b = listener.expect(b"b".to_vec());
+        let mut again = hello_from(&listener, "a");
+        let client_b = hello_from(&listener, "b");
+
+        let of_b = b.wait(&mut within(LIMIT)).expect("待てる");
+
+        assert!(is_from(of_a.as_ref(), &first));
+        assert!(is_from(of_b.as_ref(), &client_b));
+        assert!(closed(&mut again));
+    }
+
+    #[test]
+    fn worker_that_gives_up_stops_waiting_and_its_late_connection_is_closed() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+
+        let stream = a.wait(&mut || Ok(true)).expect("待てる");
+        drop(a);
+        let mut late = hello_from(&listener, "a");
+        let b = listener.expect(b"b".to_vec());
+        let client_b = hello_from(&listener, "b");
+        let of_b = b.wait(&mut within(LIMIT)).expect("待てる");
+
+        assert!(stream.is_none());
+        assert!(is_from(of_b.as_ref(), &client_b));
+        assert!(closed(&mut late));
+    }
+
+    #[test]
+    fn silent_connection_does_not_delay_the_worker_that_did_not_accept_it() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let b = listener.expect(b"b".to_vec());
+        // 何も送らない接続を先に受け付けた側は、合言葉を待つ(最長 HELLO_TIMEOUT)
+        let silent = TcpStream::connect(listener.address()).expect("接続できる");
+        let client_a = hello_from(&listener, "a");
+        let client_b = hello_from(&listener, "b");
+        let (done, finished) = std::sync::mpsc::channel();
+
+        let (of_a, of_b, first) = std::thread::scope(|scope| {
+            let threads = [(&a, "a"), (&b, "b")].map(|(expected, name)| {
+                let done = done.clone();
+                scope.spawn(move || {
+                    let stream = expected.wait(&mut within(HELLO_TIMEOUT * 2));
+                    let _ignored = done.send(name);
+                    stream.expect("待てる")
                 })
-                .collect();
-            threads
-                .into_iter()
-                .map(|t| t.join().expect("スレッドが終わる"))
-                .collect()
+            });
+            // もう一方は、合言葉を待っている間に、自分の接続を受け取って終わる
+            let first = finished.recv_timeout(Duration::from_secs(2));
+            // 何も送らない接続を閉じて、合言葉を待っている側を先に進める
+            drop(silent);
+            let [of_a, of_b] = threads.map(|t| t.join().expect("スレッドが終わる"));
+            (of_a, of_b, first)
         });
 
-        assert_eq!(checks.load(Ordering::Relaxed), 1);
-        assert!(chosen.iter().all(Option::is_some), "{chosen:?}");
+        assert!(first.is_ok(), "どちらも 2 秒以内に接続できなかった");
+        assert!(is_from(of_a.as_ref(), &client_a));
+        assert!(is_from(of_b.as_ref(), &client_b));
     }
 
     /// 確かめる側とは別に、`::1` で待ち、待っている間に接続できるか。

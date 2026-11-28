@@ -426,3 +426,78 @@ fn worker_that_does_not_end_after_all_its_tests_is_stopped() {
     project.release_waiter();
     assert!(!ended, "shutdown 関数が終わるまで待った");
 }
+
+#[test]
+fn each_worker_answers_on_its_own_connection() {
+    let project = Project::new();
+    // テストは自分の php の PTEST_WORKER を出力して失敗する。接続を別のワーカーの php と取り違えると、
+    // 結果を返したワーカーの番号と、出力した番号が合わない
+    let jobs: Vec<FileJob> = (0..8)
+        .map(|i| {
+            project.job(
+                &format!("F{i}"),
+                "#[Test] function t(): void { echo getenv('PTEST_WORKER'); assert_true(false); }\n",
+                &["t"],
+            )
+        })
+        .collect();
+
+    let mut results = Vec::new();
+    let workers = pool::run(&project.config(8), jobs, &mut |event| {
+        if let Event::Result { worker, result, .. } = event {
+            results.push((worker, String::from_utf8_lossy(&result.output).into_owned()));
+        }
+    })
+    .expect("全て実行できる");
+
+    assert_eq!(workers, 8);
+    assert_eq!(results.len(), 8);
+    for (worker, output) in &results {
+        assert_eq!(output, &worker.to_string(), "{results:?}");
+    }
+}
+
+impl Project {
+    /// `PTEST_CONNECT` を `connect-<PTEST_WORKER>` に書いてから php を起動するスクリプトを置き、
+    /// それで起動する設定を返す。
+    fn recording_connect(&self, workers: usize) -> PoolConfig {
+        let wrapper = self.dir.path().join("php.sh");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\nprintf '%s' \"$PTEST_CONNECT\" > \"connect-$PTEST_WORKER\"\nexec php \"$@\"\n",
+        )
+        .expect("ファイルを書ける");
+        let mut permissions = fs::metadata(&wrapper)
+            .expect("ファイルがある")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        fs::set_permissions(&wrapper, permissions).expect("実行できるようにできる");
+        let mut config = self.config(workers);
+        config.worker.php = wrapper.to_str().expect("UTF-8").to_owned();
+        config
+    }
+
+    fn connect_address(&self, worker: usize) -> String {
+        fs::read_to_string(self.dir.path().join(format!("connect-{worker}")))
+            .expect("接続先が書かれている")
+    }
+}
+
+#[test]
+fn workers_of_a_run_connect_to_the_same_address() {
+    let project = Project::new();
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let jobs = vec![
+        project.job("A", &body, &functions),
+        project.job("B", &body, &functions),
+    ];
+
+    let workers =
+        pool::run(&project.recording_connect(2), jobs, &mut |_| {}).expect("全て実行できる");
+
+    assert_eq!(workers, 2);
+    let first = project.connect_address(1);
+    assert!(!first.is_empty());
+    assert_eq!(first, project.connect_address(2));
+}

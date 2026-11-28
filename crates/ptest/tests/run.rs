@@ -699,6 +699,49 @@ fn run_where_the_loopback_has_no_ipv6_passes() {
     assert_passed(&output, 1);
 }
 
+/// 本体(php の親プロセス)が持つソケットのうち、接続を待っているものの、ローカルのアドレスの一覧を
+/// `$listening` に、持つソケットの数を `$sockets` に入れる PHP。接続先のアドレスに接続してみる
+/// 確かめ方は、ほかの検査と同じプロセスで動かすと、閉じた後のアドレスへの接続がときどき成功した
+/// (原因は特定していない)ので、本体のプロセス自身のソケットを見る。
+const MAIN_LISTENING_PHP: &str = "\
+    $stat = file_get_contents('/proc/self/stat');\n\
+    $ppid = (int) explode(' ', substr($stat, strrpos($stat, ')') + 2))[1];\n\
+    $inodes = [];\n\
+    foreach (scandir(\"/proc/{$ppid}/fd\") as $fd) {\n\
+      $link = @readlink(\"/proc/{$ppid}/fd/{$fd}\");\n\
+      if ($link !== false && preg_match('/^socket:\\[(\\d+)\\]$/', $link, $m) === 1) { $inodes[$m[1]] = true; }\n\
+    }\n\
+    $sockets = count($inodes);\n\
+    $listening = [];\n\
+    foreach (['/proc/net/tcp', '/proc/net/tcp6'] as $table) {\n\
+      foreach (array_slice(file($table), 1) as $row) {\n\
+        $columns = preg_split('/\\s+/', trim($row));\n\
+        if ($columns[3] === '0A' && isset($inodes[$columns[9]])) { $listening[] = $columns[1]; }\n\
+      }\n\
+    }\n";
+
+#[test]
+fn main_process_listens_no_more_once_every_worker_has_connected() {
+    // どちらのテストも、両方のワーカーがテストを動かし始めてから(長くても 2 秒待って)確かめる
+    let body = |name: &str| {
+        format!(
+            "#[Test] function t(): void {{\n\
+               touch('running-{name}');\n\
+               for ($n = 0; $n < 200 && !(file_exists('running-A') && file_exists('running-B')); $n++) {{ usleep(10000); }}\n\
+               assert_true(file_exists('running-A') && file_exists('running-B'));\n\
+               {MAIN_LISTENING_PHP}\
+               assert_true($sockets > 0);\n\
+               assert_eq([], $listening);\n\
+             }}\n"
+        )
+    };
+    let project = Project::new().tests("A", &body("A")).tests("B", &body("B"));
+
+    let output = project.run(&["--format", "jsonl", "--verbose", "--workers", "2"]);
+
+    assert_passed(&output, 2);
+}
+
 #[test]
 fn worker_that_ends_with_a_nonzero_status_after_returning_every_result_does_not_stop_the_run() {
     let project = Project::new().tests(
