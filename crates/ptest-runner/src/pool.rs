@@ -196,8 +196,8 @@ struct Live {
 enum Attempt {
     /// 全ての結果が届いた。
     Done,
-    /// 結果が揃う前にワーカーが終わった。`elapsed` は、最後に返事が届いてから(テストの開始の知らせの
-    /// 後なら、その知らせから)終わったと分かるまでの時間。
+    /// 結果が揃う前にワーカーが終わった。`elapsed` は、テスト関数の指示を送ってから(返事が届いた後なら、
+    /// 最後に届いた返事から)終わったと分かるまでの時間。
     Ended {
         status: Option<ExitStatus>,
         elapsed: Duration,
@@ -301,7 +301,6 @@ impl Driver<'_> {
                 reply @ (Reply::Hello { .. }
                 | Reply::Loaded
                 | Reply::Cases { .. }
-                | Reply::Start { .. }
                 | Reply::Result(_)
                 | Reply::Done
                 | Reply::Mismatch { .. }
@@ -365,7 +364,6 @@ impl Driver<'_> {
                 reply @ (Reply::Hello { .. }
                 | Reply::Ready
                 | Reply::Cases { .. }
-                | Reply::Start { .. }
                 | Reply::Result(_)
                 | Reply::Done
                 | Reply::Mismatch { .. }
@@ -452,11 +450,6 @@ impl Driver<'_> {
                     if first {
                         self.event(Event::Cases { file, test, labels });
                     }
-                }
-                Reply::Start { case } => {
-                    progress
-                        .start(case)
-                        .map_err(|reason| mismatch(progress, reason))?;
                 }
                 Reply::Result(result) => {
                     progress
@@ -583,9 +576,7 @@ enum Phase {
     Requested,
     /// 作り直したワーカーが、`#[CasesFrom]` の関数を呼び直している。
     Recalling,
-    /// その組の開始の知らせが届き、まだ結果が届いていない。
-    InCase(Option<usize>),
-    /// 組の一覧か、組の結果が届いた後(組と組の間、使わなかった組の値を捨てている間)。
+    /// 組の一覧か、組の結果が届いた後(次の組を実行している間、使わなかった組の値を捨てている間)。
     Between,
 }
 
@@ -667,12 +658,7 @@ impl Progress {
 
     /// 実行中か、次に実行する組。
     fn current(&self) -> Option<usize> {
-        match self.phase {
-            Phase::InCase(case) => case,
-            Phase::Requested | Phase::Recalling | Phase::Between => {
-                self.pending.front().copied().flatten()
-            }
-        }
+        self.pending.front().copied().flatten()
     }
 
     /// 組の一覧が届いた。初めて分かったときは true を返す(呼び直しで同じ組が分かったときは false)。
@@ -706,33 +692,9 @@ impl Progress {
         }
     }
 
-    /// 組 `case` の開始の知らせが届いた。
-    fn start(&mut self, case: Option<usize>) -> Result<(), String> {
-        let expected = match (&self.source, self.phase) {
-            (Source::From { labels: None, .. }, _) | (_, Phase::Recalling | Phase::InCase(_)) => {
-                false
-            }
-            (Source::None | Source::Listed { .. } | Source::From { .. }, _) => {
-                self.pending.front() == Some(&case)
-            }
-        };
-        if !expected {
-            return Err(format!(
-                "頼んだ内容と合わない開始の知らせが届きました(組: {case:?})"
-            ));
-        }
-        self.phase = Phase::InCase(case);
-        Ok(())
-    }
-
-    /// 組 `case` の結果が届いた。開始の知らせの無い結果は、組を実行せずに失敗にしたもの(データの準備の
-    /// 失敗)。
+    /// 組 `case` の結果が届いた。
     fn result(&mut self, case: Option<usize>) -> Result<(), String> {
-        let started = match self.phase {
-            Phase::InCase(started) => started == case,
-            Phase::Requested | Phase::Recalling | Phase::Between => true,
-        };
-        if !started || self.pending.front() != Some(&case) {
+        if self.pending.front() != Some(&case) {
             return Err(format!(
                 "頼んだ内容と合わない結果が届きました(組: {case:?}、まだ結果の無い組: {:?})",
                 self.pending
@@ -744,7 +706,7 @@ impl Progress {
     }
 
     fn done(&self) -> Result<(), String> {
-        if self.pending.is_empty() && !matches!(self.phase, Phase::InCase(_)) {
+        if self.pending.is_empty() {
             Ok(())
         } else {
             Err(format!(
@@ -757,10 +719,6 @@ impl Progress {
     /// ワーカーが終わった。失われた結果を返し、残りの組を新しいワーカーで続けられるようにする。
     fn ended(&mut self) -> Vec<Lost> {
         let lost = match (&self.source, self.phase) {
-            (_, Phase::InCase(case)) => {
-                self.pending.retain(|&c| c != case);
-                vec![Lost::Crash(case)]
-            }
             // 呼び直しの途中で終わったら、もう呼び直さない
             (_, Phase::Recalling) => self.pending.drain(..).flatten().map(Lost::Data).collect(),
             // 関数を呼んでいる間、または組の一覧を知らせる前に終わったら、組の無いテストの異常終了
@@ -768,6 +726,8 @@ impl Progress {
                 self.pending.clear();
                 vec![Lost::Crash(None)]
             }
+            // それ以外は、まだ結果の無い次の組の異常終了。ワーカーは組を始めることを知らせないので、
+            // 組の実行中と組と組の間を分けない
             (Source::None | Source::Listed { .. } | Source::From { .. }, _) => self
                 .pending
                 .pop_front()
@@ -820,78 +780,54 @@ mod tests {
         }
     }
 
-    /// 組 `case` を始めて、結果を受け取る。
-    fn ran(progress: &mut Progress, case: Option<usize>) -> Result<(), String> {
-        progress.start(case)?;
-        progress.result(case)
-    }
-
     #[test]
-    fn test_without_cases_has_exactly_one_result_after_its_start() {
+    fn test_without_cases_has_exactly_one_result() {
         let mut once = Progress::new(&CasesRequest::None);
-        assert!(ran(&mut once, None).is_ok());
+        assert!(once.result(None).is_ok());
         assert!(once.done().is_ok());
 
         let mut twice = Progress::new(&CasesRequest::None);
-        assert!(ran(&mut twice, None).is_ok());
-        assert!(twice.start(None).is_err());
+        assert!(twice.result(None).is_ok());
         assert!(twice.result(None).is_err());
 
         assert!(Progress::new(&CasesRequest::None).done().is_err());
-        assert!(Progress::new(&CasesRequest::None).start(Some(0)).is_err());
+        assert!(Progress::new(&CasesRequest::None).result(Some(0)).is_err());
         assert!(
             Progress::new(&CasesRequest::None)
                 .cases(&labels(1))
                 .is_err()
         );
-        let mut unfinished = Progress::new(&CasesRequest::None);
-        assert!(unfinished.start(None).is_ok());
-        assert!(unfinished.done().is_err());
     }
 
     #[test]
     fn listed_cases_have_one_result_per_selected_case_in_order() {
         let mut check = Progress::new(&listed(&[0, 2]));
-        assert!(ran(&mut check, Some(0)).is_ok());
-        assert!(ran(&mut check, Some(2)).is_ok());
+        assert!(check.result(Some(0)).is_ok());
+        assert!(check.result(Some(2)).is_ok());
         assert!(check.done().is_ok());
 
         let mut extra = Progress::new(&listed(&[0]));
-        assert!(ran(&mut extra, Some(0)).is_ok());
+        assert!(extra.result(Some(0)).is_ok());
         assert!(extra.result(Some(0)).is_err());
 
-        assert!(Progress::new(&listed(&[0, 2])).start(Some(2)).is_err());
         assert!(Progress::new(&listed(&[0, 2])).result(Some(2)).is_err());
         assert!(Progress::new(&listed(&[0])).result(None).is_err());
-        let mut other = Progress::new(&listed(&[0, 2]));
-        assert!(other.start(Some(0)).is_ok());
-        assert!(other.result(Some(2)).is_err());
         let mut missing = Progress::new(&listed(&[0, 2]));
-        assert!(ran(&mut missing, Some(0)).is_ok());
+        assert!(missing.result(Some(0)).is_ok());
         assert!(missing.done().is_err());
-    }
-
-    #[test]
-    fn result_without_a_start_is_accepted_for_a_case_that_was_not_run() {
-        let mut check = Progress::new(&listed(&[0, 1]));
-
-        assert!(check.result(Some(0)).is_ok());
-        assert!(check.result(Some(1)).is_ok());
-        assert!(check.done().is_ok());
     }
 
     #[test]
     fn cases_from_results_follow_the_reported_cases_in_order() {
         let mut check = Progress::new(&from());
-        assert!(check.start(None).is_err());
         assert_eq!(check.cases(&labels(2)), Ok(true));
-        assert!(ran(&mut check, Some(0)).is_ok());
-        assert!(ran(&mut check, Some(1)).is_ok());
+        assert!(check.result(Some(0)).is_ok());
+        assert!(check.result(Some(1)).is_ok());
         assert!(check.done().is_ok());
 
         let mut skipped = Progress::new(&from());
         assert_eq!(skipped.cases(&labels(2)), Ok(true));
-        assert!(skipped.start(Some(1)).is_err());
+        assert!(skipped.result(Some(1)).is_err());
 
         let mut again = Progress::new(&from());
         assert_eq!(again.cases(&labels(2)), Ok(true));
@@ -899,7 +835,7 @@ mod tests {
 
         let mut missing = Progress::new(&from());
         assert_eq!(missing.cases(&labels(2)), Ok(true));
-        assert!(ran(&mut missing, Some(0)).is_ok());
+        assert!(missing.result(Some(0)).is_ok());
         assert!(missing.done().is_err());
     }
 
@@ -917,45 +853,39 @@ mod tests {
     }
 
     #[test]
-    fn worker_that_ends_after_the_start_of_a_case_loses_that_case_and_the_rest_continue() {
+    fn worker_that_ends_after_a_result_loses_the_next_case_and_the_rest_continue() {
         let mut progress = Progress::new(&listed(&[0, 1, 2]));
-        assert!(ran(&mut progress, Some(0)).is_ok());
-        assert!(progress.start(Some(1)).is_ok());
+        assert!(progress.result(Some(0)).is_ok());
 
         let lost = progress.ended();
 
         assert_eq!(lost, vec![Lost::Crash(Some(1))]);
         assert!(!progress.finished());
         assert_eq!(progress.request(&base()).cases, listed(&[2]));
-        assert!(ran(&mut progress, Some(2)).is_ok());
+        assert!(progress.result(Some(2)).is_ok());
         assert!(progress.done().is_ok());
     }
 
     #[test]
     fn worker_that_ends_during_a_test_without_cases_loses_that_test() {
         let mut progress = Progress::new(&CasesRequest::None);
-        assert!(progress.start(None).is_ok());
 
         assert_eq!(progress.ended(), vec![Lost::Crash(None)]);
         assert!(progress.finished());
     }
 
     #[test]
-    fn worker_that_ends_between_cases_loses_the_next_case_without_a_result() {
-        let mut before_first = Progress::new(&listed(&[0, 2]));
-        assert_eq!(before_first.ended(), vec![Lost::Crash(Some(0))]);
-        assert_eq!(before_first.request(&base()).cases, listed(&[2]));
+    fn worker_that_ends_before_the_first_result_loses_the_first_case() {
+        let mut progress = Progress::new(&listed(&[0, 2]));
 
-        let mut between = Progress::new(&listed(&[0, 2]));
-        assert!(ran(&mut between, Some(0)).is_ok());
-        assert_eq!(between.ended(), vec![Lost::Crash(Some(2))]);
-        assert!(between.finished());
+        assert_eq!(progress.ended(), vec![Lost::Crash(Some(0))]);
+        assert_eq!(progress.request(&base()).cases, listed(&[2]));
     }
 
     #[test]
     fn worker_that_ends_after_the_last_result_loses_nothing() {
         let mut progress = Progress::new(&listed(&[0]));
-        assert!(ran(&mut progress, Some(0)).is_ok());
+        assert!(progress.result(Some(0)).is_ok());
 
         assert_eq!(progress.ended(), Vec::new());
         assert!(progress.finished());
@@ -973,8 +903,7 @@ mod tests {
     fn worker_that_ends_in_a_case_of_cases_from_continues_with_the_function_called_again() {
         let mut progress = Progress::new(&from());
         assert_eq!(progress.cases(&labels(3)), Ok(true));
-        assert!(ran(&mut progress, Some(0)).is_ok());
-        assert!(progress.start(Some(1)).is_ok());
+        assert!(progress.result(Some(0)).is_ok());
 
         assert_eq!(progress.ended(), vec![Lost::Crash(Some(1))]);
 
@@ -986,13 +915,9 @@ mod tests {
                 remaining: vec![2],
             }
         );
-        assert!(
-            progress.start(Some(2)).is_err(),
-            "呼び直しが終わる前に始めた"
-        );
         assert!(progress.cases(&labels(2)).is_err(), "違う組で続けた");
         assert_eq!(progress.cases(&labels(3)), Ok(false));
-        assert!(ran(&mut progress, Some(2)).is_ok());
+        assert!(progress.result(Some(2)).is_ok());
         assert!(progress.done().is_ok());
     }
 
@@ -1000,7 +925,6 @@ mod tests {
     fn worker_that_ends_while_calling_the_function_again_loses_the_remaining_cases_as_data() {
         let mut progress = Progress::new(&from());
         assert_eq!(progress.cases(&labels(3)), Ok(true));
-        assert!(progress.start(Some(0)).is_ok());
         assert_eq!(progress.ended(), vec![Lost::Crash(Some(0))]);
 
         let lost = progress.ended();

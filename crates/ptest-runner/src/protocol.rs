@@ -147,8 +147,6 @@ pub enum Reply {
     LoadFailed { message: Vec<u8> },
     /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
     Cases { labels: Vec<Vec<u8>> },
-    /// テスト1件(組のあるテストでは組1つ)を始める。`case` は `CaseResult::case` と同じ数え方。
-    Start { case: Option<usize> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
     /// 指示されたテスト関数の全ての結果を返した。
@@ -338,18 +336,6 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
     })
 }
 
-/// 組の位置。組の無いテストでは null。
-fn case(value: &Value) -> Result<Option<usize>, ProtocolError> {
-    match value.get("case") {
-        None | Some(Value::Null) => Ok(None),
-        Some(index) => index
-            .as_int()
-            .and_then(|n| usize::try_from(n).ok())
-            .map(Some)
-            .ok_or_else(|| invalid("case")),
-    }
-}
-
 impl Reply {
     pub fn from_value(value: &Value) -> Result<Reply, ProtocolError> {
         let kind = bytes(value, "type")?;
@@ -374,9 +360,16 @@ impl Reply {
                     })
                     .collect::<Result<_, _>>()?,
             }),
-            b"start" => Ok(Reply::Start { case: case(value)? }),
             b"result" => {
-                let case = case(value)?;
+                let case = match value.get("case") {
+                    None | Some(Value::Null) => None,
+                    Some(index) => Some(
+                        index
+                            .as_int()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| invalid("case"))?,
+                    ),
+                };
                 let failures = value
                     .get("failures")
                     .and_then(Value::items)
@@ -505,18 +498,6 @@ mod tests {
         assert_eq!(failure.expected.as_deref(), Some(&b"1"[..]));
         assert_eq!(failure.actual, None);
         assert_eq!(failure.trace.as_ref().unwrap()[0].function, b"t");
-    }
-
-    #[test]
-    fn start_reply_is_read_with_its_case() {
-        let with_case = Value::map(vec![("type", Value::str("start")), ("case", Value::Int(1))]);
-        let without = Value::map(vec![("type", Value::str("start")), ("case", Value::Null)]);
-
-        assert_eq!(
-            Reply::from_value(&with_case),
-            Ok(Reply::Start { case: Some(1) })
-        );
-        assert_eq!(Reply::from_value(&without), Ok(Reply::Start { case: None }));
     }
 
     #[test]

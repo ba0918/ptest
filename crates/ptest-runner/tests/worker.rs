@@ -117,16 +117,8 @@ impl Session {
         }
     }
 
-    /// テスト関数を実行させ、`Done` までの返事を返す(`Done` と、組の開始の知らせは除く)。
-    fn run(&mut self, request: TestRequest) -> Vec<Reply> {
-        self.run_with_starts(request)
-            .into_iter()
-            .filter(|reply| !matches!(reply, Reply::Start { .. }))
-            .collect()
-    }
-
     /// テスト関数を実行させ、`Done` までの返事を返す(`Done` は除く)。
-    fn run_with_starts(&mut self, request: TestRequest) -> Vec<Reply> {
+    fn run(&mut self, request: TestRequest) -> Vec<Reply> {
         self.worker
             .send(&Command::Run(request))
             .expect("指示を送れる");
@@ -1177,10 +1169,6 @@ fn worker_that_exits_during_a_test_is_reported_with_its_last_output() {
         .tests("#[Test] function exits(): void { fwrite(STDERR, 'last words'); exit(3); }\n");
 
     session.worker.send(&Command::Run(test("exits"))).unwrap();
-    assert_eq!(
-        session.worker.receive().unwrap(),
-        Reply::Start { case: None }
-    );
     let error = session.worker.receive().unwrap_err();
 
     let WorkerError::Exited { status, output } = error else {
@@ -1958,37 +1946,6 @@ fn exception_from_the_destructor_of_values_a_generator_yielded_before_a_wrong_ca
         "{}",
         project.worker_output()
     );
-}
-
-#[test]
-fn start_of_each_case_is_sent_before_its_result_and_not_for_a_case_that_is_not_run() {
-    let project = Project::new();
-    let mut session = project.tests(
-        "function rows(): array { return ['ok' => [1], 'too many' => [1, 2]]; }\n\
-         #[Test] #[CasesFrom('rows')] function from_rows(int $value): void { assert_true(true); }\n",
-    );
-
-    let replies = session.run_with_starts(from("from_rows", "rows"));
-
-    let shape: Vec<(&str, Option<usize>)> = replies
-        .iter()
-        .map(|reply| match reply {
-            Reply::Cases { .. } => ("cases", None),
-            Reply::Start { case } => ("start", *case),
-            Reply::Result(result) => ("result", result.case),
-            reply => panic!("{reply:?}"),
-        })
-        .collect();
-    assert_eq!(
-        shape,
-        vec![
-            ("cases", None),
-            ("start", Some(0)),
-            ("result", Some(0)),
-            ("result", Some(1)),
-        ]
-    );
-    session.quit();
 }
 
 fn again(function: &str, provider: &str, labels: &[&str], remaining: &[usize]) -> TestRequest {

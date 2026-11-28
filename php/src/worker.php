@@ -312,7 +312,7 @@ final class TestFunction
         switch ($this->cases['kind']) {
             case 'none':
                 $arguments = [];
-                $this->runCase($channel, null, $arguments);
+                $channel->send($this->result(null, $this->execute($arguments)));
                 return;
             case 'listed':
                 $this->runListed($channel);
@@ -324,18 +324,6 @@ final class TestFunction
                 $this->runAgain($channel);
                 return;
         }
-    }
-
-    /**
-     * 組 `$case` を実行して、結果を送る。始める前に、始めることを本体に知らせる(本体は、この後に
-     * ワーカーが終わったら、この組の異常終了にする)。
-     *
-     * @param list<mixed> $arguments
-     */
-    private function runCase(Channel $channel, ?int $case, array &$arguments): void
-    {
-        $channel->send(['type' => 'start', 'case' => $case]);
-        $channel->send($this->result($case, $this->execute($arguments)));
     }
 
     private function runListed(Channel $channel): void
@@ -367,7 +355,7 @@ final class TestFunction
         }
         foreach ($selected as $index) {
             $arguments = self::take($rows, $index);
-            $this->runCase($channel, $index, $arguments);
+            $channel->send($this->result($index, $this->execute($arguments)));
         }
         // 選ばれなかった組
         self::discardUnused(static function () use (&$rows): void {
@@ -468,7 +456,7 @@ final class TestFunction
                 continue;
             }
             $arguments = self::take($rows, $index);
-            $this->runCase($channel, $index, $arguments);
+            $channel->send($this->result($index, $this->execute($arguments)));
         }
     }
 

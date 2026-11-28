@@ -504,7 +504,6 @@ fn hello(stream: TcpStream) -> Option<(TcpStream, Vec<u8>)> {
             | Reply::Loaded
             | Reply::LoadFailed { .. }
             | Reply::Cases { .. }
-            | Reply::Start { .. }
             | Reply::Result(_)
             | Reply::Done
             | Reply::Mismatch { .. }
