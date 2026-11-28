@@ -223,11 +223,9 @@ final class Errors
      */
     public static function begin(TestRun $test): void
     {
-        self::$remembered = get_error_handler();
-        self::$lower = self::inside($test);
-        self::$upper = self::inside($test);
-        set_error_handler(self::$lower, self::HANDLED);
-        set_error_handler(self::$upper, self::HANDLED);
+        self::$remembered = \get_error_handler();
+        \set_error_handler(self::$lower = self::inside($test), self::HANDLED);
+        \set_error_handler(self::$upper = self::inside($test), self::HANDLED);
     }
 
     /**
@@ -300,25 +298,32 @@ final class Errors
      */
     private static function removeDownTo(?\Closure $target, \Closure $failed): bool
     {
+        $upper = self::$upper;
         $nulls = 0;
         for ($i = 0; $i < self::REMOVE_LIMIT; $i++) {
-            $top = get_error_handler();
+            $top = \get_error_handler();
             if ($top === null) {
                 if (++$nulls > self::NULL_RUN) {
                     return $target === null;
                 }
-            } else {
-                if ($target !== null && $top === $target) {
-                    return true;
-                }
-                if ($top === self::$upper) {
-                    self::$seenUpper = true;
-                }
-                $nulls = 0;
-                // 外したハンドラのデストラクタが、外したときに動くように、参照を持たない
-                $top = null;
+                // 今のハンドラが無いので、外しても何も捨てられない(デストラクタは動かない)
+                \restore_error_handler();
+                continue;
             }
-            self::release($failed);
+            if ($top === $target) {
+                return true;
+            }
+            if ($top === $upper) {
+                self::$seenUpper = true;
+            }
+            $nulls = 0;
+            // 外したハンドラのデストラクタが、外したときに動くように、参照を持たない
+            $top = null;
+            try {
+                \restore_error_handler();
+            } catch (\Throwable $error) {
+                $failed($error);
+            }
         }
         return false;
     }
@@ -908,7 +913,7 @@ final class TestFunction
     {
         for ($round = 0; $round < self::COLLECT_ROUNDS; $round++) {
             try {
-                if (gc_collect_cycles() === 0) {
+                if (\gc_collect_cycles() === 0) {
                     return true;
                 }
             } catch (\Throwable $error) {
@@ -1030,7 +1035,7 @@ final class TestFunction
  */
 final class Output
 {
-    /** 中継のバッファの、`ob_get_status()` での名前。 */
+    /** 中継のバッファの、`ob_get_status()` と `ob_list_handlers()` での名前。 */
     private const RELAY = self::class . '::relay';
 
     /** 中継のバッファで閉じられないバッファを探す回数の上限。 */
@@ -1179,16 +1184,17 @@ final class Output
     public static function restored(): array
     {
         $problems = [];
-        if (!self::relayOnTop() || ob_get_level() !== self::$base + 1) {
+        $handlers = \ob_list_handlers();
+        if (\count($handlers) !== self::$base + 1 || $handlers[self::$base] !== self::RELAY) {
             $problems[] = 'テストの開始前より深い出力バッファが残っています(閉じられないバッファを開いたままにしていないかを確認してください)';
         }
         // fd 1 は STDOUT が持つ(php の CLI は、STDOUT を fd 1 のまま開く)。テストが STDOUT を閉じると fd 1 も
         // 閉じ、その後に開いたファイルが fd 1 になる。STDOUT が開いている間は、fd 1 の出力先を直接見る
-        $stat = is_resource(STDOUT) ? fstat(STDOUT) : false;
+        $stat = \is_resource(STDOUT) ? \fstat(STDOUT) : false;
         if ($stat === false || $stat['dev'] !== self::$device || $stat['ino'] !== self::$inode) {
             $problems[] = 'ワーカーの標準出力が、起動時と同じ出力先ではなくなりました(STDOUT を閉じていないかを確認してください)';
         }
-        if (headers_sent()) {
+        if (\headers_sent()) {
             $problems[] = 'PHP が「ヘッダーは送信済み」の状態になりました(ptest の出力バッファを閉じた後に出力していないかを確認してください)';
         }
         return $problems;
@@ -1246,6 +1252,8 @@ final class Output
 
     private static function relayOnTop(): bool
     {
-        return ob_get_level() > self::$base && ob_get_status()['name'] === self::RELAY;
+        $handlers = \ob_list_handlers();
+        $level = \count($handlers);
+        return $level > self::$base && $handlers[$level - 1] === self::RELAY;
     }
 }
