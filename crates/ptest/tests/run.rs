@@ -964,6 +964,120 @@ fn auto_prepend_file_that_changes_the_directory_runs() {
     assert_passed(&output, 1);
 }
 
+/// php の起動時に `hook` を読み込ませる。ワーカーの名前空間 `Ptest\Internal` に関数を定義すると、
+/// ワーカーが名前空間を付けずに呼ぶ組み込み関数の代わりに呼ばれるので、ワーカーの特定の時点で
+/// 起きることを作れる。
+fn use_worker_hook(project: &Project, hook: &str) {
+    let path = project.dir.path().join("hook.php");
+    fs::write(&path, format!("<?php\nnamespace Ptest\\Internal;\n{hook}"))
+        .expect("ファイルを書ける");
+    use_php_wrapper(
+        project.dir.path(),
+        &format!(
+            "#!/bin/sh\nexec php -d auto_prepend_file='{}' \"$@\"\n",
+            path.display()
+        ),
+    );
+}
+
+/// テスト `$test` の実行の指示を受け取った直後(区切りを書く前)に、`$times` 回までワーカーを
+/// 終わらせる。回数は、プロジェクトのルートの `deaths` に数える。
+fn dies_on_receiving(test: &str, times: usize) -> String {
+    format!(
+        "function function_exists(string $name): bool {{\n\
+           $deaths = (int) @file_get_contents(__DIR__ . '/deaths');\n\
+           if (str_ends_with($name, '\\\\{test}') && $deaths < {times}) {{\n\
+             file_put_contents(__DIR__ . '/deaths', (string) ($deaths + 1));\n\
+             exit(7);\n\
+           }}\n\
+           return \\function_exists($name);\n\
+         }}\n"
+    )
+}
+
+#[test]
+fn worker_that_ends_after_receiving_the_instruction_and_before_the_start_is_run_again_on_a_new_worker()
+ {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function first(): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); assert_true(true); }\n\
+         #[Test] function target(): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); echo 'target'; fail('x'); }\n",
+    );
+    use_worker_hook(&project, &dies_on_receiving("target", 1));
+
+    let (lines, code) = project.jsonl(&["--verbose"]);
+
+    assert_eq!(test_line(&lines, "T\\A\\first")["status"], "passed");
+    let target = test_line(&lines, "T\\A\\target");
+    assert_eq!(kinds(target), vec!["assertion"]);
+    assert_eq!(target["output"], "target");
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["total"], 2);
+    assert_eq!(summary["workers"], 1);
+    let pids = fs::read_to_string(project.dir.path().join("pids")).expect("書かれている");
+    let pids: Vec<&str> = pids.lines().collect();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1], "新しいワーカーで実行されていない");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn worker_that_ends_again_before_the_start_on_the_new_worker_stops_the_run() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function first(): void { fail('先'); }\n\
+         #[Test] function target(): void { assert_true(true); }\n",
+    );
+    use_worker_hook(&project, &dies_on_receiving("target", 2));
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(lines[0]["id"], "T\\A\\first");
+    let errors = of_type(&lines, "error");
+    assert_eq!(errors.len(), 1, "{lines:?}");
+    assert_eq!(errors[0]["kind"], "internal");
+    let message = errors[0]["message"].as_str().expect("文字列");
+    assert!(message.contains("T\\A\\target"), "{message}");
+    assert!(of_type(&lines, "summary").is_empty());
+    let deaths = fs::read_to_string(project.dir.path().join("deaths")).expect("書かれている");
+    assert_eq!(deaths, "2");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn worker_whose_end_separator_does_not_arrive_is_started_again_and_the_next_test_has_its_own_output()
+ {
+    // テストが印を立てると、ワーカーは、そのテストの終わりの区切りを書かない
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function drops(): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); $GLOBALS['drop_end'] = true; echo 'dropped'; fail('x'); }\n\
+         #[Test] function next(): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); echo 'next'; fail('x'); }\n",
+    );
+    use_worker_hook(
+        &project,
+        "function fwrite($stream, string $data, ?int $length = null): int|false {\n\
+           if (!empty($GLOBALS['drop_end']) && preg_match('/^\\0ptest:[0-9a-f]+:end\\n$/', $data) === 1) {\n\
+             $GLOBALS['drop_end'] = false;\n\
+             return strlen($data);\n\
+           }\n\
+           return \\fwrite($stream, $data, $length);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    let drops = test_line(&lines, "T\\A\\drops");
+    assert_eq!(kinds(drops), vec!["assertion"]);
+    assert_eq!(drops["output"], "dropped");
+    assert_eq!(test_line(&lines, "T\\A\\next")["output"], "next");
+    assert_eq!(consistent_summary(&lines)["workers"], 1);
+    let pids = fs::read_to_string(project.dir.path().join("pids")).expect("書かれている");
+    let pids: Vec<&str> = pids.lines().collect();
+    assert_eq!(pids.len(), 2);
+    assert_ne!(pids[0], pids[1], "同じワーカーで続けた");
+    assert_eq!(code, Some(1));
+}
+
 #[test]
 fn umask_without_the_owner_write_bit_runs_once_the_library_is_exported() {
     let project = Project::new().tests("A", PASSES);
