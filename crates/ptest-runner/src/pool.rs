@@ -203,7 +203,15 @@ enum Attempt {
     Ended {
         status: Option<ExitStatus>,
         elapsed: Duration,
+        /// ワーカーが指示を受け取ったことが、標準出力の区切りで分かったか。
+        received: bool,
+        /// 結果の届かなかったテストの出力。
+        output: Vec<u8>,
+        /// ワーカーが最後に標準出力と標準エラー出力に出した内容。
+        last_output: Vec<u8>,
     },
+    /// 結果を受け取ったが、その出力の終わりの区切りが届かなかった。このワーカーでは続けない。
+    Restart,
 }
 
 impl Driver<'_> {
@@ -390,17 +398,61 @@ impl Driver<'_> {
         let mut progress = Progress::new(&request.cases);
         loop {
             let worker = self.ready(config, live, file, path)?;
-            let Attempt::Ended { status, elapsed } =
-                self.attempt(worker, file, test, request, &mut progress)?
-            else {
-                return Ok(());
+            let running = Running {
+                file,
+                test,
+                case: progress.current(),
             };
-            // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている
+            let attempt = self.attempt(worker, file, test, request, &mut progress)?;
+            // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
+            // 手放すと止まり、最後の区切りの後に書いた内容は読まずに捨てる
             *live = None;
-            for lost in progress.ended() {
-                let (case, failure, duration) = match lost {
-                    Lost::Crash(case) => (case, crash_failure(status), elapsed),
-                    Lost::Data(case) => (Some(case), recall_failure(status), Duration::ZERO),
+            let (status, elapsed, received, mut output, last_output) = match attempt {
+                Attempt::Done => return Ok(()),
+                Attempt::Restart => {
+                    progress.restarted();
+                    if progress.finished() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Attempt::Ended {
+                    status,
+                    elapsed,
+                    received,
+                    output,
+                    last_output,
+                } => (status, elapsed, received, output, last_output),
+            };
+            let lost = match progress.ended(received) {
+                AfterEnd::Retry => continue,
+                AfterEnd::GiveUp => {
+                    let mut stopped = self.stopped(
+                        Some(running),
+                        StopReason::Worker(WorkerError::Exited {
+                            status,
+                            output: last_output.clone(),
+                        }),
+                    );
+                    stopped.output = last_output;
+                    return Err(stopped);
+                }
+                AfterEnd::Lost(lost) => lost,
+            };
+            for lost in lost {
+                let (case, failure, duration, output) = match lost {
+                    Lost::Crash(case) => (
+                        case,
+                        crash_failure(status),
+                        elapsed,
+                        std::mem::take(&mut output),
+                    ),
+                    Lost::Data(case) => (
+                        Some(case),
+                        recall_failure(status),
+                        Duration::ZERO,
+                        Vec::new(),
+                    ),
                 };
                 self.event(Event::Result {
                     worker: self.number,
@@ -410,7 +462,7 @@ impl Driver<'_> {
                         case,
                         failures: vec![failure],
                         duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-                        output: Vec::new(),
+                        output,
                     },
                 });
             }
@@ -439,12 +491,14 @@ impl Driver<'_> {
         };
         let mut mark = Instant::now();
         if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
-            return self.after_exit(error, mark, Some(running(progress)));
+            return self.after_exit(worker, error, mark, Some(running(progress)));
         }
         loop {
             let reply = match self.receive(worker, Some(running(progress))) {
                 Ok(reply) => reply,
-                Err(error) => return self.after_exit(error, mark, Some(running(progress))),
+                Err(error) => {
+                    return self.after_exit(worker, error, mark, Some(running(progress)));
+                }
             };
             match reply {
                 Reply::Cases { labels } => {
@@ -465,6 +519,9 @@ impl Driver<'_> {
                         test,
                         result,
                     });
+                    if worker.needs_restart() {
+                        return Ok(Attempt::Restart);
+                    }
                 }
                 Reply::Done => {
                     progress
@@ -496,14 +553,18 @@ impl Driver<'_> {
     /// ところ(止めるために接続を切った)か、通信や返事の誤りなら、続けられない。
     fn after_exit(
         &self,
+        worker: &mut Worker,
         error: WorkerError,
         mark: Instant,
         running: Option<Running>,
     ) -> Result<Attempt, Stopped> {
         match error {
-            WorkerError::Exited { status, .. } if !self.stopping() => Ok(Attempt::Ended {
+            WorkerError::Exited { status, output } if !self.stopping() => Ok(Attempt::Ended {
                 status,
                 elapsed: mark.elapsed(),
+                received: worker.received(),
+                output: worker.crash_output(),
+                last_output: output,
             }),
             error => Err(self.stopped(running, StopReason::Worker(error))),
         }
@@ -563,6 +624,19 @@ struct Progress {
     /// テストは、`None` の1つ。
     pending: VecDeque<Option<usize>>,
     phase: Phase,
+    /// 直前に終わったワーカーが、指示を受け取る前に終わっていたか。
+    retried: bool,
+}
+
+/// ワーカーが終わったときに、テスト関数をどう続けるか。
+#[derive(Debug, PartialEq, Eq)]
+enum AfterEnd {
+    /// 指示を受け取る前に終わった。何も失われていないので、新しいワーカーで同じ指示をやり直す。
+    Retry,
+    /// やり直した先でも、指示を受け取る前に終わった。続けられない。
+    GiveUp,
+    /// 失われた結果。残りの組があれば、新しいワーカーで続ける。
+    Lost(Vec<Lost>),
 }
 
 #[derive(Debug)]
@@ -634,6 +708,7 @@ impl Progress {
             source,
             pending,
             phase,
+            retried: false,
         }
     }
 
@@ -725,8 +800,22 @@ impl Progress {
         }
     }
 
-    /// ワーカーが終わった。失われた結果を返し、残りの組を新しいワーカーで続けられるようにする。
-    fn ended(&mut self) -> Vec<Lost> {
+    /// ワーカーが終わった。`received` は、最後の指示をワーカーが受け取ったことが、標準出力の区切りで
+    /// 分かったか。受け取る前に終わったなら、何も失われていないので、同じ指示をやり直す(テストと
+    /// テストの間で終わったワーカー)。2回続けてそうなったら、続けられない。それ以外は、失われた結果を
+    /// 返し、残りの組を新しいワーカーで続けられるようにする。
+    fn ended(&mut self, received: bool) -> AfterEnd {
+        let waiting = matches!(self.phase, Phase::Requested | Phase::Recalling);
+        if waiting && !received {
+            let again = self.retried;
+            self.retried = true;
+            return if again {
+                AfterEnd::GiveUp
+            } else {
+                AfterEnd::Retry
+            };
+        }
+        self.retried = false;
         let lost = match (&self.source, self.phase) {
             // 呼び直しの途中で終わったら、もう呼び直さない
             (_, Phase::Recalling) => self.pending.drain(..).flatten().map(Lost::Data).collect(),
@@ -735,8 +824,8 @@ impl Progress {
                 self.pending.clear();
                 vec![Lost::Crash(None)]
             }
-            // それ以外は、まだ結果の無い次の組の異常終了。ワーカーは組を始めることを知らせないので、
-            // 組の実行中と組と組の間を分けない
+            // それ以外は、まだ結果の無い次の組の異常終了。組の実行中(開始の区切りの後)と、組と組の
+            // 間(組の値を作っている間、使わなかった組の値を捨てている間)を分けない
             (Source::None | Source::Listed { .. } | Source::From { .. }, _) => self
                 .pending
                 .pop_front()
@@ -744,6 +833,12 @@ impl Progress {
                 .into_iter()
                 .collect(),
         };
+        self.restarted();
+        AfterEnd::Lost(lost)
+    }
+
+    /// ワーカーを作り直す。残りの組を、新しいワーカーで続けられるようにする。
+    fn restarted(&mut self) {
         self.phase = match self.source {
             Source::From {
                 labels: Some(_), ..
@@ -752,7 +847,6 @@ impl Progress {
                 Phase::Requested
             }
         };
-        lost
     }
 
     /// 全ての組の結果が届いたか、失われた。
@@ -866,9 +960,9 @@ mod tests {
         let mut progress = Progress::new(&listed(&[0, 1, 2]));
         assert!(progress.result(Some(0)).is_ok());
 
-        let lost = progress.ended();
+        let lost = progress.ended(true);
 
-        assert_eq!(lost, vec![Lost::Crash(Some(1))]);
+        assert_eq!(lost, AfterEnd::Lost(vec![Lost::Crash(Some(1))]));
         assert!(!progress.finished());
         assert_eq!(progress.request(&base()).cases, listed(&[2]));
         assert!(progress.result(Some(2)).is_ok());
@@ -879,7 +973,10 @@ mod tests {
     fn worker_that_ends_during_a_test_without_cases_loses_that_test() {
         let mut progress = Progress::new(&CasesRequest::None);
 
-        assert_eq!(progress.ended(), vec![Lost::Crash(None)]);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(None)])
+        );
         assert!(progress.finished());
     }
 
@@ -887,7 +984,10 @@ mod tests {
     fn worker_that_ends_before_the_first_result_loses_the_first_case() {
         let mut progress = Progress::new(&listed(&[0, 2]));
 
-        assert_eq!(progress.ended(), vec![Lost::Crash(Some(0))]);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
         assert_eq!(progress.request(&base()).cases, listed(&[2]));
     }
 
@@ -896,7 +996,7 @@ mod tests {
         let mut progress = Progress::new(&listed(&[0]));
         assert!(progress.result(Some(0)).is_ok());
 
-        assert_eq!(progress.ended(), Vec::new());
+        assert_eq!(progress.ended(true), AfterEnd::Lost(Vec::new()));
         assert!(progress.finished());
     }
 
@@ -904,7 +1004,10 @@ mod tests {
     fn worker_that_ends_in_the_cases_from_function_loses_the_test_without_a_key_only() {
         let mut progress = Progress::new(&from());
 
-        assert_eq!(progress.ended(), vec![Lost::Crash(None)]);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(None)])
+        );
         assert!(progress.finished());
     }
 
@@ -914,7 +1017,10 @@ mod tests {
         assert_eq!(progress.cases(&labels(3)), Ok(true));
         assert!(progress.result(Some(0)).is_ok());
 
-        assert_eq!(progress.ended(), vec![Lost::Crash(Some(1))]);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(1))])
+        );
 
         assert_eq!(
             progress.request(&base()).cases,
@@ -934,12 +1040,93 @@ mod tests {
     fn worker_that_ends_while_calling_the_function_again_loses_the_remaining_cases_as_data() {
         let mut progress = Progress::new(&from());
         assert_eq!(progress.cases(&labels(3)), Ok(true));
-        assert_eq!(progress.ended(), vec![Lost::Crash(Some(0))]);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
 
-        let lost = progress.ended();
+        let lost = progress.ended(true);
 
-        assert_eq!(lost, vec![Lost::Data(1), Lost::Data(2)]);
+        assert_eq!(lost, AfterEnd::Lost(vec![Lost::Data(1), Lost::Data(2)]));
         assert!(progress.finished());
+    }
+
+    #[test]
+    fn worker_that_ends_before_receiving_the_instruction_loses_nothing_and_it_is_sent_again() {
+        for cases in [CasesRequest::None, listed(&[0, 2]), from()] {
+            let mut progress = Progress::new(&cases);
+            let request = progress.request(&base());
+
+            assert_eq!(progress.ended(false), AfterEnd::Retry, "{cases:?}");
+            assert!(!progress.finished());
+            assert_eq!(progress.request(&base()), request, "{cases:?}");
+        }
+    }
+
+    #[test]
+    fn worker_that_ends_twice_in_a_row_before_receiving_the_instruction_cannot_go_on() {
+        let mut progress = Progress::new(&listed(&[0, 2]));
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+
+        assert_eq!(progress.ended(false), AfterEnd::GiveUp);
+    }
+
+    #[test]
+    fn worker_that_ends_before_receiving_the_instruction_again_after_a_lost_case_is_retried_once_more()
+     {
+        let mut progress = Progress::new(&listed(&[0, 1, 2]));
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
+
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+        assert!(progress.result(Some(1)).is_ok());
+        assert_eq!(
+            progress.ended(false),
+            AfterEnd::Lost(vec![Lost::Crash(Some(2))])
+        );
+    }
+
+    #[test]
+    fn worker_that_ends_before_receiving_the_call_of_the_function_again_is_retried() {
+        let mut progress = Progress::new(&from());
+        assert_eq!(progress.cases(&labels(3)), Ok(true));
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
+
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Data(1), Lost::Data(2)])
+        );
+    }
+
+    #[test]
+    fn worker_started_again_after_a_result_whose_output_did_not_end_continues_with_the_rest() {
+        let mut listed_cases = Progress::new(&listed(&[0, 1, 2]));
+        assert!(listed_cases.result(Some(0)).is_ok());
+        listed_cases.restarted();
+        assert_eq!(listed_cases.request(&base()).cases, listed(&[1, 2]));
+
+        let mut from_cases = Progress::new(&from());
+        assert_eq!(from_cases.cases(&labels(2)), Ok(true));
+        assert!(from_cases.result(Some(0)).is_ok());
+        from_cases.restarted();
+        assert_eq!(
+            from_cases.request(&base()).cases,
+            CasesRequest::Again {
+                function: "provider".to_owned(),
+                labels: labels(2),
+                remaining: vec![1],
+            }
+        );
+        assert_eq!(from_cases.cases(&labels(2)), Ok(false));
+        assert!(from_cases.result(Some(1)).is_ok());
+        assert!(from_cases.done().is_ok());
     }
 
     #[test]

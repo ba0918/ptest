@@ -450,6 +450,71 @@ fn second_of_three_tests_that_calls_exit_is_a_crash_and_the_third_still_runs() {
 }
 
 #[test]
+fn test_that_echoes_and_exits_is_a_crash_with_its_output_and_the_next_test_has_only_its_own() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function exits(): void { echo \"before exit\\n\"; fwrite(STDOUT, 'direct'); exit(1); }\n\
+         #[Test] function next(): void { echo 'next'; fail('x'); }\n",
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
+
+    let crashed = test_line(&lines, "T\\A\\exits");
+    assert_eq!(kinds(crashed), vec!["crash"]);
+    assert_eq!(crashed["output"], "before exit\ndirect");
+    assert_eq!(test_line(&lines, "T\\A\\next")["output"], "next");
+    assert!(!stderr.contains("before exit"), "{stderr}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_that_runs_out_of_memory_is_a_crash_with_what_it_wrote_and_the_next_test_has_only_its_own() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function hungry(): void { echo 'hungry'; ini_set('memory_limit', '32M'); $a = []; while (true) { $a[] = str_repeat('x', 100000); } }\n\
+         #[Test] function next(): void { echo 'next'; fail('x'); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    let crashed = test_line(&lines, "T\\A\\hungry");
+    assert_eq!(kinds(crashed), vec!["crash"]);
+    let output = crashed["output"].as_str().expect("output がある");
+    assert!(output.starts_with("hungry"), "{output}");
+    assert_eq!(test_line(&lines, "T\\A\\next")["output"], "next");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_that_writes_tens_of_mib_has_its_output_cut_down_and_the_run_goes_on() {
+    // 1回 1 MiB を 30 回。3バイトの文字なので、切れ目は文字の途中に来うる
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function floods(): void { $chunk = str_repeat('あ', 349525) . 'a'; for ($i = 0; $i < 30; $i++) { echo $chunk; } fail('x'); }\n\
+         #[Test] function next(): void { echo 'next'; fail('x'); }\n",
+    );
+
+    let started = Instant::now();
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+    let elapsed = started.elapsed();
+
+    let output = test_line(&lines, "T\\A\\floods")["output"]
+        .as_str()
+        .expect("output がある");
+    assert!(output.len() <= 1024 * 1024 + 200, "{}", output.len());
+    assert!(
+        output.contains("バイトを省きました"),
+        "省いたことが書かれていない"
+    );
+    // UTF-8 として正しくないバイトは \xHH で表されるので、文字の途中で切っていれば現れる
+    assert!(!output.contains("\\x"), "文字の途中で切れている");
+    assert!(output.starts_with('あ') && output.ends_with('a'));
+    assert_eq!(test_line(&lines, "T\\A\\next")["output"], "next");
+    assert_eq!(code, Some(1));
+    assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
+}
+
+#[test]
 fn crash_line_has_a_duration_and_the_exit_status_but_no_place() {
     let project = Project::new().tests(
         "A",

@@ -1363,6 +1363,65 @@ fn worker_that_exits_during_a_test_is_reported_with_its_last_output() {
 }
 
 #[test]
+fn worker_that_ends_during_a_test_has_received_it_and_keeps_what_the_test_wrote() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function exits(): void { echo 'echoed '; fwrite(STDOUT, 'written'); ob_start(); echo ' buffered'; exit(3); }\n",
+    );
+
+    session.worker.send(&Command::Run(test("exits"))).unwrap();
+    let error = session.worker.receive().unwrap_err();
+
+    assert!(matches!(error, WorkerError::Exited { .. }), "{error:?}");
+    assert!(session.worker.received());
+    assert_eq!(session.worker.crash_output(), b"echoed written buffered");
+}
+
+/// `pid` のプロセスを止め、終わるまで(長くても `REPLY_LIMIT`)待つ。終わっても、親が待つまでは
+/// ゾンビとして残る。
+fn kill_and_wait(pid: &str) {
+    let killed = std::process::Command::new("kill")
+        .args(["-9", pid])
+        .status()
+        .expect("kill を実行できる");
+    assert!(killed.success());
+    let started = Instant::now();
+    while started.elapsed() < REPLY_LIMIT {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // 3つ目の項目が状態。Z はゾンビ
+        if stat.split(' ').nth(2).is_none_or(|state| state == "Z") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("php のプロセス {pid} が終わらない");
+}
+
+#[test]
+fn worker_that_ended_between_tests_has_not_received_the_next_instruction() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function records(): void { file_put_contents('pid', (string) getmypid()); assert_true(true); }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+    let result = session.result(test("records"));
+    assert_eq!(result.failures, Vec::new());
+    let pid = fs::read_to_string(project.dir.path().join("pid")).expect("pid が書かれている");
+
+    // 終わりを返して、次の指示を待っている間に終わる
+    kill_and_wait(&pid);
+    let sent = session.worker.send(&Command::Run(test("next")));
+    let reply = sent.and_then(|()| session.worker.receive());
+
+    assert!(
+        matches!(reply, Err(WorkerError::Exited { .. })),
+        "{reply:?}"
+    );
+    assert!(!session.worker.received());
+    assert_eq!(session.worker.crash_output(), b"");
+}
+
+#[test]
 fn assertion_failure_is_recorded_even_when_turning_the_values_into_text_throws() {
     let project = Project::new();
     let mut session = project.tests(
