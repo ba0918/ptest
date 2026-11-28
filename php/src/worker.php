@@ -300,8 +300,10 @@ final class Worker
                     self::$file = (string) $message['file'];
                     return true;
                 case 'run':
-                    (new TestFunction($message))->run(self::$channel);
-                    self::$channel->send(['type' => 'done']);
+                    // 作り直しを求めた後は、終わりを返さずに、終了の指示を待つ
+                    if ((new TestFunction($message))->run(self::$channel)) {
+                        self::$channel->send(['type' => 'done']);
+                    }
                     break;
                 case 'quit':
                     return false;
@@ -334,6 +336,9 @@ final class Worker
 /** 本体が指示したテスト関数1つ。組があれば、組ごとに実行する。 */
 final class TestFunction
 {
+    /** テストの境界で、循環参照の回収を繰り返す回数の上限。 */
+    private const COLLECT_ROUNDS = 10;
+
     private string $function;
     /** @var list<string> */
     private array $beforeEach;
@@ -350,30 +355,43 @@ final class TestFunction
         $this->cases = $message['cases'];
     }
 
-    public function run(Channel $channel): void
+    /**
+     * テスト関数を実行し、結果を送る。テストの境界で ptest の仕組みを元どおりにできず、作り直しを
+     * 求める結果を送ったら、残りの組を実行せずに false を返す。
+     */
+    public function run(Channel $channel): bool
     {
         if (!function_exists($this->function)) {
             $channel->send(['type' => 'mismatch', 'message' => "テスト関数 {$this->function} が宣言されていません"]);
-            return;
+            return true;
         }
         switch ($this->cases['kind']) {
             case 'none':
                 $arguments = [];
-                $channel->send($this->result(null, $this->execute($arguments)));
-                return;
+                return $this->runCase($channel, null, $arguments);
             case 'listed':
-                $this->runListed($channel);
-                return;
+                return $this->runListed($channel);
             case 'from':
-                $this->runFrom($channel);
-                return;
+                return $this->runFrom($channel);
             case 'again':
-                $this->runAgain($channel);
-                return;
+                return $this->runAgain($channel);
         }
+        return true;
     }
 
-    private function runListed(Channel $channel): void
+    /**
+     * 組 `$case` を実行して結果を送る。このワーカーで続けられれば true を返す。
+     *
+     * @param list<mixed> $arguments
+     */
+    private function runCase(Channel $channel, ?int $case, array &$arguments): bool
+    {
+        $outcome = $this->execute($arguments);
+        $channel->send($this->result($case, $outcome));
+        return !$outcome['restart'];
+    }
+
+    private function runListed(Channel $channel): bool
     {
         /** @var list<string> $labels */
         $labels = array_values($this->cases['labels']);
@@ -389,7 +407,7 @@ final class TestFunction
             foreach ($selected as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
             }
-            return;
+            return true;
         }
         $rows = array_values($cases);
         $matches = self::labels($cases) === $labels;
@@ -399,34 +417,37 @@ final class TestFunction
                 'type' => 'mismatch',
                 'message' => "{$this->function} の #[Cases] の組のキーが、本体がソースから読んだものと違います",
             ]);
-            return;
+            return true;
         }
         foreach ($selected as $index) {
             $arguments = self::take($rows, $index);
-            $channel->send($this->result($index, $this->execute($arguments)));
+            if (!$this->runCase($channel, $index, $arguments)) {
+                return false;
+            }
         }
         // 選ばれなかった組
         self::discardUnused(static function () use (&$rows): void {
             $rows = [];
         });
+        return true;
     }
 
-    private function runFrom(Channel $channel): void
+    private function runFrom(Channel $channel): bool
     {
         $start = hrtime(true);
         Output::received();
         $cases = $this->provide((string) $this->cases['function']);
         if (!$this->settled($channel)) {
-            return;
+            return true;
         }
         if (isset($cases['failure'])) {
             $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start);
-            return;
+            return true;
         }
         $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
         $rows = $cases['rows'];
         unset($cases);
-        $this->runRows($channel, $rows);
+        return $this->runRows($channel, $rows);
     }
 
     /**
@@ -434,7 +455,7 @@ final class TestFunction
      * 前と同じなら、組の一覧を返して、残りの組だけを実行する。違うか、呼び直しが失敗したら、残りの組を
      * データの準備の失敗にする。
      */
-    private function runAgain(Channel $channel): void
+    private function runAgain(Channel $channel): bool
     {
         /** @var list<string> $labels */
         $labels = array_values(array_map('strval', $this->cases['labels']));
@@ -443,7 +464,7 @@ final class TestFunction
         Output::received();
         $cases = $this->provide((string) $this->cases['function']);
         if (!$this->settled($channel)) {
-            return;
+            return true;
         }
         if (isset($cases['failure'])) {
             $failure = $cases['failure'];
@@ -463,7 +484,7 @@ final class TestFunction
             foreach ($remaining as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
             }
-            return;
+            return true;
         }
         $channel->send(['type' => 'cases', 'labels' => $labels]);
         $rows = $cases['rows'];
@@ -474,7 +495,7 @@ final class TestFunction
                 unset($rows[$index]);
             });
         }
-        $this->runRows($channel, $rows);
+        return $this->runRows($channel, $rows);
     }
 
     /**
@@ -483,7 +504,7 @@ final class TestFunction
      *
      * @param array<int, array<array-key, mixed>> $rows
      */
-    private function runRows(Channel $channel, array &$rows): void
+    private function runRows(Channel $channel, array &$rows): bool
     {
         $reflection = new \ReflectionFunction($this->function);
         foreach (array_keys($rows) as $index) {
@@ -507,8 +528,11 @@ final class TestFunction
                 continue;
             }
             $arguments = self::take($rows, $index);
-            $channel->send($this->result($index, $this->execute($arguments)));
+            if (!$this->runCase($channel, $index, $arguments)) {
+                return false;
+            }
         }
+        return true;
     }
 
     /**
@@ -626,7 +650,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -636,6 +660,8 @@ final class TestFunction
             'case' => $case,
             'failures' => $outcome['failures'],
             'duration_ns' => $outcome['duration_ns'],
+            'restart' => $outcome['restart'],
+            'handler' => $outcome['handler'],
         ];
     }
 
@@ -648,7 +674,7 @@ final class TestFunction
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
         Output::none();
-        $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs]));
+        $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
     }
 
     /**
@@ -676,7 +702,7 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string}
      */
     private function execute(array &$arguments): array
     {
@@ -741,14 +767,52 @@ final class TestFunction
         Output::end($below, $release);
         Errors::end($lowerHandler, $release);
         error_reporting($reporting);
+        $problems = [];
+        if (!self::collectCycles($test)) {
+            $problems[] = '循環参照の回収が ' . self::COLLECT_ROUNDS . ' 回で終わりませんでした。デストラクタが、'
+                . '回収のたびに新しい循環参照を作っていないかを確認してください';
+        }
         Runtime::end();
 
-        if ($setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
+        if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
             $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
+        }
+        if ($problems !== []) {
+            $test->record([
+                'kind' => 'harness',
+                'message' => 'テストが、ptest の仕組みを元どおりにできない状態を残したので、php ワーカーを'
+                    . '作り直しました: ' . implode('。', $problems),
+            ]);
         }
         $duration = hrtime(true) - $start;
         Output::finish();
-        return ['failures' => $test->failures, 'duration_ns' => $duration];
+        return ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [], 'handler' => null];
+    }
+
+    /**
+     * 循環参照で残ったオブジェクトを、回収した数が 0 になるまで、最大 `COLLECT_ROUNDS` 回回収する。
+     * デストラクタはここで動き、その失敗と出力はテストのものになる。1回の回収で複数のデストラクタが
+     * 投げた例外は、PHP がつないで1つにして投げる。投げた回は、まだ回収するものがあるとみなす。
+     * 決まった回数の中で 0 にならなければ false を返す。
+     */
+    private static function collectCycles(TestRun $test): bool
+    {
+        for ($round = 0; $round < self::COLLECT_ROUNDS; $round++) {
+            try {
+                if (gc_collect_cycles() === 0) {
+                    return true;
+                }
+            } catch (\Throwable $error) {
+                Worker::leaveIfForked();
+                if (!$test->isRecorded($error)) {
+                    $test->record(Runtime::exceptionFailure('cleanup', $error));
+                }
+                self::inCleanup($test, static function () use (&$error): void {
+                    $error = null;
+                });
+            }
+        }
+        return false;
     }
 
     /**

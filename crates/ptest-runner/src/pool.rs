@@ -426,11 +426,14 @@ impl Driver<'_> {
                 return Ok(());
             }
             // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
-            // 手放すと止まり、最後の区切りの後に書いた内容は読まずに捨てる
-            *live = None;
+            // 終わらせて、最後の区切りの後に書いた内容は捨てる
+            let ended = live.take();
             let (status, elapsed, received, mut output, last_output) = match attempt {
                 Attempt::Done => return Ok(()),
                 Attempt::Restart => {
+                    if let Some(ended) = ended {
+                        ended.worker.retire();
+                    }
                     progress.restarted();
                     if progress.finished() {
                         return Ok(());
@@ -484,6 +487,8 @@ impl Driver<'_> {
                         failures: vec![failure],
                         duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
                         output,
+                        restart: false,
+                        handler: None,
                     },
                 });
             }

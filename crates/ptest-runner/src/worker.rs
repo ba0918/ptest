@@ -97,6 +97,8 @@ pub struct Worker {
     writer: BufWriter<TcpStream>,
     /// 結果を受け取った後に、終わりの区切りが届かなかったことがあるか。
     incomplete: bool,
+    /// ワーカーが、テストの境界で ptest の仕組みを元どおりにできず、作り直しを求めたか。
+    restart: bool,
     /// ワーカーが標準出力を読むよう頼んできた回数。
     read_requests: usize,
     /// `WorkerConfig::spin`。
@@ -174,6 +176,7 @@ impl Worker {
                 output: Arc::clone(&config.output),
                 tail: Arc::clone(&tail),
                 buffer: vec![0; PIPE_READ_BYTES],
+                discard: false,
             }),
             activity: AtomicU64::new(0),
         });
@@ -192,6 +195,7 @@ impl Worker {
             reader,
             writer: BufWriter::new(stream),
             incomplete: false,
+            restart: false,
             read_requests: 0,
             spin: config.spin,
         })
@@ -239,6 +243,7 @@ impl Worker {
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
         if let Reply::Result(result) = &mut reply {
+            self.restart |= result.restart;
             let output = match self.process.stdout.result_output() {
                 Some(output) => output,
                 None => {
@@ -270,10 +275,20 @@ impl Worker {
         self.process.stdout.lock().splitter.take_unfinished()
     }
 
-    /// 結果を受け取った後に、終わりの区切りが届かなかったことがあるか。あれば、このワーカーで続けると
-    /// 出力が別のテストのものになるので、作り直す。
+    /// このワーカーで続けられないか: 結果を受け取った後に、終わりの区切りが届かなかったことがある(この
+    /// ワーカーで続けると、出力が別のテストのものになる)か、ワーカーが作り直しを求めた。
     pub fn needs_restart(&self) -> bool {
-        self.incomplete
+        self.incomplete || self.restart
+    }
+
+    /// 作り直すために終わらせる。終了を指示して、一定時間で終わらなければ止める。最後の区切りの後に
+    /// ワーカーが書いた内容(終わる途中の出力で、どのテストのものでもない)は、渡し先に渡さずに捨てる。
+    pub fn retire(mut self) {
+        self.process.stdout.lock().discard = true;
+        if self.send(&Command::Quit).is_ok() && self.process.wait_exit(&|| false).is_some() {
+            return;
+        }
+        self.process.kill();
     }
 
     /// 終了を指示して、終わるのを待つ。
@@ -440,6 +455,8 @@ struct Stdout {
     output: Arc<dyn OutputSink>,
     tail: Arc<Mutex<Vec<u8>>>,
     buffer: Vec<u8>,
+    /// テストの外の出力を、渡し先に渡さずに捨てるか。作り直すために終わらせるワーカーで立てる。
+    discard: bool,
 }
 
 /// 標準出力を読んで、読むものがあったか。
@@ -462,8 +479,14 @@ impl Stdout {
             output,
             tail,
             buffer,
+            discard,
         } = self;
-        let mut outside = |bytes: &[u8]| pass_outside(*number, output, tail, bytes);
+        let discard = *discard;
+        let mut outside = |bytes: &[u8]| {
+            if !discard {
+                pass_outside(*number, output, tail, bytes);
+            }
+        };
         for _ in 0..READS_AT_ONCE {
             let Some(pipe) = slot else {
                 break;
@@ -1079,6 +1102,7 @@ mod tests {
             output: Arc::new(Discard),
             tail: Arc::new(Mutex::new(Vec::new())),
             buffer: vec![0; PIPE_READ_BYTES],
+            discard: false,
         }
     }
 

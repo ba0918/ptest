@@ -171,6 +171,12 @@ pub struct CaseResult {
     pub duration_ns: u64,
     /// テストの標準出力。失敗したときだけ。ワーカーは送らず、本体がワーカーの標準出力から読む。
     pub output: Vec<u8>,
+    /// ワーカーが、テストの境界で ptest の仕組みを元どおりにできず、作り直しが要る。ワーカーはこの結果の
+    /// 後に何も実行せず、終了の指示を待つ。
+    pub restart: bool,
+    /// エラーハンドラを元どおりにできなかった理由。テストの失敗にはしないが、作り直したことと一緒に
+    /// 標準エラー出力に出す。
+    pub handler: Option<Vec<u8>>,
 }
 
 /// 失敗の種別。
@@ -185,6 +191,8 @@ pub enum FailureKind {
     Data,
     /// ワーカーが結果を返さずに終わった。本体だけが作る。
     Crash,
+    /// テストが、ptest の仕組みを元どおりにできない状態を残した。
+    Harness,
 }
 
 impl FailureKind {
@@ -199,6 +207,7 @@ impl FailureKind {
             FailureKind::Cleanup => "cleanup",
             FailureKind::Data => "data",
             FailureKind::Crash => "crash",
+            FailureKind::Harness => "harness",
         }
     }
 
@@ -212,6 +221,7 @@ impl FailureKind {
             FailureKind::Setup,
             FailureKind::Cleanup,
             FailureKind::Data,
+            FailureKind::Harness,
         ]
         .into_iter()
         .find(|kind| kind.as_str().as_bytes() == text)
@@ -389,6 +399,11 @@ impl Reply {
                     failures,
                     duration_ns,
                     output: Vec::new(),
+                    restart: value
+                        .get("restart")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| invalid("restart"))?,
+                    handler: optional_bytes(value, "handler")?,
                 }))
             }
             b"done" => Ok(Reply::Done),
@@ -505,6 +520,7 @@ mod tests {
                 ])]),
             ),
             ("duration_ns", Value::Int(1500)),
+            ("restart", Value::Bool(false)),
         ]);
 
         let Reply::Result(result) = Reply::from_value(&value).unwrap() else {
@@ -576,6 +592,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&Value::Int(1)]
         );
+    }
+
+    fn result_value(failures: Vec<Value>, extra: Vec<(&str, Value)>) -> Value {
+        let mut entries = vec![
+            ("type", Value::str("result")),
+            ("case", Value::Null),
+            ("failures", Value::list(failures)),
+            ("duration_ns", Value::Int(1)),
+        ];
+        entries.extend(extra);
+        Value::map(entries)
+    }
+
+    #[test]
+    fn harness_failure_without_a_place_and_the_request_to_start_again_are_read_from_a_result() {
+        let value = result_value(
+            vec![Value::map(vec![
+                ("kind", Value::str("harness")),
+                ("message", Value::str("m")),
+            ])],
+            vec![
+                ("restart", Value::Bool(true)),
+                ("handler", Value::str("理由")),
+            ],
+        );
+
+        let Reply::Result(result) = Reply::from_value(&value).unwrap() else {
+            panic!();
+        };
+
+        assert_eq!(result.failures[0].kind, FailureKind::Harness);
+        assert_eq!(FailureKind::Harness.as_str(), "harness");
+        assert_eq!(result.failures[0].place, None);
+        assert!(result.restart);
+        assert_eq!(result.handler.as_deref(), Some("理由".as_bytes()));
+    }
+
+    #[test]
+    fn result_without_the_request_to_start_again_keeps_the_worker() {
+        let value = result_value(Vec::new(), vec![("restart", Value::Bool(false))]);
+
+        let Reply::Result(result) = Reply::from_value(&value).unwrap() else {
+            panic!();
+        };
+
+        assert!(!result.restart);
+        assert_eq!(result.handler, None);
     }
 
     #[test]

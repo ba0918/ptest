@@ -153,6 +153,21 @@ impl Session {
         }
     }
 
+    /// 組の無いテストを実行させ、作り直しを求める結果を返す。ワーカーは、この結果の後に `Done` を
+    /// 返さずに、次の指示を待つ。
+    fn restarting_result(&mut self, request: TestRequest) -> CaseResult {
+        self.worker
+            .send(&Command::Run(request))
+            .expect("指示を送れる");
+        match self.next() {
+            Reply::Result(result) => {
+                assert!(result.restart, "作り直しを求めていない: {result:?}");
+                result
+            }
+            reply => panic!("{reply:?}"),
+        }
+    }
+
     /// テスト関数を実行させ、続けられないことを知らせる返事が届くまで待って、その説明を返す。
     fn run_until_unrecoverable(&mut self, request: TestRequest) -> String {
         self.worker
@@ -2465,5 +2480,123 @@ fn cases_from_continued_after_other_keys_fails_the_remaining_cases_without_runni
         assert!(result.failures[0].place.is_some(), "{result:?}");
     }
     assert!(!project.dir.path().join("ran").exists());
+    session.quit();
+}
+
+/// 自分自身を指すオブジェクト。捨てられても、循環参照の回収までデストラクタが動かない。デストラクタは
+/// 作るときに渡した動き(`fail`、`throw`、`warn`、`echo`)をする。呼び出せるので、エラーハンドラと
+/// 出力のバッファのコールバックにも使える。
+const SELF_LOOP: &str = "final class Loop {\n\
+    public ?Loop $self = null;\n\
+    public function __construct(public string $action) { $this->self = $this; }\n\
+    public function __invoke(mixed ...$args): mixed { return is_string($args[0]) ? $args[0] : false; }\n\
+    public function __destruct() {\n\
+      match ($this->action) {\n\
+        'fail' => fail('from destructor'),\n\
+        'throw' => throw new \\RuntimeException('from destructor'),\n\
+        'warn' => trigger_error('from destructor', E_USER_WARNING),\n\
+        'echo' => print('from destructor'),\n\
+      };\n\
+    }\n\
+  }\n";
+
+/// デストラクタの動きごとに、`holder`(`Loop` を残す文。`%` を動きに置き換える)を実行するテストの結果と、
+/// その次のテストの結果。`echo` のテストは、出力を見るために本体で失敗させる。
+fn left_loops(holder: &str) -> Vec<(&'static str, CaseResult, CaseResult)> {
+    ["fail", "throw", "warn", "echo"]
+        .into_iter()
+        .map(|action| {
+            let project = Project::new();
+            let leave = holder.replace('%', action);
+            let end = if action == "echo" {
+                "fail('body');"
+            } else {
+                "assert_true(true);"
+            };
+            let mut session = project.tests(&format!(
+                "{SELF_LOOP}\
+                 #[Test] function leaves(): void {{ {leave} {end} }}\n\
+                 #[Test] function next(): void {{ assert_true(true); }}\n"
+            ));
+            let leaves = session.result(test("leaves"));
+            let next = session.result(test("next"));
+            session.quit();
+            (action, leaves, next)
+        })
+        .collect()
+}
+
+/// `left_loops` の結果が、デストラクタの動きをそのテストの結果と出力にし、次のテストを成功させていること。
+fn assert_destructors_belong_to_the_test(results: &[(&str, CaseResult, CaseResult)]) {
+    for (action, leaves, next) in results {
+        let expected = match *action {
+            "fail" | "throw" => vec![FailureKind::Cleanup],
+            "warn" => vec![FailureKind::Warning],
+            _ => vec![FailureKind::Assertion],
+        };
+        assert_eq!(kinds(leaves), expected, "{action}: {leaves:?}");
+        if *action == "echo" {
+            assert_eq!(leaves.output, b"from destructor", "{action}: {leaves:?}");
+        }
+        assert_eq!(next.failures, Vec::new(), "{action}: {next:?}");
+    }
+}
+
+#[test]
+fn destructor_of_an_object_pointing_to_itself_left_by_a_test_belongs_to_that_test() {
+    assert_destructors_belong_to_the_test(&left_loops("new Loop('%');"));
+}
+
+#[test]
+fn destructor_of_an_object_pointing_to_itself_held_only_by_an_error_handler_left_by_a_test_belongs_to_that_test()
+ {
+    assert_destructors_belong_to_the_test(&left_loops("set_error_handler(new Loop('%'));"));
+}
+
+#[test]
+fn destructor_of_an_object_pointing_to_itself_held_only_by_an_output_callback_left_by_a_test_belongs_to_that_test()
+ {
+    assert_destructors_belong_to_the_test(&left_loops("ob_start(new Loop('%'));"));
+}
+
+#[test]
+fn two_destructors_that_throw_in_one_collection_are_one_cleanup_failure() {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{SELF_LOOP}\
+         #[Test] function leaves(): void {{ new Loop('throw'); new Loop('throw'); assert_true(true); }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    ));
+
+    let leaves = session.result(test("leaves"));
+    let next = session.result(test("next"));
+
+    assert_eq!(kinds(&leaves), vec![FailureKind::Cleanup], "{leaves:?}");
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
+    session.quit();
+}
+
+/// 捨てられるたびに、自分を指す新しいオブジェクトを作るクラス。循環参照の回収が終わらない。
+const BREEDER: &str = "final class Breeder { public ?Breeder $self = null; public function __construct() { $this->self = $this; } public function __destruct() { new Breeder(); } }\n";
+
+#[test]
+fn destructor_that_makes_a_new_cycle_on_every_collection_is_a_harness_failure_that_asks_for_a_restart()
+ {
+    let project = Project::new();
+    let mut session = project.tests(&format!(
+        "{BREEDER}\
+         #[Test] function breeds(): void {{ new Breeder(); fail('body'); }}\n"
+    ));
+
+    let breeds = session.restarting_result(test("breeds"));
+
+    assert_eq!(
+        kinds(&breeds),
+        vec![FailureKind::Assertion, FailureKind::Harness],
+        "{breeds:?}"
+    );
+    let harness = &breeds.failures[1];
+    assert_eq!(harness.place, None, "{harness:?}");
+    assert!(message(harness).contains("循環参照の回収"), "{harness:?}");
     session.quit();
 }

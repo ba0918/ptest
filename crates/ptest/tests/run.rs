@@ -1758,3 +1758,104 @@ fn tests_run_correctly_with_spin_on() {
 fn tests_run_correctly_with_spin_off() {
     tests_run_correctly_with_spin("off");
 }
+
+/// 自分自身を指すオブジェクトを残し、そのデストラクタで `fail()` を呼ぶテストと、その次のテスト。
+const LEAVES_A_FAILING_LOOP: &str = "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { fail('from destructor'); } }\n\
+    #[Test] function leaves(): void { new Loop(); assert_true(true); }\n\
+    #[Test] function next(): void { assert_true(true); }\n";
+
+/// `LEAVES_A_FAILING_LOOP` を実行し、デストラクタの失敗が残したテストの結果になり、次のテストが成功すること。
+fn assert_failing_loop_fails_the_test_that_left_it(project: &Project) {
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    let leaves = test_line(&lines, "T\\A\\leaves");
+    assert_eq!(kinds(leaves), vec!["cleanup"], "{leaves}");
+    assert_eq!(
+        test_line(&lines, "T\\A\\next")["status"],
+        "passed",
+        "{lines:?}"
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn destructor_of_an_object_pointing_to_itself_that_fails_fails_the_test_that_left_it() {
+    let project = Project::new().tests("A", LEAVES_A_FAILING_LOOP);
+
+    assert_failing_loop_fails_the_test_that_left_it(&project);
+}
+
+#[test]
+fn destructor_of_an_object_pointing_to_itself_fails_the_test_that_left_it_when_php_disables_the_collector()
+ {
+    let project = Project::new().tests("A", LEAVES_A_FAILING_LOOP);
+    use_php_wrapper(
+        project.dir.path(),
+        "#!/bin/sh\nexec php -d zend.enable_gc=0 \"$@\"\n",
+    );
+
+    assert_failing_loop_fails_the_test_that_left_it(&project);
+}
+
+/// 捨てられるたびに、自分を指す新しいオブジェクトを作るクラス。循環参照の回収が終わらない。php が
+/// 終わるときにも作り続け、メモリ不足の fatal error を標準出力に出す。
+const BREEDER: &str = "final class Breeder { public ?Breeder $self = null; public function __construct() { $this->self = $this; } public function __destruct() { new Breeder(); } }\n";
+
+#[test]
+fn test_whose_destructors_keep_making_cycles_is_a_harness_failure_and_the_next_test_runs_on_a_new_worker()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{BREEDER}\
+             #[Test] function breeds(): void {{ new Breeder(); assert_true(true); }}\n\
+             #[Test] function next(): void {{ assert_true(true); }}\n"
+        ),
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
+
+    let breeds = test_line(&lines, "T\\A\\breeds");
+    assert_eq!(kinds(breeds), vec!["harness"], "{breeds}");
+    let harness = &breeds["failures"][0];
+    assert!(
+        harness.get("file").is_none() && harness.get("line").is_none(),
+        "{harness}"
+    );
+    assert_eq!(
+        test_line(&lines, "T\\A\\next")["status"],
+        "passed",
+        "{lines:?}"
+    );
+    assert_eq!(consistent_summary(&lines)["workers"], 1);
+    // 作り直すために終わらせたワーカーが、最後の区切りの後に書いたものは流さない
+    assert!(!stderr.contains("Allowed memory size"), "{stderr}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn cases_after_a_case_that_left_a_harness_failure_run_on_a_new_worker() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{BREEDER}\
+             #[Test] #[Cases(['a' => [false], 'b' => [true], 'c' => [false]])] function each(bool $breed): void {{ if ($breed) {{ new Breeder(); }} assert_true(true); }}\n"
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(
+        test_line(&lines, "T\\A\\each[a]")["status"],
+        "passed",
+        "{lines:?}"
+    );
+    assert_eq!(kinds(test_line(&lines, "T\\A\\each[b]")), vec!["harness"]);
+    assert_eq!(
+        test_line(&lines, "T\\A\\each[c]")["status"],
+        "passed",
+        "{lines:?}"
+    );
+    assert_eq!(consistent_summary(&lines)["total"], 3);
+    assert_eq!(code, Some(1));
+}
