@@ -1003,12 +1003,12 @@ final class Output
         return self::relayOnTop() ? null : '出力バッファを数多く開いたまま残し、閉じきれませんでした';
     }
 
-    /**
-     * テスト1件を始める。開始の区切りを書く。中継のバッファは一番上にある(テストの外の処理の後は
-     * `settle()` が、テストの後は `end()` が、そうしている。できなければ、ワーカーを作り直している)。
-     */
+    /** テスト1件を始める。中継のバッファが一番上に無ければ開き、開始の区切りを書く。 */
     public static function begin(): void
     {
+        if (!self::relayOnTop()) {
+            self::openRelay();
+        }
         fwrite(self::$out, self::$start);
     }
 
