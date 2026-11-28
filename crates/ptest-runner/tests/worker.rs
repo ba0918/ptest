@@ -2830,8 +2830,8 @@ fn handler_operations_that_remove_a_ptest_handler_with_a_bootstrap_handler_resta
 }
 
 #[test]
-fn warning_after_the_test_removed_every_handler_is_counted_until_the_end_only_for_one_extra_removal()
- {
+fn warning_after_one_extra_removal_and_in_the_test_after_one_that_removed_every_handler_is_counted()
+{
     let project = Project::new();
     let mut session = project.tests(
         "#[Test] function once(): void { restore_error_handler(); $a = []; $a['x']; assert_true(true); }\n\
