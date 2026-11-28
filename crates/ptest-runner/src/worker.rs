@@ -119,11 +119,6 @@ struct Process {
 }
 
 impl Worker {
-    /// ワーカーを起動し、接続されるまで待つ。
-    pub fn start(config: &WorkerConfig, number: usize) -> Result<Worker, WorkerError> {
-        Worker::start_unless(config, number, &|| false)
-    }
-
     /// ワーカーを起動し、接続されるまで待つ。待つ間に `abandon` が true を返したら(実行を中止するとき)、
     /// 接続した後のワーカーと同じく、少し待ってから止める。接続は、このワーカーだけのソケットで待つ。
     pub fn start_unless(
