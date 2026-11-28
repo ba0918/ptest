@@ -1,6 +1,7 @@
 //! 本物の php ワーカーを起動し、やり取りの形式でテストを実行させて、返ってきた結果を確かめる。
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -76,6 +77,13 @@ impl Project {
     /// ワーカーを起動する。接続を `REPLY_LIMIT` まで待つ。
     fn start(&self, number: usize) -> Worker {
         start_within_limit(&self.config(), number).expect("ワーカーを起動できる")
+    }
+
+    /// 実行できるファイルを書く。
+    fn executable(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.file(relative, text);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+        path
     }
 
     fn worker_output(&self) -> String {
@@ -682,6 +690,42 @@ fn process_started_by_a_test_that_reads_standard_input_does_not_take_the_instruc
     assert_eq!(cat.failures, Vec::new(), "{cat:?}");
     assert_eq!(next.failures, Vec::new(), "{next:?}");
     session.quit();
+}
+
+#[test]
+fn php_that_cannot_be_started_is_a_spawn_error() {
+    let project = Project::new();
+    let mut config = project.config();
+    config.php = project.dir.path().join("no-such-php").display().to_string();
+
+    let started = start_within_limit(&config, 1);
+
+    match started {
+        Err(WorkerError::Spawn(_)) => {}
+        Err(error) => panic!("{}", describe(&error)),
+        Ok(_) => panic!("起動できないはずの php で起動できた"),
+    }
+}
+
+#[test]
+fn worker_that_ends_before_connecting_is_an_exit_with_its_status_and_output() {
+    let project = Project::new();
+    let mut config = project.config();
+    config.php = project
+        .executable("php.sh", "#!/bin/sh\necho gone >&2\nexit 3\n")
+        .display()
+        .to_string();
+
+    let started = start_within_limit(&config, 1);
+
+    match started {
+        Err(WorkerError::Exited { status, output }) => {
+            assert_eq!(status.and_then(|s| s.code()), Some(3));
+            assert_eq!(output, b"gone\n");
+        }
+        Err(error) => panic!("{}", describe(&error)),
+        Ok(_) => panic!("接続しないワーカーを起動できたことになった"),
+    }
 }
 
 #[test]
