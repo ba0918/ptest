@@ -87,7 +87,15 @@ impl Splitter {
                     self.pending = data[candidate..].to_vec();
                     return;
                 }
-                Found::Nothing => at = candidate + 1,
+                // 0 が続くときは、区切りが始まりうるのは続きの最後の 0 だけなので、そこまで飛ばす
+                Found::Nothing => {
+                    at = candidate
+                        + data[candidate + 1..]
+                            .iter()
+                            .take_while(|&&b| b == 0)
+                            .count()
+                            .max(1);
+                }
             }
         }
         self.emit(&data[from..], outside);
@@ -125,6 +133,11 @@ impl Splitter {
 
     /// `rest`(0 のバイトで始まる)の先頭が区切りか。
     fn separator_at(&self, rest: &[u8]) -> Found {
+        // 区切りは `\0p` で始まる。0 のバイトが続く出力(`/dev/zero` など)では、0 のたびに全ての区切りと
+        // 比べると、1 バイトごとに比べることになり遅い
+        if rest.get(1).is_some_and(|&next| next != b'p') {
+            return Found::Nothing;
+        }
         let mut partial = false;
         for (mark, separator) in &self.separators {
             if rest.starts_with(separator) {
@@ -289,6 +302,35 @@ mod tests {
         assert_eq!(outside, b"beforeafter");
         assert_eq!(splitter.take_finished(), Some(b"in test\n".to_vec()));
         assert_eq!(splitter.take_finished(), None);
+    }
+
+    #[test]
+    fn runs_of_zero_bytes_are_output_and_a_separator_right_after_them_is_recognized() {
+        let zeros = [0u8; 100];
+        let stream = concat(&[
+            &separator("start"),
+            &zeros,
+            b"\0p\0pt\0ptest",
+            &separator("end"),
+            &zeros,
+        ]);
+
+        // 1回で読む場合と、1バイトずつ読む場合
+        for size in [stream.len(), 1] {
+            let mut splitter = Splitter::new(NONCE);
+            let chunks: Vec<&[u8]> = stream.chunks(size).collect();
+
+            let mut outside = feed_all(&mut splitter, &chunks);
+            // 末尾の 0 は区切りの始まりかもしれないので、閉じるまで渡されない
+            splitter.close(&mut |bytes| outside.extend_from_slice(bytes));
+
+            assert_eq!(outside, zeros, "{size}");
+            assert_eq!(
+                splitter.take_finished(),
+                Some(concat(&[&zeros, b"\0p\0pt\0ptest"])),
+                "{size}"
+            );
+        }
     }
 
     #[test]
