@@ -392,6 +392,36 @@ fn test_that_writes_more_than_the_pipe_holds_without_a_newline_finishes_with_its
 }
 
 #[test]
+fn process_left_by_a_test_that_keeps_writing_to_the_worker_output_does_not_stop_the_next_tests() {
+    let project = Project::new();
+    // yes は、ワーカーの標準出力に書き続ける。1行をパイプの容量より長くして、パイプを常に満たす。
+    // pid を書いておき、検査の最後に止める
+    let mut session = project.tests(
+        "#[Test] function leaves(): void { $p = proc_open(['yes', str_repeat('y', 100000)], [], $pipes); file_put_contents('yes-pid', (string) proc_get_status($p)['pid']); fail('x'); }\n\
+         #[Test] function next(): void { echo 'next'; fail('x'); }\n",
+    );
+
+    let started = Instant::now();
+    let leaves = session.result(test("leaves"));
+    let next = session.result(test("next"));
+    let elapsed = started.elapsed();
+    let pid = fs::read_to_string(project.dir.path().join("yes-pid")).unwrap_or_default();
+    let _ignored = std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .status();
+
+    assert_eq!(kinds(&leaves), vec![FailureKind::Assertion]);
+    // 残したプロセスの書いた内容は、どのテストの出力になるかを保証しない
+    assert!(
+        next.output.windows(4).any(|w| w == b"next"),
+        "{:?}",
+        next.output.len()
+    );
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    session.worker.kill();
+}
+
+#[test]
 fn output_after_an_echo_does_not_make_header_or_session_start_warn_in_the_next_test() {
     let project = Project::new();
     let mut session = project.tests(

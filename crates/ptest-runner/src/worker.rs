@@ -148,7 +148,7 @@ impl Worker {
             forwarders.push(forward(stderr, number, config, &tail));
         }
         let pipe = match child.stdout.take().map(nonblocking).transpose() {
-            Ok(pipe) => pipe,
+            Ok(pipe) => pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
             Err(error) => {
                 let _ignored = child.kill();
                 let _ignored = child.wait();
@@ -390,13 +390,16 @@ impl Process {
 /// 1回の読み取りで読むバイト数の上限。パイプの容量と同じにする。
 const PIPE_READ_BYTES: usize = 64 * 1024;
 
+/// 標準出力を続けて読む回数の上限(1 MiB)。
+const READS_AT_ONCE: usize = 16;
+
 /// ワーカーの標準出力。読むのは、結果を受け取ったとき、返事を待つ時間が短い上限を超えたとき、
 /// ワーカーが終わったときだけで、読むために眠って待たない(眠っている読み手を起こす書き込みは、
 /// 書く側に時間がかかり、ワーカーはテストごとに区切りを書くため)。パイプに書かれた内容は、読むまで
 /// カーネルの中にあるので、ワーカーが終わっても失われない。
 struct Stdout {
     /// 読むものが無ければ待たずに戻るパイプ。閉じたら `None`。
-    pipe: Option<File>,
+    pipe: Option<Box<dyn Read + Send>>,
     splitter: Splitter,
     number: usize,
     output: Arc<dyn OutputSink>,
@@ -413,7 +416,8 @@ enum Drained {
 
 impl Stdout {
     /// 今読めるものを読む。1回の読み取りでパイプの容量より少なく読めたら、それで読み終えたとみなす
-    /// (読むものが無いことを確かめる読み取りを省く)。
+    /// (読むものが無いことを確かめる読み取りを省く)。テストが残したプロセスが書き続けても戻るよう、
+    /// 1回に読む回数には上限がある。
     fn read_available(&mut self) -> Drained {
         let mut drained = Drained::Nothing;
         let Stdout {
@@ -425,7 +429,10 @@ impl Stdout {
             buffer,
         } = self;
         let mut outside = |bytes: &[u8]| pass_outside(*number, output, tail, bytes);
-        while let Some(pipe) = slot {
+        for _ in 0..READS_AT_ONCE {
+            let Some(pipe) = slot else {
+                break;
+            };
             match pipe.read(buffer) {
                 Ok(0) => {
                     *slot = None;
@@ -457,10 +464,12 @@ impl Stdout {
             if let Some(output) = self.splitter.take_finished() {
                 return Some(output);
             }
+            if started.elapsed() > END_WAIT {
+                return None;
+            }
             if self.read_available() == Drained::Nothing {
-                if self.pipe.is_none() || started.elapsed() > END_WAIT {
-                    return None;
-                }
+                // 閉じたパイプには、もう届かない
+                self.pipe.as_ref()?;
                 std::thread::sleep(BUSY_INTERVAL);
             }
         }
@@ -803,6 +812,52 @@ impl OutputSink for CollectedOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 読むたびに、渡された領域を全て埋める(書き続けるプロセスがパイプを満たし続ける場合)。
+    struct AlwaysFull;
+
+    impl Read for AlwaysFull {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            buf.fill(b'z');
+            Ok(buf.len())
+        }
+    }
+
+    /// 渡されたものを捨てる。
+    struct Discard;
+
+    impl OutputSink for Discard {
+        fn write(&self, _worker: usize, _bytes: &[u8]) {}
+    }
+
+    fn stdout_of(pipe: impl Read + Send + 'static) -> Stdout {
+        Stdout {
+            pipe: Some(Box::new(pipe)),
+            splitter: Splitter::new("n"),
+            number: 1,
+            output: Arc::new(Discard),
+            tail: Arc::new(Mutex::new(Vec::new())),
+            buffer: vec![0; PIPE_READ_BYTES],
+        }
+    }
+
+    #[test]
+    fn reading_a_pipe_that_stays_full_returns() {
+        let mut stdout = stdout_of(AlwaysFull);
+
+        assert_eq!(stdout.read_available(), Drained::Some);
+    }
+
+    #[test]
+    fn output_of_a_result_whose_end_does_not_arrive_in_a_pipe_that_stays_full_is_given_up() {
+        let mut stdout = stdout_of(AlwaysFull);
+        let started = Instant::now();
+
+        let output = stdout.result_output();
+
+        assert_eq!(output, None);
+        assert!(started.elapsed() < END_WAIT * 2, "{:?}", started.elapsed());
+    }
 
     fn refused(what: &str) -> io::Result<&'static str> {
         Err(io::Error::new(
