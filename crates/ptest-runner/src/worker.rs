@@ -409,7 +409,7 @@ impl Process {
     }
 }
 
-/// 1回の読み取りで読むバイト数の上限。パイプの容量と同じにする。
+/// 1回の読み取りで読むバイト数の上限。パイプの既定の容量と同じにする。
 const PIPE_READ_BYTES: usize = 64 * 1024;
 
 /// 標準出力を続けて読む回数の上限(1 MiB)。
@@ -650,10 +650,28 @@ fn pass_outside(number: usize, output: &Arc<dyn OutputSink>, tail: &Mutex<Vec<u8
 /// この設定をする関数が無いので、ソケットとして包んで設定する(設定に使う ioctl の FIONBIO は、
 /// パイプにも同じく働く)。
 fn nonblocking(stdout: ChildStdout) -> io::Result<File> {
+    widen(&stdout);
     let socket = UnixStream::from(OwnedFd::from(stdout));
     socket.set_nonblocking(true)?;
     Ok(File::from(OwnedFd::from(socket)))
 }
+
+/// ワーカーの標準出力のパイプに頼む容量。Linux の既定の上限(`/proc/sys/fs/pipe-max-size`)と同じにする。
+#[cfg(target_os = "linux")]
+const PIPE_BYTES: usize = 1024 * 1024;
+
+/// パイプの容量を、既定の 64 KiB から `PIPE_BYTES` に広げる。`fwrite(STDOUT, ...)` や、標準出力を引き継いだ
+/// プロセスの書き込みは、ワーカーが量を数えられず、容量を超えると `Ticker` が読むまで止まる。広げて
+/// おくと、`PIPE_BYTES` までの出力は止まらない。上限を下げてある環境や、ユーザーごとのパイプの上限に
+/// 達している環境では広がらないが、容量が元のままでも動きは正しいので、失敗は無視する。
+#[cfg(target_os = "linux")]
+fn widen(stdout: &ChildStdout) {
+    let _ = rustix::pipe::fcntl_setpipe_size(stdout, PIPE_BYTES);
+}
+
+/// パイプの容量を変える方法が無い環境では、何もしない。
+#[cfg(not(target_os = "linux"))]
+fn widen(_stdout: &ChildStdout) {}
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -971,6 +989,32 @@ impl OutputSink for CollectedOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 上限(`pipe-max-size`)が `PIPE_BYTES` 以上の環境で、ワーカーの標準出力のパイプが広がっていること。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdout_pipe_of_a_worker_is_widened_to_one_mebibyte() {
+        let limit: usize = std::fs::read_to_string("/proc/sys/fs/pipe-max-size")
+            .expect("read pipe-max-size")
+            .trim()
+            .parse()
+            .expect("pipe-max-size is a number");
+        if limit < PIPE_BYTES {
+            return;
+        }
+        let mut child = ProcessCommand::new("true")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let pipe = nonblocking(stdout).expect("set non-blocking");
+        child.wait().expect("wait for true");
+
+        assert_eq!(
+            rustix::pipe::fcntl_getpipe_size(&pipe).expect("read the pipe size"),
+            PIPE_BYTES
+        );
+    }
 
     /// 読むたびに、渡された領域を全て埋める(書き続けるプロセスがパイプを満たし続ける場合)。
     struct AlwaysFull;
