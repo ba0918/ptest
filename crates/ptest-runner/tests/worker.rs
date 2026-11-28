@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use ptest_runner::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, NoticeKind, Reply, TestRequest,
@@ -46,9 +47,11 @@ impl Project {
                 fail_on_warning,
             })
             .expect("指示を送れる");
+        let deadline = deadline(&worker);
         let mut session = Session {
             worker,
             notices: Vec::new(),
+            _deadline: deadline,
         };
         assert_eq!(session.next(), Reply::Ready);
         session
@@ -59,16 +62,20 @@ impl Project {
         session
     }
 
-    fn start(&self, number: usize) -> Worker {
+    fn config(&self) -> WorkerConfig {
         let library =
             ptest_runner::library::export(self.dir.path()).expect("ライブラリを書き出せる");
-        let config = WorkerConfig {
+        WorkerConfig {
             php: "php".to_owned(),
             root: self.dir.path().to_path_buf(),
             library,
             output: Arc::clone(&self.output) as Arc<_>,
-        };
-        Worker::start(&config, number).expect("ワーカーを起動できる")
+        }
+    }
+
+    /// ワーカーを起動する。接続を `REPLY_LIMIT` まで待つ。
+    fn start(&self, number: usize) -> Worker {
+        start_within_limit(&self.config(), number).expect("ワーカーを起動できる")
     }
 
     fn worker_output(&self) -> String {
@@ -80,6 +87,7 @@ struct Session {
     worker: Worker,
     /// 受け取った deprecation と warning。
     notices: Vec<Notice>,
+    _deadline: Deadline,
 }
 
 impl Session {
@@ -145,6 +153,45 @@ impl Session {
             .iter()
             .filter(|n| n.kind == NoticeKind::Warning)
             .collect()
+    }
+}
+
+/// ワーカーの接続と返事を待つ上限。過ぎたら検査を失敗にする。
+const REPLY_LIMIT: Duration = Duration::from_secs(30);
+
+/// `config` でワーカーを起動する。接続を `REPLY_LIMIT` まで待ち、過ぎたら止める。
+fn start_within_limit(config: &WorkerConfig, number: usize) -> Result<Worker, WorkerError> {
+    let started = Instant::now();
+    Worker::start_unless(config, number, &|| started.elapsed() > REPLY_LIMIT)
+}
+
+/// `worker` の返事を待つ上限を決める。過ぎたら接続を切るので、返事を待っている側は失敗する。
+fn deadline(worker: &Worker) -> Deadline {
+    let stopper = worker.stopper().expect("止めるためのものを作れる");
+    let (cancel, cancelled) = mpsc::channel::<()>();
+    let watcher = std::thread::spawn(move || {
+        if cancelled.recv_timeout(REPLY_LIMIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+            stopper.stop();
+        }
+    });
+    Deadline {
+        cancel: Some(cancel),
+        watcher: Some(watcher),
+    }
+}
+
+/// 返事を待つ上限。手放すと、上限を取り消す。
+struct Deadline {
+    cancel: Option<mpsc::Sender<()>>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(watcher) = self.watcher.take() {
+            let _ignored = watcher.join();
+        }
     }
 }
 
@@ -598,6 +645,42 @@ fn bootstrap_reads_ptest_worker_and_runs_before_the_test_file() {
     let result = session.result(test("reads"));
 
     assert_eq!(result.failures, Vec::new(), "{result:?}");
+    session.quit();
+}
+
+#[test]
+fn standard_input_seen_by_the_test_is_empty() {
+    let project = Project::new();
+    // 標準入力が /dev/null でなければ、読む前に失敗する(読むと、空でない標準入力では待ち続ける)
+    let mut session = project.tests(
+        "#[Test] function reads_stdin(): void {\n\
+         assert_eq('/dev/null', readlink('/proc/self/fd/0'));\n\
+         assert_eq(false, fgets(STDIN));\n\
+         assert_true(feof(STDIN));\n\
+         assert_eq('', file_get_contents('php://stdin'));\n\
+         }\n",
+    );
+
+    let result = session.result(test("reads_stdin"));
+
+    assert_eq!(result.failures, Vec::new(), "{result:?}");
+    session.quit();
+}
+
+#[test]
+fn process_started_by_a_test_that_reads_standard_input_does_not_take_the_instructions() {
+    let project = Project::new();
+    // 標準入力が空でなければ、cat は 5 秒で止められ、読んだものを返す
+    let mut session = project.tests(
+        "#[Test] function runs_cat(): void { exec('timeout 5 cat', $lines, $code); assert_eq([], $lines); assert_eq(0, $code); }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+
+    let cat = session.result(test("runs_cat"));
+    let next = session.result(test("next"));
+
+    assert_eq!(cat.failures, Vec::new(), "{cat:?}");
+    assert_eq!(next.failures, Vec::new(), "{next:?}");
     session.quit();
 }
 
