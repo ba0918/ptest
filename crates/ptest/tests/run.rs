@@ -1759,42 +1759,69 @@ fn tests_run_correctly_with_spin_off() {
     tests_run_correctly_with_spin("off");
 }
 
-/// 自分自身を指すオブジェクトを残し、そのデストラクタで `fail()` を呼ぶテストと、その次のテスト。
-const LEAVES_A_FAILING_LOOP: &str = "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { fail('from destructor'); } }\n\
-    #[Test] function leaves(): void { new Loop(); assert_true(true); }\n\
-    #[Test] function next(): void { assert_true(true); }\n";
+/// 自分自身を指すオブジェクトを残すテストと、その次のテスト。デストラクタは `$action`(`fail`、`throw`、
+/// `warn`、`echo`)をする。`echo` のテストは、出力を見るために本体で失敗させる。
+fn leaves_a_loop(action: &str) -> String {
+    let destructor = match action {
+        "fail" => "fail('from destructor');",
+        "throw" => "throw new \\RuntimeException('from destructor');",
+        "warn" => "trigger_error('from destructor', E_USER_WARNING);",
+        _ => "echo 'from destructor';",
+    };
+    let end = if action == "echo" {
+        "fail('body');"
+    } else {
+        "assert_true(true);"
+    };
+    format!(
+        "final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ {destructor} }} }}\n\
+         #[Test] function leaves(): void {{ new Loop(); {end} }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    )
+}
 
-/// `LEAVES_A_FAILING_LOOP` を実行し、デストラクタの失敗が残したテストの結果になり、次のテストが成功すること。
-fn assert_failing_loop_fails_the_test_that_left_it(project: &Project) {
-    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+/// デストラクタの動きごとに、`setup` で整えたプロジェクトで `leaves_a_loop` を実行し、デストラクタの
+/// 失敗、warning、出力が残したテストの結果になり、次のテストが成功すること。
+fn assert_loops_belong_to_the_test_that_left_them(setup: &dyn Fn(&Project)) {
+    for action in ["fail", "throw", "warn", "echo"] {
+        let project = Project::new().tests("A", &leaves_a_loop(action));
+        setup(&project);
 
-    let leaves = test_line(&lines, "T\\A\\leaves");
-    assert_eq!(kinds(leaves), vec!["cleanup"], "{leaves}");
-    assert_eq!(
-        test_line(&lines, "T\\A\\next")["status"],
-        "passed",
-        "{lines:?}"
-    );
-    assert_eq!(code, Some(1));
+        let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+        let leaves = test_line(&lines, "T\\A\\leaves");
+        let expected = match action {
+            "fail" | "throw" => vec!["cleanup"],
+            "warn" => vec!["warning"],
+            _ => vec!["assertion"],
+        };
+        assert_eq!(kinds(leaves), expected, "{action}: {leaves}");
+        if action == "echo" {
+            assert_eq!(leaves["output"], "from destructor", "{action}: {leaves}");
+        }
+        assert_eq!(
+            test_line(&lines, "T\\A\\next")["status"],
+            "passed",
+            "{action}: {lines:?}"
+        );
+        assert_eq!(code, Some(1));
+    }
 }
 
 #[test]
-fn destructor_of_an_object_pointing_to_itself_that_fails_fails_the_test_that_left_it() {
-    let project = Project::new().tests("A", LEAVES_A_FAILING_LOOP);
-
-    assert_failing_loop_fails_the_test_that_left_it(&project);
+fn destructor_of_an_object_pointing_to_itself_belongs_to_the_test_that_left_it() {
+    assert_loops_belong_to_the_test_that_left_them(&|_| {});
 }
 
 #[test]
-fn destructor_of_an_object_pointing_to_itself_fails_the_test_that_left_it_when_php_disables_the_collector()
+fn destructor_of_an_object_pointing_to_itself_belongs_to_the_test_that_left_it_when_php_disables_the_collector()
  {
-    let project = Project::new().tests("A", LEAVES_A_FAILING_LOOP);
-    use_php_wrapper(
-        project.dir.path(),
-        "#!/bin/sh\nexec php -d zend.enable_gc=0 \"$@\"\n",
-    );
-
-    assert_failing_loop_fails_the_test_that_left_it(&project);
+    assert_loops_belong_to_the_test_that_left_them(&|project| {
+        use_php_wrapper(
+            project.dir.path(),
+            "#!/bin/sh\nexec php -d zend.enable_gc=0 \"$@\"\n",
+        );
+    });
 }
 
 /// 捨てられるたびに、自分を指す新しいオブジェクトを作るクラス。循環参照の回収が終わらない。php が
@@ -1971,4 +1998,38 @@ fn test_that_removes_the_ptest_handler_with_a_bootstrap_handler_passes_and_the_w
         assert_eq!(consistent_summary(&lines)["workers"], 1);
         assert_eq!(code, Some(1));
     }
+}
+
+#[test]
+fn text_shows_the_harness_failure_with_its_explanation() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function leaves(): void { ob_start(null, 0, 0); assert_true(true); }\n",
+    );
+
+    let (stdout, _, code) = text(&project, &[]);
+
+    for expected in ["T\\A\\leaves", "harness", "出力バッファ", "作り直しました"] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_after_one_that_closed_the_ptest_buffer_and_wrote_runs_on_a_new_worker_with_only_its_own_output()
+ {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function closes(): void { echo 'before'; ob_end_flush(); echo 'after'; fail('x'); }\n\
+         #[Test] function next(): void { echo 'next'; fail('x'); }\n",
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
+
+    let closes = test_line(&lines, "T\\A\\closes");
+    assert_eq!(kinds(closes), vec!["assertion", "harness"], "{closes}");
+    assert_eq!(closes["output"], "beforeafter");
+    assert_eq!(test_line(&lines, "T\\A\\next")["output"], "next");
+    assert!(!stderr.contains("after"), "{stderr}");
+    assert_eq!(code, Some(1));
 }
