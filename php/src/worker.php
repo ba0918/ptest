@@ -356,8 +356,9 @@ final class Worker
         $token = (string) getenv('PTEST_TOKEN');
         $separator = (string) getenv('PTEST_SEPARATOR');
         $spin = getenv('PTEST_SPIN') === '1';
+        Cycles::configure((string) getenv('PTEST_COLLECT_LIMITS'));
         // テストから見える環境に、やり取りの情報を残さない
-        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN'] as $name) {
+        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN', 'PTEST_COLLECT_LIMITS'] as $name) {
             putenv($name);
             unset($_ENV[$name], $_SERVER[$name]);
         }
@@ -441,11 +442,259 @@ final class Worker
     }
 }
 
+/**
+ * テストの境界での循環参照の回収。
+ *
+ * ふだんは境界ごとに回収する。テストが生き続ける大きなオブジェクトに触ると、回収はそこから届く全ての
+ * オブジェクトをたどるので、何も回収しないのに時間がかかる。直前の回収が何も回収せずに `$slowNs` を
+ * 超え、そうした回収の時間の合計がワーカーの経過時間の `$sharePercent` % を超えている間は、境界の
+ * 回収を省く(省いた状態)。省いた状態では、前のテストのごみのデストラクタが次のテストの本体の中で
+ * 動かないよう、PHP の自動の回収を止める。回収したときに、何かを回収したら、ふだんの状態に戻る。
+ *
+ * 省いた状態から出るのは、境界の回収(上の条件を満たさなくなったとき、可能性のある根が `ROOTS_LIMIT`
+ * 個以上溜まったとき、使っているメモリが `MEMORY_GROWTH` 以上増えたとき)と、ファイルの最後のテストと、作り直すワーカーの最後のテストで行う回収である。
+ * ワーカーが終了するときにデストラクタが動くと、どのテストの結果にもならないため。
+ * その回収で表に出た失敗には、省いたテストの範囲を説明に足し(`Runtime::$deferred`)、出力は前後に
+ * 説明の行を付けて書く。
+ */
+final class Cycles
+{
+    /** 回収を繰り返す回数の上限。 */
+    public const ROUNDS = 10;
+
+    /**
+     * 省いた状態でも、可能性のある根(`gc_status()` の `roots`)がこの数以上溜まったら回収する。PHP の
+     * 自動の回収が最初に動く数と同じにして、ごみがテストをまたいで溜まり続けないようにする。
+     */
+    private const ROOTS_LIMIT = 10_000;
+
+    /**
+     * 省いた状態でも、省き始めた時より使っているメモリ(`memory_get_usage()`)がこのバイト数以上増えたら
+     * 回収する。根の数は、ごみの大きさを表さないため。
+     */
+    private const MEMORY_GROWTH = 8 * 1024 * 1024;
+
+    /** 省き始めた時に使っていたメモリ。 */
+    private static int $memory = 0;
+
+    /** 何も回収しなかった回収が、これを超えたら時間がかかったとみなす(ナノ秒)。 */
+    private static int $slowNs = 50_000;
+
+    /** 時間がかかった回収の時間の合計が、経過時間のこの割合(%)を超えている間は省く。 */
+    private static int $sharePercent = 10;
+
+    /** 最初の境界の時刻。 */
+    private static ?int $since = null;
+
+    /** 時間がかかり、何も回収しなかった回収の時間の合計。 */
+    private static int $spent = 0;
+
+    /** 直前の回収の時間。何かを回収したら 0。 */
+    private static int $last = 0;
+
+    /** 回収を省いた最初のテスト、最後のテスト、その件数。省いていなければ `$first` が null。 */
+    private static ?string $first = null;
+    private static string $latest = '';
+    private static int $count = 0;
+
+    /** 省き始める前に、PHP の自動の回収が有効だったか。省いた状態から出るときに戻す。 */
+    private static bool $automatic = true;
+
+    /** 省いた範囲の後に行った回収の説明。`harness` の失敗の説明に足す。 */
+    private static string $lastNote = '';
+
+    /**
+     * ワーカーの起動時に、`PTEST_COLLECT_LIMITS`(`時間:割合`)があれば、省く条件をそれにする。検査で
+     * 省いた状態を作るための設定で、テストから見える環境には残さない。
+     */
+    public static function configure(string $limits): void
+    {
+        if (preg_match('/^(\d+):(\d+)$/', $limits, $match) === 1) {
+            self::$slowNs = (int) $match[1];
+            self::$sharePercent = (int) $match[2];
+        }
+    }
+
+    /** 回収を省いたテストがあり、まだ回収していないか。 */
+    public static function pending(): bool
+    {
+        return self::$first !== null;
+    }
+
+    /**
+     * テスト1件の開始時に呼ぶ。省いた状態なら、テストが前のテストで自動の回収を有効にしていても止め、
+     * 回収の回数を覚える(テストの中で回収が動いたかを `TestRun::record()` が見る)。
+     */
+    public static function begin(): void
+    {
+        if (self::$first === null) {
+            return;
+        }
+        if (\gc_enabled()) {
+            self::$automatic = true;
+            \gc_disable();
+        }
+        Runtime::$deferred = self::describe();
+        Runtime::$runs = \gc_status()['runs'];
+    }
+
+    /**
+     * 組 `$case` の境界の回収。`$force` は省かずに回収するか。省いたら true、回収したら、決まった回数の
+     * 中で終わったかを返す。
+     *
+     * @param \Closure(\Throwable): void $failed
+     */
+    public static function boundary(TestFunction $function, ?int $case, bool $force, \Closure $failed): bool
+    {
+        $now = \hrtime(true);
+        self::$since ??= $now;
+        if (
+            !$force
+            && self::$last > self::$slowNs
+            && self::$spent * 100 > ($now - self::$since) * self::$sharePercent
+            && \gc_status()['roots'] < self::ROOTS_LIMIT
+            && (self::$first === null || \memory_get_usage() - self::$memory < self::MEMORY_GROWTH)
+        ) {
+            $name = $function->name($case);
+            if (self::$first === null) {
+                self::$first = $name;
+                self::$memory = \memory_get_usage();
+                self::$automatic = \gc_enabled();
+                \gc_disable();
+            }
+            self::$latest = $name;
+            self::$count++;
+            self::$lastNote = '';
+            return true;
+        }
+        if (self::$first !== null) {
+            return self::collect($failed);
+        }
+        // ふだんの回収。多くのテストで通るので、関数を呼ばずにここで繰り返す
+        self::$lastNote = '';
+        for ($round = 0; $round < self::ROUNDS; $round++) {
+            try {
+                if (\gc_collect_cycles() === 0) {
+                    if ($round === 0) {
+                        self::$last = \hrtime(true) - $now;
+                        if (self::$last > self::$slowNs) {
+                            self::$spent += self::$last;
+                        }
+                    } else {
+                        self::$last = 0;
+                    }
+                    return true;
+                }
+            } catch (\Throwable $error) {
+                $failed($error);
+            }
+        }
+        self::$last = 0;
+        return false;
+    }
+
+    /**
+     * 回収を省いたテストがあれば、テストの後のエラーハンドラを戻した後で回収する(作り直すワーカーの最後の
+     * テストと、組を実行しなかった結果)。warning は `$test` に数える。決まった回数の中で終わったかを返す。
+     *
+     * @param \Closure(\Throwable): void $failed
+     */
+    public static function late(TestRun $test, \Closure $failed): bool
+    {
+        if (self::$first === null) {
+            return true;
+        }
+        \set_error_handler(Errors::inside($test), Errors::HANDLED);
+        $done = self::collect($failed);
+        \restore_error_handler();
+        return $done;
+    }
+
+    /** 直前の回収が、省いた範囲の後に行ったものなら、その説明。そうでなければ空。 */
+    public static function note(): string
+    {
+        return self::$lastNote;
+    }
+
+    /**
+     * 回収を省いたテストの後の回収。表に出た失敗の説明に、省いた範囲を足し、出力は前後に説明の行を
+     * 付けて書く。
+     *
+     * @param \Closure(\Throwable): void $failed
+     */
+    private static function collect(\Closure $failed): bool
+    {
+        $range = self::range();
+        $note = self::describe();
+        Runtime::$deferred = $note;
+        $done = Output::bracketed(
+            static fn (): bool => self::rounds($failed, \hrtime(true)),
+            "[ptest: 以下は、{$range}で省いていた循環参照の回収で動いたデストラクタの出力です。このテストか、それらのテストが残したオブジェクトのものかもしれません]\n",
+            "\n[ptest: 以上が、省いていた回収で動いたデストラクタの出力です]\n",
+        );
+        Runtime::$deferred = null;
+        self::$first = null;
+        self::$count = 0;
+        self::$lastNote = $note;
+        if (self::$automatic) {
+            \gc_enable();
+        }
+        return $done;
+    }
+
+    /** 回収を省いたテストの範囲。 */
+    private static function range(): string
+    {
+        return self::$count === 1
+            ? 'テスト ' . self::$first . ' の後'
+            : 'テスト ' . self::$first . ' から ' . self::$latest . ' までの ' . self::$count . ' 件の後';
+    }
+
+    /** 回収を省いた後に表に出た失敗の説明に足す文。 */
+    private static function describe(): string
+    {
+        return '(ptest は、' . self::range() . 'で、循環参照の回収を、時間がかかり何も回収しなかったので省いていました。'
+            . 'これは、このテストか、それらのテストが残したオブジェクトのデストラクタで起きたものかもしれません)';
+    }
+
+    /**
+     * 回収した数が 0 になるまで、最大 `ROUNDS` 回回収する。投げた回は、まだ回収するものがあるとみなす。
+     * `$start` からの時間を、省くかどうかの判断に使う。
+     *
+     * @param \Closure(\Throwable): void $failed
+     */
+    private static function rounds(\Closure $failed, int $start): bool
+    {
+        $found = false;
+        $done = false;
+        for ($round = 0; $round < self::ROUNDS; $round++) {
+            try {
+                if (\gc_collect_cycles() === 0) {
+                    $done = true;
+                    break;
+                }
+            } catch (\Throwable $error) {
+                $failed($error);
+            }
+            $found = true;
+        }
+        if ($found) {
+            self::$last = 0;
+        } else {
+            self::$last = \hrtime(true) - $start;
+            if (self::$last > self::$slowNs) {
+                self::$spent += self::$last;
+            }
+        }
+        return $done;
+    }
+}
+
 /** 本体が指示したテスト関数1つ。組があれば、組ごとに実行する。 */
 final class TestFunction
 {
     /** テストの境界で、循環参照の回収を繰り返す回数の上限。 */
-    private const COLLECT_ROUNDS = 10;
+    private const COLLECT_ROUNDS = Cycles::ROUNDS;
 
     private string $function;
     /** @var list<string> */
@@ -453,11 +702,16 @@ final class TestFunction
     private ?string $throws;
     /** @var array<string, mixed> */
     private array $cases;
+    /** このファイルで最後に実行するテスト関数か。最後の組の境界では、回収を省かない。 */
+    private bool $last;
+    /** @var list<string> 組の `[キー]` の中身。分かっていれば。 */
+    private array $labels = [];
 
     /** @param array<string, mixed> $message */
     public function __construct(array $message)
     {
         $this->function = (string) $message['function'];
+        $this->last = (bool) ($message['last'] ?? false);
         $this->beforeEach = array_values(array_map('strval', $message['before_each']));
         $this->throws = $message['throws'] === null ? null : (string) $message['throws'];
         $this->cases = $message['cases'];
@@ -476,7 +730,7 @@ final class TestFunction
         switch ($this->cases['kind']) {
             case 'none':
                 $arguments = [];
-                return $this->runCase($channel, null, $arguments);
+                return $this->runCase($channel, null, $arguments, $this->last);
             case 'listed':
                 return $this->runListed($channel);
             case 'from':
@@ -492,9 +746,9 @@ final class TestFunction
      *
      * @param list<mixed> $arguments
      */
-    private function runCase(Channel $channel, ?int $case, array &$arguments): bool
+    private function runCase(Channel $channel, ?int $case, array &$arguments, bool $force): bool
     {
-        $outcome = $this->execute($arguments);
+        $outcome = $this->execute($arguments, $case, $force);
         $channel->send($this->result($case, $outcome));
         return !$outcome['restart'];
     }
@@ -503,6 +757,7 @@ final class TestFunction
     {
         /** @var list<string> $labels */
         $labels = array_values($this->cases['labels']);
+        $this->labels = $labels;
         $selected = array_values($this->cases['selected']);
         Output::received();
         try {
@@ -527,9 +782,10 @@ final class TestFunction
             ]);
             return true;
         }
+        $final = $selected === [] ? null : $selected[count($selected) - 1];
         foreach ($selected as $index) {
             $arguments = self::take($rows, $index);
-            if (!$this->runCase($channel, $index, $arguments)) {
+            if (!$this->runCase($channel, $index, $arguments, $this->last && $index === $final)) {
                 return false;
             }
         }
@@ -553,6 +809,7 @@ final class TestFunction
             return true;
         }
         $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
+        $this->labels = $cases['labels'];
         $rows = $cases['rows'];
         unset($cases);
         return $this->runRows($channel, $rows);
@@ -595,6 +852,7 @@ final class TestFunction
             return true;
         }
         $channel->send(['type' => 'cases', 'labels' => $labels]);
+        $this->labels = $labels;
         $rows = $cases['rows'];
         unset($cases);
         // 前のワーカーで結果を返した組の値は、テストの引数にならない
@@ -615,6 +873,7 @@ final class TestFunction
     private function runRows(Channel $channel, array &$rows): bool
     {
         $reflection = new \ReflectionFunction($this->function);
+        $final = array_key_last($rows);
         foreach (array_keys($rows) as $index) {
             $count = count($rows[$index]);
             $tooFew = $count < $reflection->getNumberOfRequiredParameters();
@@ -636,11 +895,17 @@ final class TestFunction
                 continue;
             }
             $arguments = self::take($rows, $index);
-            if (!$this->runCase($channel, $index, $arguments)) {
+            if (!$this->runCase($channel, $index, $arguments, $this->last && $index === $final)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /** 組 `$case` のテストの ID。 */
+    public function name(?int $case): string
+    {
+        return $case === null ? $this->function : "{$this->function}[" . ($this->labels[$case] ?? (string) $case) . ']';
     }
 
     /**
@@ -763,7 +1028,7 @@ final class TestFunction
      */
     private function result(?int $case, array $outcome): array
     {
-        return [
+        $result = [
             'type' => 'result',
             'case' => $case,
             'failures' => $outcome['failures'],
@@ -771,6 +1036,10 @@ final class TestFunction
             'restart' => $outcome['restart'],
             'handler' => $outcome['handler'],
         ];
+        if (Cycles::pending()) {
+            $result['deferred'] = true;
+        }
+        return $result;
     }
 
     /**
@@ -781,8 +1050,41 @@ final class TestFunction
      */
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
-        Output::none();
-        $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
+        if (!$this->last || !Cycles::pending()) {
+            Output::none();
+            $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
+            return;
+        }
+        // ファイルの最後のテスト関数で、回収を省いたテストがある。この結果で回収し、表に出た失敗と出力を入れる
+        Output::begin();
+        $test = Runtime::begin();
+        $test->phase = Phase::Cleanup;
+        $test->releasing = true;
+        $test->failures[] = $failure;
+        Cycles::begin();
+        $done = Cycles::late($test, static function (\Throwable $error) use ($test): void {
+            self::caught($test, $error);
+        });
+        if (!$done) {
+            $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
+        }
+        Runtime::end();
+        Output::finish();
+        $channel->send($this->result($case, ['failures' => $test->failures, 'duration_ns' => $durationNs, 'restart' => !$done, 'handler' => null]));
+    }
+
+    /** 回収が決まった回数の中で終わらなかったことの説明。 */
+    private static function unfinished(): string
+    {
+        return '循環参照の回収が ' . self::COLLECT_ROUNDS . ' 回で終わりませんでした(デストラクタが、'
+            . '回収のたびに新しい循環参照を作っていないかを確認してください)' . Cycles::note();
+    }
+
+    /** @param list<string> $problems */
+    private static function harnessMessage(array $problems): string
+    {
+        return 'テストが、ptest の仕組みを元どおりにできない状態を残したので、php ワーカーを'
+            . '作り直しました: ' . implode('。', $problems);
     }
 
     /**
@@ -805,7 +1107,7 @@ final class TestFunction
      * テストの状態(入れ物、片付けのクロージャ、組の値、投げられた例外)は、片付けの区間の中で捨てる。
      * デストラクタの warning と出力はそのテストのものになり、デストラクタが投げた例外は片付けの失敗に
      * なる。組の値は参照で受け取り、ここで捨てる(値で受け取ると、Xdebug などが引数として持ち続ける)。
-     * 循環参照で残ったオブジェクトは、その後に回収する(`collectCycles()`)。static 変数などが持ち続ける
+     * 循環参照で残ったオブジェクトは、その後に回収する(`Cycles`)。static 変数などが持ち続ける
      * オブジェクトのデストラクタは、いつ動くか保証しない。
      *
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
@@ -813,11 +1115,12 @@ final class TestFunction
      * @param list<mixed> $arguments
      * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string}
      */
-    private function execute(array &$arguments): array
+    private function execute(array &$arguments, ?int $case, bool $force): array
     {
         Output::begin();
         $start = hrtime(true);
         $test = Runtime::begin();
+        Cycles::begin();
         $reporting = error_reporting();
         Errors::begin($test);
 
@@ -880,48 +1183,27 @@ final class TestFunction
         Errors::end($failed);
         error_reporting($reporting);
         $problems = [];
-        $collected = self::collectCycles($test);
+        $collected = Cycles::boundary($this, $case, $force, $failed);
         $handler = Errors::finish($failed);
         if (!$collected) {
-            $problems[] = '循環参照の回収が ' . self::COLLECT_ROUNDS . ' 回で終わりませんでした(デストラクタが、'
-                . '回収のたびに新しい循環参照を作っていないかを確認してください)';
+            $problems[] = self::unfinished();
         }
         array_push($problems, ...Output::restored());
+        if (($problems !== [] || $handler !== null) && !Cycles::late($test, $failed)) {
+            // ワーカーを作り直すので、回収を省いたテストがあれば、ここで回収する
+            $problems[] = self::unfinished();
+        }
         Runtime::end();
 
         if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
             $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
         }
         if ($problems !== []) {
-            $test->record([
-                'kind' => 'harness',
-                'message' => 'テストが、ptest の仕組みを元どおりにできない状態を残したので、php ワーカーを'
-                    . '作り直しました: ' . implode('。', $problems),
-            ]);
+            $test->record(['kind' => 'harness', 'message' => self::harnessMessage($problems)]);
         }
         $duration = hrtime(true) - $start;
         Output::finish();
         return ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
-    }
-
-    /**
-     * 循環参照で残ったオブジェクトを、回収した数が 0 になるまで、最大 `COLLECT_ROUNDS` 回回収する。
-     * デストラクタはここで動き、その失敗と出力はテストのものになる。1回の回収で複数のデストラクタが
-     * 投げた例外は、PHP がつないで1つにして投げる。投げた回は、まだ回収するものがあるとみなす。
-     * 決まった回数の中で 0 にならなければ false を返す。
-     */
-    private static function collectCycles(TestRun $test): bool
-    {
-        for ($round = 0; $round < self::COLLECT_ROUNDS; $round++) {
-            try {
-                if (\gc_collect_cycles() === 0) {
-                    return true;
-                }
-            } catch (\Throwable $error) {
-                self::caught($test, $error);
-            }
-        }
-        return false;
     }
 
     /**
@@ -1224,6 +1506,28 @@ final class Output
                 self::$unread = 0;
             }
         }
+    }
+
+    /**
+     * `$step` を実行し、その間に PHP の出力に書かれた内容があれば、`$before` と `$after` で挟んで書く。
+     * `$step` の中で出力バッファの深さが変わったら、挟まずにそのままにする(`restored()` が判定する)。
+     *
+     * @template T
+     * @param \Closure(): T $step
+     * @return T
+     */
+    public static function bracketed(\Closure $step, string $before, string $after): mixed
+    {
+        \ob_start();
+        $level = \ob_get_level();
+        $result = $step();
+        if (\ob_get_level() === $level) {
+            $captured = (string) \ob_get_clean();
+            if ($captured !== '') {
+                self::write($before . $captured . $after);
+            }
+        }
+        return $result;
     }
 
     /** テスト1件を終えた。終わりの区切りを書く。 */

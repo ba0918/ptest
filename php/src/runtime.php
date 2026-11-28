@@ -42,9 +42,23 @@ final class TestRun
         $this->recorded = new \WeakMap();
     }
 
-    /** @param array<string, mixed> $failure */
+    /**
+     * 失敗を記録する。テストの後の循環参照の回収を省いた後で、このテストの開始から回収が動いていたら、
+     * その回収で動いた、前のテストのデストラクタの失敗かもしれないので、そのことを説明に足す
+     * (デストラクタからは起きない、検証なしと ptest の仕組みへの干渉を除く)。
+     *
+     * @param array<string, mixed> $failure
+     */
     public function record(array $failure): void
     {
+        if (
+            Runtime::$deferred !== null
+            && $failure['kind'] !== 'no_assertion'
+            && $failure['kind'] !== 'harness'
+            && \gc_status()['runs'] !== Runtime::$runs
+        ) {
+            $failure['message'] .= Runtime::$deferred;
+        }
         $this->failures[] = $failure;
     }
 
@@ -74,6 +88,15 @@ final class Runtime
 {
     /** 実行中のテスト。テストの外では null。 */
     public static ?TestRun $test = null;
+
+    /**
+     * テストの後の循環参照の回収を省いている間、省いたテストの範囲の説明(失敗の説明に足す形)。省いて
+     * いなければ null。
+     */
+    public static ?string $deferred = null;
+
+    /** 実行中のテストの開始時の、循環参照の回収の回数(`gc_status()` の `runs`)。 */
+    public static int $runs = 0;
 
     /** ライブラリのディレクトリ(末尾に / を付けた実際のパス)。呼び出しの履歴から ptest 自身を除くのに使う。 */
     public static string $libraryDir = '';

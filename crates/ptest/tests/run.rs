@@ -52,9 +52,24 @@ impl Project {
     }
 
     fn jsonl_with_stderr(&self, args: &[&str]) -> (Vec<Value>, Option<i32>, String) {
+        self.jsonl_with_env(args, &[])
+    }
+
+    /// `jsonl_with_stderr` と同じく実行する。ptest の環境に `env` を足す。
+    fn jsonl_with_env(
+        &self,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (Vec<Value>, Option<i32>, String) {
         let mut all = vec!["--format", "jsonl"];
         all.extend_from_slice(args);
-        let output = self.run(&all);
+        let output = bounded(
+            Command::new(env!("CARGO_BIN_EXE_ptest"))
+                .arg("run")
+                .args(&all)
+                .envs(env.iter().copied())
+                .current_dir(self.dir.path()),
+        );
         let stdout = String::from_utf8(output.stdout).expect("標準出力は UTF-8");
         let lines = stdout
             .lines()
@@ -2032,4 +2047,317 @@ fn test_after_one_that_closed_the_ptest_buffer_and_wrote_runs_on_a_new_worker_wi
     assert_eq!(test_line(&lines, "T\\A\\next")["output"], "next");
     assert!(!stderr.contains("after"), "{stderr}");
     assert_eq!(code, Some(1));
+}
+
+/// 何も回収しなかった回収は全て時間がかかったとみなし、それ以降の境界の回収を省く設定。
+const SKIP_COLLECTIONS: [(&str, &str); 1] = [("PTEST_COLLECT_LIMITS", "0:0")];
+
+/// 境界の回収を省き始めるための、何も残さないテスト。
+const WARM: &str = "#[Test] function warm(): void { assert_true(true); }\n";
+
+/// 自分自身を指すオブジェクトを残すテスト `leaves`。デストラクタは `$destructor` を実行する。
+fn leaves_loop(destructor: &str) -> String {
+    format!(
+        "final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ {destructor} }} }}\n\
+         #[Test] function leaves(): void {{ new Loop(); assert_true(true); }}\n"
+    )
+}
+
+/// 省いた回収の後に表に出た失敗の説明に、省いたことと、省いた範囲の最初のテストが書かれていること。
+fn assert_names_skipped_range(message: &Value, first: &str) {
+    let message = message.as_str().expect("message は文字列");
+    assert!(message.contains("省いて"), "{message}");
+    assert!(message.contains(first), "{message}");
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_surfaces_at_the_last_test_of_the_file_with_an_explanation()
+ {
+    for action in ["fail", "throw", "warn", "echo"] {
+        let destructor = match action {
+            "fail" => "fail('from destructor');",
+            "throw" => "throw new \\RuntimeException('from destructor');",
+            "warn" => "trigger_error('from destructor', E_USER_WARNING);",
+            _ => "echo 'from destructor';",
+        };
+        let end = if action == "echo" {
+            "fail('body');"
+        } else {
+            "assert_true(true);"
+        };
+        let project = Project::new().tests(
+            "A",
+            &format!(
+                "{WARM}{}#[Test] function last(): void {{ {end} }}\n",
+                leaves_loop(destructor)
+            ),
+        );
+
+        let (lines, code, _) =
+            project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+        assert_eq!(
+            test_line(&lines, "T\\A\\leaves")["status"],
+            "passed",
+            "{action}: {lines:?}"
+        );
+        let last = test_line(&lines, "T\\A\\last");
+        let failures = last["failures"].as_array().expect("失敗がある");
+        match action {
+            "fail" | "throw" => {
+                assert_eq!(kinds(last), vec!["cleanup"], "{action}: {last}");
+                assert_names_skipped_range(&failures[0]["message"], "T\\A\\leaves");
+            }
+            "warn" => {
+                assert_eq!(kinds(last), vec!["warning"], "{action}: {last}");
+                assert_names_skipped_range(&failures[0]["message"], "T\\A\\leaves");
+            }
+            _ => {
+                assert_eq!(kinds(last), vec!["assertion"], "{action}: {last}");
+                let output = last["output"].as_str().expect("出力がある");
+                assert!(output.contains("from destructor"), "{output}");
+                assert!(
+                    output.contains("省いて") && output.contains("T\\A\\leaves"),
+                    "{output}"
+                );
+            }
+        }
+        assert_eq!(code, Some(1));
+    }
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_does_not_run_inside_the_next_test_body() {
+    // 次のテストは、自動の回収が動く数の循環参照を作る。デストラクタが本体の中で動けば、本体が失敗する
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function next(): void {{ for ($i = 0; $i < 30000; $i++) {{ $o = new \\stdClass(); $o->self = $o; }} assert_true(!file_exists('destructed')); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("file_put_contents('destructed', 'x'); fail('from destructor');")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(test_line(&lines, "T\\A\\leaves")["status"], "passed");
+    let failed: Vec<&Value> = ["T\\A\\next", "T\\A\\last"]
+        .iter()
+        .map(|id| test_line(&lines, id))
+        .filter(|l| l["status"] == "failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{lines:?}");
+    assert_eq!(kinds(failed[0]), vec!["cleanup"], "{}", failed[0]);
+    assert_names_skipped_range(&failed[0]["failures"][0]["message"], "T\\A\\leaves");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_that_collects_cycles_itself_while_collections_are_skipped_has_the_explanation_on_its_failures()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function collects(): void {{ gc_collect_cycles(); assert_true(true); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let collects = test_line(&lines, "T\\A\\collects");
+    assert_eq!(kinds(collects), vec!["assertion"], "{collects}");
+    assert_names_skipped_range(&collects["failures"][0]["message"], "T\\A\\leaves");
+    assert_eq!(test_line(&lines, "T\\A\\last")["status"], "passed");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_surfaces_before_a_worker_is_started_again() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function closes(): void {{ fclose(STDOUT); assert_true(true); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let closes = test_line(&lines, "T\\A\\closes");
+    assert_eq!(kinds(closes), vec!["cleanup", "harness"], "{closes}");
+    assert_names_skipped_range(&closes["failures"][0]["message"], "T\\A\\leaves");
+    assert_eq!(test_line(&lines, "T\\A\\last")["status"], "passed");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_surfaces_on_a_last_test_whose_cases_cannot_be_made()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             function broken(): array {{ throw new \\RuntimeException('no cases'); }}\n\
+             #[Test] #[CasesFrom('broken')] function last(int $x): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let last = test_line(&lines, "T\\A\\last");
+    assert_eq!(kinds(last), vec!["data", "cleanup"], "{last}");
+    assert_names_skipped_range(&last["failures"][1]["message"], "T\\A\\leaves");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn destructors_that_keep_making_cycles_while_collections_are_skipped_are_still_a_harness_failure() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{BREEDER}{WARM}\
+             #[Test] function breeds(): void {{ new Breeder(); assert_true(true); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n"
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let last = test_line(&lines, "T\\A\\last");
+    assert_eq!(kinds(last), vec!["harness"], "{last}");
+    assert_names_skipped_range(&last["failures"][0]["message"], "T\\A\\breeds");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn crash_while_collections_are_skipped_says_that_destructors_left_earlier_did_not_run() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function crashes(): void {{ exit(1); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let crashes = test_line(&lines, "T\\A\\crashes");
+    assert_eq!(kinds(crashes), vec!["crash"], "{crashes}");
+    let message = crashes["failures"][0]["message"]
+        .as_str()
+        .expect("message は文字列");
+    assert!(message.contains("省いて"), "{message}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn run_where_collections_are_skipped_says_so_once_on_stderr() {
+    let project = Project::new()
+        .tests("A", &format!("{WARM}{}", leaves_loop("")))
+        .tests(
+            "B",
+            "#[Test] function warm(): void { assert_true(true); }\n\
+             #[Test] function second(): void { assert_true(true); }\n\
+             #[Test] function third(): void { assert_true(true); }\n",
+        );
+
+    let (lines, code, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "2"], &SKIP_COLLECTIONS);
+
+    let notices: Vec<&str> = stderr.lines().filter(|l| l.contains("省き")).collect();
+    assert_eq!(notices.len(), 1, "{stderr}");
+    assert_eq!(consistent_summary(&lines)["passed"], 5);
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn run_where_collections_are_cheap_says_nothing_about_skipping() {
+    let project = Project::new().tests("A", &format!("{WARM}{}", leaves_loop("")));
+
+    let (_, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
+
+    assert!(!stderr.contains("省き"), "{stderr}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn destructors_left_while_collections_are_skipped_surface_within_their_own_file() {
+    let file = format!(
+        "{WARM}{}#[Test] function end(): void {{ assert_true(true); }}\n",
+        leaves_loop("fail('from destructor');")
+    );
+    let project = Project::new().tests("A", &file).tests("B", &file);
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    for name in ["A", "B"] {
+        let end = test_line(&lines, &format!("T\\{name}\\end"));
+        assert_eq!(kinds(end), vec!["cleanup"], "{end}");
+        assert_names_skipped_range(
+            &end["failures"][0]["message"],
+            &format!("T\\{name}\\leaves"),
+        );
+    }
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_without_assertions_that_collects_cycles_while_collections_are_skipped_is_not_explained_by_destructors()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function collects(): void {{ gc_collect_cycles(); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let collects = test_line(&lines, "T\\A\\collects");
+    assert_eq!(kinds(collects), vec!["no_assertion"], "{collects}");
+    let message = collects["failures"][0]["message"]
+        .as_str()
+        .expect("message は文字列");
+    assert!(!message.contains("省いて"), "{message}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn garbage_left_while_collections_are_skipped_does_not_pile_up_past_the_memory_limit() {
+    let mut tests = String::from(
+        "ini_set('memory_limit', '64M');\n\
+         final class Big { public ?Big $self = null; public string $pad; public function __construct() { $this->self = $this; $this->pad = str_repeat('x', 1048576); } }\n",
+    );
+    tests.push_str(WARM);
+    for i in 0..150 {
+        tests.push_str(&format!(
+            "#[Test] function leaves{i}(): void {{ new Big(); assert_true(true); }}\n"
+        ));
+    }
+    let project = Project::new().tests("A", &tests);
+
+    let (lines, code, _) = project.jsonl_with_env(&["--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 151, "{lines:?}");
+    assert_eq!(code, Some(0));
 }

@@ -272,6 +272,7 @@ fn test(function: &str) -> TestRequest {
         before_each: Vec::new(),
         throws: None,
         cases: CasesRequest::None,
+        last: false,
     }
 }
 

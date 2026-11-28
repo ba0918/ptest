@@ -222,6 +222,8 @@ enum Attempt {
         output: Vec<u8>,
         /// ワーカーが最後に標準出力と標準エラー出力に出した内容。
         last_output: Vec<u8>,
+        /// ワーカーが、前のテストの後の循環参照の回収を省いたまま終わったか。
+        deferred: bool,
     },
     /// 結果を受け取ったが、その出力の終わりの区切りが届かなかったか、ワーカーが作り直しを求めた。この
     /// ワーカーでは続けない。
@@ -429,7 +431,7 @@ impl Driver<'_> {
             // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
             // 終わらせて、最後の区切りの後に書いた内容は捨てる
             let ended = live.take();
-            let (status, elapsed, received, mut output, last_output) = match attempt {
+            let (status, elapsed, received, mut output, last_output, deferred) = match attempt {
                 Attempt::Done => return Ok(()),
                 Attempt::Restart => {
                     if let Some(ended) = ended {
@@ -447,7 +449,8 @@ impl Driver<'_> {
                     received,
                     output,
                     last_output,
-                } => (status, elapsed, received, output, last_output),
+                    deferred,
+                } => (status, elapsed, received, output, last_output, deferred),
             };
             let lost = match progress.ended(received) {
                 AfterEnd::Retry => continue,
@@ -468,7 +471,7 @@ impl Driver<'_> {
                 let (case, failure, duration, output) = match lost {
                     Lost::Crash(case) => (
                         case,
-                        crash_failure(status),
+                        crash_failure(status, deferred),
                         elapsed,
                         std::mem::take(&mut output),
                     ),
@@ -490,6 +493,7 @@ impl Driver<'_> {
                         output,
                         restart: false,
                         handler: None,
+                        deferred: false,
                     },
                 });
             }
@@ -592,6 +596,7 @@ impl Driver<'_> {
                 received: worker.received(),
                 output: worker.crash_output(),
                 last_output: output,
+                deferred: worker.deferred(),
             }),
             error => Err(self.stopped(running, StopReason::Worker(error))),
         }
@@ -620,14 +625,21 @@ fn failure(kind: FailureKind, message: String) -> Failure {
 }
 
 /// テストの実行中にワーカーが終わった。
-fn crash_failure(status: Option<ExitStatus>) -> Failure {
-    failure(
-        FailureKind::Crash,
-        format!(
-            "php ワーカーが、結果を返さずに終わりました({})",
-            exit_status_text(status)
-        ),
-    )
+fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
+    let mut message = format!(
+        "php ワーカーが、結果を返さずに終わりました({})",
+        exit_status_text(status)
+    );
+    if deferred {
+        // 省いた回収で動くはずだったデストラクタは、どのテストの結果にもならない
+        message.push_str(
+            "。このワーカーは、前のテストの後の循環参照の回収を、時間がかかり何も回収しなかったので省いて\
+             いました。それらのテストが残したオブジェクトのデストラクタの失敗と出力は、あっても報告されません。\
+             省いている間は PHP の自動の回収も止めているので、このテストが作った循環参照も、テストの間は\
+             回収されていません",
+        );
+    }
+    failure(FailureKind::Crash, message)
 }
 
 /// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
@@ -907,6 +919,7 @@ mod tests {
             before_each: Vec::new(),
             throws: None,
             cases: CasesRequest::None,
+            last: false,
         }
     }
 

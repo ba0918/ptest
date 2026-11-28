@@ -134,6 +134,7 @@ pub fn run(
         deprecations: 0,
         warnings: 0,
         cases_from: Vec::new(),
+        skipping_told: false,
         output: Arc::clone(&options.output),
     };
     state.reporter.total(state.total);
@@ -144,16 +145,18 @@ pub fn run(
         for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
             state.report_skipped(file, test);
         }
-        let tests: Vec<(usize, TestRequest)> = file
+        let mut tests: Vec<(usize, TestRequest)> = file
             .tests
             .iter()
             .enumerate()
             .filter(|(_, t)| t.skip_reason.is_none())
             .map(|(index, test)| (index, request(test)))
             .collect();
-        if tests.is_empty() {
+        let Some((_, last)) = tests.last_mut() else {
             continue;
-        }
+        };
+        // ファイルの最後のテスト関数の後で、省いていた回収を行わせる
+        last.last = true;
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
         jobs.push(FileJob {
             file: file.absolute.clone(),
@@ -232,6 +235,7 @@ fn request(test: &RunTest) -> TestRequest {
             },
             RunCases::From(function) => CasesRequest::From(function.clone()),
         },
+        last: false,
     }
 }
 
@@ -284,6 +288,8 @@ struct State<'a> {
     warnings: usize,
     /// 組が分かった `#[CasesFrom]` のテスト: (ファイルの位置, テストの位置, 組の `[キー]` の中身)。
     cases_from: Vec<(usize, usize, Vec<String>)>,
+    /// テストの後の循環参照の回収を省いたことを、標準エラー出力に出したか。実行ごとに1回だけ出す。
+    skipping_told: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。ワーカーを作り直した理由もここに出す。
     output: Arc<dyn OutputSink>,
 }
@@ -381,6 +387,16 @@ impl State<'_> {
                     let line = format!(
                         "ptest: テスト {id} の後で、php ワーカー {worker} を作り直しました: {}\n",
                         bytes_text(reason)
+                    );
+                    self.output.write(worker, line.as_bytes());
+                }
+                if result.deferred && !self.skipping_told {
+                    self.skipping_told = true;
+                    let line = format!(
+                        "ptest: テストの後の循環参照の回収に時間がかかり、何も回収しなかったので、一部のテストの後で\
+                         回収を省きました(最初は、php ワーカー {worker} のテスト {id} の後)。省いている間は、PHP の\
+                         自動の回収も止めます。その間に残されたオブジェクトのデストラクタの失敗と出力は、後で回収した\
+                         テストの結果に、省いたことを書いて入ります\n"
                     );
                     self.output.write(worker, line.as_bytes());
                 }

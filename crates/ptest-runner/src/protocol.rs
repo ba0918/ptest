@@ -30,6 +30,10 @@ pub struct TestRequest {
     /// `#[Throws]` のクラス名。
     pub throws: Option<String>,
     pub cases: CasesRequest,
+    /// このファイルで最後に実行するテスト関数か。ワーカーは、その最後の組の後で、省いていた循環参照の
+    /// 回収を必ず行う(次のファイルの読み込みや終了の後にデストラクタが動くと、どのテストの結果にも
+    /// ならないか、別のファイルのテストの結果になるため)。
+    pub last: bool,
 }
 
 /// テスト関数の組の扱い。
@@ -76,19 +80,25 @@ impl Command {
                 ("type", Value::str("load")),
                 ("file", path_value(file)),
             ]),
-            Command::Run(request) => Value::map(vec![
-                ("type", Value::str("run")),
-                ("function", Value::str(&request.function)),
-                (
-                    "before_each",
-                    Value::list(request.before_each.iter().map(Value::str).collect()),
-                ),
-                (
-                    "throws",
-                    request.throws.as_ref().map_or(Value::Null, Value::str),
-                ),
-                ("cases", cases_value(&request.cases)),
-            ]),
+            Command::Run(request) => Value::map(
+                [
+                    ("type", Value::str("run")),
+                    ("function", Value::str(&request.function)),
+                    (
+                        "before_each",
+                        Value::list(request.before_each.iter().map(Value::str).collect()),
+                    ),
+                    (
+                        "throws",
+                        request.throws.as_ref().map_or(Value::Null, Value::str),
+                    ),
+                    ("cases", cases_value(&request.cases)),
+                ]
+                .into_iter()
+                // 多くのテスト関数では false なので、true のときだけ送る
+                .chain(request.last.then_some(("last", Value::Bool(true))))
+                .collect(),
+            ),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
@@ -177,6 +187,8 @@ pub struct CaseResult {
     /// エラーハンドラを元どおりにできなかった理由。テストの失敗にはしないが、作り直したことと一緒に
     /// 標準エラー出力に出す。
     pub handler: Option<Vec<u8>>,
+    /// この結果の後も、ワーカーが、テストの後の循環参照の回収を省いたまま、まだ回収していないか。
+    pub deferred: bool,
 }
 
 /// 失敗の種別。
@@ -404,6 +416,10 @@ impl Reply {
                         .and_then(Value::as_bool)
                         .ok_or_else(|| invalid("restart"))?,
                     handler: optional_bytes(value, "handler")?,
+                    deferred: match value.get("deferred") {
+                        None => false,
+                        Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
+                    },
                 }))
             }
             b"done" => Ok(Reply::Done),
@@ -474,6 +490,7 @@ mod tests {
                 labels: vec!["0".to_owned(), "bulk".to_owned()],
                 selected: vec![1],
             },
+            last: false,
         });
 
         let value = command.to_value();
@@ -567,6 +584,7 @@ mod tests {
                 labels: vec![b"a".to_vec(), b"b\xE9".to_vec()],
                 remaining: vec![1],
             },
+            last: false,
         });
 
         let value = command.to_value();
@@ -639,6 +657,45 @@ mod tests {
 
         assert!(!result.restart);
         assert_eq!(result.handler, None);
+    }
+
+    #[test]
+    fn result_tells_whether_the_worker_has_skipped_collections_it_has_not_made_up_for() {
+        let skipping = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("deferred", Value::Bool(true)),
+            ],
+        );
+        let normal = result_value(Vec::new(), vec![("restart", Value::Bool(false))]);
+
+        let (Reply::Result(skipping), Reply::Result(normal)) = (
+            Reply::from_value(&skipping).unwrap(),
+            Reply::from_value(&normal).unwrap(),
+        ) else {
+            panic!();
+        };
+
+        assert!(skipping.deferred);
+        assert!(!normal.deferred);
+    }
+
+    #[test]
+    fn run_command_tells_whether_it_is_the_last_test_function_of_its_file() {
+        let request = |last| {
+            Command::Run(TestRequest {
+                function: "Tests\\t".to_owned(),
+                before_each: Vec::new(),
+                throws: None,
+                cases: CasesRequest::None,
+                last,
+            })
+            .to_value()
+        };
+
+        assert_eq!(request(true).get("last"), Some(&Value::Bool(true)));
+        assert_eq!(request(false).get("last"), None);
     }
 
     #[test]

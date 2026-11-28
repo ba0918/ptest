@@ -99,6 +99,8 @@ pub struct Worker {
     incomplete: bool,
     /// ワーカーが、テストの境界で ptest の仕組みを元どおりにできず、作り直しを求めたか。
     restart: bool,
+    /// 最後に受け取った結果で、ワーカーが、循環参照の回収を省いたまま、まだ回収していなかったか。
+    deferred: bool,
     /// ワーカーが標準出力を読むよう頼んできた回数。
     read_requests: usize,
     /// `WorkerConfig::spin`。
@@ -191,6 +193,7 @@ impl Worker {
             writer: BufWriter::new(stream),
             incomplete: false,
             restart: false,
+            deferred: false,
             read_requests: 0,
             spin: config.spin,
         })
@@ -239,6 +242,7 @@ impl Worker {
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
+            self.deferred = result.deferred;
             let output = match self.process.stdout.result_output() {
                 Some(output) => output,
                 None => {
@@ -251,6 +255,12 @@ impl Worker {
             }
         }
         Ok(reply)
+    }
+
+    /// 最後に受け取った結果で、ワーカーが、テストの後の循環参照の回収を省いたまま、まだ回収して
+    /// いなかったか。
+    pub fn deferred(&self) -> bool {
+        self.deferred
     }
 
     /// ワーカーが、標準出力のパイプを読むよう頼んできた回数(`read_stdout`)。頼むのは、本体が読まないまま
