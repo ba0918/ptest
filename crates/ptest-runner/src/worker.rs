@@ -6,9 +6,10 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -97,7 +98,7 @@ impl Worker {
         number: usize,
         abandon: &dyn Fn() -> bool,
     ) -> Result<Worker, WorkerError> {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(WorkerError::Io)?;
+        let listener = listen().map_err(WorkerError::Io)?;
         let address = listener.local_addr().map_err(WorkerError::Io)?;
         let token = new_token();
         let mut child = Process::command(config)
@@ -303,6 +304,125 @@ impl Drop for Process {
     }
 }
 
+/// `::1` で待つソケットに自分で接続して確かめるときの、接続と受け付けを待つ上限。
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// このプロセスで、IPv6 のループバックに接続できるか。まだ確かめていない。
+const IPV6_UNKNOWN: u8 = 0;
+/// どれかのスレッドが確かめている。
+const IPV6_CHECKING: u8 = 1;
+/// 確かめて、接続できた。
+const IPV6_USABLE: u8 = 2;
+/// 確かめて、接続できなかった。
+const IPV6_UNUSABLE: u8 = 3;
+
+/// 確かめている間に `::1` で作ったソケットについて、結果を待つ上限。確かめるのにかかる時間
+/// (接続と受け付けで、長くても `PROBE_TIMEOUT` の 2 倍)より長くする。
+const CHECK_WAIT: Duration = Duration::from_secs(1);
+
+/// ワーカーの接続を待つソケットを作る。IPv6 のループバックに接続できれば `::1` で、できなければ
+/// `127.0.0.1` で待つ。環境によっては、127.0.0.1 の往復が ::1 より数倍遅いため。接続できるかは、
+/// 最初に作るソケット1つで確かめ、結果をこのプロセスの間覚えておく(確かめるたびに、確かめた接続が
+/// TIME_WAIT で残るため)。
+fn listen() -> io::Result<TcpListener> {
+    static IPV6: AtomicU8 = AtomicU8::new(IPV6_UNKNOWN);
+    listen_on(
+        &IPV6,
+        CHECK_WAIT,
+        listen_on_ipv6_loopback,
+        || TcpListener::bind((Ipv6Addr::LOCALHOST, 0)),
+        || TcpListener::bind((Ipv4Addr::LOCALHOST, 0)),
+    )
+}
+
+/// `ipv6` の状態に従って待つ。
+///
+/// - まだ確かめていなければ、このスレッドが `checked`(`::1` で待ち、接続できることを確かめる)で
+///   待ち、結果を `ipv6` に記録する。失敗したら `ipv4` で待つ。
+/// - ほかのスレッドが確かめている間なら(ワーカーは並んで起動する)、`plain`(`::1` で待つだけ)で
+///   待ってから、結果を `wait` まで待つ。接続できなければ、または結果が出なければ、`ipv4` で待ち直す。
+///   ソケットを作るのに時間がかかる環境があるので、作るのは結果を待たずに始める。
+/// - 接続できたなら、`plain` で待つ。失敗したら、このソケットだけ `ipv4` で待つ(待てないことは
+///   接続できないことと違うので、記録は変えない)。
+/// - 接続できなかったなら、`ipv4` で待つ。
+///
+/// `ipv4` も失敗したら、そのエラーを返す。
+fn listen_on<T>(
+    ipv6: &AtomicU8,
+    wait: Duration,
+    checked: impl FnOnce() -> io::Result<T>,
+    plain: impl FnOnce() -> io::Result<T>,
+    ipv4: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let state = ipv6.compare_exchange(
+        IPV6_UNKNOWN,
+        IPV6_CHECKING,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    match state {
+        Ok(_) => match checked() {
+            Ok(listener) => {
+                ipv6.store(IPV6_USABLE, Ordering::Relaxed);
+                Ok(listener)
+            }
+            Err(_) => {
+                ipv6.store(IPV6_UNUSABLE, Ordering::Relaxed);
+                ipv4()
+            }
+        },
+        Err(IPV6_CHECKING) => match plain() {
+            Ok(listener) if checked_by_another(ipv6, wait) == IPV6_USABLE => Ok(listener),
+            Ok(_) | Err(_) => ipv4(),
+        },
+        Err(IPV6_USABLE) => plain().or_else(|_| ipv4()),
+        Err(_) => ipv4(),
+    }
+}
+
+/// ほかのスレッドが確かめ終わるのを、`wait` まで待つ。確かめ終えた後の状態を返す。
+fn checked_by_another(ipv6: &AtomicU8, wait: Duration) -> u8 {
+    let started = std::time::Instant::now();
+    loop {
+        let state = ipv6.load(Ordering::Relaxed);
+        if state != IPV6_CHECKING || started.elapsed() >= wait {
+            return state;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// `::1` で待つソケットを作り、自分で接続して受け付けられることを確かめてから返す。`::1` で待てても、
+/// パケットフィルタが接続を拒むか捨てる環境では、php が接続できない(拒まれて終わるか、接続を待ち
+/// 続ける)ため。確かめるための接続は受け付けて閉じるので、返すソケットに待っている接続は無い。
+fn listen_on_ipv6_loopback() -> io::Result<TcpListener> {
+    let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0))?;
+    let probe = TcpStream::connect_timeout(&listener.local_addr()?, PROBE_TIMEOUT)?;
+    let expected = probe.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let started = std::time::Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((_, peer)) if peer == expected => break,
+            // php を起動する前なので、ほかから接続されることはないはず
+            Ok((_, peer)) => {
+                return Err(io::Error::other(format!(
+                    "確かめるための接続ではない接続を受け付けた({peer})"
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if started.elapsed() > PROBE_TIMEOUT {
+                    return Err(error);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    listener.set_nonblocking(false)?;
+    Ok(listener)
+}
+
 /// 接続の最初のメッセージが、正しい合言葉の `hello` か確かめる。
 fn hello(stream: TcpStream, token: &[u8]) -> Option<TcpStream> {
     stream.set_nonblocking(false).ok()?;
@@ -443,5 +563,264 @@ impl OutputSink for CollectedOutput {
         if let Ok(mut chunks) = self.bytes.lock() {
             chunks.push((worker, bytes.to_vec()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(what: &str) -> io::Result<&'static str> {
+        Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            what.to_owned(),
+        ))
+    }
+
+    fn not_called(what: &str) -> impl FnOnce() -> io::Result<&'static str> {
+        let what = what.to_owned();
+        move || panic!("{what} で待とうとした")
+    }
+
+    /// 確かめている間に作ったソケットについて、結果を待つ上限。テストでは結果が既に出ているので、
+    /// 待つことはない。
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn listener_whose_check_succeeds_is_used_and_marks_ipv6_usable() {
+        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
+
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            || Ok("checked"),
+            not_called("plain"),
+            not_called("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("checked"));
+        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_USABLE);
+    }
+
+    #[test]
+    fn ipv6_is_not_checked_again_after_a_check_succeeds() {
+        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
+        let first = listen_on(
+            &ipv6,
+            WAIT,
+            || Ok("checked"),
+            not_called("plain"),
+            not_called("ipv4"),
+        );
+
+        let second = listen_on(
+            &ipv6,
+            WAIT,
+            not_called("checked"),
+            || Ok("plain"),
+            not_called("ipv4"),
+        );
+
+        assert_eq!((first.ok(), second.ok()), (Some("checked"), Some("plain")));
+    }
+
+    #[test]
+    fn failed_check_listens_on_ipv4_and_marks_ipv6_unusable() {
+        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
+
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            || refused("checked"),
+            not_called("plain"),
+            || Ok("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("ipv4"));
+        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_UNUSABLE);
+    }
+
+    #[test]
+    fn ipv6_is_not_tried_once_marked_unusable() {
+        let ipv6 = AtomicU8::new(IPV6_UNUSABLE);
+
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            not_called("checked"),
+            not_called("plain"),
+            || Ok("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("ipv4"));
+    }
+
+    #[test]
+    fn failed_plain_listen_on_usable_ipv6_listens_on_ipv4_and_keeps_ipv6_usable() {
+        let ipv6 = AtomicU8::new(IPV6_USABLE);
+
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            not_called("checked"),
+            || refused("plain"),
+            || Ok("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("ipv4"));
+        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_USABLE);
+    }
+
+    #[test]
+    fn listener_made_during_a_check_is_kept_when_the_check_succeeds() {
+        let ipv6 = AtomicU8::new(IPV6_CHECKING);
+
+        // 別のスレッドの確認が、このソケットを作る間に成功した
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            not_called("checked"),
+            || {
+                ipv6.store(IPV6_USABLE, Ordering::Relaxed);
+                Ok("plain")
+            },
+            not_called("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("plain"));
+    }
+
+    #[test]
+    fn listener_made_during_a_check_is_replaced_by_ipv4_when_the_check_fails() {
+        let ipv6 = AtomicU8::new(IPV6_CHECKING);
+
+        // 別のスレッドの確認が、このソケットを作る間に失敗した
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            not_called("checked"),
+            || {
+                ipv6.store(IPV6_UNUSABLE, Ordering::Relaxed);
+                Ok("plain")
+            },
+            || Ok("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("ipv4"));
+    }
+
+    #[test]
+    fn listener_made_during_a_check_is_replaced_by_ipv4_when_no_result_comes_in_time() {
+        let ipv6 = AtomicU8::new(IPV6_CHECKING);
+
+        let chosen = listen_on(
+            &ipv6,
+            Duration::ZERO,
+            not_called("checked"),
+            || Ok("plain"),
+            || Ok("ipv4"),
+        );
+
+        assert_eq!(chosen.ok(), Some("ipv4"));
+        assert_eq!(ipv6.load(Ordering::Relaxed), IPV6_CHECKING);
+    }
+
+    #[test]
+    fn error_of_ipv4_is_returned_when_both_fail() {
+        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
+
+        let chosen = listen_on(
+            &ipv6,
+            WAIT,
+            || refused("checked"),
+            not_called("plain"),
+            || refused("ipv4"),
+        );
+
+        assert_eq!(chosen.map_err(|e| e.to_string()), Err("ipv4".to_owned()));
+    }
+
+    #[test]
+    fn only_one_of_the_listeners_made_at_the_same_time_checks_ipv6() {
+        let ipv6 = AtomicU8::new(IPV6_UNKNOWN);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+
+        let chosen: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        listen_on(
+                            &ipv6,
+                            WAIT,
+                            || {
+                                checks.fetch_add(1, Ordering::Relaxed);
+                                std::thread::sleep(Duration::from_millis(50));
+                                Ok("checked")
+                            },
+                            || Ok("plain"),
+                            not_called("ipv4"),
+                        )
+                        .ok()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().expect("スレッドが終わる"))
+                .collect()
+        });
+
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert!(chosen.iter().all(Option::is_some), "{chosen:?}");
+    }
+
+    /// 確かめる側とは別に、`::1` で待ち、待っている間に接続できるか。
+    fn ipv6_loopback_accepts_connections() -> bool {
+        let Ok(listener) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            return false;
+        };
+        let Ok(address) = listener.local_addr() else {
+            return false;
+        };
+        TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok()
+    }
+
+    #[test]
+    fn listening_on_the_ipv6_loopback_succeeds_exactly_when_a_connection_to_it_succeeds() {
+        assert_eq!(
+            listen_on_ipv6_loopback().is_ok(),
+            ipv6_loopback_accepts_connections()
+        );
+    }
+
+    #[test]
+    fn listener_on_the_ipv6_loopback_has_no_pending_connection() {
+        // IPv6 のループバックに接続できない環境では、確かめるものが無い
+        let Ok(listener) = listen_on_ipv6_loopback() else {
+            return;
+        };
+        listener
+            .set_nonblocking(true)
+            .expect("待たないようにできる");
+
+        let accepted = listener.accept();
+
+        assert_eq!(
+            accepted.map(|(_, peer)| peer).map_err(|e| e.kind()),
+            Err(io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[test]
+    fn listener_on_the_ipv6_loopback_accepts_a_new_connection() {
+        let Ok(listener) = listen_on_ipv6_loopback() else {
+            return;
+        };
+        let client =
+            TcpStream::connect(listener.local_addr().expect("アドレスがある")).expect("接続できる");
+
+        let (_, peer) = listener.accept().expect("受け付けられる");
+
+        assert_eq!(peer, client.local_addr().expect("アドレスがある"));
     }
 }

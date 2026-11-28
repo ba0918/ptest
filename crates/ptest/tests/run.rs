@@ -658,6 +658,47 @@ fn php_command_and_project_paths_with_spaces_start_the_worker() {
     assert_passed(&output, 1);
 }
 
+/// ループバックを有効にし、その IPv6 を止める。ネットワークの名前空間の中で実行する。
+const WITHOUT_IPV6_LOOPBACK: &str =
+    "ip link set lo up && sysctl -qw net.ipv6.conf.lo.disable_ipv6=1";
+
+#[test]
+fn run_where_the_loopback_has_no_ipv6_passes() {
+    // ユーザとネットワークの名前空間を作れない環境(ip、sysctl が無い環境を含む)では確かめられない
+    let prepared = Command::new("unshare")
+        .args(["-rn", "sh", "-c", WITHOUT_IPV6_LOOPBACK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !prepared {
+        eprintln!("ネットワークの名前空間を用意できないので、この検査を飛ばした");
+        return;
+    }
+    // 準備が効いていることを、テストの中で確かめる
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function has_no_ipv6_loopback(): void { assert_eq(false, @stream_socket_server('tcp://[::1]:0')); }\n",
+    );
+    let mut command = Command::new("unshare");
+    command
+        .args([
+            "-rn",
+            "sh",
+            "-c",
+            &format!("{WITHOUT_IPV6_LOOPBACK} && exec \"$@\""),
+            "sh",
+        ])
+        .arg(env!("CARGO_BIN_EXE_ptest"))
+        .args(RUN_ARGS)
+        .current_dir(project.dir.path());
+
+    let output = bounded(&mut command);
+
+    assert_passed(&output, 1);
+}
+
 #[test]
 fn worker_that_ends_with_a_nonzero_status_after_returning_every_result_does_not_stop_the_run() {
     let project = Project::new().tests(
