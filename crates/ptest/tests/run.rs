@@ -2361,3 +2361,60 @@ fn garbage_left_while_collections_are_skipped_does_not_pile_up_past_the_memory_l
     assert_eq!(consistent_summary(&lines)["passed"], 151, "{lines:?}");
     assert_eq!(code, Some(0));
 }
+
+/// 回収を省いたまま、異常終了の失敗にならずにワーカーが終わった(作り直した)ことを示す、標準エラー出力の行。
+fn ended_while_skipping(stderr: &str) -> Vec<&str> {
+    stderr
+        .lines()
+        .filter(|l| l.contains("省いた") && l.contains("報告されません"))
+        .collect()
+}
+
+#[test]
+fn worker_started_again_for_a_missing_end_separator_while_collections_are_skipped_says_so_on_stderr()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function drops(): void {{ $GLOBALS['drop_end'] = true; assert_true(true); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+    use_worker_hook(
+        &project,
+        "function fwrite($stream, string $data, ?int $length = null): int|false {\n\
+           if (!empty($GLOBALS['drop_end']) && preg_match('/^\\0ptest:[0-9a-f]+:end\\n$/', $data) === 1) {\n\
+             $GLOBALS['drop_end'] = false;\n\
+             return strlen($data);\n\
+           }\n\
+           return \\fwrite($stream, $data, $length);\n\
+         }\n",
+    );
+
+    let (_, _, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(ended_while_skipping(&stderr).len(), 1, "{stderr}");
+}
+
+#[test]
+fn worker_that_ends_before_the_start_while_collections_are_skipped_says_so_on_stderr() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             #[Test] function target(): void {{ assert_true(true); }}\n\
+             #[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+    use_worker_hook(&project, &dies_on_receiving("target", 1));
+
+    let (lines, _, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(test_line(&lines, "T\\A\\target")["status"], "passed");
+    assert_eq!(ended_while_skipping(&stderr).len(), 1, "{stderr}");
+}

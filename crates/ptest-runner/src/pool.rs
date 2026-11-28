@@ -435,6 +435,9 @@ impl Driver<'_> {
                 Attempt::Done => return Ok(()),
                 Attempt::Restart => {
                     if let Some(ended) = ended {
+                        if ended.worker.deferred() {
+                            self.lost_skipped(config);
+                        }
                         ended.worker.retire();
                     }
                     progress.restarted();
@@ -453,7 +456,12 @@ impl Driver<'_> {
                 } => (status, elapsed, received, output, last_output, deferred),
             };
             let lost = match progress.ended(received) {
-                AfterEnd::Retry => continue,
+                AfterEnd::Retry => {
+                    if deferred {
+                        self.lost_skipped(config);
+                    }
+                    continue;
+                }
                 AfterEnd::GiveUp => {
                     let mut stopped = self.stopped(
                         Some(running),
@@ -467,6 +475,10 @@ impl Driver<'_> {
                 }
                 AfterEnd::Lost(lost) => lost,
             };
+            // 異常終了の失敗があれば、その説明に書く
+            if deferred && !lost.iter().any(|l| matches!(l, Lost::Crash(_))) {
+                self.lost_skipped(config);
+            }
             for lost in lost {
                 let (case, failure, duration, output) = match lost {
                     Lost::Crash(case) => (
@@ -501,6 +513,18 @@ impl Driver<'_> {
                 return Ok(());
             }
         }
+    }
+
+    /// ワーカーが、テストの後の循環参照の回収を省いたまま、異常終了の失敗を付けずに終わった(本体が
+    /// 作り直した)ことを、標準エラー出力に出す。省いた回収で動くはずだったデストラクタは、どのテストの
+    /// 結果にもならない。
+    fn lost_skipped(&self, config: &PoolConfig) {
+        let line = format!(
+            "ptest: php ワーカー {} が、テストの後の循環参照の回収を省いたまま終わりました。省いたテストが残した\
+             オブジェクトのデストラクタの失敗と出力は、あっても報告されません\n",
+            self.number
+        );
+        config.worker.output.write(self.number, line.as_bytes());
     }
 
     /// テスト関数1つの、まだ結果の無い組を `worker` に実行させる。
