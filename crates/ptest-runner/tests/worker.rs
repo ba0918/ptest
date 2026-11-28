@@ -877,6 +877,19 @@ fn bootstrap_reads_ptest_worker_and_runs_before_the_test_file() {
 }
 
 #[test]
+fn separator_of_the_output_is_not_in_the_environment_seen_by_the_test() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "#[Test] function reads(): void { assert_eq([false, false, false], [getenv('PTEST_SEPARATOR'), isset($_SERVER['PTEST_SEPARATOR']), isset($_ENV['PTEST_SEPARATOR'])]); }\n",
+    );
+
+    let result = session.result(test("reads"));
+
+    assert_eq!(result.failures, Vec::new(), "{result:?}");
+    session.quit();
+}
+
+#[test]
 fn standard_input_seen_by_the_test_is_empty() {
     let project = Project::new();
     // 標準入力が /dev/null でなければ、読む前に失敗する(読むと、空でない標準入力では待ち続ける)
