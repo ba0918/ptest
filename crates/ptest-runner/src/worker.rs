@@ -1000,6 +1000,56 @@ mod tests {
         }
     }
 
+    /// 読まれた回数を数え、読むものは無い(待たずに戻る)パイプ。
+    struct Counted(Arc<AtomicU64>);
+
+    impl Read for Counted {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    /// `Ticker` のスレッドを使わずに目を覚まさせる登録と、そのパイプが読まれた回数。
+    fn watched_once() -> (Registry, Arc<SharedStdout>, Arc<AtomicU64>) {
+        let reads = Arc::new(AtomicU64::new(0));
+        let stdout = Arc::new(SharedStdout {
+            stdout: Mutex::new(stdout_of(Counted(Arc::clone(&reads)))),
+            activity: AtomicU64::new(0),
+        });
+        let registry = Registry::default();
+        registry.lock().push(Watch {
+            id: 0,
+            stdout: Arc::clone(&stdout),
+            seen: 0,
+        });
+        (registry, stdout, reads)
+    }
+
+    #[test]
+    fn ticker_reads_the_pipe_of_a_worker_only_after_a_tick_without_exchanges() {
+        let (registry, stdout, reads) = watched_once();
+
+        stdout.active();
+        registry.tick();
+        let after_exchange = reads.load(Ordering::Relaxed);
+        registry.tick();
+        let after_quiet_tick = reads.load(Ordering::Relaxed);
+
+        assert_eq!((after_exchange, after_quiet_tick), (0, 1));
+    }
+
+    #[test]
+    fn ticker_skips_a_pipe_that_the_worker_thread_is_reading() {
+        let (registry, stdout, reads) = watched_once();
+
+        let held = stdout.lock();
+        registry.tick();
+        drop(held);
+
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn reading_a_pipe_that_stays_full_returns() {
         let mut stdout = stdout_of(AlwaysFull);
