@@ -405,6 +405,7 @@ final class Worker
                     self::$file = (string) $message['bootstrap'];
                     return true;
                 case 'load':
+                    Cycles::outside('次のテストファイルを読み込む前');
                     self::$loadingBootstrap = false;
                     self::$file = (string) $message['file'];
                     return true;
@@ -415,6 +416,7 @@ final class Worker
                     }
                     break;
                 case 'quit':
+                    Cycles::outside('ワーカーが終わる前');
                     return false;
                 default:
                     fwrite(STDERR, "ptest: 知らない指示 {$message['type']} が届きました\n");
@@ -618,6 +620,46 @@ final class Cycles
         $done = self::collect($failed);
         \restore_error_handler();
         return $done;
+    }
+
+    /**
+     * 回収を省いたテストが、どのテストの境界でも回収されないまま残っていたら、テストの外(`$when`)で
+     * 回収する。ふつうはファイルの最後のテストで回収するので、ここには来ない。デストラクタが例外を
+     * 投げたり、warning を出したり、出力したりしたら、どのテストの結果にもならないので、標準エラー出力に
+     * そのことを1行出す(出力はその後に続ける)。
+     */
+    public static function outside(string $when): void
+    {
+        if (self::$first === null) {
+            return;
+        }
+        $range = self::range();
+        $problems = [];
+        \set_error_handler(static function (int $type, string $message) use (&$problems): bool {
+            if (!(\error_reporting() & $type)) {
+                return false;
+            }
+            $problems[] = $message;
+            return true;
+        }, Errors::HANDLED);
+        \ob_start();
+        $level = \ob_get_level();
+        self::rounds(static function (\Throwable $error) use (&$problems): void {
+            $problems[] = Trace::describe($error);
+        }, \hrtime(true));
+        $output = \ob_get_level() === $level ? (string) \ob_get_clean() : '';
+        \restore_error_handler();
+        self::$first = null;
+        self::$count = 0;
+        if ($problems === [] && $output === '') {
+            return;
+        }
+        if ($output !== '') {
+            $problems[] = '出力 ' . \strlen($output) . ' バイト(この行の後に続けます)';
+        }
+        \fwrite(STDERR, "ptest: {$range}で省いていた循環参照の回収を、テストの外({$when})で行ったところ、"
+            . 'デストラクタの失敗か出力がありました。どのテストの結果にもなっていません: '
+            . \implode('。', $problems) . "\n" . $output);
     }
 
     /** 直前の回収が、省いた範囲の後に行ったものなら、その説明。そうでなければ空。 */

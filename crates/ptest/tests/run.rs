@@ -2195,6 +2195,37 @@ fn one_slow_collection_that_collected_nothing_does_not_start_skipping() {
 }
 
 #[test]
+fn collection_still_skipped_when_the_worker_quits_is_made_and_its_destructor_failure_is_on_stderr()
+{
+    // ワーカーが、ファイルの最後の組を見分けられなかったことにする
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}\
+             function rows(): array {{ return [[1], [2]]; }}\n\
+             #[Test] #[CasesFrom('rows')] function last(int $x): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+    use_worker_hook(
+        &project,
+        "function array_key_last(array $array): int|string|null { return null; }\n",
+    );
+
+    let (lines, code, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(consistent_summary(&lines)["failed"], 0, "{lines:?}");
+    let outside: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("テストの外") && l.contains("from destructor"))
+        .collect();
+    assert_eq!(outside.len(), 1, "{stderr}");
+    assert!(outside[0].contains("T\\A\\leaves"), "{stderr}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
 fn test_that_collects_cycles_itself_while_collections_are_skipped_has_the_explanation_on_its_failures()
  {
     let project = Project::new().tests(
@@ -2457,4 +2488,57 @@ fn worker_that_ends_before_the_start_while_collections_are_skipped_says_so_on_st
 
     assert_eq!(test_line(&lines, "T\\A\\target")["status"], "passed");
     assert_eq!(ended_while_skipping(&stderr).len(), 1, "{stderr}");
+}
+
+#[test]
+fn run_stopped_while_collections_are_skipped_says_so_on_stderr() {
+    // ワーカーが、最後のテスト関数が宣言されていないと答える(本体は実行を中止する)
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+    use_worker_hook(
+        &project,
+        "function function_exists(string $name): bool { return str_ends_with($name, '\\\\last') ? false : \\function_exists($name); }\n",
+    );
+
+    let (lines, code, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(of_type(&lines, "error").len(), 1, "{lines:?}");
+    assert_eq!(ended_while_skipping(&stderr).len(), 1, "{stderr}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_surfaces_on_a_last_test_with_no_cases_or_a_failed_set_up()
+ {
+    for (name, last, expected) in [
+        (
+            "no cases",
+            "function none(): array { return []; }\n#[Test] #[CasesFrom('none')] function last(int $x): void { assert_true(true); }\n",
+            vec!["data", "cleanup"],
+        ),
+        (
+            "set-up",
+            "#[BeforeEach] function setup(): void { static $calls = 0; if (++$calls === 3) { throw new \\RuntimeException('setup'); } }\n#[Test] function last(): void { assert_true(true); }\n",
+            vec!["setup", "cleanup"],
+        ),
+    ] {
+        let project = Project::new().tests(
+            "A",
+            &format!("{WARM}{}{last}", leaves_loop("fail('from destructor');")),
+        );
+
+        let (lines, code, _) =
+            project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+        let line = test_line(&lines, "T\\A\\last");
+        assert_eq!(kinds(line), expected, "{name}: {line}");
+        assert_names_skipped_range(&line["failures"][1]["message"], "T\\A\\leaves");
+        assert_eq!(code, Some(1));
+    }
 }

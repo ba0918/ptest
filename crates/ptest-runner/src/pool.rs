@@ -424,7 +424,16 @@ impl Driver<'_> {
                 test,
                 case: progress.current(),
             };
-            let attempt = self.attempt(worker, file, test, request, &mut progress)?;
+            let attempt = match self.attempt(worker, file, test, request, &mut progress) {
+                Ok(attempt) => attempt,
+                Err(stopped) => {
+                    // 実行を中止するので、省いた回収は行われない
+                    if worker.deferred() {
+                        self.lost_skipped(config);
+                    }
+                    return Err(stopped);
+                }
+            };
             if let Attempt::Done = attempt {
                 return Ok(());
             }
