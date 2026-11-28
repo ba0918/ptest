@@ -17,6 +17,8 @@ const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesF
 struct Project {
     dir: tempfile::TempDir,
     output: Arc<CollectedOutput>,
+    /// 返事を待つとき、眠る前にスピン待ちするか(`WorkerConfig::spin`)。
+    spin: bool,
 }
 
 impl Project {
@@ -24,6 +26,14 @@ impl Project {
         Project {
             dir: tempfile::tempdir().expect("一時ディレクトリを作れる"),
             output: Arc::new(CollectedOutput::default()),
+            spin: false,
+        }
+    }
+
+    fn spinning() -> Self {
+        Project {
+            spin: true,
+            ..Project::new()
         }
     }
 
@@ -79,6 +89,7 @@ impl Project {
                     .xdebug_modes,
             ),
             ticker: Arc::new(Ticker::start()),
+            spin: self.spin,
         }
     }
 
@@ -976,6 +987,19 @@ fn bootstrap_reads_ptest_worker_and_runs_before_the_test_file() {
         Some("<?php\nconst WORKER_IN_BOOTSTRAP = 'worker ' . PHP_EOL;\n$GLOBALS['worker'] = getenv('PTEST_WORKER');\n"),
         true,
         "#[Test] function reads(): void { assert_eq('1', $GLOBALS['worker']); assert_eq(false, getenv('PTEST_TOKEN')); }\n",
+    );
+
+    let result = session.result(test("reads"));
+
+    assert_eq!(result.failures, Vec::new(), "{result:?}");
+    session.quit();
+}
+
+#[test]
+fn spin_setting_is_not_in_the_environment_seen_by_the_test() {
+    let project = Project::spinning();
+    let mut session = project.tests(
+        "#[Test] function reads(): void { assert_eq([false, false, false], [getenv('PTEST_SPIN'), isset($_SERVER['PTEST_SPIN']), isset($_ENV['PTEST_SPIN'])]); }\n",
     );
 
     let result = session.result(test("reads"));

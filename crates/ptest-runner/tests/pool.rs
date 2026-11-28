@@ -2,9 +2,11 @@
 
 use std::fs;
 use std::num::NonZeroUsize;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ptest_core::config::Spin;
 use ptest_core::php_version::{inspect, worker_xdebug_mode};
 use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
 use ptest_runner::protocol::{CaseResult, CasesRequest, FailureKind, TestRequest};
@@ -61,10 +63,12 @@ impl Project {
                         .xdebug_modes,
                 ),
                 ticker: Arc::new(Ticker::start()),
+                spin: false,
             },
             bootstrap: None,
             fail_on_warning: true,
             workers: NonZeroUsize::new(workers).expect("1 以上"),
+            spin: Spin::Auto,
         }
     }
 }
@@ -596,4 +600,107 @@ fn workers_of_a_run_connect_to_the_same_address() {
     let first = project.connect_address(1);
     assert!(!first.is_empty());
     assert_eq!(first, project.connect_address(2));
+}
+
+impl Project {
+    /// php を起動するたびに `PTEST_SPIN` の値を `spin-<PTEST_WORKER>` に1行ずつ書き足すスクリプトを置き、
+    /// それで起動する設定を返す。
+    fn recording_spin(&self, workers: usize, spin: Spin) -> PoolConfig {
+        let wrapper = self.dir.path().join("php.sh");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\nprintf '%s\\n' \"$PTEST_SPIN\" >> \"spin-$PTEST_WORKER\"\nexec php \"$@\"\n",
+        )
+        .expect("ファイルを書ける");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+            .expect("実行できるようにできる");
+        let mut config = self.config(workers);
+        config.worker.php = wrapper.to_str().expect("UTF-8").to_owned();
+        config.spin = spin;
+        config
+    }
+
+    /// `worker` 番のワーカーを起動するたびに渡した `PTEST_SPIN` の値。
+    fn spin_values(&self, worker: usize) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join(format!("spin-{worker}")))
+            .expect("値が書かれている")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+#[test]
+fn spin_auto_counts_the_workers_started_not_the_workers_allowed() {
+    if cores() < 2 {
+        // 1 つのワーカーでも、2 倍がコア数を超える
+        return;
+    }
+    let project = Project::new();
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let jobs = vec![project.job("A", &body, &functions)];
+
+    // 上限どおりに起動すれば 2 倍がコア数を超えるが、ファイルが1つなので1つだけ起動する
+    let workers = pool::run(
+        &project.recording_spin(cores(), Spin::Auto),
+        jobs,
+        &mut |_| {},
+    )
+    .expect("全て実行できる");
+
+    assert_eq!(workers, 1);
+    assert_eq!(project.spin_values(1), vec!["1"]);
+}
+
+#[test]
+fn spin_auto_is_off_when_twice_the_started_workers_exceed_the_cores() {
+    let project = Project::new();
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let count = cores() / 2 + 1;
+    let names: Vec<String> = (0..count).map(|i| format!("F{i}")).collect();
+    let jobs = names
+        .iter()
+        .map(|name| project.job(name, &body, &functions))
+        .collect();
+
+    let workers = pool::run(
+        &project.recording_spin(count, Spin::Auto),
+        jobs,
+        &mut |_| {},
+    )
+    .expect("全て実行できる");
+
+    assert_eq!(workers, count);
+    for worker in 1..=count {
+        assert_eq!(project.spin_values(worker), vec!["0"], "{worker}");
+    }
+}
+
+#[test]
+fn worker_started_again_after_a_crash_spins_like_the_first_one() {
+    let project = Project::new();
+    let job = project.job(
+        "Exits",
+        "#[Test] function exits(): void { exit(3); }\n#[Test] function after(): void { assert_true(true); }\n",
+        &["exits", "after"],
+    );
+
+    let mut results = Vec::new();
+    pool::run(
+        &project.recording_spin(1, Spin::On),
+        vec![job],
+        &mut collect_results(&mut results),
+    )
+    .expect("中止されない");
+
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[0].2.failures[0].kind, FailureKind::Crash);
+    assert_eq!(results[1].2.failures, Vec::new());
+    assert_eq!(project.spin_values(1), vec!["1", "1"]);
 }

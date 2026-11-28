@@ -9,8 +9,14 @@ namespace Ptest\Internal;
 /** 本体との接続。メッセージは、長さ(4バイト、ビッグエンディアン)と serialize() した内容。 */
 final class Channel
 {
-    /** @param resource $socket */
-    private function __construct(private $socket, private int $pid)
+    /** 指示を待つとき、眠る前にスピン待ちする上限(ナノ秒)。本体の `SPIN_LIMIT` と同じにする。 */
+    private const SPIN_NANOS = 100_000;
+
+    /**
+     * @param resource $socket
+     * @param bool $spin 指示を待つとき、眠る前に `SPIN_NANOS` の間スピン待ちするか
+     */
+    private function __construct(private $socket, private int $pid, private bool $spin)
     {
     }
 
@@ -25,7 +31,7 @@ final class Channel
         }
     }
 
-    public static function open(string $address, string $token): self
+    public static function open(string $address, string $token, bool $spin): self
     {
         // 小さいメッセージ(結果と、テスト関数の終わり)を続けて送るので、Nagle のアルゴリズムで送るのを
         // 待たせない。待たせると、本体の遅延 ACK と重なり、メッセージごとに数十ミリ秒止まる
@@ -37,7 +43,7 @@ final class Channel
         }
         stream_set_blocking($socket, true);
         stream_set_timeout($socket, 86400 * 365);
-        $channel = new self($socket, getmypid());
+        $channel = new self($socket, getmypid(), $spin);
         $channel->send(['type' => 'hello', 'token' => $token, 'pid' => getmypid()]);
         return $channel;
     }
@@ -75,6 +81,9 @@ final class Channel
     public function receive(): array
     {
         $this->leaveIfForked();
+        if ($this->spin) {
+            $this->spinUntilReadable();
+        }
         $length = unpack('N', $this->read(4))[1];
         $message = unserialize($this->read($length), ['allowed_classes' => false]);
         if (!is_array($message)) {
@@ -82,6 +91,25 @@ final class Channel
             exit(70);
         }
         return $message;
+    }
+
+    /**
+     * 接続に読めるものが届くまで、`SPIN_NANOS` の間スピン待ちする。眠ったプロセスを起こすには時間が
+     * かかるので、すぐに届く指示は、スピン待ちするほうが早く受け取れる。届かなければ、続く読み取りで
+     * 眠って待つ。
+     */
+    private function spinUntilReadable(): void
+    {
+        $until = hrtime(true) + self::SPIN_NANOS;
+        do {
+            $read = [$this->socket];
+            $write = null;
+            $except = null;
+            // 失敗(false)したときも、確かめるのをやめて読み取りに任せる
+            if (@stream_select($read, $write, $except, 0, 0) !== 0) {
+                return;
+            }
+        } while (hrtime(true) < $until);
     }
 
     private function read(int $length): string
@@ -219,12 +247,13 @@ final class Worker
         $address = (string) getenv('PTEST_CONNECT');
         $token = (string) getenv('PTEST_TOKEN');
         $separator = (string) getenv('PTEST_SEPARATOR');
+        $spin = getenv('PTEST_SPIN') === '1';
         // テストから見える環境に、やり取りの情報を残さない
-        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR'] as $name) {
+        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN'] as $name) {
             putenv($name);
             unset($_ENV[$name], $_SERVER[$name]);
         }
-        self::$channel = Channel::open($address, $token);
+        self::$channel = Channel::open($address, $token, $spin);
         set_error_handler(Errors::outside(), Errors::HANDLED);
         Output::start($separator, self::$channel);
     }

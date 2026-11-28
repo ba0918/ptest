@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use ptest_core::config::Spin;
+
 use crate::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Reply, TestRequest,
 };
@@ -29,6 +31,9 @@ pub struct PoolConfig {
     pub fail_on_warning: bool,
     /// 起動するワーカーの数の上限。配るファイルの数を超えては起動しない。
     pub workers: NonZeroUsize,
+    /// 返事を待つとき、眠る前にスピン待ちするか。`worker.spin` は使わず、実際に起動するワーカーの数と
+    /// CPU のコア数から、実行ごとに1回決める。
+    pub spin: Spin,
 }
 
 /// 1つのテストファイルで実行するもの。
@@ -118,6 +123,14 @@ pub fn run(
     if count == 0 {
         return Ok(0);
     }
+    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let config = &PoolConfig {
+        worker: WorkerConfig {
+            spin: config.spin.enabled(count, cores),
+            ..config.worker.clone()
+        },
+        ..config.clone()
+    };
     // 全てのワーカーが接続するか起動に失敗すると、どのスレッドも手放しているので、閉じる
     let listener = Arc::new(Listener::new().map_err(|error| Stopped {
         worker: 1,

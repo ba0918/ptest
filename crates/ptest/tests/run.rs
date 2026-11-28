@@ -1701,3 +1701,60 @@ fn test_file_that_throws_while_loading_stops_the_run_with_one_internal_error() {
     assert!(of_type(&lines, "summary").is_empty());
     assert_eq!(code, Some(2));
 }
+
+fn php_has_pcntl() -> bool {
+    Command::new("php")
+        .args(["-r", "exit(function_exists('pcntl_fork') ? 0 : 1);"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// `spin` を `setting` にした実行で、スピン待ちの上限より長いテスト、出力して失敗するテスト、
+/// fork するテスト、ワーカーを終わらせるテストが、それぞれ正しい結果になる。
+fn tests_run_correctly_with_spin(setting: &str) {
+    let fork = if php_has_pcntl() {
+        "#[Test] function forks(): void { $pid = pcntl_fork(); if ($pid === 0) { return; } pcntl_waitpid($pid, $status); assert_true(true); }\n"
+    } else {
+        "#[Test] function forks(): void { assert_true(true); }\n"
+    };
+    let project = Project::new()
+        .file("ptest.toml", &format!("spin = \"{setting}\"\n"))
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function passes(): void {{ assert_true(true); }}\n\
+                 #[Test] function sleeps(): void {{ usleep(20000); assert_true(true); }}\n\
+                 #[Test] function echoes(): void {{ echo 'mine'; fail('x'); }}\n\
+                 {fork}\
+                 #[Test] function exits(): void {{ exit(4); }}\n\
+                 #[Test] function after(): void {{ echo 'after'; fail('x'); }}\n"
+            ),
+        );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    for passed in ["passes", "sleeps", "forks"] {
+        assert_eq!(
+            test_line(&lines, &format!("T\\A\\{passed}"))["status"],
+            "passed",
+            "{lines:?}"
+        );
+    }
+    assert_eq!(test_line(&lines, "T\\A\\echoes")["output"], "mine");
+    assert_eq!(kinds(test_line(&lines, "T\\A\\exits")), vec!["crash"]);
+    assert_eq!(test_line(&lines, "T\\A\\after")["output"], "after");
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["total"], 6);
+    assert_eq!(summary["failed"], 3);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn tests_run_correctly_with_spin_on() {
+    tests_run_correctly_with_spin("on");
+}
+
+#[test]
+fn tests_run_correctly_with_spin_off() {
+    tests_run_correctly_with_spin("off");
+}

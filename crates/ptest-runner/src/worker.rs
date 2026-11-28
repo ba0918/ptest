@@ -45,6 +45,9 @@ pub struct WorkerConfig {
     pub xdebug_mode: Option<String>,
     /// 返事を待つ間に、ワーカーの標準出力を読むスレッド。1回の実行で1つ作り、全てのワーカーで共有する。
     pub ticker: Arc<Ticker>,
+    /// 返事を待つとき、眠る前に `SPIN_LIMIT` の間スピン待ちするか。本体とワーカーの両方で
+    /// スピン待ちする(ワーカーには `PTEST_SPIN` で伝える)。
+    pub spin: bool,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -96,6 +99,8 @@ pub struct Worker {
     incomplete: bool,
     /// ワーカーが標準出力を読むよう頼んできた回数。
     read_requests: usize,
+    /// `WorkerConfig::spin`。
+    spin: bool,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -144,6 +149,8 @@ impl Worker {
             .env("PTEST_CONNECT", listener.address().to_string())
             .env("PTEST_TOKEN", &token)
             .env("PTEST_SEPARATOR", &nonce)
+            // 利用者の環境に同じ名前の変数があっても、設定のとおりにする
+            .env("PTEST_SPIN", if config.spin { "1" } else { "0" })
             .spawn()
             .map_err(WorkerError::Spawn)?;
         let tail = Arc::new(Mutex::new(Vec::new()));
@@ -186,6 +193,7 @@ impl Worker {
             writer: BufWriter::new(stream),
             incomplete: false,
             read_requests: 0,
+            spin: config.spin,
         })
     }
 
@@ -209,6 +217,10 @@ impl Worker {
     /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
         let value = loop {
+            // 読み込み済みのメッセージがあれば、待たずに読める
+            if self.spin && self.reader.buffer().is_empty() {
+                spin_until_readable(self.reader.get_ref()).map_err(WorkerError::Io)?;
+            }
             let mut watched = Watched {
                 reader: &mut self.reader,
                 process: &mut self.process,
@@ -919,6 +931,32 @@ impl Read for Watched<'_> {
     }
 }
 
+/// 返事を待つとき、眠る前にスピン待ちする上限。テストに時間のかかるときに、CPU を使い続けないよう
+/// 短くする。
+const SPIN_LIMIT: Duration = Duration::from_micros(100);
+
+/// 接続に読めるものが届くまで、`SPIN_LIMIT` の間スピン待ちする。届いたか(接続が切れたか、
+/// 読めないことが分かったときも true)を返す。確かめる間だけ待たずに戻るようにし、戻る前に元に戻す
+/// (`Watched` は、待たずに戻る読み取りを上限時間が過ぎたものとして扱うので、戻せないとエラーにする)。
+fn spin_until_readable(stream: &TcpStream) -> io::Result<bool> {
+    stream.set_nonblocking(true)?;
+    let until = Instant::now() + SPIN_LIMIT;
+    let mut byte = [0; 1];
+    let readable = loop {
+        match stream.peek(&mut byte) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= until {
+                    break false;
+                }
+                std::hint::spin_loop();
+            }
+            _ => break true,
+        }
+    };
+    stream.set_nonblocking(false)?;
+    Ok(readable)
+}
+
 /// 推測されにくい合言葉。
 fn new_token() -> String {
     let nanos = std::time::SystemTime::now()
@@ -1375,5 +1413,63 @@ mod tests {
         let (_, peer) = listener.accept().expect("受け付けられる");
 
         assert_eq!(peer, client.local_addr().expect("アドレスがある"));
+    }
+
+    /// ループバックの TCP でつないだ組。`POLL_INTERVAL` の読み取りの上限時間を、本体と同じく受け取る側に付ける。
+    fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let sender = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (receiver, _) = listener.accept().expect("accept");
+        receiver
+            .set_read_timeout(Some(POLL_INTERVAL))
+            .expect("set timeout");
+        (sender, receiver)
+    }
+
+    #[test]
+    fn spin_finds_bytes_that_are_already_there() {
+        use std::io::Write as _;
+        let (mut sender, receiver) = connected_pair();
+        sender.write_all(b"x").expect("write");
+        std::thread::sleep(Duration::from_millis(10));
+
+        assert!(spin_until_readable(&receiver).expect("spin"));
+    }
+
+    #[test]
+    fn spin_gives_up_after_the_limit_when_nothing_arrives() {
+        let (_sender, receiver) = connected_pair();
+
+        let started = Instant::now();
+        let readable = spin_until_readable(&receiver).expect("spin");
+
+        assert!(!readable);
+        assert!(started.elapsed() >= SPIN_LIMIT, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn socket_waits_with_its_timeout_again_after_a_spin() {
+        let (_sender, receiver) = connected_pair();
+        // カーネルの時計の刻みに丸められた値
+        let timeout = receiver.read_timeout().expect("timeout");
+        spin_until_readable(&receiver).expect("spin");
+
+        let started = Instant::now();
+        let error = (&receiver).read(&mut [0; 1]).expect_err("nothing to read");
+
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{error:?}"
+        );
+        // 待たずに戻るままなら、すぐに戻る
+        assert!(
+            started.elapsed() >= POLL_INTERVAL / 2,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(receiver.read_timeout().expect("timeout"), timeout);
     }
 }

@@ -62,6 +62,7 @@ fn starting_and_stopping_workers_200_times_does_not_increase_the_descriptors_or_
                 .xdebug_modes,
         ),
         ticker: Arc::new(Ticker::start()),
+        spin: false,
     };
     // 最初の起動で一度だけ開くものを数えに入れない
     start_and_quit(&config);

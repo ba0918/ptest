@@ -172,6 +172,8 @@ pub fn run(
                 // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
                 xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
                 ticker: Arc::new(Ticker::start()),
+                // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
+                spin: false,
             },
             bootstrap: options
                 .config
@@ -180,6 +182,7 @@ pub fn run(
                 .map(|b| absolute(options.root, b)),
             fail_on_warning: options.config.fail_on_warning,
             workers: options.workers,
+            spin: options.config.spin,
         };
         pool::run(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
