@@ -311,6 +311,7 @@ mod tests {
             &separator("start"),
             &zeros,
             b"\0p\0pt\0ptest",
+            &zeros,
             &separator("end"),
             &zeros,
         ]);
@@ -327,7 +328,7 @@ mod tests {
             assert_eq!(outside, zeros, "{size}");
             assert_eq!(
                 splitter.take_finished(),
-                Some(concat(&[&zeros, b"\0p\0pt\0ptest"])),
+                Some(concat(&[&zeros, b"\0p\0pt\0ptest", &zeros])),
                 "{size}"
             );
         }
