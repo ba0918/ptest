@@ -378,6 +378,15 @@ impl Worker {
         Ok(())
     }
 
+    /// 終了を指示し、終わるのは待たずに返す。終わるのを待つのは `Quitting::finish`。php が終わる処理には
+    /// 数ミリ秒かかるので、`#[Isolated]` のテストのプロセスでは、その間に次のテストを始める。
+    pub fn quit_later(mut self) -> Result<Quitting, WorkerError> {
+        self.send(&Command::Quit)?;
+        Ok(Quitting {
+            process: self.process,
+        })
+    }
+
     /// ワーカーを止める。止まるまで待つ。
     pub fn kill(&mut self) {
         self.process.kill();
@@ -400,6 +409,27 @@ impl Worker {
         Ok(Stopper {
             stream: self.writer.get_ref().try_clone().map_err(WorkerError::Io)?,
         })
+    }
+}
+
+/// 終了を指示したが、終わるのをまだ待っていないワーカー。手放すと、まだ動いていれば止める。
+pub struct Quitting {
+    process: Process,
+}
+
+impl Quitting {
+    /// もう終わったか。待たずに確かめる。
+    pub fn ended(&mut self) -> bool {
+        matches!(self.process.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// 終わるのを待つ。一定時間で終わらないか、待つ間に `abandon` が true を返したら止める。その後、
+    /// 標準出力と標準エラー出力を読み終える(テストの外の出力は渡し先に渡す)。
+    pub fn finish(mut self, abandon: &dyn Fn() -> bool) {
+        if self.process.wait_exit(abandon).is_none() {
+            self.process.kill();
+        }
+        self.process.read_rest();
     }
 }
 

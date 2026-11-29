@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_true, fail};\n";
+const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_false, assert_true, fail};\n";
 
 struct Project {
     dir: tempfile::TempDir,
@@ -3687,4 +3687,30 @@ fn isolated_process_collects_cycles_at_every_boundary_even_where_a_worker_would_
     }
     assert_eq!(consistent_summary(&lines)["collections_skipped"], false);
     assert_eq!(code, Some(1));
+}
+
+#[test]
+fn next_isolated_test_does_not_wait_for_the_previous_process_to_finish_ending() {
+    // 1件目のプロセスは、結果を返した後の終わる途中で 0.5 秒かかる
+    let project = Project::new().tests(
+        "A",
+        "#[Test, Isolated] function slow_to_end(): void { file_put_contents('first-pid', (string) getmypid()); register_shutdown_function(static function (): void { usleep(500000); fwrite(STDERR, \"ended slowly\\n\"); touch('first-ended'); }); assert_true(true); }\n\
+         #[Test, Isolated] function next(): void { assert_false(file_exists('first-ended')); }\n",
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(
+        test_line(&lines, "T\\A\\next")["status"],
+        "passed",
+        "{lines:?}"
+    );
+    assert!(stderr.contains("ended slowly"), "{stderr}");
+    assert!(project.dir.path().join("first-ended").exists());
+    let pid = fs::read_to_string(project.dir.path().join("first-pid")).expect("書かれている");
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "{pid} が残っている"
+    );
+    assert_eq!(code, Some(0));
 }
