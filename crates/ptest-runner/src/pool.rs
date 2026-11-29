@@ -217,6 +217,13 @@ pub fn run(
         reason: StopReason::Worker(WorkerError::Io(error)),
         output: Vec::new(),
     })?);
+    // `#[Isolated]` のテストのプロセスも、この待つソケットに接続させる。待ち始める処理は環境によっては
+    // 1回 10 ミリ秒ほどかかり(WSL2 で測った)、同時に作ると直列になるので、プロセスごとに作ると
+    // `#[Isolated]` のテスト1件ごとにその分遅れる。`#[Isolated]` のテストが無ければ、全てのワーカーが
+    // 接続したら閉じる
+    let isolated = jobs
+        .iter()
+        .any(|job| job.tests.iter().any(|t| matches!(t, JobTest::Isolated(_))));
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let stop = AtomicBool::new(false);
     let halt = AtomicBool::new(false);
@@ -229,6 +236,7 @@ pub fn run(
             let listener = Arc::clone(&listener);
             let (queue, stop, halt, paths) = (&queue, &stop, &halt, &paths);
             let stoppers = Arc::clone(&stoppers);
+            let shared = isolated.then(|| Arc::clone(&listener));
             scope.spawn(move || {
                 let mut driver = Driver {
                     number,
@@ -238,6 +246,7 @@ pub fn run(
                     fail_fast: config.fail_fast,
                     paths,
                     stoppers,
+                    listener: shared,
                     timeout: config.timeout,
                     held: RefCell::new(None),
                 };
@@ -286,6 +295,9 @@ struct Driver<'a> {
     paths: &'a Paths,
     /// 実行を中止するときに止めるもの。
     stoppers: Arc<Stoppers>,
+    /// `#[Isolated]` のテストのプロセスが接続する、全てのワーカーで共有する待つソケット。このワーカーに
+    /// 配るファイルが無くなったら手放す。
+    listener: Option<Arc<Listener>>,
     /// `PoolConfig::timeout`。
     timeout: Duration,
     /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
@@ -547,6 +559,7 @@ impl Driver<'_> {
         let worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
         let mut live = Some(self.prepare(config, worker, false)?);
         let served = self.serve(config, queue, &mut live);
+        self.listener = None;
         if let Ok(true) = served {
             self.collect(&mut live);
         }
@@ -789,9 +802,14 @@ impl Driver<'_> {
             let mut current = match live.take() {
                 Some(current) => current,
                 None => {
-                    let worker =
-                        Worker::start_unless(&config.worker, self.number, &|| self.stopping())
-                            .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+                    let abandon = || self.stopping();
+                    let worker = match (&self.listener, isolated) {
+                        (Some(listener), true) => {
+                            Worker::start_on(listener, &config.worker, self.number, &abandon)
+                        }
+                        _ => Worker::start_unless(&config.worker, self.number, &abandon),
+                    }
+                    .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
                     self.prepare(config, worker, isolated)?
                 }
             };
