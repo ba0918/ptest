@@ -80,12 +80,12 @@ const EXIT_WAIT: Duration = Duration::from_secs(1);
 const EXIT_POLL_FIRST: Duration = Duration::from_micros(100);
 const EXIT_POLL_MAX: Duration = Duration::from_millis(5);
 
-/// ワーカーが終わるのを待つ間の、確かめる合間に眠る時間。合計は `EXIT_WAIT` を少し超える。
-fn exit_wait_pauses() -> impl Iterator<Item = Duration> {
+/// ワーカーが終わるのを待つ間の、確かめる合間に眠る時間。合計は `limit` を少し超える。
+fn exit_wait_pauses(limit: Duration) -> impl Iterator<Item = Duration> {
     let mut total = Duration::ZERO;
     std::iter::successors(Some(EXIT_POLL_FIRST), |p| Some((*p * 2).min(EXIT_POLL_MAX))).take_while(
         move |pause| {
-            let more = total < EXIT_WAIT;
+            let more = total < limit;
             total += *pause;
             more
         },
@@ -369,22 +369,24 @@ impl Worker {
     /// 終了を指示して、終わるのを待つ。一定時間で終わらないか、待つ間に `abandon` が true を返したら
     /// (実行を中止するとき)、止める。終了を指示するのは全ての結果を受け取った後なので、終わり方
     /// (止めたか、終了の状態が 0 以外か)にかかわらず成功として扱う。
-    pub fn quit_unless(mut self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
+    pub fn quit_unless(self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
+        self.quit_within(EXIT_WAIT, abandon).map(|_| ())
+    }
+
+    /// 終了を指示して、`limit` の間、終わるのを待つ。終わらないか、待つ間に `abandon` が true を返したら
+    /// 止める。自分で終わったかを返す。
+    pub fn quit_within(
+        mut self,
+        limit: Duration,
+        abandon: &dyn Fn() -> bool,
+    ) -> Result<bool, WorkerError> {
         self.send(&Command::Quit)?;
-        if self.process.wait_exit(abandon).is_none() {
+        let ended = self.process.wait_exit_within(limit, abandon).is_some();
+        if !ended {
             self.process.kill();
         }
         self.process.read_rest();
-        Ok(())
-    }
-
-    /// 終了を指示し、終わるのは待たずに返す。終わるのを待つのは `Quitting::finish`。php が終わる処理には
-    /// 数ミリ秒かかるので、`#[Isolated]` のテストのプロセスでは、その間に次のテストを始める。
-    pub fn quit_later(mut self) -> Result<Quitting, WorkerError> {
-        self.send(&Command::Quit)?;
-        Ok(Quitting {
-            process: self.process,
-        })
+        Ok(ended)
     }
 
     /// ワーカーを止める。止まるまで待つ。
@@ -409,27 +411,6 @@ impl Worker {
         Ok(Stopper {
             stream: self.writer.get_ref().try_clone().map_err(WorkerError::Io)?,
         })
-    }
-}
-
-/// 終了を指示したが、終わるのをまだ待っていないワーカー。手放すと、まだ動いていれば止める。
-pub struct Quitting {
-    process: Process,
-}
-
-impl Quitting {
-    /// もう終わったか。待たずに確かめる。
-    pub fn ended(&mut self) -> bool {
-        matches!(self.process.child.try_wait(), Ok(Some(_)))
-    }
-
-    /// 終わるのを待つ。一定時間で終わらないか、待つ間に `abandon` が true を返したら止める。その後、
-    /// 標準出力と標準エラー出力を読み終える(テストの外の出力は渡し先に渡す)。
-    pub fn finish(mut self, abandon: &dyn Fn() -> bool) {
-        if self.process.wait_exit(abandon).is_none() {
-            self.process.kill();
-        }
-        self.process.read_rest();
     }
 }
 
@@ -497,7 +478,16 @@ impl Process {
 
     /// プロセスが終わるのを、一定時間か、`abandon` が true を返すまで待つ。
     fn wait_exit(&mut self, abandon: &dyn Fn() -> bool) -> Option<ExitStatus> {
-        for pause in exit_wait_pauses() {
+        self.wait_exit_within(EXIT_WAIT, abandon)
+    }
+
+    /// プロセスが終わるのを、`limit` の間か、`abandon` が true を返すまで待つ。
+    fn wait_exit_within(
+        &mut self,
+        limit: Duration,
+        abandon: &dyn Fn() -> bool,
+    ) -> Option<ExitStatus> {
+        for pause in exit_wait_pauses(limit) {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Some(status);
             }
@@ -1245,7 +1235,7 @@ mod tests {
 
     #[test]
     fn waiting_for_a_worker_to_end_checks_soon_at_first_and_gives_up_after_the_limit() {
-        let pauses: Vec<Duration> = exit_wait_pauses().collect();
+        let pauses: Vec<Duration> = exit_wait_pauses(EXIT_WAIT).collect();
 
         assert!(pauses[0] <= Duration::from_micros(200), "{pauses:?}");
         assert!(pauses.iter().all(|p| *p <= Duration::from_millis(5)));

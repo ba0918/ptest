@@ -3690,24 +3690,51 @@ fn isolated_process_collects_cycles_at_every_boundary_even_where_a_worker_would_
 }
 
 #[test]
-fn next_isolated_test_does_not_wait_for_the_previous_process_to_finish_ending() {
-    // 1件目のプロセスは、結果を返した後の終わる途中で 0.5 秒かかる
+fn next_test_starts_only_after_the_isolated_process_has_ended() {
+    // #[Isolated] のテストは、プロセスが終わるときに(shutdown 関数で)後始末をする。次のテストは、それが
+    // 終わってから始まる
     let project = Project::new().tests(
         "A",
-        "#[Test, Isolated] function slow_to_end(): void { file_put_contents('first-pid', (string) getmypid()); register_shutdown_function(static function (): void { usleep(500000); fwrite(STDERR, \"ended slowly\\n\"); touch('first-ended'); }); assert_true(true); }\n\
-         #[Test, Isolated] function next(): void { assert_false(file_exists('first-ended')); }\n",
+        "#[Test, Isolated] function cleans_up_at_exit(): void { $dir = getcwd() . '/shared'; @mkdir($dir); register_shutdown_function(static function () use ($dir): void { usleep(50000); @unlink(\"$dir/data\"); @rmdir($dir); }); assert_true(true); }\n\
+         #[Test] function uses_the_same_place(): void { $dir = getcwd() . '/shared'; @mkdir($dir); file_put_contents(\"$dir/data\", 'b'); usleep(100000); assert_eq('b', @file_get_contents(\"$dir/data\")); }\n\
+         #[Test, Isolated] function isolated_too(): void { $dir = getcwd() . '/shared'; assert_eq('b', @file_get_contents(\"$dir/data\")); }\n",
     );
 
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    for id in [
+        "T\\A\\cleans_up_at_exit",
+        "T\\A\\uses_the_same_place",
+        "T\\A\\isolated_too",
+    ] {
+        assert_eq!(test_line(&lines, id)["status"], "passed", "{id}: {lines:?}");
+    }
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn isolated_process_whose_end_does_not_finish_within_the_time_limit_is_stopped_and_the_test_keeps_its_result()
+ {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "#[Test, Isolated] function never_ends(): void {{ file_put_contents('pid', (string) getmypid()); register_shutdown_function(static function (): void {{ while (true) {{}} }}); assert_true(true); }}\n{}",
+            marks("after")
+        ),
+    );
+
+    let started = Instant::now();
     let (lines, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
 
-    assert_eq!(
-        test_line(&lines, "T\\A\\next")["status"],
-        "passed",
-        "{lines:?}"
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
     );
-    assert!(stderr.contains("ended slowly"), "{stderr}");
-    assert!(project.dir.path().join("first-ended").exists());
-    let pid = fs::read_to_string(project.dir.path().join("first-pid")).expect("書かれている");
+    assert_eq!(test_line(&lines, "T\\A\\never_ends")["status"], "passed");
+    assert_eq!(test_line(&lines, "T\\A\\after")["status"], "passed");
+    assert!(stderr.contains("T\\A\\never_ends"), "{stderr}");
+    let pid = fs::read_to_string(project.dir.path().join("pid")).expect("書かれている");
     assert!(
         !Path::new(&format!("/proc/{pid}")).exists(),
         "{pid} が残っている"

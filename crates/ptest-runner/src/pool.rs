@@ -24,7 +24,7 @@ use crate::paths::Paths;
 use crate::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
 };
-use crate::worker::{Listener, Quitting, Stopper, Worker, WorkerConfig, WorkerError};
+use crate::worker::{Listener, Stopper, Worker, WorkerConfig, WorkerError};
 
 /// 実行の設定。
 #[derive(Clone)]
@@ -249,7 +249,6 @@ pub fn run(
                     paths,
                     stoppers,
                     listener: shared,
-                    quitting: RefCell::new(Vec::new()),
                     timeout: config.timeout,
                     held: RefCell::new(None),
                 };
@@ -301,9 +300,6 @@ struct Driver<'a> {
     /// `#[Isolated]` のテストのプロセスが接続する、全てのワーカーで共有する待つソケット。このワーカーに
     /// 配るファイルが無くなったら手放す。
     listener: Option<Arc<Listener>>,
-    /// 終了を指示して、終わるのをまだ待っていない `#[Isolated]` のテストのプロセス。終わるまでは、実行を
-    /// 中止するときに止められるよう、登録を持っておく。
-    quitting: RefCell<Vec<(Quitting, Option<Registered>)>>,
     /// `PoolConfig::timeout`。
     timeout: Duration,
     /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
@@ -567,7 +563,6 @@ impl Driver<'_> {
         let mut live = Some(self.prepare(config, worker, false)?);
         let served = self.serve(config, queue, &mut live);
         self.listener = None;
-        self.reap(true);
         if let Ok(true) = served {
             self.collect(&mut live);
         }
@@ -1082,7 +1077,6 @@ impl Driver<'_> {
         test: usize,
         request: &TestRequest,
     ) -> Result<(), Stopped> {
-        self.reap(false);
         let held = self.held.borrow_mut().take();
         let mut process = None;
         let ran = self
@@ -1098,14 +1092,20 @@ impl Driver<'_> {
                 }
                 stopped
             });
-        if let Some(Live {
-            worker,
-            _registered,
-            ..
-        }) = process
-            && let Ok(quitting) = worker.quit_later()
+        // 次のテストは、このプロセスが終わってから始める(終わるときの後始末が、次のテストの中で動かない
+        // ように)。終わるのを待つのは上限時間までで、過ぎたら止める。テストの結果はそのままにする
+        if let Some(process) = process
+            && let Ok(false) = process
+                .worker
+                .quit_within(self.timeout, &|| self.stopping())
+            && !self.stopping()
         {
-            self.quitting.borrow_mut().push((quitting, _registered));
+            let line = format!(
+                "ptest: #[Isolated] のテスト {} のプロセスが、結果を返した後、上限時間({})のうちに終わらなかったので止めました\n",
+                request.function,
+                seconds(self.timeout)
+            );
+            config.worker.output.write(self.number, line.as_bytes());
         }
         // そのプロセスでだけ読み込めなかったら、そのテストだけを読み込みの失敗にする。待たせている結果を
         // 戻す前に渡す(戻した後に渡すと、待たせている結果が、後の回収の失敗を足されないまま渡される)
@@ -1116,20 +1116,6 @@ impl Driver<'_> {
         });
         *self.held.borrow_mut() = held;
         ran
-    }
-
-    /// 終了を指示した `#[Isolated]` のテストのプロセスのうち、終わったもの(`all` なら全て)の終わりを
-    /// 待ち、出力を読み終える。
-    fn reap(&self, all: bool) {
-        let pending = std::mem::take(&mut *self.quitting.borrow_mut());
-        for (mut quitting, registered) in pending {
-            if all || quitting.ended() {
-                quitting.finish(&|| self.stopping());
-                drop(registered);
-            } else {
-                self.quitting.borrow_mut().push((quitting, registered));
-            }
-        }
     }
 
     /// ワーカーが返した読み込みの失敗を、テストの失敗の形にする。fatal error の場所は、例外の場所と違い
