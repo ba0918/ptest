@@ -2171,6 +2171,40 @@ fn test_that_makes_many_cycles_while_collections_are_skipped_stays_within_the_me
 }
 
 #[test]
+fn summary_says_collections_were_skipped_when_the_run_skipped_boundary_collections() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_env(&["--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert!(stderr.contains("省きました"), "{stderr}");
+    assert_eq!(summary(&lines)["collections_skipped"], true, "{lines:?}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn summary_says_collections_were_not_skipped_in_an_ordinary_run() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
+
+    assert!(!stderr.contains("省きました"), "{stderr}");
+    assert_eq!(summary(&lines)["collections_skipped"], false, "{lines:?}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
 fn one_slow_collection_that_collected_nothing_does_not_start_skipping() {
     // 何も回収しなかった回収を全て時間がかかったとみなしても、続かなければ省かない
     let project = Project::new().tests(

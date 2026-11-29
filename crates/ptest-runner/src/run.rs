@@ -95,6 +95,8 @@ pub struct Summary {
     pub warnings: usize,
     pub duration_ms: f64,
     pub workers: usize,
+    /// テストの境界の循環参照の回収を、一度でも省いたか。
+    pub collections_skipped: bool,
 }
 
 /// 結果の受け取り手。起きた順に呼ばれる。
@@ -201,6 +203,7 @@ pub fn run(
         warnings: state.warnings,
         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         workers,
+        collections_skipped: state.skipping_told,
     })
 }
 

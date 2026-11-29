@@ -200,6 +200,7 @@ struct SummaryLine {
     warnings: usize,
     duration_ms: f64,
     workers: usize,
+    collections_skipped: bool,
 }
 
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
@@ -215,8 +216,9 @@ pub fn summary_line(summary: &Summary) -> String {
         warnings: summary.warnings,
         duration_ms: summary.duration_ms,
         workers: summary.workers,
+        collections_skipped: summary.collections_skipped,
     };
-    serde_json::to_string(&line).expect("整数と数だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("数と真偽値だけを持つ値は、常に JSON にできる")
 }
 
 #[derive(Serialize)]

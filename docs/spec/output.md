@@ -108,6 +108,7 @@
 | `warnings` | 整数 | [失敗にしなかった](test-writing.md#warning-と-notice) warning と notice の件数(テストの外で出たもの、`fail_on_warning` が `false` のときのもの) |
 | `duration_ms` | 数値 | 実行全体の時間(ミリ秒) |
 | `workers` | 整数 | 起動した php ワーカーの数(作り直しと `#[Isolated]` のプロセスは数えない) |
+| `collections_skipped` | 真偽値 | テストの後の[循環参照の回収を省いた](test-run.md#循環参照の回収を省く場合)テストがあれば `true`、無ければ `false` |
 | `coverage` | オブジェクト | `--coverage` のときだけ。[カバレッジ](coverage.md#出力)にある |
 
 `--verbose` を付けると、deprecation 1件につき `deprecation` の行(`type`、`message`、`file`、`line`、それが出たテストの `id`)も出す。テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で出た deprecation では `id` を省く。同じ内容の deprecation が複数回出たら、出た回数だけ数える。
