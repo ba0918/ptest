@@ -625,7 +625,7 @@ impl Driver<'_> {
                     self.stopped(
                         None,
                         StopReason::BootstrapFailed {
-                            detail: failure.message,
+                            detail: self.paths.relative_in(&failure.message),
                             place: failure.place,
                         },
                     ),
@@ -1122,7 +1122,7 @@ impl Driver<'_> {
         let mut message = "テストファイルの読み込みに失敗しました: "
             .as_bytes()
             .to_vec();
-        message.append(&mut failure.message);
+        message.append(&mut self.paths.relative_in(&failure.message));
         if fatal && let Some(place) = failure.place.take() {
             message.extend_from_slice(
                 format!(

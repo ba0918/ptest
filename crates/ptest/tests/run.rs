@@ -3792,3 +3792,36 @@ fn fail_fast_counts_files_of_only_skipped_tests_as_not_run_once_stopped() {
     assert_counts(&all, 1, 0, 2, 0);
     assert_eq!(all_code, Some(0));
 }
+
+#[test]
+fn paths_inside_the_project_in_a_fatal_error_message_are_relative() {
+    let test_file = Project::new()
+        .file("ptest.toml", "bootstrap = \"b.php\"\n")
+        .file(
+            "b.php",
+            "<?php\nnamespace T\\A;\nfunction helper(): void {}\n",
+        )
+        .tests(
+            "A",
+            "function helper(): void {}\n#[Test] function t(): void { assert_true(true); }\n",
+        );
+    let bootstrap = Project::new()
+        .file("ptest.toml", "bootstrap = \"b.php\"\n")
+        .file("helpers.php", "<?php\nfunction helper(): void {}\n")
+        .file(
+            "b.php",
+            "<?php\nrequire __DIR__ . '/helpers.php';\nfunction helper(): void {}\n",
+        )
+        .tests("A", "#[Test] function t(): void { assert_true(true); }\n");
+
+    for (name, project, previous) in [
+        ("test file", &test_file, "b.php:3"),
+        ("bootstrap", &bootstrap, "previously declared in b.php:3"),
+    ] {
+        let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+        let text = serde_json::to_string(&lines).expect("JSON にできる");
+        assert!(text.contains(previous), "{name}: {text}");
+        assert_no_absolute_root(project, &lines);
+    }
+}
