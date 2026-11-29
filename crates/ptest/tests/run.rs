@@ -2063,6 +2063,21 @@ fn leaves_loop(destructor: &str) -> String {
     )
 }
 
+/// 出力の行のどこにも、プロジェクトのルートの絶対パスが無いこと。
+fn assert_no_absolute_root(project: &Project, lines: &[Value]) {
+    let roots = [
+        project.dir.path().to_path_buf(),
+        fs::canonicalize(project.dir.path()).expect("ルートを解決できる"),
+    ];
+    for line in lines {
+        let text = line.to_string();
+        for root in &roots {
+            let root = root.to_str().expect("UTF-8");
+            assert!(!text.contains(root), "{text}");
+        }
+    }
+}
+
 /// 省いた回収の後に表に出た失敗の説明に、省いたことと、省いた範囲の最初のテストが書かれていること。
 fn assert_names_skipped_range(message: &Value, first: &str) {
     let message = message.as_str().expect("message は文字列");
@@ -2454,6 +2469,7 @@ fn destructor_run_by_outside_code_that_fills_the_root_buffer(place: &str, destru
     let message = failure["message"].as_str().expect("文字列");
     assert!(message.contains("from destructor"), "{name}: {message}");
     assert_names_skipped_range(&failure["message"], "T\\A\\leaves");
+    assert_no_absolute_root(&project, &lines);
     assert_eq!(consistent_summary(&lines)["total"], 4, "{name}");
     assert_eq!(code, Some(1), "{name}");
 }

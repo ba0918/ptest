@@ -474,7 +474,8 @@ final class Worker
         // 読み込みの間に省いた回収が動いた。前のテストのデストラクタが読み込みを止めたのかもしれないので、
         // その失敗を本体に渡す(本体は、このワーカーの前の結果に足し、新しいワーカーで読み込み直す)
         $failure = Runtime::exceptionFailure('cleanup', $error);
-        $failure['message'] = "テストファイル " . self::$file . " の読み込みが、例外で止まりました: {$failure['message']}{$note}";
+        // 読み込んだファイルは呼び出しの履歴に出る。説明には、出力の形にしていない絶対パスを書かない
+        $failure['message'] = "次のテストファイルの読み込みが、例外で止まりました: {$failure['message']}{$note}";
         self::$channel->send([
             'type' => 'load_failed',
             'message' => $message . $note,
