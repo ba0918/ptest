@@ -13,6 +13,9 @@ pub enum Command {
         fail_on_warning: bool,
         /// 組が失敗したら、同じテスト関数の残りの組を始めずに `Done` を返すか(`--fail-fast`)。
         fail_fast: bool,
+        /// `#[Isolated]` のテスト用のプロセスか。テストの境界の循環参照の回収を省かない(テスト関数1つで
+        /// 終わるので、省いた回収を持ち越す先が無い)。
+        isolated: bool,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -70,6 +73,7 @@ impl Command {
                 bootstrap,
                 fail_on_warning,
                 fail_fast,
+                isolated,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -78,6 +82,7 @@ impl Command {
                 ),
                 ("fail_on_warning", Value::Bool(*fail_on_warning)),
                 ("fail_fast", Value::Bool(*fail_fast)),
+                ("isolated", Value::Bool(*isolated)),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),

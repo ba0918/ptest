@@ -169,6 +169,7 @@ pub fn run(
             .iter()
             .enumerate()
             .filter_map(|(index, test)| match test.skip_reason {
+                None if test.isolated.is_some() => Some((index, JobTest::Isolated(request(test)))),
                 None => Some((index, JobTest::Run(request(test)))),
                 Some(_) => skips_in_job.then_some((index, JobTest::Skip)),
             })

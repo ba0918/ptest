@@ -7,13 +7,13 @@
 //! ワーカーを止める。
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use ptest_core::config::Spin;
@@ -58,6 +58,8 @@ pub struct FileJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobTest {
     Run(TestRequest),
+    /// `#[Isolated]` のテスト。そのテスト関数だけのために起動したプロセスで実行する。
+    Isolated(TestRequest),
     /// `#[Skip]` のテスト。ワーカーには送らず、その位置に来たら `Event::Skipped` を渡す。`--fail-fast` で
     /// 止まった後に位置に来なかったものを、未実行に数えるため。
     Skip,
@@ -129,9 +131,64 @@ pub enum StopReason {
 }
 
 enum Message {
-    Started(Stopper),
     Event(Event),
     Failed(Stopped),
+}
+
+/// 実行を中止するときに止める、起動中のワーカーと `#[Isolated]` のプロセス。プロセスが終わったら
+/// (`Registered` を手放したら)外す。`#[Isolated]` のテストごとにプロセスを起動するので、外さないと、
+/// 止めるための接続が溜まり続ける。
+#[derive(Default)]
+struct Stoppers {
+    inner: Mutex<StoppersInner>,
+}
+
+#[derive(Default)]
+struct StoppersInner {
+    /// 実行を中止したか。後から登録したものは、すぐに止める。
+    aborted: bool,
+    next: u64,
+    live: HashMap<u64, Stopper>,
+}
+
+impl Stoppers {
+    fn lock(&self) -> MutexGuard<'_, StoppersInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn register(self: &Arc<Self>, stopper: Stopper) -> Registered {
+        let mut inner = self.lock();
+        if inner.aborted {
+            stopper.stop();
+        }
+        let id = inner.next;
+        inner.next += 1;
+        inner.live.insert(id, stopper);
+        Registered {
+            stoppers: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn stop_all(&self) {
+        let mut inner = self.lock();
+        inner.aborted = true;
+        for stopper in inner.live.values() {
+            stopper.stop();
+        }
+    }
+}
+
+/// `Stoppers` への登録。手放すと外す。
+struct Registered {
+    stoppers: Arc<Stoppers>,
+    id: u64,
+}
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        self.stoppers.lock().live.remove(&self.id);
+    }
 }
 
 /// 全てのファイルを実行し、起動したワーカーの数(作り直したワーカーは数えない)を返す。`on_event`
@@ -163,6 +220,7 @@ pub fn run(
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let stop = AtomicBool::new(false);
     let halt = AtomicBool::new(false);
+    let stoppers = Arc::new(Stoppers::default());
     let paths = Paths::new(&config.worker.root);
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
@@ -170,6 +228,7 @@ pub fn run(
             let sender = sender.clone();
             let listener = Arc::clone(&listener);
             let (queue, stop, halt, paths) = (&queue, &stop, &halt, &paths);
+            let stoppers = Arc::clone(&stoppers);
             scope.spawn(move || {
                 let mut driver = Driver {
                     number,
@@ -178,6 +237,7 @@ pub fn run(
                     halt,
                     fail_fast: config.fail_fast,
                     paths,
+                    stoppers,
                     timeout: config.timeout,
                     held: RefCell::new(None),
                 };
@@ -188,17 +248,10 @@ pub fn run(
         }
         drop(listener);
         drop(sender);
-        let mut stoppers = Vec::new();
         let mut first = None;
         // 全てのワーカーのスレッドが終わると、受け取りも終わる
         for message in receiver {
             match message {
-                Message::Started(stopper) => {
-                    if first.is_some() {
-                        stopper.stop();
-                    }
-                    stoppers.push(stopper);
-                }
                 Message::Event(event) => {
                     if first.is_none() {
                         on_event(event);
@@ -208,9 +261,7 @@ pub fn run(
                     if first.is_none() {
                         first = Some(stopped);
                         stop.store(true, Ordering::SeqCst);
-                        for stopper in &stoppers {
-                            stopper.stop();
-                        }
+                        stoppers.stop_all();
                     }
                 }
             }
@@ -233,6 +284,8 @@ struct Driver<'a> {
     fail_fast: bool,
     /// 読み込みの失敗の説明に書く場所を、出力の形にする。
     paths: &'a Paths,
+    /// 実行を中止するときに止めるもの。
+    stoppers: Arc<Stoppers>,
     /// `PoolConfig::timeout`。
     timeout: Duration,
     /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
@@ -246,6 +299,8 @@ struct Live {
     worker: Worker,
     /// 読み込ませたテストファイルの、`FileJob` の位置。
     loaded: Option<usize>,
+    /// 実行を中止するときに止めるための登録。
+    _registered: Option<Registered>,
 }
 
 /// テストファイルを読み込ませた結果。
@@ -490,7 +545,7 @@ impl Driver<'_> {
         // テストを実行する間は、待つソケットを開いたままにしない
         drop(listener);
         let worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
-        let mut live = Some(self.prepare(config, worker)?);
+        let mut live = Some(self.prepare(config, worker, false)?);
         let served = self.serve(config, queue, &mut live);
         if let Ok(true) = served {
             self.collect(&mut live);
@@ -517,15 +572,23 @@ impl Driver<'_> {
         }
     }
 
-    /// 起動したワーカーを止められるようにして、準備ファイルを読み込ませる。
-    fn prepare(&self, config: &PoolConfig, mut worker: Worker) -> Result<Live, Stopped> {
-        if let Ok(stopper) = worker.stopper() {
-            let _ignored = self.sender.send(Message::Started(stopper));
-        }
+    /// 起動したワーカーを止められるようにして、準備ファイルを読み込ませる。`isolated` なら、`#[Isolated]`
+    /// のテスト用のプロセスとして扱わせる。
+    fn prepare(
+        &self,
+        config: &PoolConfig,
+        mut worker: Worker,
+        isolated: bool,
+    ) -> Result<Live, Stopped> {
+        let registered = worker
+            .stopper()
+            .ok()
+            .map(|stopper| self.stoppers.register(stopper));
         let init = Command::Init {
             bootstrap: config.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
             fail_fast: config.fail_fast,
+            isolated,
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = worker.last_output();
@@ -536,6 +599,7 @@ impl Driver<'_> {
             Ok(Reply::Ready) => Ok(Live {
                 worker,
                 loaded: None,
+                _registered: registered,
             }),
             Ok(Reply::LoadFailed { failure, fatal, .. }) => {
                 let mut stopped = failed(
@@ -620,7 +684,7 @@ impl Driver<'_> {
             let Some((index, job)) = next else {
                 break;
             };
-            if let Loaded::Failed(unloaded) = self.ready(config, live, index, &job.file)? {
+            if let Loaded::Failed(unloaded) = self.ready(config, live, index, &job.file, false)? {
                 self.unloaded(index, &job.tests, 0, None, &unloaded);
                 continue;
             }
@@ -631,12 +695,30 @@ impl Driver<'_> {
                 if self.halted() {
                     break;
                 }
-                let JobTest::Run(request) = entry else {
-                    self.event(Event::Skipped { file: index, test });
-                    continue;
+                let request = match entry {
+                    JobTest::Run(request) => request,
+                    JobTest::Isolated(request) => {
+                        // そのプロセスでだけ読み込めなかったら、そのテストだけを読み込みの失敗にする
+                        if let Some((pending, unloaded)) =
+                            self.run_isolated(config, (index, &job.file), test, request)?
+                        {
+                            self.unloaded(
+                                index,
+                                &job.tests[..=test],
+                                test,
+                                Some(pending),
+                                &unloaded,
+                            );
+                        }
+                        continue;
+                    }
+                    JobTest::Skip => {
+                        self.event(Event::Skipped { file: index, test });
+                        continue;
+                    }
                 };
                 if let Some((pending, unloaded)) =
-                    self.run_test(config, live, (index, &job.file), test, request)?
+                    self.run_test(config, live, (index, &job.file), test, request, false)?
                 {
                     self.unloaded(index, &job.tests, test, Some(pending), &unloaded);
                     break;
@@ -660,9 +742,12 @@ impl Driver<'_> {
         let mut first = Some(unloaded.deferred);
         let mut pending = pending;
         for (test, entry) in tests.iter().enumerate().skip(from) {
-            let JobTest::Run(request) = entry else {
-                self.event(Event::Skipped { file, test });
-                continue;
+            let request = match entry {
+                JobTest::Run(request) | JobTest::Isolated(request) => request,
+                JobTest::Skip => {
+                    self.event(Event::Skipped { file, test });
+                    continue;
+                }
             };
             let cases = pending
                 .take()
@@ -697,6 +782,7 @@ impl Driver<'_> {
         live: &'w mut Option<Live>,
         file: usize,
         path: &Path,
+        isolated: bool,
     ) -> Result<Loaded<'w>, Stopped> {
         let mut reloaded = false;
         loop {
@@ -706,7 +792,7 @@ impl Driver<'_> {
                     let worker =
                         Worker::start_unless(&config.worker, self.number, &|| self.stopping())
                             .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
-                    self.prepare(config, worker)?
+                    self.prepare(config, worker, isolated)?
                 }
             };
             if current.loaded == Some(file) {
@@ -802,10 +888,11 @@ impl Driver<'_> {
         (file, path): (usize, &Path),
         test: usize,
         request: &TestRequest,
+        isolated: bool,
     ) -> Result<Option<Unfinished>, Stopped> {
         let mut progress = Progress::new(&request.cases);
         loop {
-            let worker = match self.ready(config, live, file, path)? {
+            let worker = match self.ready(config, live, file, path, isolated)? {
                 Loaded::Worker(worker) => worker,
                 Loaded::Failed(unloaded) => return Ok(Some((progress.take_pending(), unloaded))),
             };
@@ -964,6 +1051,27 @@ impl Driver<'_> {
                 return Ok(None);
             }
         }
+    }
+
+    /// `#[Isolated]` のテスト関数1つを、そのためだけに起動したプロセスで実行させる。プロセスは、準備
+    /// ファイルとテストファイルを読み込み、全ての組を実行して終わる(途中で止まったら、残りの組は新しい
+    /// プロセスで続ける)。その間、ファイルのワーカーは何もしない。ワーカーが出すのを待たせている結果は、
+    /// 別のプロセスの結果とは影響し合わないので、待たせたままにする。
+    fn run_isolated(
+        &self,
+        config: &PoolConfig,
+        (file, path): (usize, &Path),
+        test: usize,
+        request: &TestRequest,
+    ) -> Result<Option<Unfinished>, Stopped> {
+        let held = self.held.borrow_mut().take();
+        let mut process = None;
+        let ran = self.run_test(config, &mut process, (file, path), test, request, true);
+        if let Some(process) = process {
+            let _ignored = process.worker.quit_unless(&|| self.stopping());
+        }
+        *self.held.borrow_mut() = held;
+        ran
     }
 
     /// ワーカーが返した読み込みの失敗を、テストの失敗の形にする。fatal error の場所は、例外の場所と違い

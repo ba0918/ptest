@@ -450,6 +450,9 @@ final class Worker
                 case 'init':
                     Errors::$failOnWarning = (bool) $message['fail_on_warning'];
                     TestFunction::$failFast = (bool) $message['fail_fast'];
+                    if ($message['isolated']) {
+                        Cycles::neverSkip();
+                    }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
                         break;
@@ -605,6 +608,15 @@ final class Cycles
                 self::$entry = max(1, (int) $match[3]);
             }
         }
+    }
+
+    /**
+     * 境界の回収を省かないようにする。`#[Isolated]` のテスト用のプロセスで使う(テスト関数1つで終わるので、
+     * 省いた回収を持ち越す先が無い)。
+     */
+    public static function neverSkip(): void
+    {
+        self::$entry = PHP_INT_MAX;
     }
 
     /** 回収を省いたテストがあり、まだ回収していないか。 */
