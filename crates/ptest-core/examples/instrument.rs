@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ptest_core::discovery::files::php_files;
-use ptest_core::instrument::{InstrumentError, instrument};
+use ptest_core::instrument::{Instrumenter, with_instrumenter};
 use ptest_core::php_version::{SyntaxVersion, syntax_version_of};
 
 fn main() -> ExitCode {
@@ -29,25 +29,32 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(
-        input,
-        output,
-        syntax,
-        &mut io::stdout().lock(),
-        &mut io::stderr().lock(),
-    ) {
+    match run(input, output, syntax, &mut io::stdout(), &mut io::stderr()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("出力を書けません: {error}");
+            eprintln!("実行できません: {error}");
             ExitCode::from(2)
         }
     }
 }
 
 /// `input` 以下の `.php` を計装して `output` の下に書き出し、ファイルごとの記録の数と合計を `out` に、
-/// 失敗したファイルを `err` に書く。失敗が無ければ真。
+/// 失敗したファイルを `err` に書く。失敗が無ければ真。計装は、解析用のスレッド1つで全てのファイルを行う。
 fn run(
+    input: &Path,
+    output: &Path,
+    syntax: SyntaxVersion,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> io::Result<bool> {
+    with_instrumenter(|instrumenter| {
+        instrument_tree(instrumenter, input, output, syntax, out, err)
+    })?
+}
+
+fn instrument_tree(
+    instrumenter: &Instrumenter,
     input: &Path,
     output: &Path,
     syntax: SyntaxVersion,
@@ -69,10 +76,9 @@ fn run(
             None => fs::read(&file.absolute).map_err(|error| format!(": {error}")),
         }
         .and_then(|bytes| {
-            instrument(&bytes, syntax).map_err(|error| match error {
-                InstrumentError::Syntax(syntax) => format!(":{}: {}", syntax.line, syntax.message),
-                InstrumentError::Thread(reason) => format!(": {reason}"),
-            })
+            instrumenter
+                .instrument(&bytes, syntax)
+                .map_err(|error| format!(":{}: {}", error.line, error.message))
         })
         .and_then(|instrumented| {
             let target = output.join(&file.path);
