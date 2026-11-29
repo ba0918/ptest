@@ -63,6 +63,11 @@ fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
     out
 }
 
+fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,9 +84,4 @@ mod tests {
 
         assert_eq!(text, b"in b.php:3 and c.php, not /p/rootx/d.php");
     }
-}
-
-fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::OsStr::from_bytes(bytes).to_owned()
 }
