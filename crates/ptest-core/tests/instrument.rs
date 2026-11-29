@@ -629,6 +629,21 @@ fn nesting_too_deep_is_an_error_and_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn chain_of_calls_too_long_to_walk_is_an_error_and_does_not_overflow_the_stack() {
+    let source = format!(
+        "<?php\nfunction f($a) {{\n    return $a{};\n}}\n",
+        "->m()".repeat(100_000)
+    );
+
+    let error = instrument(source.as_bytes(), SyntaxVersion::Php85).expect_err("深すぎる");
+
+    let InstrumentError::Syntax(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!((error.line, error.cause), (3, SyntaxCause::TooDeep));
+}
+
+#[test]
 fn long_chain_of_operations_is_instrumented_without_overflowing_the_stack() {
     let source = format!(
         "<?php\nfunction f($a) {{\n    return $a{};\n}}\n",
