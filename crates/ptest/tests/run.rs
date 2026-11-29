@@ -4054,3 +4054,17 @@ fn closure_name_in_a_load_failure_message_has_a_relative_path() {
         .to_owned();
     assert!(message.contains("{closure:tests/A.php:5}"), "{message}");
 }
+
+#[test]
+fn closure_names_in_a_trace_have_relative_paths() {
+    let project = Project::new().tests(
+        "A",
+        "$f = function (): void { throw new \\RuntimeException('x'); };\n$f();\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+    let trace = test_line(&lines, "T\\A\\t")["failures"][0]["trace"].to_string();
+    assert!(trace.contains("{closure:tests/A.php:5}"), "{trace}");
+    assert_no_absolute_root(&project, &lines);
+}

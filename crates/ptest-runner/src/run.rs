@@ -475,7 +475,7 @@ impl State<'_> {
                     .iter()
                     .map(|frame| TraceFrame {
                         location: self.paths.location(&frame.place),
-                        function: bytes_text(&frame.function),
+                        function: bytes_text(&self.paths.relative_in(&frame.function)),
                     })
                     .collect()
             }),
