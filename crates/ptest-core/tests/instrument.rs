@@ -543,6 +543,7 @@ fn file_with_halt_compiler_is_left_as_it_is() {
 
     assert_eq!(result.source, source);
     assert!(result.lines.is_empty(), "{:?}", result.lines);
+    lints(source).expect("元のソースは php -l を通る");
 }
 
 #[test]
