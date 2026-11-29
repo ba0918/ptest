@@ -53,14 +53,16 @@ impl Paths {
 
 /// `text` の中で、絶対パスの始まりにある `prefix` を取り除く。直前がパスに使われる文字のときは、別の
 /// パスの途中(`/var/www/app/` の `/app/`、パスの中にルートの名前がもう一度出る所)なので残す。php が
-/// 書くクロージャの名前の中のパスは、パスの始まりとして扱う。
+/// 書くクロージャと匿名クラスの名前の中のパスは、パスの始まりとして扱う。
 fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
     while at < text.len() {
         let before = &text[..at];
-        let starts_a_path =
-            at == 0 || !is_path_byte(text[at - 1]) || before.ends_with(b"{closure:");
+        let starts_a_path = at == 0
+            || !is_path_byte(text[at - 1])
+            || before.ends_with(b"{closure:")
+            || before.ends_with(b"class@anonymous\0");
         if starts_a_path && text[at..].starts_with(prefix) {
             at += prefix.len();
         } else {
@@ -73,7 +75,7 @@ fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
 
 /// パスの途中に現れる文字か。空白と、パスの前に置かれる記号(括弧、引用符など)以外。ASCII でない文字と
 /// `:` はパスの途中とみなす(`:` の後をパスの始まりとするのは、php が書くクロージャの名前
-/// `{closure:/abs/file.php:4}` だけ)。
+/// `{closure:/abs/file.php:4}` だけ。匿名クラスの名前 `class@anonymous\0/abs/file.php:4$0` も同じく扱う)。
 fn is_path_byte(byte: u8) -> bool {
     !byte.is_ascii_whitespace() && !b"()[]{}<>'\"`=,".contains(&byte)
 }
@@ -173,5 +175,15 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn root_right_after_the_nul_of_an_anonymous_class_name_starts_a_path() {
+        let paths = rooted_at("/p/root");
+
+        let text = paths.relative_in(b"class@anonymous\0/p/root/tests/x.php:5$1::go");
+
+        assert_eq!(text, b"class@anonymous\0tests/x.php:5$1::go");
+        assert_eq!(paths.relative_in(b"x\0/p/root/y.php"), b"x\0/p/root/y.php");
     }
 }

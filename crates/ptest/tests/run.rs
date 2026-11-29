@@ -4068,3 +4068,30 @@ fn closure_names_in_a_trace_have_relative_paths() {
     assert!(trace.contains("{closure:tests/A.php:5}"), "{trace}");
     assert_no_absolute_root(&project, &lines);
 }
+
+#[test]
+fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
+    let load = Project::new().tests(
+        "A",
+        "$o = new class { public function go(): void { throw new \\RuntimeException('x'); } };\n$o->go();\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+    let inside = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n(new class { public function go(): void { throw new \\RuntimeException('y'); } })->go();\n}\n",
+    );
+
+    for (name, project, line) in [("load", &load, 5), ("test", &inside, 6)] {
+        let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+        let function = test_line(&lines, "T\\A\\t")["failures"][0]["trace"][0]["function"]
+            .as_str()
+            .expect("文字列")
+            .to_owned();
+        let prefix = format!("class@anonymous\0tests/A.php:{line}$");
+        assert!(
+            function.starts_with(&prefix) && function.ends_with("::go"),
+            "{name}: {function:?}"
+        );
+        assert_no_absolute_root(project, &lines);
+    }
+}
