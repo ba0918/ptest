@@ -1093,8 +1093,11 @@ impl Driver<'_> {
                 stopped
             });
         // 次のテストは、このプロセスが終わってから始める(終わるときの後始末が、次のテストの中で動かない
-        // ように)。終わるのを待つのは上限時間までで、過ぎたら止める。テストの結果はそのままにする
-        if let Some(process) = process
+        // ように)。終わるのを待つのは上限時間までで、過ぎたら止める。テストの結果はそのままにする。
+        // 実行を続けられなくなったときは待たない
+        if let Some(mut process) = process.take_if(|_| ran.is_err()) {
+            process.worker.kill();
+        } else if let Some(process) = process
             && let Ok(false) = process
                 .worker
                 .quit_within(self.timeout, &|| self.stopping())

@@ -3965,3 +3965,24 @@ fn connections_that_send_no_valid_greeting_do_not_delay_isolated_processes() {
         assert_eq!(code, Some(0), "{name}");
     }
 }
+
+#[test]
+fn run_stopped_by_an_isolated_process_does_not_wait_the_time_limit_for_it_to_end() {
+    let project = Project::new().file("ptest.toml", "timeout = 4\n").tests(
+        "A",
+        "function rows(): array { register_shutdown_function(static function (): void { while (true) {} }); ob_start(null, 0, 0); return [[1]]; }\n\
+         #[Test, Isolated, CasesFrom('rows')] function from(int $x): void { assert_true(true); }\n",
+    );
+
+    let started = Instant::now();
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(of_type(&lines, "error").len(), 1, "{lines:?}");
+    assert!(!stderr.contains("結果を返した後"), "{stderr}");
+    assert_eq!(code, Some(2));
+}
