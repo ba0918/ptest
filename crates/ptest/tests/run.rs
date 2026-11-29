@@ -3848,3 +3848,55 @@ fn bootstrap_that_fails_in_an_isolated_process_shows_the_output_of_that_process(
     assert!(!message.contains("worker says"), "{message}");
     assert_eq!(code, Some(2));
 }
+
+#[test]
+fn fail_fast_stops_when_a_held_passing_result_fails_in_the_last_collection() {
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function sync(): void {{ for ($i = 0; $i < 500 && !file_exists('b-running'); $i++) {{ usleep(10000); }} assert_true(true); }}\n{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+                leaves_loop("touch('collected'); fail('from destructor');")
+            ),
+        )
+        .tests(
+            "B",
+            &format!(
+                "#[Test] function waits(): void {{ touch('b-running'); for ($i = 0; $i < 500 && !file_exists('collected'); $i++) {{ usleep(10000); }} usleep(300000); assert_true(true); }}\n{}{}",
+                marks("b1"),
+                marks("b2")
+            ),
+        );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--fail-fast", "--workers", "2"], &SKIP_COLLECTIONS);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\last")), vec!["cleanup"]);
+    assert!(!ran(&project, "b1") && !ran(&project, "b2"), "{lines:?}");
+    assert_counts(&lines, 4, 1, 0, 2);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn cases_from_function_over_the_time_limit_while_collections_are_skipped_explains_that() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "{WARM}{}function rows(): array {{ while (true) {{}} }}\n\
+             #[Test, CasesFrom('rows')] function from(int $x): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let from = test_line(&lines, "T\\A\\from");
+    assert_eq!(kinds(from), vec!["data"], "{from}");
+    let message = from["failures"][0]["message"].as_str().expect("文字列");
+    assert!(
+        message.contains("上限時間") && message.contains("省いて"),
+        "{message}"
+    );
+    assert_eq!(code, Some(1));
+}
