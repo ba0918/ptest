@@ -4038,3 +4038,19 @@ fn many_silent_connections_do_not_crowd_out_isolated_processes() {
     assert_eq!(consistent_summary(&lines)["passed"], 61, "{lines:?}");
     assert_eq!(code, Some(0));
 }
+
+#[test]
+fn closure_name_in_a_load_failure_message_has_a_relative_path() {
+    let project = Project::new().tests(
+        "A",
+        "$f = function (int $x): void {};\n$f();\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+    let message = test_line(&lines, "T\\A\\t")["failures"][0]["message"]
+        .as_str()
+        .expect("文字列")
+        .to_owned();
+    assert!(message.contains("{closure:tests/A.php:5}"), "{message}");
+}

@@ -68,9 +68,10 @@ fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
     out
 }
 
-/// パスの途中に現れる文字か。空白と、パスを囲む記号(括弧、引用符など)以外。
+/// パスの途中に現れる文字か。空白と、パスの前に置かれる記号(括弧、引用符、php がクロージャの名前
+/// `{closure:/abs/file.php:4}` で使う `:` など)以外。ASCII でない文字はパスの途中とみなす。
 fn is_path_byte(byte: u8) -> bool {
-    !byte.is_ascii_whitespace() && !b"()[]{}<>'\"`=,".contains(&byte)
+    !byte.is_ascii_whitespace() && !b"()[]{}<>'\"`=,:".contains(&byte)
 }
 
 fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
@@ -122,5 +123,30 @@ mod tests {
         let text = paths.relative_in(b"in /var/www/app/x.php and '/app/y.php'");
 
         assert_eq!(text, b"in /var/www/app/x.php and 'y.php'");
+    }
+
+    #[test]
+    fn root_right_after_a_colon_starts_a_path_as_in_a_closure_name() {
+        let paths = rooted_at("/p/root");
+
+        let text =
+            paths.relative_in(b"Too few arguments to function {closure:/p/root/tests/a.php:4}()");
+
+        assert_eq!(
+            text,
+            b"Too few arguments to function {closure:tests/a.php:4}()"
+        );
+    }
+
+    #[test]
+    fn root_after_a_multibyte_directory_name_or_in_a_sibling_directory_is_kept() {
+        let paths = rooted_at("/p/root");
+
+        let text = paths.relative_in("in /データ/p/root/x.php and /p/root2/y.php".as_bytes());
+
+        assert_eq!(
+            text,
+            "in /データ/p/root/x.php and /p/root2/y.php".as_bytes()
+        );
     }
 }
