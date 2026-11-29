@@ -370,23 +370,44 @@ impl Worker {
     /// (実行を中止するとき)、止める。終了を指示するのは全ての結果を受け取った後なので、終わり方
     /// (止めたか、終了の状態が 0 以外か)にかかわらず成功として扱う。
     pub fn quit_unless(self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
-        self.quit_within(EXIT_WAIT, abandon).map(|_| ())
+        self.quit_within(EXIT_WAIT, abandon, &|| false).map(|_| ())
     }
 
-    /// 終了を指示して、`limit` の間、終わるのを待つ。終わらないか、待つ間に `abandon` が true を返したら
-    /// 止める。自分で終わったかを返す。
+    /// 終了を指示して、`limit` の間、終わるのを待つ。待つ間に `hurry` が true を返したら、待つのはそこから
+    /// 長くても `EXIT_WAIT` にする。終わらないか、`abandon` が true を返したら止める。どう終わったかを返す。
     pub fn quit_within(
         mut self,
         limit: Duration,
         abandon: &dyn Fn() -> bool,
-    ) -> Result<bool, WorkerError> {
+        hurry: &dyn Fn() -> bool,
+    ) -> Result<Quit, WorkerError> {
         self.send(&Command::Quit)?;
-        let ended = self.process.wait_exit_within(limit, abandon).is_some();
-        if !ended {
+        let started = Instant::now();
+        let mut limit = limit;
+        let mut hurried = false;
+        let mut pause = EXIT_POLL_FIRST;
+        let quit = loop {
+            if let Ok(Some(_)) = self.process.child.try_wait() {
+                break Quit::Ended;
+            }
+            if abandon() {
+                break Quit::Abandoned;
+            }
+            if !hurried && hurry() {
+                hurried = true;
+                limit = limit.min(started.elapsed() + EXIT_WAIT);
+            }
+            if started.elapsed() >= limit {
+                break if hurried { Quit::Hurried } else { Quit::Limit };
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(EXIT_POLL_MAX);
+        };
+        if quit != Quit::Ended {
             self.process.kill();
         }
         self.process.read_rest();
-        Ok(ended)
+        Ok(quit)
     }
 
     /// ワーカーを止める。止まるまで待つ。
@@ -412,6 +433,19 @@ impl Worker {
             stream: self.writer.get_ref().try_clone().map_err(WorkerError::Io)?,
         })
     }
+}
+
+/// 終了を指示したワーカーが、どう終わったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quit {
+    /// 自分で終わった。
+    Ended,
+    /// 上限まで待っても終わらなかったので止めた。
+    Limit,
+    /// 急ぐことになった後、`EXIT_WAIT` 待っても終わらなかったので止めた。
+    Hurried,
+    /// 待つのをやめて止めた(実行を中止するとき)。
+    Abandoned,
 }
 
 /// ワーカーを別のスレッドから止めるためのもの。接続を切ると、返事を待っている側が、ワーカーが

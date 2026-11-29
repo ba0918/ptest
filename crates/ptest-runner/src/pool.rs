@@ -24,7 +24,7 @@ use crate::paths::Paths;
 use crate::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
 };
-use crate::worker::{Listener, Stopper, Worker, WorkerConfig, WorkerError};
+use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
 
 /// 実行の設定。
 #[derive(Clone)]
@@ -1094,21 +1094,31 @@ impl Driver<'_> {
             });
         // 次のテストは、このプロセスが終わってから始める(終わるときの後始末が、次のテストの中で動かない
         // ように)。終わるのを待つのは上限時間までで、過ぎたら止める。テストの結果はそのままにする。
-        // 実行を続けられなくなったときは待たない
-        if let Some(mut process) = process.take_if(|_| ran.is_err()) {
-            process.worker.kill();
-        } else if let Some(process) = process
-            && let Ok(false) = process
-                .worker
-                .quit_within(self.timeout, &|| self.stopping())
-            && !self.stopping()
-        {
-            let line = format!(
-                "ptest: #[Isolated] のテスト {} のプロセスが、結果を返した後、上限時間({})のうちに終わらなかったので止めました\n",
-                request.function,
-                seconds(self.timeout)
-            );
-            config.worker.output.write(self.number, line.as_bytes());
+        // 実行を続けられなくなったときは待たない。`--fail-fast` で止まったら、このワーカーは次のテストを
+        // 始めないので、実行の終わりのワーカーと同じく、少しだけ待つ
+        if let Some(mut process) = process {
+            if ran.is_err() {
+                process.worker.kill();
+            } else {
+                let quit = process
+                    .worker
+                    .quit_within(self.timeout, &|| self.stopping(), &|| self.halted());
+                let line = match quit {
+                    Ok(Quit::Limit) => Some(format!(
+                        "ptest: #[Isolated] のテスト {} のプロセスが、結果を返した後、上限時間({})のうちに終わらなかったので止めました\n",
+                        request.function,
+                        seconds(self.timeout)
+                    )),
+                    Ok(Quit::Hurried) => Some(format!(
+                        "ptest: --fail-fast で止まった後、#[Isolated] のテスト {} のプロセスが 1 秒のうちに終わらなかったので止めました\n",
+                        request.function
+                    )),
+                    Ok(Quit::Ended | Quit::Abandoned) | Err(_) => None,
+                };
+                if let Some(line) = line {
+                    config.worker.output.write(self.number, line.as_bytes());
+                }
+            }
         }
         // そのプロセスでだけ読み込めなかったら、そのテストだけを読み込みの失敗にする。待たせている結果を
         // 戻す前に渡す(戻した後に渡すと、待たせている結果が、後の回収の失敗を足されないまま渡される)

@@ -3986,3 +3986,32 @@ fn run_stopped_by_an_isolated_process_does_not_wait_the_time_limit_for_it_to_end
     assert!(!stderr.contains("結果を返した後"), "{stderr}");
     assert_eq!(code, Some(2));
 }
+
+#[test]
+fn fail_fast_does_not_wait_the_time_limit_for_an_isolated_process_to_end() {
+    let project = Project::new()
+        .tests(
+            "A",
+            "#[Test] function fails(): void { for ($i = 0; $i < 500 && !file_exists('isolated-ran'); $i++) { usleep(10000); } usleep(200000); fail('x'); }\n",
+        )
+        .tests(
+            "B",
+            &format!(
+                "#[Test, Isolated] function slow_to_end(): void {{ register_shutdown_function(static function (): void {{ sleep(6); }}); touch('isolated-ran'); assert_true(true); }}\n{}",
+                marks("after")
+            ),
+        );
+
+    let started = Instant::now();
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--fail-fast", "--workers", "2"]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!ran(&project, "after"));
+    assert!(!stderr.contains("結果を返した後"), "{stderr}");
+    assert_counts(&lines, 1, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
