@@ -368,6 +368,15 @@ final class Worker
     /** 今読み込んでいるのが準備ファイルか。 */
     private static bool $loadingBootstrap = false;
 
+    /** 準備ファイルかテストファイルを読み込んでいる途中か。 */
+    private static bool $loading = false;
+
+    /** ワーカーのプロセス ID。テストが fork した子では、shutdown 関数で何もしない。 */
+    private static int $pid = 0;
+
+    /** 読み込みを止める PHP のエラーの種類。 */
+    private const FATAL = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
+
     public static function connect(): void
     {
         $address = (string) getenv('PTEST_CONNECT');
@@ -381,8 +390,33 @@ final class Worker
             unset($_ENV[$name], $_SERVER[$name]);
         }
         self::$channel = Channel::open($address, $token, $spin);
+        self::$pid = getmypid();
+        // 読み込みの fatal error は捕まえられないので、終わるときに本体に知らせる。準備ファイルとテストが
+        // 登録する shutdown 関数より先に動くよう、それらより前に登録する
+        register_shutdown_function(self::shutdown(...));
         Errors::install();
         Output::start($separator, self::$channel);
+    }
+
+    /**
+     * ワーカーが終わるときに動く。読み込みの途中に fatal error で終わるなら、その内容を読み込みの失敗として
+     * 本体に知らせる(`exit()` の場合は、本体がワーカーの終わりから知る)。
+     */
+    private static function shutdown(): void
+    {
+        if (!self::$loading || getmypid() !== self::$pid) {
+            return;
+        }
+        self::$loading = false;
+        $error = error_get_last();
+        if ($error === null || ($error['type'] & self::FATAL) === 0) {
+            return;
+        }
+        self::$channel->send([
+            'type' => 'load_failed',
+            'failure' => ['kind' => 'load', 'message' => "Fatal error: {$error['message']}", 'file' => $error['file'], 'line' => $error['line']],
+            'fatal' => true,
+        ]);
     }
 
     /** テストのコードから戻ったところで呼ぶ。fork した子なら、片付けなどを実行せずに終わる。 */
@@ -420,11 +454,13 @@ final class Worker
                         break;
                     }
                     self::$loadingBootstrap = true;
+                    self::$loading = true;
                     self::$file = (string) $message['bootstrap'];
                     return true;
                 case 'load':
                     Cycles::outsideBegin();
                     self::$loadingBootstrap = false;
+                    self::$loading = true;
                     self::$file = (string) $message['file'];
                     return true;
                 case 'run':
@@ -448,12 +484,13 @@ final class Worker
 
     public static function fileLoaded(): void
     {
+        self::$loading = false;
         if (!self::$loadingBootstrap) {
             Cycles::outsideEnd();
         }
         $left = Output::settle();
         if ($left !== null) {
-            self::$channel->send(['type' => 'load_failed', 'message' => $left]);
+            self::$channel->send(['type' => 'load_failed', 'failure' => ['kind' => 'load', 'message' => $left]]);
             return;
         }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
@@ -461,16 +498,18 @@ final class Worker
 
     public static function fileFailed(\Throwable $error): void
     {
+        self::$loading = false;
         $note = '';
         if (!self::$loadingBootstrap) {
             Cycles::forget($error);
             $note = Cycles::outsideEnd();
         }
-        $message = Trace::describe($error) . ' (' . $error->getFile() . ':' . $error->getLine() . ')';
+        $load = Runtime::exceptionFailure('load', $error);
         if ($note === '') {
-            self::$channel->send(['type' => 'load_failed', 'message' => $message]);
+            self::$channel->send(['type' => 'load_failed', 'failure' => $load]);
             return;
         }
+        $load['message'] .= $note;
         // 読み込みの間に省いた回収が動いた。前のテストのデストラクタが読み込みを止めたのかもしれないので、
         // その失敗を本体に渡す(本体は、このワーカーの前の結果に足し、新しいワーカーで読み込み直す)
         $failure = Runtime::exceptionFailure('cleanup', $error);
@@ -478,7 +517,7 @@ final class Worker
         $failure['message'] = "次のテストファイルの読み込みが、例外で止まりました: {$failure['message']}{$note}";
         self::$channel->send([
             'type' => 'load_failed',
-            'message' => $message . $note,
+            'failure' => $load,
             'failures' => [...Cycles::takeSunk(), $failure],
         ]);
     }

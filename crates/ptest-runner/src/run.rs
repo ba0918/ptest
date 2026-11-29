@@ -11,11 +11,12 @@ use std::time::Instant;
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
-use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
+use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text};
 
 use crate::library;
+use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, Place, TestRequest};
+use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -239,44 +240,6 @@ fn request(test: &RunTest) -> TestRequest {
     }
 }
 
-/// php が報告したパスを、出力に使う形にする。
-struct Paths {
-    root: PathBuf,
-    /// リンクを解決したルート。php はリンクを解決したパスを報告する。
-    real_root: Option<PathBuf>,
-}
-
-impl Paths {
-    fn new(root: &Path) -> Paths {
-        Paths {
-            root: root.to_path_buf(),
-            real_root: std::fs::canonicalize(root).ok(),
-        }
-    }
-
-    fn display(&self, bytes: &[u8]) -> PathBuf {
-        let path = PathBuf::from(bytes_to_os(bytes));
-        for root in std::iter::once(&self.root).chain(&self.real_root) {
-            if let Ok(relative) = path.strip_prefix(root) {
-                return relative.to_path_buf();
-            }
-        }
-        path
-    }
-
-    fn location(&self, place: &Place) -> Location {
-        Location {
-            file: self.display(&place.file),
-            line: place.line,
-        }
-    }
-}
-
-fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::OsStr::from_bytes(bytes).to_owned()
-}
-
 struct State<'a> {
     paths: &'a Paths,
     reporter: &'a mut dyn Reporter,
@@ -482,7 +445,7 @@ impl State<'_> {
             .running
             .map(|r| format!("実行中のテスト: {}。", self.id(job_files, r)))
             .unwrap_or_default();
-        let mut locations = Vec::new();
+        let locations = Vec::new();
         let (reason, output) = match &stopped.reason {
             StopReason::Worker(WorkerError::Exited { status, output }) => {
                 let status = status.map_or_else(|| "不明".to_owned(), |s| s.to_string());
@@ -517,21 +480,6 @@ impl State<'_> {
                 ),
                 stopped.output.clone(),
             ),
-            StopReason::LoadFailed { file, message } => {
-                let (run_file, _) = &job_files[*file];
-                locations.push(Location {
-                    file: run_file.path.clone(),
-                    line: 1,
-                });
-                (
-                    format!(
-                        "テストファイル {} の読み込みに失敗しました: {}",
-                        path_text(&run_file.path),
-                        bytes_text(message)
-                    ),
-                    stopped.output.clone(),
-                )
-            }
             StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
                 format!("{}。{during}", bytes_text(message)),
                 stopped.output.clone(),

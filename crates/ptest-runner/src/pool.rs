@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 
 use ptest_core::config::Spin;
 
+use ptest_core::problem::path_text;
+
+use crate::paths::Paths;
 use crate::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Reply, TestRequest,
 };
@@ -97,8 +100,6 @@ pub enum StopReason {
     Worker(WorkerError),
     /// 準備ファイルの読み込みで例外が投げられた。
     BootstrapFailed(Vec<u8>),
-    /// テストファイルの読み込みで例外が投げられた。`file` は `FileJob` の位置。
-    LoadFailed { file: usize, message: Vec<u8> },
     /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
     Mismatch(Vec<u8>),
     /// テストの外の処理(`#[CasesFrom]` の関数)が、ワーカーで続けられない状態を残した。
@@ -141,17 +142,19 @@ pub fn run(
     })?);
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let stop = AtomicBool::new(false);
+    let paths = Paths::new(&config.worker.root);
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         for number in 1..=count {
             let sender = sender.clone();
             let listener = Arc::clone(&listener);
-            let (queue, stop) = (&queue, &stop);
+            let (queue, stop, paths) = (&queue, &stop, &paths);
             scope.spawn(move || {
                 let mut driver = Driver {
                     number,
                     sender,
                     stop,
+                    paths,
                     held: RefCell::new(None),
                 };
                 if let Err(stopped) = driver.drive(config, listener, queue) {
@@ -200,6 +203,8 @@ struct Driver<'a> {
     number: usize,
     sender: mpsc::Sender<Message>,
     stop: &'a AtomicBool,
+    /// 読み込みの失敗の説明に書く場所を、出力の形にする。
+    paths: &'a Paths,
     /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
     /// (次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
     /// そこで表に出た失敗と出力を足してから渡す。
@@ -212,6 +217,25 @@ struct Live {
     /// 読み込ませたテストファイルの、`FileJob` の位置。
     loaded: Option<usize>,
 }
+
+/// テストファイルを読み込ませた結果。
+enum Loaded<'w> {
+    Worker(&'w mut Worker),
+    /// 読み込みに失敗した。ワーカーは終わらせた。
+    Failed(Unloaded),
+}
+
+/// テストファイルの読み込みの失敗。そのファイルの残りのテストを、これで失敗にする。
+#[derive(Debug, Clone)]
+struct Unloaded {
+    failure: Failure,
+    /// 失敗したワーカーが、循環参照の回収を省いたまま終わったか。省いた回収で動くはずだったデストラクタの
+    /// 失敗と出力は、どのテストの結果にもならないので、最初のテストの失敗の説明にそのことを書く。
+    deferred: bool,
+}
+
+/// ファイルを読み込み直せずに終えたテスト関数の、まだ結果の無い組と、その読み込みの失敗。
+type Unfinished = (Vec<Option<usize>>, Unloaded);
 
 /// テスト関数1つの実行を、1つのワーカーで試みた結果。
 enum Attempt {
@@ -445,8 +469,8 @@ impl Driver<'_> {
                 worker,
                 loaded: None,
             }),
-            Ok(Reply::LoadFailed { message, .. }) => Err(failed(
-                self.stopped(None, StopReason::BootstrapFailed(message)),
+            Ok(Reply::LoadFailed { failure, .. }) => Err(failed(
+                self.stopped(None, StopReason::BootstrapFailed(failure.message)),
                 &mut worker,
             )),
             Ok(
@@ -479,15 +503,61 @@ impl Driver<'_> {
             let Some((index, job)) = next else {
                 break;
             };
-            self.ready(config, live, index, &job.file)?;
+            if let Loaded::Failed(unloaded) = self.ready(config, live, index, &job.file)? {
+                self.unloaded(index, &job.tests, 0, None, &unloaded);
+                continue;
+            }
             for (test, request) in job.tests.iter().enumerate() {
                 if self.stopping() {
                     return Ok(false);
                 }
-                self.run_test(config, live, (index, &job.file), test, request)?;
+                if let Some((pending, unloaded)) =
+                    self.run_test(config, live, (index, &job.file), test, request)?
+                {
+                    self.unloaded(index, &job.tests, test, Some(pending), &unloaded);
+                    break;
+                }
             }
         }
         Ok(true)
+    }
+
+    /// 読み込めなかったファイル `file` の、`from` 番目からのテスト関数を、組ごとに読み込みの失敗として渡す。
+    /// `pending` は、`from` 番目のテスト関数の、まだ結果の無い組(無ければ、全ての組)。
+    fn unloaded(
+        &self,
+        file: usize,
+        tests: &[TestRequest],
+        from: usize,
+        pending: Option<Vec<Option<usize>>>,
+        unloaded: &Unloaded,
+    ) {
+        let mut first = Some(unloaded.deferred);
+        let mut pending = pending;
+        for (test, request) in tests.iter().enumerate().skip(from) {
+            let cases = pending
+                .take()
+                .unwrap_or_else(|| Progress::new(&request.cases).take_pending());
+            for case in cases {
+                let mut failure = unloaded.failure.clone();
+                if first.take() == Some(true) {
+                    failure.message.extend_from_slice(SKIPPED_LOST.as_bytes());
+                }
+                self.result(
+                    file,
+                    test,
+                    CaseResult {
+                        case,
+                        failures: vec![failure],
+                        duration_ns: 0,
+                        output: Vec::new(),
+                        restart: false,
+                        handler: None,
+                        deferred: false,
+                    },
+                );
+            }
+        }
     }
 
     /// テストファイル `file`(`FileJob` の位置)を読み込ませたワーカーを返す。ワーカーが無ければ、同じ
@@ -498,7 +568,7 @@ impl Driver<'_> {
         live: &'w mut Option<Live>,
         file: usize,
         path: &Path,
-    ) -> Result<&'w mut Worker, Stopped> {
+    ) -> Result<Loaded<'w>, Stopped> {
         let mut reloaded = false;
         loop {
             let mut current = match live.take() {
@@ -511,7 +581,7 @@ impl Driver<'_> {
                 }
             };
             if current.loaded == Some(file) {
-                return Ok(&mut live.insert(current).worker);
+                return Ok(Loaded::Worker(&mut live.insert(current).worker));
             }
             // 持っておいた結果は、読み込みの返事の後で渡す(読み込みの間に動いた、前のテストのデストラクタの
             // 失敗を足すことがある)
@@ -523,7 +593,7 @@ impl Driver<'_> {
                 Ok(Reply::Loaded) => {
                     self.release();
                     current.loaded = Some(file);
-                    return Ok(&mut live.insert(current).worker);
+                    return Ok(Loaded::Worker(&mut live.insert(current).worker));
                 }
                 Ok(Reply::LoadFailed { failures, .. }) if !failures.is_empty() && !reloaded => {
                     // 前のテストのデストラクタが読み込みを止めたのかもしれない。その失敗を前の結果に足し、
@@ -532,10 +602,29 @@ impl Driver<'_> {
                     current.worker.retire();
                     reloaded = true;
                 }
-                Ok(Reply::LoadFailed { message, .. }) => {
+                Ok(Reply::LoadFailed { failure, fatal, .. }) => {
+                    // 読み込みの間に待たせていた結果は、そのまま渡す
                     self.release();
-                    *live = Some(current);
-                    return Err(self.stopped(None, StopReason::LoadFailed { file, message }));
+                    current.worker.read_outside();
+                    let deferred = current.worker.deferred();
+                    current.worker.retire();
+                    return Ok(Loaded::Failed(Unloaded {
+                        failure: self.load_failure(failure, fatal),
+                        deferred,
+                    }));
+                }
+                Err(WorkerError::Exited { status, .. }) if !self.stopping() => {
+                    self.release();
+                    return Ok(Loaded::Failed(Unloaded {
+                        failure: failure(
+                            FailureKind::Load,
+                            format!(
+                                "テストファイルの読み込み中に、php ワーカーが終わりました({})",
+                                exit_status_text(status)
+                            ),
+                        ),
+                        deferred: current.worker.deferred(),
+                    }));
                 }
                 Ok(
                     reply @ (Reply::Hello { .. }
@@ -561,7 +650,8 @@ impl Driver<'_> {
     }
 
     /// テスト関数1つを実行させ、結果を呼び出し側に渡す。途中でワーカーが終わったら、失われた結果を
-    /// 失敗として渡し、残りの組があれば新しいワーカーで続ける。
+    /// 失敗として渡し、残りの組があれば新しいワーカーで続ける。新しいワーカーでファイルを読み込めなかったら、
+    /// まだ結果の無い組と、その読み込みの失敗を返す。
     fn run_test(
         &self,
         config: &PoolConfig,
@@ -569,10 +659,13 @@ impl Driver<'_> {
         (file, path): (usize, &Path),
         test: usize,
         request: &TestRequest,
-    ) -> Result<(), Stopped> {
+    ) -> Result<Option<Unfinished>, Stopped> {
         let mut progress = Progress::new(&request.cases);
         loop {
-            let worker = self.ready(config, live, file, path)?;
+            let worker = match self.ready(config, live, file, path)? {
+                Loaded::Worker(worker) => worker,
+                Loaded::Failed(unloaded) => return Ok(Some((progress.take_pending(), unloaded))),
+            };
             let running = Running {
                 file,
                 test,
@@ -589,13 +682,13 @@ impl Driver<'_> {
                 }
             };
             if let Attempt::Done = attempt {
-                return Ok(());
+                return Ok(None);
             }
             // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
             // 終わらせて、最後の区切りの後に書いた内容は捨てる
             let ended = live.take();
             let (status, elapsed, received, mut output, last_output, deferred) = match attempt {
-                Attempt::Done => return Ok(()),
+                Attempt::Done => return Ok(None),
                 Attempt::Restart => {
                     if let Some(ended) = ended {
                         if ended.worker.deferred() {
@@ -605,7 +698,7 @@ impl Driver<'_> {
                     }
                     progress.restarted();
                     if progress.finished() {
-                        return Ok(());
+                        return Ok(None);
                     }
                     continue;
                 }
@@ -672,9 +765,30 @@ impl Driver<'_> {
                 );
             }
             if progress.finished() {
-                return Ok(());
+                return Ok(None);
             }
         }
+    }
+
+    /// ワーカーが返した読み込みの失敗を、テストの失敗の形にする。fatal error の場所は、例外の場所と違い
+    /// 失敗の場所にしないので、説明に書く。
+    fn load_failure(&self, mut failure: Failure, fatal: bool) -> Failure {
+        let mut message = "テストファイルの読み込みに失敗しました: "
+            .as_bytes()
+            .to_vec();
+        message.append(&mut failure.message);
+        if fatal && let Some(place) = failure.place.take() {
+            message.extend_from_slice(
+                format!(
+                    " ({}:{})",
+                    path_text(&self.paths.display(&place.file)),
+                    place.line
+                )
+                .as_bytes(),
+            );
+        }
+        failure.message = message;
+        failure
     }
 
     /// ワーカーが、テストの後の循環参照の回収を省いたまま、異常終了の失敗を付けずに終わった(本体が
@@ -806,6 +920,10 @@ fn failure(kind: FailureKind, message: String) -> Failure {
     }
 }
 
+/// 循環参照の回収を省いたまま終わったワーカーの失敗の説明に足す文。
+const SKIPPED_LOST: &str = "。このワーカーは、前のテストの後の循環参照の回収を、時間がかかり何も回収しなかったので省いて\
+     いました。それらのテストが残したオブジェクトのデストラクタの失敗と出力は、あっても報告されません";
+
 /// テストの実行中にワーカーが終わった。
 fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
     let mut message = format!(
@@ -814,10 +932,7 @@ fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
     );
     if deferred {
         // 省いた回収で動くはずだったデストラクタは、どのテストの結果にもならない
-        message.push_str(
-            "。このワーカーは、前のテストの後の循環参照の回収を、時間がかかり何も回収しなかったので省いて\
-             いました。それらのテストが残したオブジェクトのデストラクタの失敗と出力は、あっても報告されません",
-        );
+        message.push_str(SKIPPED_LOST);
     }
     failure(FailureKind::Crash, message)
 }
@@ -1066,6 +1181,11 @@ impl Progress {
                 Phase::Requested
             }
         };
+    }
+
+    /// まだ結果の無い組を取り出す。
+    fn take_pending(&mut self) -> Vec<Option<usize>> {
+        self.pending.drain(..).collect()
     }
 
     /// 全ての組の結果が届いたか、失われた。
