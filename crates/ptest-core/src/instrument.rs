@@ -1,6 +1,8 @@
 //! カバレッジのための計装: PHP のソース1つに、行数と各文の行を変えずに通過記録を埋め込む。PHP は実行しない。
 
 use std::borrow::Cow;
+use std::io;
+use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
@@ -56,18 +58,44 @@ const STAND_IN: char = 'z';
 
 /// `source` を `syntax` の構文として解析し、関数、メソッド、クロージャ、プロパティフックの本体にある
 /// 実行可能な文の前に通過記録を埋め込む。解析は、深い入れ子でもスタックが尽きないように、専用の
-/// スレッドで行う。
+/// スレッドで行う。いくつものソースを計装するなら、スレッドを1回だけ作る [`with_instrumenter`] を使う。
 pub fn instrument(source: &[u8], syntax: SyntaxVersion) -> Result<Instrumented, InstrumentError> {
+    with_instrumenter(|instrumenter| instrumenter.instrument(source, syntax))
+        .map_err(|error| InstrumentError::Thread(error.to_string()))?
+        .map_err(InstrumentError::Syntax)
+}
+
+/// 解析に十分なスタックを持つスレッドを1つ作り、その上で `work` を実行する。
+pub fn with_instrumenter<T: Send>(work: impl FnOnce(&Instrumenter) -> T + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, || instrument_here(source, syntax))
-            .map_err(|error| InstrumentError::Thread(error.to_string()))?;
-        worker
+            .spawn_scoped(scope, || {
+                work(&Instrumenter {
+                    on_parse_thread: PhantomData,
+                })
+            })?;
+        Ok(worker
             .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            .map_err(InstrumentError::Syntax)
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     })
+}
+
+/// 計装するもの。[`with_instrumenter`] のスレッドの上でだけ作られ、ほかのスレッドには渡せないので、
+/// 解析のスタックが足りることが型で保証される。
+pub struct Instrumenter {
+    on_parse_thread: PhantomData<*const ()>,
+}
+
+impl Instrumenter {
+    /// [`instrument`] と同じ計装を、このスレッドの上で行う。
+    pub fn instrument(
+        &self,
+        source: &[u8],
+        syntax: SyntaxVersion,
+    ) -> Result<Instrumented, SyntaxError> {
+        instrument_here(source, syntax)
+    }
 }
 
 fn instrument_here(source: &[u8], syntax: SyntaxVersion) -> Result<Instrumented, SyntaxError> {

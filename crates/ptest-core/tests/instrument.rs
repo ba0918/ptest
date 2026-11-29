@@ -7,7 +7,7 @@ use std::process::Command;
 
 use ptest_core::discovery::collect::SyntaxCause;
 use ptest_core::instrument::{
-    InstrumentError, Instrumented, RECORD_CLASS, RECORD_PROPERTY, instrument,
+    InstrumentError, Instrumented, RECORD_CLASS, RECORD_PROPERTY, instrument, with_instrumenter,
 };
 use ptest_core::php_version::{SyntaxVersion, syntax_version_of};
 
@@ -657,6 +657,34 @@ fn syntax_version_of_the_php_of_this_environment_instruments_its_syntax() {
     let result = instrument(b"<?php\nfunction f() {\n    return 1;\n}\n", syntax);
 
     assert_eq!(result.map(|r| r.lines).ok(), Some(vec![3]));
+}
+
+#[test]
+fn several_sources_are_instrumented_on_one_thread_with_the_same_results() {
+    let sources: [&[u8]; 3] = [
+        b"<?php\nfunction f() {\n    return 1;\n}\n",
+        b"<?php\n$a = ;\n",
+        b"<?php\nclass C { function m() { echo 1; } }\n",
+    ];
+
+    let results = with_instrumenter(|instrumenter| {
+        sources
+            .iter()
+            .map(|source| instrumenter.instrument(source, SyntaxVersion::Php85))
+            .collect::<Vec<_>>()
+    })
+    .expect("スレッドを作れる");
+
+    let one_by_one: Vec<_> = sources
+        .iter()
+        .map(|source| match instrument(source, SyntaxVersion::Php85) {
+            Ok(result) => Ok(result),
+            Err(InstrumentError::Syntax(error)) => Err(error),
+            Err(error) => panic!("{error:?}"),
+        })
+        .collect();
+    assert_eq!(results, one_by_one);
+    assert!(results[1].is_err());
 }
 
 // ---- 計装済みのコードを実行する ----
