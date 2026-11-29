@@ -551,14 +551,9 @@ impl State<'_> {
                 stopped.output.clone().unwrap_or_default(),
             ),
         };
-        let mut message = reason;
-        if !output.is_empty() {
-            message.push_str(&format!(
-                "\nワーカーが最後に出した内容:\n{}",
-                bytes_text(&output)
-            ));
-        }
-        Problem::new(kind, message, locations)
+        let mut problem = Problem::new(kind, reason, locations);
+        problem.output = bytes_text(&output);
+        problem
     }
 }
 

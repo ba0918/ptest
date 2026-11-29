@@ -1697,6 +1697,25 @@ fn output_of_a_bootstrap_that_throws_reaches_stderr_and_the_error() {
 }
 
 #[test]
+fn text_error_of_a_bootstrap_that_throws_does_not_repeat_the_output_already_on_stderr() {
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\necho \"bootstrap says\\n\";\nthrow new \\RuntimeException('準備ファイルの例外');\n",
+        )
+        .tests("A", "#[Test] function a(): void { fail('実行されない'); }\n");
+
+    let output = project.run(&[]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(stderr.matches("bootstrap says").count(), 1, "{stderr}");
+    assert!(stderr.contains("エラー[bootstrap]"), "{stderr}");
+    assert!(stderr.contains("準備ファイルの例外"), "{stderr}");
+}
+
+#[test]
 fn output_of_a_test_file_that_fails_to_load_reaches_stderr_and_not_stdout() {
     for top in [
         "throw new \\RuntimeException('読み込みの例外');",

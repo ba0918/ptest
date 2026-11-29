@@ -49,6 +49,9 @@ pub struct Problem {
     /// 問題の説明と直し方。
     pub message: String,
     pub locations: Vec<Location>,
+    /// 実行を中止したときに、止まったプロセスが最後に出していた内容。無ければ空。標準エラー出力には
+    /// もう出ているので、text 形式では繰り返さない。
+    pub output: String,
 }
 
 /// 出力に書くパスの文字列。UTF-8 として正しくないバイトは、1バイトずつ `\xHH` で表す。
@@ -75,6 +78,7 @@ impl Problem {
             kind,
             message: message.into(),
             locations,
+            output: String::new(),
         }
     }
 }

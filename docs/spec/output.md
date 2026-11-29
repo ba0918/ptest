@@ -119,7 +119,7 @@
 |---|---|---|
 | `type` | 文字列 | `"error"` |
 | `kind` | 文字列 | `"config"`、`"php"`、`"syntax"`、`"duplicate_name"`、`"attribute"`、`"filter"`、`"usage"` のどれか([実行前のエラー](test-run.md#実行前のエラー)の表の順に対応)。[実行の中止](test-run.md#実行の中止)では、準備ファイルの失敗が `"bootstrap"`、本体が続けられなくなった場合が `"internal"` |
-| `message` | 文字列 | 問題の説明と直し方 |
+| `message` | 文字列 | 問題の説明と直し方。[実行の中止](test-run.md#実行の中止)では、止まった php のプロセスが最後に出していた内容があれば、説明の後に付ける(その内容は標準エラー出力にも出ている。text 形式では、説明に付けない) |
 | `locations` | 配列 | 関係する場所。要素は `file` と `line` を持つ。場所が無ければ空 |
 
 確認: 3件中1件が検証で失敗する実行を `--format jsonl` で行うと、標準出力は `test` の行1つと `summary` の行1つの2行で、`summary` は `total` 3、`passed` 2、`failed` 1 である。

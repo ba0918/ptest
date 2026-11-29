@@ -29,10 +29,19 @@ fn location_line(location: &Location) -> LocationLine {
 
 /// 実行前のエラー1件を、JSONL の `error` の行にする(改行なし)。
 pub fn error_line(problem: &Problem) -> String {
+    // 標準出力だけを読む利用者には、止まったプロセスが出していた内容が、ここにしか届かない
+    let message = if problem.output.is_empty() {
+        problem.message.clone()
+    } else {
+        format!(
+            "{}\nワーカーが最後に出した内容:\n{}",
+            problem.message, problem.output
+        )
+    };
     let line = ErrorLine {
         line_type: "error",
         kind: problem.kind.as_str(),
-        message: &problem.message,
+        message: &message,
         locations: problem.locations.iter().map(location_line).collect(),
     };
     serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
