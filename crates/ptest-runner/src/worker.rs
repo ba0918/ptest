@@ -71,8 +71,26 @@ pub enum WorkerError {
 /// 終わったワーカーの出力のうち、メッセージに含める末尾の長さ(バイト)。
 const TAIL_BYTES: usize = 4096;
 
-/// 接続が切れたワーカー、終了を指示したワーカーが終わるのを待つ回数(5 ミリ秒ごと)。過ぎたら止める。
-const EXIT_WAIT_STEPS: usize = 200;
+/// 接続が切れたワーカー、終了を指示したワーカーが終わるのを待つ上限。過ぎたら止める。
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// ワーカーが終わったかを確かめる間隔の、最初と最大。ワーカーは終了の指示の後すぐに終わることが多いので、
+/// 最初は短く確かめ、倍にしていく(`#[Isolated]` のテストごとにプロセスを終わらせるので、最初から最大の
+/// 間隔で待つと、1件ごとにその分だけ遅れる)。
+const EXIT_POLL_FIRST: Duration = Duration::from_micros(100);
+const EXIT_POLL_MAX: Duration = Duration::from_millis(5);
+
+/// ワーカーが終わるのを待つ間の、確かめる合間に眠る時間。合計は `EXIT_WAIT` を少し超える。
+fn exit_wait_pauses() -> impl Iterator<Item = Duration> {
+    let mut total = Duration::ZERO;
+    std::iter::successors(Some(EXIT_POLL_FIRST), |p| Some((*p * 2).min(EXIT_POLL_MAX))).take_while(
+        move |pause| {
+            let more = total < EXIT_WAIT;
+            total += *pause;
+            more
+        },
+    )
+}
 
 /// ワーカーが終わってから、標準出力と標準エラー出力のパイプを読み終えるのを待つ回数(5 ミリ秒ごと)。
 /// テストが残したプロセスがパイプを持っていると読み終わらないので、過ぎたら待たずに進む。
@@ -449,16 +467,16 @@ impl Process {
 
     /// プロセスが終わるのを、一定時間か、`abandon` が true を返すまで待つ。
     fn wait_exit(&mut self, abandon: &dyn Fn() -> bool) -> Option<ExitStatus> {
-        for step in 0..=EXIT_WAIT_STEPS {
+        for pause in exit_wait_pauses() {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Some(status);
             }
-            if step == EXIT_WAIT_STEPS || abandon() {
-                break;
+            if abandon() {
+                return None;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(pause);
         }
-        None
+        self.child.try_wait().ok().flatten()
     }
 
     /// 終わったワーカーの標準出力と標準エラー出力を、閉じるまで、少しだけ待って読む。読み終えない
@@ -1193,6 +1211,19 @@ mod tests {
             seen: 0,
         });
         (registry, stdout, reads)
+    }
+
+    #[test]
+    fn waiting_for_a_worker_to_end_checks_soon_at_first_and_gives_up_after_the_limit() {
+        let pauses: Vec<Duration> = exit_wait_pauses().collect();
+
+        assert!(pauses[0] <= Duration::from_micros(200), "{pauses:?}");
+        assert!(pauses.iter().all(|p| *p <= Duration::from_millis(5)));
+        let total: Duration = pauses.iter().sum();
+        assert!(
+            (EXIT_WAIT..EXIT_WAIT + Duration::from_millis(10)).contains(&total),
+            "{total:?}"
+        );
     }
 
     #[test]
