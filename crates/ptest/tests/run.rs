@@ -3765,3 +3765,30 @@ fn destructor_left_while_collections_are_skipped_still_surfaces_after_an_isolate
         assert_eq!(code, Some(1));
     }
 }
+
+#[test]
+fn fail_fast_counts_files_of_only_skipped_tests_as_not_run_once_stopped() {
+    let skip_only = "#[Test, Skip('後で')] function s1(): void {}\n\
+                     #[Test, Skip('後で')] function s2(): void {}\n";
+    let stopped = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function boom(): void {{ fail('x'); }}\n{}#[Test, Skip('後で')] function skipped_after(): void {{}}\n",
+                marks("after")
+            ),
+        )
+        .tests("Z", skip_only);
+    let passing = Project::new()
+        .tests("A", &marks("one"))
+        .tests("Z", skip_only);
+
+    let (lines, code) = stopped.jsonl(&["--fail-fast", "--workers", "1"]);
+    let (all, all_code) = passing.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert_counts(&lines, 0, 1, 0, 4);
+    assert_eq!(consistent_summary(&lines)["workers"], 1);
+    assert_eq!(code, Some(1));
+    assert_counts(&all, 1, 0, 2, 0);
+    assert_eq!(all_code, Some(0));
+}

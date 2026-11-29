@@ -150,13 +150,18 @@ pub fn run(
     state.reporter.total(state.total);
     // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない。
     // `--fail-fast` では、止まった後に位置に来なかったスキップのテストを未実行に数えるので、ワーカーが
-    // その位置に来たときに数える(スキップのテストしか無いファイルは、配らずにここで数える)
+    // その位置に来たときに数える。スキップのテストしか無いファイルは配らず、止まらずに終わったときだけ
+    // スキップに数える(どのワーカーも、止まった後にはファイルに進まないため)
     let mut jobs = Vec::new();
     let mut job_files = Vec::new();
+    let mut skip_only = Vec::new();
     for file in files {
         let runs = file.tests.iter().any(|t| t.skip_reason.is_none());
-        let skips_in_job = options.fail_fast && runs;
-        if !skips_in_job {
+        if !runs && options.fail_fast {
+            skip_only.push(file);
+            continue;
+        }
+        if !options.fail_fast {
             for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
                 state.report_skipped(file, test);
             }
@@ -171,7 +176,7 @@ pub fn run(
             .filter_map(|(index, test)| match test.skip_reason {
                 None if test.isolated.is_some() => Some((index, JobTest::Isolated(request(test)))),
                 None => Some((index, JobTest::Run(request(test)))),
-                Some(_) => skips_in_job.then_some((index, JobTest::Skip)),
+                Some(_) => options.fail_fast.then_some((index, JobTest::Skip)),
             })
             .collect();
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
@@ -212,6 +217,14 @@ pub fn run(
         })
         .map_err(|stopped| state.stopped_problem(&job_files, &stopped))?
     };
+    // `--fail-fast` では、失敗を受け取ったら止まる
+    if state.failed == 0 {
+        for file in skip_only {
+            for test in &file.tests {
+                state.report_skipped(file, test);
+            }
+        }
+    }
     Ok(Summary {
         total: state.total,
         passed: state.passed,
