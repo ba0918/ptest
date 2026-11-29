@@ -57,6 +57,7 @@ impl Project {
             .send(&Command::Init {
                 bootstrap,
                 fail_on_warning,
+                fail_fast: false,
             })
             .expect("指示を送れる");
         let deadline = deadline(&worker);
@@ -604,6 +605,7 @@ fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
         .send(&Command::Init {
             bootstrap: Some(bootstrap),
             fail_on_warning: true,
+            fail_fast: false,
         })
         .expect("指示を送れる");
     let reply = worker.receive().expect("返事がある");
@@ -1530,6 +1532,7 @@ fn exception_thrown_while_loading_is_reported() {
         .send(&Command::Init {
             bootstrap: None,
             fail_on_warning: true,
+            fail_fast: false,
         })
         .unwrap();
     assert_eq!(worker.receive().unwrap(), Reply::Ready);

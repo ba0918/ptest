@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ptest_core::config::Spin;
 use ptest_core::php_version::{inspect, worker_xdebug_mode};
-use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
+use ptest_runner::pool::{self, Event, FileJob, JobTest, PoolConfig, StopReason};
 use ptest_runner::protocol::{CaseResult, CasesRequest, FailureKind, TestRequest};
 use ptest_runner::worker::{CollectedOutput, Ticker, WorkerConfig};
 
@@ -37,11 +37,13 @@ impl Project {
             file,
             tests: functions
                 .iter()
-                .map(|f| TestRequest {
-                    function: format!("{name}\\{f}"),
-                    before_each: Vec::new(),
-                    throws: None,
-                    cases: CasesRequest::None,
+                .map(|f| {
+                    JobTest::Run(TestRequest {
+                        function: format!("{name}\\{f}"),
+                        before_each: Vec::new(),
+                        throws: None,
+                        cases: CasesRequest::None,
+                    })
                 })
                 .collect(),
         }
@@ -70,6 +72,7 @@ impl Project {
             workers: NonZeroUsize::new(workers).expect("1 以上"),
             spin: Spin::Auto,
             timeout: std::time::Duration::from_secs(60),
+            fail_fast: false,
         }
     }
 }

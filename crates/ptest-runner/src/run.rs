@@ -15,7 +15,7 @@ use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text}
 
 use crate::library;
 use crate::paths::Paths;
-use crate::pool::{self, Event, FileJob, PoolConfig, Running, StopReason, Stopped};
+use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
 use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
@@ -115,6 +115,8 @@ pub struct RunOptions<'a> {
     /// 設定の `php` に問い合わせて分かったこと。
     pub php: &'a PhpFacts,
     pub workers: NonZeroUsize,
+    /// 失敗の結果を1件受け取ったら、新しいテストを始めないか(`--fail-fast`)。
+    pub fail_fast: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。
     pub output: Arc<dyn OutputSink>,
 }
@@ -146,27 +148,35 @@ pub fn run(
             .map(|b| paths.display(absolute(options.root, b).as_os_str().as_encoded_bytes())),
     };
     state.reporter.total(state.total);
-    // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない
+    // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない。
+    // `--fail-fast` では、止まった後に位置に来なかったスキップのテストを未実行に数えるので、ワーカーが
+    // その位置に来たときに数える(スキップのテストしか無いファイルは、配らずにここで数える)
     let mut jobs = Vec::new();
     let mut job_files = Vec::new();
     for file in files {
-        for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
-            state.report_skipped(file, test);
+        let runs = file.tests.iter().any(|t| t.skip_reason.is_none());
+        let skips_in_job = options.fail_fast && runs;
+        if !skips_in_job {
+            for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
+                state.report_skipped(file, test);
+            }
         }
-        let tests: Vec<(usize, TestRequest)> = file
+        if !runs {
+            continue;
+        }
+        let tests: Vec<(usize, JobTest)> = file
             .tests
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.skip_reason.is_none())
-            .map(|(index, test)| (index, request(test)))
+            .filter_map(|(index, test)| match test.skip_reason {
+                None => Some((index, JobTest::Run(request(test)))),
+                Some(_) => skips_in_job.then_some((index, JobTest::Skip)),
+            })
             .collect();
-        if tests.is_empty() {
-            continue;
-        }
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
         jobs.push(FileJob {
             file: file.absolute.clone(),
-            tests: tests.into_iter().map(|(_, r)| r).collect(),
+            tests: tests.into_iter().map(|(_, t)| t).collect(),
         });
     }
     let workers = if jobs.is_empty() {
@@ -194,6 +204,7 @@ pub fn run(
             workers: options.workers,
             spin: options.config.spin,
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
+            fail_fast: options.fail_fast,
         };
         pool::run(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
@@ -205,7 +216,14 @@ pub fn run(
         passed: state.passed,
         failed: state.failed,
         skipped: state.skipped,
-        not_run: 0,
+        // `--fail-fast` で始めなかったテスト。組が分かる前の `#[CasesFrom]` のテストは1件と数える
+        not_run: if options.fail_fast {
+            state
+                .total
+                .saturating_sub(state.passed + state.failed + state.skipped)
+        } else {
+            0
+        },
         deprecations: state.deprecations,
         warnings: state.warnings,
         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -333,6 +351,10 @@ impl State<'_> {
 
     fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) {
         match event {
+            Event::Skipped { file, test } => {
+                let (run_file, run_test) = self.target(job_files, file, test);
+                self.report_skipped(run_file, run_test);
+            }
             Event::Cases { file, test, labels } => {
                 let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
                 // 1件と数えていたテストを、組の数で数え直す

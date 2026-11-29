@@ -89,6 +89,7 @@ fn run_run(args: &RunArgs) -> ExitCode {
         config: &plan.config,
         php: &plan.php,
         workers: args.workers.unwrap_or(plan.config.workers),
+        fail_fast: args.fail_fast,
         output: Arc::new(StderrSink),
     };
     let mut jsonl = JsonlReporter {

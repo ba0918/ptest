@@ -449,6 +449,7 @@ final class Worker
             switch ($message['type']) {
                 case 'init':
                     Errors::$failOnWarning = (bool) $message['fail_on_warning'];
+                    TestFunction::$failFast = (bool) $message['fail_fast'];
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
                         break;
@@ -941,6 +942,15 @@ final class TestFunction
     /** テストの境界で、循環参照の回収を繰り返す回数の上限。 */
     private const COLLECT_ROUNDS = Cycles::ROUNDS;
 
+    /**
+     * 組が失敗したら、同じテスト関数の残りの組を始めずに終わるか(`--fail-fast`)。本体に組ごとに確かめると、
+     * 組1件ごとに往復が増えるので、ワーカーが自分で止まる。
+     */
+    public static bool $failFast = false;
+
+    /** 最後に送った組の結果が、失敗だったか。 */
+    private bool $failed = false;
+
     private string $function;
     /** @var list<string> */
     private array $beforeEach;
@@ -991,8 +1001,16 @@ final class TestFunction
     private function runCase(Channel $channel, ?int $case, array &$arguments): bool
     {
         $outcome = $this->execute($arguments, $case);
-        $channel->send($this->result($case, $outcome));
+        $result = $this->result($case, $outcome);
+        $this->failed = $result['failures'] !== [];
+        $channel->send($result);
         return !$outcome['restart'];
+    }
+
+    /** `--fail-fast` で、失敗した組の後の組を始めないところか。 */
+    private function stopsAfterFailure(): bool
+    {
+        return self::$failFast && $this->failed;
     }
 
     private function runListed(Channel $channel): bool
@@ -1031,6 +1049,9 @@ final class TestFunction
             $arguments = self::take($rows, $index);
             if (!$this->runCase($channel, $index, $arguments)) {
                 return false;
+            }
+            if ($this->stopsAfterFailure()) {
+                break;
             }
         }
         // 選ばれなかった組
@@ -1135,12 +1156,24 @@ final class TestFunction
                     unset($rows[$index]);
                 });
                 $this->sendUnrun($channel, $index, $failure, 0);
+                if (self::$failFast) {
+                    break;
+                }
                 continue;
             }
             $arguments = self::take($rows, $index);
             if (!$this->runCase($channel, $index, $arguments)) {
                 return false;
             }
+            if ($this->stopsAfterFailure()) {
+                break;
+            }
+        }
+        // 始めなかった組の値
+        if ($rows !== []) {
+            self::discardUnused(static function () use (&$rows): void {
+                $rows = [];
+            });
         }
         return true;
     }

@@ -354,17 +354,15 @@ fn nothing_but_json_lines_reach_stdout_when_tests_and_the_bootstrap_print() {
 }
 
 #[test]
-fn fail_fast_and_coverage_are_usage_errors_for_now() {
+fn coverage_is_a_usage_error_for_now() {
     let project = Project::new().tests("A", "#[Test] function a(): void { assert_true(true); }\n");
 
-    for option in ["--fail-fast", "--coverage"] {
-        let (lines, code) = project.jsonl(&[option]);
+    let (lines, code) = project.jsonl(&["--coverage"]);
 
-        assert_eq!(lines.len(), 1, "{option}: {lines:?}");
-        assert_eq!(lines[0]["type"], "error");
-        assert_eq!(lines[0]["kind"], "usage");
-        assert_eq!(code, Some(2));
-    }
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["type"], "error");
+    assert_eq!(lines[0]["kind"], "usage");
+    assert_eq!(code, Some(2));
 }
 
 #[test]
@@ -3277,5 +3275,224 @@ fn remaining_cases_are_data_failures_when_calling_the_function_again_does_not_en
         assert!(message.contains("上限時間"), "{message}");
     }
     assert_eq!(consistent_summary(&lines)["total"], 3);
+    assert_eq!(code, Some(1));
+}
+
+/// 実行されると、プロジェクトのルートに `ran-{name}` を作って成功するテスト `name`。
+fn marks(name: &str) -> String {
+    format!("#[Test] function {name}(): void {{ touch('ran-{name}'); assert_true(true); }}\n")
+}
+
+fn ran(project: &Project, name: &str) -> bool {
+    project.dir.path().join(format!("ran-{name}")).exists()
+}
+
+/// 未実行の件数を確かめる。
+fn assert_counts(lines: &[Value], passed: u64, failed: u64, skipped: u64, not_run: u64) {
+    let summary = consistent_summary(lines);
+    assert_eq!(
+        [
+            &summary["passed"],
+            &summary["failed"],
+            &summary["skipped"],
+            &summary["not_run"]
+        ],
+        [passed, failed, skipped, not_run],
+        "{summary}"
+    );
+}
+
+#[test]
+fn fail_fast_starts_no_test_after_the_first_failure() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{}#[Test] function fails(): void {{ fail('x'); }}\n{}{}{}",
+            marks("one"),
+            marks("three"),
+            marks("four"),
+            marks("five")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert_counts(&lines, 1, 1, 0, 3);
+    assert!(ran(&project, "one"));
+    for name in ["three", "four", "five"] {
+        assert!(!ran(&project, name), "{name} が実行された");
+    }
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_with_several_workers_counts_every_test() {
+    let mut project = Project::new();
+    for file in ["A", "B", "C", "D"] {
+        let mut body = String::new();
+        for i in 0..5 {
+            body.push_str(&marks(&format!("{}{i}", file.to_lowercase())));
+        }
+        if file == "A" {
+            body.push_str("#[Test] function fails(): void { fail('x'); }\n");
+        }
+        project = project.tests(file, &body);
+    }
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "3"]);
+
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["total"], 21);
+    assert!(summary["failed"].as_u64() >= Some(1), "{summary}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_stops_at_a_crash_a_timeout_and_a_load_failure() {
+    for (name, body) in [
+        ("crash", "#[Test] function stops(): void { exit(1); }\n"),
+        (
+            "timeout",
+            "#[Test] function stops(): void { while (true) {} }\n",
+        ),
+        (
+            "warning",
+            "#[Test] function stops(): void { $a = []; $b = $a['x']; assert_true(true); }\n",
+        ),
+    ] {
+        let project = Project::new()
+            .file("ptest.toml", ONE_SECOND)
+            .tests("A", &format!("{}{body}{}", marks("one"), marks("after")))
+            .tests("B", &marks("other"));
+
+        let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+        assert_counts(&lines, 1, 1, 0, 2);
+        assert!(!ran(&project, "after"), "{name}");
+        assert!(!ran(&project, "other"), "{name}");
+        assert_eq!(code, Some(1), "{name}");
+    }
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "throw new \\RuntimeException('x');\n{}{}",
+                marks("one"),
+                marks("two")
+            ),
+        )
+        .tests("B", &marks("other"));
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert_counts(&lines, 0, 2, 0, 1);
+    assert!(!ran(&project, "other"));
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_while_a_collection_is_carried_over_still_reports_its_destructor_failure() {
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{WARM}{}#[Test] function fails(): void {{ fail('本体'); }}\n",
+                leaves_loop("fail('from destructor');")
+            ),
+        )
+        .tests("B", &marks("other"));
+
+    let (lines, code, _) = project.jsonl_with_env(
+        &["--fail-fast", "--verbose", "--workers", "1"],
+        &SKIP_COLLECTIONS,
+    );
+
+    let fails = test_line(&lines, "T\\A\\fails");
+    assert_eq!(kinds(fails), vec!["assertion", "cleanup"], "{fails}");
+    assert!(!ran(&project, "other"));
+    assert_counts(&lines, 2, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_does_not_start_the_next_test_after_a_failure_held_while_collections_are_skipped() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function fails(): void {{ fail('本体'); }}\n{}",
+            leaves_loop(""),
+            marks("next")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--fail-fast", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert!(!ran(&project, "next"));
+    assert_counts(&lines, 2, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_does_not_start_the_cases_after_a_failed_case() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test, Cases([[1], [2], [3], [4]])] function listed(int $x): void { touch(\"ran-listed-{$x}\"); assert_true($x !== 2); }\n\
+         function rows(): array { return [[1], [2], [3], [4]]; }\n\
+         #[Test, CasesFrom('rows')] function from(int $x): void { touch(\"ran-from-{$x}\"); assert_true($x !== 2); }\n",
+    );
+
+    for (filter, name) in [("listed", "listed"), ("from", "from")] {
+        let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1", "--filter", filter]);
+
+        assert_counts(&lines, 1, 1, 0, 2);
+        assert!(ran(&project, &format!("{name}-2")), "{name}");
+        for x in [3, 4] {
+            assert!(!ran(&project, &format!("{name}-{x}")), "{name}-{x}");
+        }
+        assert_eq!(code, Some(1));
+    }
+}
+
+#[test]
+fn fail_fast_counts_skipped_tests_before_the_failure_as_skipped_and_those_after_as_not_run() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "#[Test, Skip('先')] function before(): void {{}}\n{}\
+             #[Test] function fails(): void {{ fail('x'); }}\n\
+             #[Test, Skip('後')] function after(): void {{}}\n{}",
+            marks("one"),
+            marks("last")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--verbose", "--workers", "1"]);
+
+    assert_eq!(test_line(&lines, "T\\A\\before")["status"], "skipped");
+    assert!(
+        of_type(&lines, "test")
+            .iter()
+            .all(|l| l["id"] != "T\\A\\after"),
+        "{lines:?}"
+    );
+    assert_counts(&lines, 1, 1, 1, 2);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn text_after_fail_fast_shows_the_tests_not_run() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "#[Test] function fails(): void {{ fail('x'); }}\n{}{}",
+            marks("a"),
+            marks("b")
+        ),
+    );
+
+    let (stdout, _, code) = text(&project, &["--fail-fast", "--workers", "1"]);
+
+    assert!(stdout.contains("未実行 2"), "{stdout}");
     assert_eq!(code, Some(1));
 }

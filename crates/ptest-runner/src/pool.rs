@@ -41,6 +41,8 @@ pub struct PoolConfig {
     /// テスト1件(組1つ)、準備ファイルの読み込み、テストファイル1つの読み込み、`#[CasesFrom]` の関数の
     /// 呼び出し、持ち越した循環参照の回収の、それぞれの上限時間。
     pub timeout: Duration,
+    /// 失敗の結果を1件受け取ったら、どのワーカーにも新しいテストを始めさせないか(`--fail-fast`)。
+    pub fail_fast: bool,
 }
 
 /// 1つのテストファイルで実行するもの。
@@ -48,8 +50,17 @@ pub struct PoolConfig {
 pub struct FileJob {
     /// ワーカーが読み込む絶対パス。
     pub file: PathBuf,
-    /// 実行するテスト関数。書いた順。
-    pub tests: Vec<TestRequest>,
+    /// テスト関数。書いた順。
+    pub tests: Vec<JobTest>,
+}
+
+/// ファイルの中のテスト関数1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobTest {
+    Run(TestRequest),
+    /// `#[Skip]` のテスト。ワーカーには送らず、その位置に来たら `Event::Skipped` を渡す。`--fail-fast` で
+    /// 止まった後に位置に来なかったものを、未実行に数えるため。
+    Skip,
 }
 
 /// 実行中のテスト。`file` と `test` は、渡した `FileJob` とその `tests` の位置。
@@ -64,6 +75,8 @@ pub struct Running {
 /// 実行中に起きたこと。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// `#[Skip]` のテストの位置に来た。
+    Skipped { file: usize, test: usize },
     /// `#[CasesFrom]` のテストの組が分かった。
     Cases {
         file: usize,
@@ -149,18 +162,21 @@ pub fn run(
     })?);
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let stop = AtomicBool::new(false);
+    let halt = AtomicBool::new(false);
     let paths = Paths::new(&config.worker.root);
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         for number in 1..=count {
             let sender = sender.clone();
             let listener = Arc::clone(&listener);
-            let (queue, stop, paths) = (&queue, &stop, &paths);
+            let (queue, stop, halt, paths) = (&queue, &stop, &halt, &paths);
             scope.spawn(move || {
                 let mut driver = Driver {
                     number,
                     sender,
                     stop,
+                    halt,
+                    fail_fast: config.fail_fast,
                     paths,
                     timeout: config.timeout,
                     held: RefCell::new(None),
@@ -211,6 +227,10 @@ struct Driver<'a> {
     number: usize,
     sender: mpsc::Sender<Message>,
     stop: &'a AtomicBool,
+    /// `--fail-fast` で、新しいテストを始めないことになったか。全てのワーカーで共有する。
+    halt: &'a AtomicBool,
+    /// `PoolConfig::fail_fast`。
+    fail_fast: bool,
     /// 読み込みの失敗の説明に書く場所を、出力の形にする。
     paths: &'a Paths,
     /// `PoolConfig::timeout`。
@@ -286,13 +306,30 @@ impl Driver<'_> {
         self.stop.load(Ordering::SeqCst)
     }
 
+    /// `--fail-fast` で、新しいテストを始めないことになったか。
+    fn halted(&self) -> bool {
+        self.halt.load(Ordering::SeqCst)
+    }
+
+    /// 受け取った結果 `result` が失敗なら、`--fail-fast` では、どのワーカーにも新しいテストを始めさせない。
+    /// 出すのを待たせる結果でも、受け取った時点で失敗を含んでいれば止める。
+    fn noticed(&self, result: &CaseResult) {
+        if self.fail_fast && !result.failures.is_empty() {
+            self.halt.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn event(&self, event: Event) {
+        if let Event::Result { result, .. } = &event {
+            self.noticed(result);
+        }
         let _ignored = self.sender.send(Message::Event(event));
     }
 
     /// テスト1件の結果を呼び出し側に渡す。回収を省いたままの結果は、次の指示を送るまで持っておく。
     fn result(&self, file: usize, test: usize, result: CaseResult) {
         self.release();
+        self.noticed(&result);
         if result.deferred {
             *self.held.borrow_mut() = Some((file, test, result));
         } else {
@@ -488,6 +525,7 @@ impl Driver<'_> {
         let init = Command::Init {
             bootstrap: config.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
+            fail_fast: config.fail_fast,
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = worker.last_output();
@@ -575,6 +613,9 @@ impl Driver<'_> {
             if self.stopping() {
                 return Ok(false);
             }
+            if self.halted() {
+                break;
+            }
             let next = queue.lock().ok().and_then(|mut q| q.pop_front());
             let Some((index, job)) = next else {
                 break;
@@ -583,10 +624,17 @@ impl Driver<'_> {
                 self.unloaded(index, &job.tests, 0, None, &unloaded);
                 continue;
             }
-            for (test, request) in job.tests.iter().enumerate() {
+            for (test, entry) in job.tests.iter().enumerate() {
                 if self.stopping() {
                     return Ok(false);
                 }
+                if self.halted() {
+                    break;
+                }
+                let JobTest::Run(request) = entry else {
+                    self.event(Event::Skipped { file: index, test });
+                    continue;
+                };
                 if let Some((pending, unloaded)) =
                     self.run_test(config, live, (index, &job.file), test, request)?
                 {
@@ -599,18 +647,23 @@ impl Driver<'_> {
     }
 
     /// 読み込めなかったファイル `file` の、`from` 番目からのテスト関数を、組ごとに読み込みの失敗として渡す。
-    /// `pending` は、`from` 番目のテスト関数の、まだ結果の無い組(無ければ、全ての組)。
+    /// `pending` は、`from` 番目のテスト関数の、まだ結果の無い組(無ければ、全ての組)。`--fail-fast` で
+    /// 止まっても、そのファイルのテストは全て失敗として渡す。
     fn unloaded(
         &self,
         file: usize,
-        tests: &[TestRequest],
+        tests: &[JobTest],
         from: usize,
         pending: Option<Vec<Option<usize>>>,
         unloaded: &Unloaded,
     ) {
         let mut first = Some(unloaded.deferred);
         let mut pending = pending;
-        for (test, request) in tests.iter().enumerate().skip(from) {
+        for (test, entry) in tests.iter().enumerate().skip(from) {
+            let JobTest::Run(request) = entry else {
+                self.event(Event::Skipped { file, test });
+                continue;
+            };
             let cases = pending
                 .take()
                 .unwrap_or_else(|| Progress::new(&request.cases).take_pending());
@@ -788,7 +841,8 @@ impl Driver<'_> {
                             ended.worker.retire();
                         }
                         progress.restarted();
-                        if progress.finished() {
+                        // `--fail-fast` で止まったら、残りの組は始めない(未実行)
+                        if progress.finished() || self.halted() {
                             return Ok(None);
                         }
                         continue;
@@ -815,6 +869,9 @@ impl Driver<'_> {
                 AfterEnd::Retry => {
                     if deferred {
                         self.lost_skipped(config);
+                    }
+                    if self.halted() {
+                        return Ok(None);
                     }
                     continue;
                 }
@@ -903,7 +960,7 @@ impl Driver<'_> {
                     },
                 );
             }
-            if progress.finished() {
+            if progress.finished() || self.halted() {
                 return Ok(None);
             }
         }
@@ -972,6 +1029,7 @@ impl Driver<'_> {
             self.stopped(Some(running(progress)), StopReason::Unexpected(reason))
         };
         let mut mark = Instant::now();
+        let mut last_failed = false;
         self.limit(worker, mark);
         self.release();
         if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
@@ -997,11 +1055,14 @@ impl Driver<'_> {
                     progress
                         .result(result.case)
                         .map_err(|reason| mismatch(progress, reason))?;
+                    last_failed = !result.failures.is_empty();
                     self.result(file, test, result);
                     if worker.needs_restart() {
                         return Ok(Attempt::Restart);
                     }
                 }
+                // `--fail-fast` では、ワーカーは失敗した組の後の組を始めずに終わる(残りは未実行)
+                Reply::Done if self.fail_fast && last_failed => return Ok(Attempt::Done),
                 Reply::Done => {
                     progress
                         .done()

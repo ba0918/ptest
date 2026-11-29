@@ -11,6 +11,8 @@ pub enum Command {
     Init {
         bootstrap: Option<PathBuf>,
         fail_on_warning: bool,
+        /// 組が失敗したら、同じテスト関数の残りの組を始めずに `Done` を返すか(`--fail-fast`)。
+        fail_fast: bool,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -67,6 +69,7 @@ impl Command {
             Command::Init {
                 bootstrap,
                 fail_on_warning,
+                fail_fast,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -74,6 +77,7 @@ impl Command {
                     bootstrap.as_deref().map_or(Value::Null, path_value),
                 ),
                 ("fail_on_warning", Value::Bool(*fail_on_warning)),
+                ("fail_fast", Value::Bool(*fail_fast)),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),
