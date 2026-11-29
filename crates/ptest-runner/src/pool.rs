@@ -110,6 +110,9 @@ pub struct Stopped {
     pub reason: StopReason,
     /// そのワーカーが最後に標準出力と標準エラー出力に出した内容。
     pub output: Vec<u8>,
+    /// 続けられなくなったのが `#[Isolated]` のテストのプロセスか。そうなら `output` はそのプロセスのもので、
+    /// ファイルのワーカーの出力で置き換えない。
+    pub(crate) isolated: bool,
 }
 
 #[derive(Debug)]
@@ -216,6 +219,7 @@ pub fn run(
         running: None,
         reason: StopReason::Worker(WorkerError::Io(error)),
         output: Vec::new(),
+        isolated: false,
     })?);
     // `#[Isolated]` のテストのプロセスも、この待つソケットに接続させる。待ち始める処理は環境によっては
     // 1回 10 ミリ秒ほどかかり(WSL2 で測った)、同時に作ると直列になるので、プロセスごとに作ると
@@ -370,6 +374,7 @@ impl Driver<'_> {
             running,
             reason,
             output: Vec::new(),
+            isolated: false,
         }
     }
 
@@ -583,7 +588,9 @@ impl Driver<'_> {
                 Ok(())
             }
             (Err(mut stopped), live) => {
-                if let Some(mut live) = live {
+                if let Some(mut live) = live
+                    && !stopped.isolated
+                {
                     stopped.output = live.worker.last_output();
                 }
                 Err(stopped)
@@ -1081,7 +1088,17 @@ impl Driver<'_> {
         self.reap(false);
         let held = self.held.borrow_mut().take();
         let mut process = None;
-        let ran = self.run_test(config, &mut process, (file, path), test, request, true);
+        let ran = self
+            .run_test(config, &mut process, (file, path), test, request, true)
+            .map_err(|mut stopped| {
+                stopped.isolated = true;
+                if stopped.output.is_empty()
+                    && let Some(live) = process.as_mut()
+                {
+                    stopped.output = live.worker.last_output();
+                }
+                stopped
+            });
         if let Some(Live {
             worker,
             _registered,

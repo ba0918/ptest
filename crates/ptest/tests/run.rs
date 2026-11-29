@@ -3825,3 +3825,26 @@ fn paths_inside_the_project_in_a_fatal_error_message_are_relative() {
         assert_no_absolute_root(project, &lines);
     }
 }
+
+#[test]
+fn bootstrap_that_fails_in_an_isolated_process_shows_the_output_of_that_process() {
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nif (file_exists('isolating')) { echo \"isolated says\\n\"; throw new \\RuntimeException('x'); }\necho \"worker says\\n\";\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function first(): void { touch('isolating'); assert_true(true); }\n\
+             #[Test, Isolated] function alone(): void { assert_true(true); }\n",
+        );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    let errors = of_type(&lines, "error");
+    let message = errors[0]["message"].as_str().expect("文字列");
+    assert!(message.contains("isolated says"), "{message}");
+    assert!(!message.contains("worker says"), "{message}");
+    assert_eq!(code, Some(2));
+}
