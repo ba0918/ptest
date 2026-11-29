@@ -11,7 +11,7 @@ use std::time::Instant;
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
-use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text};
+use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
 use crate::library;
 use crate::paths::Paths;
@@ -139,6 +139,11 @@ pub fn run(
         cases_from: Vec::new(),
         skipping_told: false,
         output: Arc::clone(&options.output),
+        bootstrap: options
+            .config
+            .bootstrap
+            .as_ref()
+            .map(|b| paths.display(absolute(options.root, b).as_os_str().as_encoded_bytes())),
     };
     state.reporter.total(state.total);
     // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない
@@ -255,6 +260,8 @@ struct State<'a> {
     skipping_told: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。ワーカーを作り直した理由もここに出す。
     output: Arc<dyn OutputSink>,
+    /// 準備ファイル(出力に使う形)。
+    bootstrap: Option<PathBuf>,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -445,7 +452,8 @@ impl State<'_> {
             .running
             .map(|r| format!("実行中のテスト: {}。", self.id(job_files, r)))
             .unwrap_or_default();
-        let locations = Vec::new();
+        let mut locations = Vec::new();
+        let mut kind = ProblemKind::Internal;
         let (reason, output) = match &stopped.reason {
             StopReason::Worker(WorkerError::Exited { status, output }) => {
                 let status = status.map_or_else(|| "不明".to_owned(), |s| s.to_string());
@@ -473,13 +481,26 @@ impl State<'_> {
                 ),
                 stopped.output.clone(),
             ),
-            StopReason::BootstrapFailed(message) => (
-                format!(
-                    "準備ファイルの読み込みに失敗しました: {}",
-                    bytes_text(message)
-                ),
-                stopped.output.clone(),
-            ),
+            StopReason::BootstrapFailed { detail, place } => {
+                kind = ProblemKind::Bootstrap;
+                let bootstrap = self.bootstrap.clone().unwrap_or_default();
+                // 例外と fatal error の場所が分からなければ、準備ファイルを指す
+                locations.push(place.as_ref().map_or_else(
+                    || Location {
+                        file: bootstrap.clone(),
+                        line: 1,
+                    },
+                    |p| self.paths.location(p),
+                ));
+                (
+                    format!(
+                        "準備ファイル {} の読み込みに失敗しました: {}",
+                        path_text(&bootstrap),
+                        bytes_text(detail)
+                    ),
+                    stopped.output.clone(),
+                )
+            }
             StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
                 format!("{}。{during}", bytes_text(message)),
                 stopped.output.clone(),
@@ -496,7 +517,7 @@ impl State<'_> {
                 bytes_text(&output)
             ));
         }
-        Problem::new(ProblemKind::Internal, message, locations)
+        Problem::new(kind, message, locations)
     }
 }
 

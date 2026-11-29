@@ -22,7 +22,7 @@ use ptest_core::problem::path_text;
 
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Reply, TestRequest,
+    CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
 };
 use crate::worker::{Listener, Stopper, Worker, WorkerConfig, WorkerError};
 
@@ -98,8 +98,12 @@ pub struct Stopped {
 pub enum StopReason {
     /// ワーカーを起動できなかった、またはワーカーがテスト関数の外で返事をしないまま終わった。
     Worker(WorkerError),
-    /// 準備ファイルの読み込みで例外が投げられた。
-    BootstrapFailed(Vec<u8>),
+    /// 準備ファイルの読み込みで、例外か fatal error が起きたか、ワーカーが終わった。`detail` はその説明、
+    /// `place` は例外か fatal error の場所。
+    BootstrapFailed {
+        detail: Vec<u8>,
+        place: Option<Place>,
+    },
     /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
     Mismatch(Vec<u8>),
     /// テストの外の処理(`#[CasesFrom]` の関数)が、ワーカーで続けられない状態を残した。
@@ -469,10 +473,24 @@ impl Driver<'_> {
                 worker,
                 loaded: None,
             }),
-            Ok(Reply::LoadFailed { failure, .. }) => Err(failed(
-                self.stopped(None, StopReason::BootstrapFailed(failure.message)),
-                &mut worker,
-            )),
+            Ok(Reply::LoadFailed { failure, fatal, .. }) => {
+                let mut stopped = failed(
+                    self.stopped(
+                        None,
+                        StopReason::BootstrapFailed {
+                            detail: failure.message,
+                            place: failure.place,
+                        },
+                    ),
+                    &mut worker,
+                );
+                // fatal error の内容は説明にある。php が標準出力に出した同じ内容は、出力の形にしていない
+                // パスを含むので添えない(標準エラー出力には出ている)
+                if fatal {
+                    stopped.output.clear();
+                }
+                Err(stopped)
+            }
             Ok(
                 reply @ (Reply::Hello { .. }
                 | Reply::Loaded
@@ -483,6 +501,21 @@ impl Driver<'_> {
                 | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
+            Err(Stopped {
+                reason: StopReason::Worker(WorkerError::Exited { status, output }),
+                ..
+            }) if !self.stopping() => {
+                let mut stopped = self.stopped(
+                    None,
+                    StopReason::BootstrapFailed {
+                        detail: format!("php ワーカーが終わりました({})", exit_status_text(status))
+                            .into_bytes(),
+                        place: None,
+                    },
+                );
+                stopped.output = output;
+                Err(stopped)
+            }
             Err(stopped) => Err(failed(stopped, &mut worker)),
         }
     }

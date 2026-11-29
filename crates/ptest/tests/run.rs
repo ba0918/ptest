@@ -805,6 +805,7 @@ fn bootstrap_that_fails_in_a_worker_started_again_stops_the_run_after_the_earlie
     let errors = of_type(&lines, "error");
     assert_eq!(errors.len(), 1, "{lines:?}");
     assert_eq!(lines.last(), Some(errors[0]));
+    assert_eq!(errors[0]["kind"], "bootstrap");
     let message = errors[0]["message"].as_str().expect("文字列");
     assert!(message.contains("二度目の準備ファイル"), "{message}");
     assert!(of_type(&lines, "summary").is_empty());
@@ -1651,31 +1652,53 @@ fn text_abort_still_shows_the_tests_that_failed_before_it() {
     assert_eq!(code, Some(2));
 }
 
-#[test]
-fn bootstrap_that_throws_stops_the_run_with_one_internal_error() {
-    let project = Project::new()
+/// 準備ファイル `tests/bootstrap.php` の中身が `$bootstrap` のプロジェクト。テストは、実行されると
+/// `ran` を作る。
+fn project_with_bootstrap(bootstrap: &str) -> Project {
+    Project::new()
         .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
-        .file(
-            "tests/bootstrap.php",
-            "<?php\nthrow new \\RuntimeException('準備ファイルの例外');\n",
-        )
+        .file("tests/bootstrap.php", &format!("<?php\n{bootstrap}\n"))
         .tests(
             "A",
-            "#[Test] function a(): void { fail('実行されない'); }\n",
+            "#[Test] function a(): void { touch('ran'); fail('実行されない'); }\n",
+        )
+}
+
+#[test]
+fn bootstrap_that_fails_stops_the_run_with_one_bootstrap_error_at_where_it_failed() {
+    for (name, bootstrap, line, message) in [
+        (
+            "exception",
+            "\nthrow new \\RuntimeException('準備ファイルの例外');",
+            3,
+            "準備ファイルの例外",
+        ),
+        (
+            "fatal",
+            "interface I { function m(); }\nclass C implements I {}",
+            3,
+            "abstract method",
+        ),
+        ("exit", "exit(3);", 1, "終了コード 3"),
+    ] {
+        let project = project_with_bootstrap(bootstrap);
+
+        let (lines, code) = project.jsonl(&[]);
+
+        assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+        assert_eq!(lines[0]["type"], "error", "{name}");
+        assert_eq!(lines[0]["kind"], "bootstrap", "{name}: {}", lines[0]);
+        assert_eq!(
+            lines[0]["locations"],
+            serde_json::json!([{"file": "tests/bootstrap.php", "line": line}]),
+            "{name}"
         );
-
-    let (lines, code) = project.jsonl(&[]);
-
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["type"], "error");
-    assert_eq!(lines[0]["kind"], "internal");
-    assert!(
-        lines[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("準備ファイルの例外")
-    );
-    assert_eq!(code, Some(2));
+        let text = lines[0]["message"].as_str().expect("文字列");
+        assert!(text.contains(message), "{name}: {text}");
+        assert_no_absolute_root(&project, &lines);
+        assert!(!project.dir.path().join("ran").exists(), "{name}");
+        assert_eq!(code, Some(2), "{name}");
+    }
 }
 
 #[test]
