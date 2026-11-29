@@ -3927,3 +3927,41 @@ fn cases_from_function_over_the_time_limit_while_collections_are_skipped_explain
     );
     assert_eq!(code, Some(1));
 }
+
+/// テストの中から、本体がワーカーの接続を待つアドレスに接続を `count` 個開き、それぞれに `send` を書いて、
+/// 開いたままにする(`$GLOBALS` に持つ)。
+fn strangers_on_the_listener(count: usize, send: &str) -> String {
+    format!(
+        "#[Test] function connects(): void {{\n\
+           preg_match('/PTEST_CONNECT=([^\\x00]+)/', file_get_contents('/proc/self/environ'), $m);\n\
+           for ($i = 0; $i < {count}; $i++) {{ $s = stream_socket_client('tcp://' . $m[1]); fwrite($s, {send}); $GLOBALS['kept'][] = $s; }}\n\
+           assert_true(true);\n\
+         }}\n\
+         #[Test, Isolated] function alone(): void {{ assert_true(true); }}\n\
+         #[Test, Isolated] function again(): void {{ assert_true(true); }}\n"
+    )
+}
+
+#[test]
+fn connections_that_send_no_valid_greeting_do_not_delay_isolated_processes() {
+    for (name, send) in [
+        ("silent", "''"),
+        ("garbage", "random_bytes(100000)"),
+        ("huge length", "\"\\xff\\xff\\xff\\xff\""),
+    ] {
+        let project = Project::new()
+            .file("ptest.toml", ONE_SECOND)
+            .tests("A", &strangers_on_the_listener(3, send));
+
+        let started = Instant::now();
+        let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{name}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(consistent_summary(&lines)["passed"], 3, "{name}: {lines:?}");
+        assert_eq!(code, Some(0), "{name}");
+    }
+}
