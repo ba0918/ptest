@@ -3714,3 +3714,21 @@ fn next_isolated_test_does_not_wait_for_the_previous_process_to_finish_ending() 
     );
     assert_eq!(code, Some(0));
 }
+
+#[test]
+fn time_limit_too_large_for_a_deadline_means_no_limit() {
+    let project = Project::new()
+        .file("ptest.toml", "timeout = 9223372036854775807\n")
+        .tests(
+            "A",
+            &format!(
+                "{}function rows(): array {{ return [[1]]; }}\n#[Test, CasesFrom('rows')] function from(int $x): void {{ assert_true(true); }}\n",
+                marks("one")
+            ),
+        );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 2, "{lines:?}");
+    assert_eq!(code, Some(0));
+}

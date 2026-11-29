@@ -543,8 +543,9 @@ impl Driver<'_> {
     }
 
     /// `worker` の返事を待つ上限を、`from` から `timeout` の後にする。
+    /// 時刻で表せないほど長い上限は、上限なしとする。
     fn limit(&self, worker: &mut Worker, from: Instant) {
-        worker.set_deadline(Some(from + self.timeout));
+        worker.set_deadline(from.checked_add(self.timeout));
     }
 
     fn unexpected(&self, running: Option<Running>, reply: &Reply) -> Stopped {
