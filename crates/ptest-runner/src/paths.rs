@@ -52,12 +52,15 @@ impl Paths {
 }
 
 /// `text` の中で、絶対パスの始まりにある `prefix` を取り除く。直前がパスに使われる文字のときは、別の
-/// パスの途中(`/var/www/app/` の `/app/`、パスの中にルートの名前がもう一度出る所)なので残す。
+/// パスの途中(`/var/www/app/` の `/app/`、パスの中にルートの名前がもう一度出る所)なので残す。php が
+/// 書くクロージャの名前の中のパスは、パスの始まりとして扱う。
 fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;
     while at < text.len() {
-        let starts_a_path = at == 0 || !is_path_byte(text[at - 1]);
+        let before = &text[..at];
+        let starts_a_path =
+            at == 0 || !is_path_byte(text[at - 1]) || before.ends_with(b"{closure:");
         if starts_a_path && text[at..].starts_with(prefix) {
             at += prefix.len();
         } else {
@@ -68,10 +71,11 @@ fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
     out
 }
 
-/// パスの途中に現れる文字か。空白と、パスの前に置かれる記号(括弧、引用符、php がクロージャの名前
-/// `{closure:/abs/file.php:4}` で使う `:` など)以外。ASCII でない文字はパスの途中とみなす。
+/// パスの途中に現れる文字か。空白と、パスの前に置かれる記号(括弧、引用符など)以外。ASCII でない文字と
+/// `:` はパスの途中とみなす(`:` の後をパスの始まりとするのは、php が書くクロージャの名前
+/// `{closure:/abs/file.php:4}` だけ)。
 fn is_path_byte(byte: u8) -> bool {
-    !byte.is_ascii_whitespace() && !b"()[]{}<>'\"`=,:".contains(&byte)
+    !byte.is_ascii_whitespace() && !b"()[]{}<>'\"`=,".contains(&byte)
 }
 
 fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
@@ -148,5 +152,26 @@ mod tests {
             text,
             "in /データ/p/root/x.php and /p/root2/y.php".as_bytes()
         );
+    }
+
+    #[test]
+    fn root_after_a_colon_other_than_that_of_a_closure_name_is_kept() {
+        let paths = rooted_at("/p/root");
+
+        for text in [
+            "user@host:/p/root/x.php",
+            "http://localhost:/p/root/x",
+            "file:/p/root/x.php",
+            "C:/p/root/x",
+            "12:/p/root/x",
+            "PATH=/usr/bin:/p/root/bin",
+            "Foo::/p/root/x",
+        ] {
+            assert_eq!(
+                paths.relative_in(text.as_bytes()),
+                text.as_bytes(),
+                "{text}"
+            );
+        }
     }
 }
