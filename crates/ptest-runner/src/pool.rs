@@ -108,11 +108,10 @@ pub struct Stopped {
     /// そのとき実行していたテスト。
     pub running: Option<Running>,
     pub reason: StopReason,
-    /// そのワーカーが最後に標準出力と標準エラー出力に出した内容。
-    pub output: Vec<u8>,
-    /// 続けられなくなったのが `#[Isolated]` のテストのプロセスか。そうなら `output` はそのプロセスのもので、
-    /// ファイルのワーカーの出力で置き換えない。
-    pub(crate) isolated: bool,
+    /// そのワーカーが最後に標準出力と標準エラー出力に出した内容。`None` なら、まだ読んでいない(ファイルの
+    /// ワーカーの出力を読んで入れる)。`#[Isolated]` のテストのプロセスで止まったときは、そのプロセスの
+    /// 出力を入れておく。
+    pub output: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -218,8 +217,7 @@ pub fn run(
         worker: 1,
         running: None,
         reason: StopReason::Worker(WorkerError::Io(error)),
-        output: Vec::new(),
-        isolated: false,
+        output: None,
     })?);
     // `#[Isolated]` のテストのプロセスも、この待つソケットに接続させる。待ち始める処理は環境によっては
     // 1回 10 ミリ秒ほどかかり(WSL2 で測った)、同時に作ると直列になるので、プロセスごとに作ると
@@ -373,8 +371,7 @@ impl Driver<'_> {
             worker: self.number,
             running,
             reason,
-            output: Vec::new(),
-            isolated: false,
+            output: None,
         }
     }
 
@@ -589,9 +586,9 @@ impl Driver<'_> {
             }
             (Err(mut stopped), live) => {
                 if let Some(mut live) = live
-                    && !stopped.isolated
+                    && stopped.output.is_none()
                 {
-                    stopped.output = live.worker.last_output();
+                    stopped.output = Some(live.worker.last_output());
                 }
                 Err(stopped)
             }
@@ -617,7 +614,7 @@ impl Driver<'_> {
             isolated,
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
-            stopped.output = worker.last_output();
+            stopped.output = Some(worker.last_output());
             stopped
         };
         self.limit(&mut worker, Instant::now());
@@ -641,7 +638,7 @@ impl Driver<'_> {
                 // fatal error の内容は説明にある。php が標準出力に出した同じ内容は、出力の形にしていない
                 // パスを含むので添えない(標準エラー出力には出ている)
                 if fatal {
-                    stopped.output.clear();
+                    stopped.output = Some(Vec::new());
                 }
                 Err(stopped)
             }
@@ -667,7 +664,7 @@ impl Driver<'_> {
                         place: None,
                     },
                 );
-                stopped.output = output;
+                stopped.output = Some(output);
                 Err(stopped)
             }
             Err(Stopped {
@@ -990,7 +987,7 @@ impl Driver<'_> {
                             output: last_output.clone(),
                         }),
                     );
-                    stopped.output = last_output;
+                    stopped.output = Some(last_output);
                     return Err(stopped);
                 }
                 AfterEnd::Lost(lost) => lost,
@@ -1091,11 +1088,13 @@ impl Driver<'_> {
         let ran = self
             .run_test(config, &mut process, (file, path), test, request, true)
             .map_err(|mut stopped| {
-                stopped.isolated = true;
-                if stopped.output.is_empty()
-                    && let Some(live) = process.as_mut()
-                {
-                    stopped.output = live.worker.last_output();
+                if stopped.output.is_none() {
+                    stopped.output = Some(
+                        process
+                            .as_mut()
+                            .map(|live| live.worker.last_output())
+                            .unwrap_or_default(),
+                    );
                 }
                 stopped
             });

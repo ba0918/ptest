@@ -509,18 +509,18 @@ impl State<'_> {
             ),
             StopReason::Worker(WorkerError::Io(error)) => (
                 format!("php ワーカー {worker} と通信できません({error})。{during}"),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Worker(WorkerError::TimedOut) => (
                 format!("php ワーカー {worker} の返事が、上限時間までに届きませんでした。{during}"),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Worker(WorkerError::Protocol(error)) => (
                 format!(
                     "php ワーカー {worker} の返事を読めません({})。{during}",
                     error.reason
                 ),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::BootstrapFailed { detail, place } => {
                 kind = ProblemKind::Bootstrap;
@@ -539,16 +539,16 @@ impl State<'_> {
                         path_text(&bootstrap),
                         bytes_text(detail)
                     ),
-                    stopped.output.clone(),
+                    stopped.output.clone().unwrap_or_default(),
                 )
             }
             StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
                 format!("{}。{during}", bytes_text(message)),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Unexpected(reply) => (
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
         };
         let mut message = reason;
