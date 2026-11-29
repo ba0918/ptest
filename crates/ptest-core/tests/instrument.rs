@@ -1,0 +1,803 @@
+//! 計装: 通過記録を置く文と行、行数が変わらないこと、計装後も `php -l` を通ること、計装済みのコードを
+//! 実行すると通った行だけが記録されること。
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use ptest_core::discovery::collect::SyntaxCause;
+use ptest_core::instrument::{
+    InstrumentError, Instrumented, RECORD_CLASS, RECORD_PROPERTY, instrument,
+};
+use ptest_core::php_version::{SyntaxVersion, syntax_version_of};
+
+const PHP: &str = "php";
+
+fn instrumented(source: &[u8]) -> Instrumented {
+    match instrument(source, SyntaxVersion::Php85) {
+        Ok(result) => result,
+        Err(error) => panic!("計装できる: {error:?}"),
+    }
+}
+
+fn newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// 元の各行の中身が、計装後の同じ行に、同じ順で全て残っている(足したものが間に入るだけ)。
+fn assert_lines_kept(original: &[u8], result: &[u8]) {
+    assert_eq!(
+        newlines(original),
+        newlines(result),
+        "改行の数が変わった:\n{}",
+        String::from_utf8_lossy(result)
+    );
+    for (number, (before, after)) in original
+        .split(|&b| b == b'\n')
+        .zip(result.split(|&b| b == b'\n'))
+        .enumerate()
+    {
+        let mut rest = after.iter();
+        let kept = before.iter().all(|b| rest.any(|a| a == b));
+        assert!(
+            kept,
+            "{} 行目の中身が変わった:\n元: {}\n後: {}",
+            number + 1,
+            String::from_utf8_lossy(before),
+            String::from_utf8_lossy(after)
+        );
+    }
+}
+
+/// `php -l` を通るか。
+fn lints(bytes: &[u8]) -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let path = dir.path().join("input.php");
+    fs::write(&path, bytes).expect("ファイルを書ける");
+    let output = Command::new(PHP)
+        .args([
+            "-d",
+            "display_errors=stdout",
+            "-d",
+            "error_reporting=-1",
+            "-l",
+        ])
+        .arg(&path)
+        .output()
+        .expect("php を起動できる");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    if output.status.success() && text.contains("No syntax errors detected") {
+        Ok(())
+    } else {
+        Err(text)
+    }
+}
+
+/// 計装して、記録の行が `lines` であること、行が保たれること、元と計装後の両方が `php -l` を通ることを
+/// 確かめる。計装の結果を返す。
+fn check(source: &str, lines: &[u32]) -> Instrumented {
+    let result = instrumented(source.as_bytes());
+    assert_eq!(
+        result.lines,
+        lines,
+        "記録の行:\n{}",
+        String::from_utf8_lossy(&result.source)
+    );
+    assert_lines_kept(source.as_bytes(), &result.source);
+    lints(source.as_bytes()).expect("元のソースは php -l を通る");
+    if let Err(text) = lints(&result.source) {
+        panic!(
+            "計装後が php -l を通らない:\n{text}\n{}",
+            String::from_utf8_lossy(&result.source)
+        );
+    }
+    result
+}
+
+/// 計装後のソースにある通過記録の数。
+fn records(result: &Instrumented) -> usize {
+    let text = String::from_utf8_lossy(&result.source);
+    text.matches(&format!("\\{RECORD_CLASS}::${RECORD_PROPERTY}["))
+        .count()
+}
+
+#[test]
+fn statements_of_a_function_body_get_records_and_top_level_statements_do_not() {
+    check(
+        "<?php\n\
+         $a = 1;\n\
+         echo $a;\n\
+         function f($x)\n\
+         {\n\
+             $y = $x + 1;\n\
+             return $y;\n\
+         }\n\
+         f(1);\n",
+        &[6, 7],
+    );
+}
+
+#[test]
+fn statements_of_methods_get_records_and_methods_without_a_body_do_not() {
+    check(
+        "<?php\n\
+         interface I { public function m(): int; }\n\
+         abstract class A implements I\n\
+         {\n\
+             abstract protected function n(): void;\n\
+             public function m(): int\n\
+             {\n\
+                 return 1;\n\
+             }\n\
+             public static function s(): void { echo 1; }\n\
+         }\n\
+         trait T { public function t(): void { echo 2; } }\n",
+        &[8, 10, 12],
+    );
+}
+
+#[test]
+fn closure_bodies_get_records_and_arrow_function_bodies_do_not() {
+    check(
+        "<?php\n\
+         $f = function ($x) use (&$y) {\n\
+             return $x;\n\
+         };\n\
+         $g = static fn ($x) => $x\n\
+             + 1;\n\
+         $h = fn () => function () {\n\
+             return 2;\n\
+         };\n",
+        &[3, 8],
+    );
+}
+
+#[test]
+fn block_property_hooks_get_records_and_expression_hooks_do_not() {
+    check(
+        "<?php\n\
+         class P\n\
+         {\n\
+             public string $name {\n\
+                 get {\n\
+                     return strtoupper($this->name);\n\
+                 }\n\
+                 set => trim($value);\n\
+             }\n\
+             public function __construct(\n\
+                 public int $n { set { $this->n = $value * 2; } },\n\
+             ) {}\n\
+         }\n",
+        &[6, 11],
+    );
+}
+
+#[test]
+fn brace_less_bodies_of_control_structures_are_wrapped_and_get_records() {
+    let result = check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             if ($a)\n\
+                 echo 1;\n\
+             elseif ($a > 1)\n\
+                 echo 2;\n\
+             else\n\
+                 echo 3;\n\
+             for ($i = 0; $i < 3; $i++)\n\
+                 echo $i;\n\
+             foreach ([1] as $v)\n\
+                 echo $v;\n\
+             while ($a--)\n\
+                 echo $a;\n\
+             do\n\
+                 echo $a;\n\
+             while ($a++ < 1);\n\
+             if ($a) if ($a > 1) echo 4; else\n\
+                 echo 5;\n\
+         }\n",
+        &[4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20],
+    );
+    assert_eq!(records(&result), 14);
+}
+
+#[test]
+fn brace_less_body_on_the_same_line_as_its_statement_needs_no_record_of_its_own() {
+    let result = check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             if ($a) return 1; else return 2;\n\
+         }\n",
+        &[4],
+    );
+    assert_eq!(records(&result), 1);
+}
+
+#[test]
+fn alternative_syntax_bodies_get_records() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             if ($a):\n\
+                 echo 1;\n\
+             elseif ($a > 1):\n\
+                 echo 2;\n\
+             else:\n\
+                 echo 3;\n\
+             endif;\n\
+             foreach ([1] as $v):\n\
+                 echo $v;\n\
+             endforeach;\n\
+             for (;;):\n\
+                 break;\n\
+             endfor;\n\
+             while ($a):\n\
+                 $a--;\n\
+             endwhile;\n\
+             switch ($a):\n\
+                 case 1:\n\
+                     echo 1;\n\
+             endswitch;\n\
+         }\n",
+        &[4, 5, 7, 9, 11, 12, 14, 15, 17, 18, 20, 22],
+    );
+}
+
+#[test]
+fn statements_of_switch_cases_get_records_and_the_case_labels_do_not() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             switch ($a) {\n\
+                 case 1:\n\
+                     echo 1;\n\
+                     break;\n\
+                 case 2:\n\
+                 default:\n\
+                     echo 2;\n\
+             }\n\
+         }\n",
+        &[4, 6, 7, 10],
+    );
+}
+
+#[test]
+fn statements_of_try_catch_and_finally_get_records() {
+    check(
+        "<?php\n\
+         function f()\n\
+         {\n\
+             try {\n\
+                 g();\n\
+             } catch (\\RuntimeException | \\LogicException $e) {\n\
+                 h($e);\n\
+             } catch (\\Throwable) {\n\
+                 h(null);\n\
+             } finally {\n\
+                 i();\n\
+             }\n\
+         }\n",
+        &[4, 5, 7, 9, 11],
+    );
+}
+
+#[test]
+fn match_arms_get_no_records() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             return match ($a) {\n\
+                 1 => 'one',\n\
+                 default => 'other',\n\
+             };\n\
+         }\n",
+        &[4],
+    );
+}
+
+#[test]
+fn statement_over_several_lines_is_recorded_at_its_first_line() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             $b = g(\n\
+                 $a,\n\
+                 [\n\
+                     1,\n\
+                 ],\n\
+             );\n\
+             return $b\n\
+                 + 1;\n\
+         }\n",
+        &[4, 10],
+    );
+}
+
+#[test]
+fn several_statements_on_one_line_give_one_line() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             $a++; $a++; return $a;\n\
+         }\n",
+        &[4],
+    );
+}
+
+#[test]
+fn statement_containing_a_heredoc_is_recorded_at_its_first_line_and_the_heredoc_is_kept() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             $b = <<<EOT\n\
+               x {$a}\n\
+               y\n\
+               EOT;\n\
+             if ($a) return <<<'EOT'\n\
+               z\n\
+               EOT; echo $b;\n\
+             echo <<<EOT\n\
+             EOT;\n\
+         }\n",
+        &[4, 8, 10, 11],
+    );
+}
+
+#[test]
+fn nested_functions_and_classes_get_records_but_their_declarations_do_not() {
+    check(
+        "<?php\n\
+         function outer()\n\
+         {\n\
+             function inner()\n\
+             {\n\
+                 return 1;\n\
+             }\n\
+             class Local\n\
+             {\n\
+                 public function m() { return 2; }\n\
+             }\n\
+             return new class {\n\
+                 public function m()\n\
+                 {\n\
+                     return 3;\n\
+                 }\n\
+             };\n\
+         }\n",
+        &[6, 10, 12, 15],
+    );
+}
+
+#[test]
+fn enum_methods_get_records_and_cases_and_constants_do_not() {
+    check(
+        "<?php\n\
+         enum Suit: string\n\
+         {\n\
+             case Hearts = 'H';\n\
+             const Wild = self::Hearts;\n\
+             public function color(): string\n\
+             {\n\
+                 return 'Red';\n\
+             }\n\
+         }\n",
+        &[8],
+    );
+}
+
+#[test]
+fn attributes_default_values_and_constant_expressions_get_no_records() {
+    check(
+        "<?php\n\
+         #[Attribute]\n\
+         class A { public function __construct(public int $n = 1 + 2) {} }\n\
+         const TOP = 1 << 2;\n\
+         class C\n\
+         {\n\
+             const X = TOP * 2;\n\
+             public static int $p = self::X + 1;\n\
+             #[A(3)]\n\
+             public function m(int $x = self::X, array $y = [1, 2])\n\
+             {\n\
+                 return $x;\n\
+             }\n\
+         }\n",
+        &[12],
+    );
+}
+
+#[test]
+fn closure_in_a_constant_expression_gets_records_in_its_body() {
+    check(
+        "<?php\n\
+         class C\n\
+         {\n\
+             const F = static function (int $x): int {\n\
+                 return $x * 2;\n\
+             };\n\
+         }\n",
+        &[5],
+    );
+}
+
+#[test]
+fn declaration_only_statements_get_no_records() {
+    check(
+        "<?php\n\
+         function f()\n\
+         {\n\
+             static $count = 0;\n\
+             global $config;\n\
+             ;\n\
+             declare(ticks=1);\n\
+             again:\n\
+             $count++;\n\
+             if ($count < 2) goto again;\n\
+         }\n",
+        &[9, 10],
+    );
+}
+
+#[test]
+fn file_with_strict_types_declaration_and_namespace_is_instrumented() {
+    check(
+        "<?php\n\
+         declare(strict_types=1);\n\
+         namespace App;\n\
+         use Countable;\n\
+         function f(): int\n\
+         {\n\
+             return 1;\n\
+         }\n",
+        &[7],
+    );
+}
+
+#[test]
+fn inline_html_and_echo_tags_in_a_function_body_get_no_records() {
+    let source = "<?php\n\
+         function page($a)\n\
+         {\n\
+             ?>\n\
+             <p><?= $a ?></p>\n\
+             <?php\n\
+             echo 1;\n\
+             ?>text<?php echo 2 ?>\n\
+         <?php }\n";
+    let result = check(source, &[7, 8]);
+    assert_eq!(records(&result), 2);
+}
+
+#[test]
+fn brace_less_body_ended_by_a_close_tag_is_wrapped() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             if ($a)\n\
+                 echo 1 ?>\n\
+         <?php\n\
+             foreach ([1] as $v)\n\
+                 echo $v ?>x<?php\n\
+         }\n",
+        &[4, 5, 7, 8],
+    );
+}
+
+#[test]
+fn brace_less_body_followed_by_a_statement_without_spaces_is_wrapped() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             if($a)\n\
+             g();h();if($a)\n\
+             g();h();\n\
+         }\n",
+        &[4, 5, 6],
+    );
+}
+
+#[test]
+fn statements_beginning_with_any_expression_get_records_before_them() {
+    check(
+        "<?php\n\
+         function f($a)\n\
+         {\n\
+             ($a)->b();\n\
+             (function () {})();\n\
+             $a > 0 && g($a);\n\
+             $a + 1;\n\
+             -$a;\n\
+             !$a;\n\
+             @g();\n\
+             [$x, $y] = g();\n\
+             'str' . $a;\n\
+             new \\stdClass();\n\
+             #[A] fn () => 1;\n\
+             static fn () => 1;\n\
+             /** @var int $z */\n\
+             $z = 1;\n\
+             print 1;\n\
+             yield 1;\n\
+             throw new \\Exception();\n\
+             unset($a);\n\
+         }\n",
+        &[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21],
+    );
+}
+
+#[test]
+fn file_with_halt_compiler_is_left_as_it_is() {
+    let source = b"<?php\nfunction f()\n{\n    return 1;\n}\n__halt_compiler();\n\xE9\xFF data {\n";
+
+    let result = instrumented(source);
+
+    assert_eq!(result.source, source);
+    assert!(result.lines.is_empty(), "{:?}", result.lines);
+}
+
+#[test]
+fn source_with_bytes_that_are_not_utf8_is_instrumented_and_keeps_those_bytes() {
+    let source = b"<?php\n// caf\xE9\nfunction f\xE9()\n{\n    $s = '\xE8\xFF';\n    return \"\xE9{$s}\";\n}\n?>\n\xE9 html\n";
+
+    let result = instrumented(source);
+
+    assert_eq!(result.lines, [5, 6]);
+    assert_lines_kept(source, &result.source);
+    lints(source).expect("元のソースは php -l を通る");
+    lints(&result.source).expect("計装後も php -l を通る");
+    for invalid in [
+        &b"caf\xE9"[..],
+        b"f\xE9()",
+        b"'\xE8\xFF'",
+        b"\"\xE9{",
+        b"\xE9 html",
+    ] {
+        assert!(
+            result
+                .source
+                .windows(invalid.len())
+                .any(|window| window == invalid),
+            "{}",
+            String::from_utf8_lossy(invalid)
+        );
+    }
+}
+
+#[test]
+fn source_that_cannot_be_parsed_is_an_error_with_its_line() {
+    let error = instrument(
+        b"<?php\nfunction f() {\n    $a = ;\n}\n",
+        SyntaxVersion::Php85,
+    )
+    .expect_err("解析できない");
+
+    let InstrumentError::Syntax(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!((error.line, error.cause), (3, SyntaxCause::Parse));
+}
+
+#[test]
+fn short_open_tag_outside_php_code_is_an_error() {
+    let error = instrument(
+        b"<?php\nfunction f() {}\n?>\n<? echo 1; ?>\n",
+        SyntaxVersion::Php85,
+    )
+    .expect_err("短い開始タグ");
+
+    let InstrumentError::Syntax(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!((error.line, error.cause), (4, SyntaxCause::ShortOpenTag));
+}
+
+#[test]
+fn source_without_an_open_tag_is_left_as_it_is_without_records() {
+    let source = b"<p>only html</p>\n";
+
+    let result = instrumented(source);
+
+    assert_eq!(result.source, source);
+    assert!(result.lines.is_empty(), "{:?}", result.lines);
+}
+
+#[test]
+fn nesting_too_deep_is_an_error_and_does_not_overflow_the_stack() {
+    let depth = 100_000;
+    let source = format!(
+        "<?php\nfunction f() {{\n    {}1{};\n}}\n",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+
+    let error = instrument(source.as_bytes(), SyntaxVersion::Php85).expect_err("深すぎる");
+
+    let InstrumentError::Syntax(error) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(error.cause, SyntaxCause::TooDeep);
+}
+
+#[test]
+fn long_chain_of_operations_is_instrumented_without_overflowing_the_stack() {
+    let source = format!(
+        "<?php\nfunction f($a) {{\n    return $a{};\n}}\n",
+        " . $a".repeat(100_000)
+    );
+
+    let result = instrument(source.as_bytes(), SyntaxVersion::Php85);
+
+    assert_eq!(result.map(|r| r.lines).ok(), Some(vec![3]));
+}
+
+#[test]
+fn syntax_version_decides_which_syntax_is_accepted() {
+    let source = b"<?php\nfunction f() {\n    return strlen(?);\n}\n";
+
+    assert!(instrument(source, SyntaxVersion::Php85).is_err());
+    let result = instrument(source, SyntaxVersion::Php86).expect("8.6 の構文として解析できる");
+    assert_eq!(result.lines, [3]);
+}
+
+#[test]
+fn syntax_version_of_the_php_of_this_environment_instruments_its_syntax() {
+    let syntax = syntax_version_of(PHP, Path::new(env!("CARGO_MANIFEST_DIR")))
+        .expect("php のバージョンを読める");
+
+    let result = instrument(b"<?php\nfunction f() {\n    return 1;\n}\n", syntax);
+
+    assert_eq!(result.map(|r| r.lines).ok(), Some(vec![3]));
+}
+
+// ---- 計装済みのコードを実行する ----
+
+/// `source` を計装して、`call` を実行するドライバから読み込む。元と計装後の標準出力が同じであることを
+/// 確かめ、記録された行を返す。記録を受けるクラスは、ドライバの中の代わりのもの。
+fn run_and_record(source: &str, call: &str) -> Vec<u32> {
+    let result = instrumented(source.as_bytes());
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let original = dir.path().join("original.php");
+    let target = dir.path().join("instrumented.php");
+    fs::write(&original, source).expect("ファイルを書ける");
+    fs::write(&target, &result.source).expect("ファイルを書ける");
+    let (namespace, class) = RECORD_CLASS.rsplit_once('\\').expect("名前空間がある");
+    let driver = dir.path().join("driver.php");
+    fs::write(
+        &driver,
+        format!(
+            "<?php\n\
+             namespace {namespace} {{ final class {class} {{ public static array ${RECORD_PROPERTY} = []; }} }}\n\
+             namespace {{\n\
+             require $argv[1];\n\
+             {call}\n\
+             $lines = [];\n\
+             foreach (array_keys(\\{RECORD_CLASS}::${RECORD_PROPERTY}) as $key) {{\n\
+                 [$file, $line] = [substr($key, 0, strrpos($key, ':')), substr($key, strrpos($key, ':') + 1)];\n\
+                 if ($file !== realpath($argv[1])) {{ throw new \\Exception(\"別のファイルの記録: $key\"); }}\n\
+                 $lines[] = (int) $line;\n\
+             }}\n\
+             sort($lines);\n\
+             file_put_contents($argv[2], implode(',', $lines));\n\
+             }}\n"
+        ),
+    )
+    .expect("ファイルを書ける");
+    let run = |file: &Path, out: &Path| {
+        let output = Command::new(PHP)
+            .arg(&driver)
+            .arg(file)
+            .arg(out)
+            .output()
+            .expect("php を起動できる");
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    };
+    let plain = run(&original, &dir.path().join("plain.txt"));
+    let recorded_out = dir.path().join("recorded.txt");
+    let with_records = run(&target, &recorded_out);
+    assert_eq!(
+        String::from_utf8_lossy(&plain),
+        String::from_utf8_lossy(&with_records),
+        "計装で出力が変わった"
+    );
+    let text = fs::read_to_string(&recorded_out).expect("記録を読める");
+    text.split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().expect("行番号"))
+        .collect()
+}
+
+#[test]
+fn running_instrumented_code_records_only_the_lines_that_ran() {
+    let source = "<?php\n\
+         function pick($a)\n\
+         {\n\
+             if ($a > 0) {\n\
+                 echo 'positive';\n\
+             } else {\n\
+                 echo 'other';\n\
+             }\n\
+             if ($a > 5)\n\
+                 echo 'big';\n\
+             foreach ([1, 2] as $v) echo $v;\n\
+             return match (true) {\n\
+                 $a > 0 => 1,\n\
+                 default => 0,\n\
+             };\n\
+         }\n\
+         function unused()\n\
+         {\n\
+             echo 'never';\n\
+         }\n";
+
+    let lines = run_and_record(source, "echo pick(1);");
+
+    assert_eq!(lines, [4, 5, 9, 11, 12]);
+}
+
+#[test]
+fn running_records_a_later_statement_on_a_line_whose_earlier_branch_did_not_run() {
+    let source = "<?php\n\
+         function a() { echo 'a'; } function b() { echo 'b'; }\n\
+         function c($x)\n\
+         {\n\
+             if ($x) {\n\
+                 echo 1; } else { echo 2;\n\
+             }\n\
+         }\n";
+
+    let lines = run_and_record(source, "b(); c(false);");
+
+    assert_eq!(lines, [2, 5, 6]);
+}
+
+#[test]
+fn running_instrumented_templates_keeps_their_output() {
+    let source = "<?php\n\
+         function page($a)\n\
+         {\n\
+             ?>\n\
+             <p><?= $a ?></p>\n\
+             <?php\n\
+             if ($a)\n\
+                 echo 1 ?>\n\
+         after\n\
+         <?php\n\
+             echo 2 ?>text<?php echo 3;\n\
+         }\n";
+
+    let lines = run_and_record(source, "page('x'); page('');");
+
+    assert_eq!(lines, [7, 8, 11]);
+}
+
+#[test]
+fn running_records_a_statement_reached_by_goto_on_a_line_whose_earlier_statements_did_not_run() {
+    let source = "<?php\n\
+         function g($a)\n\
+         {\n\
+             if ($a) goto inside;\n\
+             echo 'a'; inside: echo 'b';\n\
+             if ($a) goto nested;\n\
+             if (false) { nested: echo 'c'; }\n\
+         }\n";
+
+    let lines = run_and_record(source, "g(true);");
+
+    assert_eq!(lines, [4, 5, 6, 7]);
+}
