@@ -229,6 +229,21 @@ final class Errors
     }
 
     /**
+     * テストの中で ptest が処理を取り戻した所(前準備の関数の後、片付けのクロージャとテストの状態を捨てる
+     * 前)で呼ぶ。一番上にハンドラが無ければ(フレームワークの後始末が全て外した、など)、テストの warning
+     * として数えるハンドラを積み直す。その後の片付けとデストラクタの warning を数えるため。一番上に
+     * ハンドラがあれば、それが受け取るので触らない。積み直すのは上のハンドラである(境界の 2 は、下の
+     * ハンドラまで外す間に上のハンドラを見たかで、テストが ptest のハンドラを外したかを判定する。下の
+     * ハンドラを積むと、その下を調べずに元どおりと判定してしまう)。
+     */
+    public static function ensure(): void
+    {
+        if (self::$upper !== null && \get_error_handler() === null) {
+            \set_error_handler(self::$upper, self::HANDLED);
+        }
+    }
+
+    /**
      * 境界の 2: テストが残したハンドラと ptest のハンドラを外し、回収の間に warning を数えるハンドラを
      * 一番上に置く。外したハンドラのデストラクタが投げた例外は `$failed` に渡す。
      *
@@ -1264,6 +1279,7 @@ final class TestFunction
                 $function();
             } catch (\Throwable $thrown) {
                 Worker::leaveIfForked();
+                Errors::ensure();
                 if (!$test->isRecorded($thrown)) {
                     $test->record(Runtime::exceptionFailure('setup', $thrown));
                 }
@@ -1271,6 +1287,7 @@ final class TestFunction
                 break;
             }
             Worker::leaveIfForked();
+            Errors::ensure();
         }
 
         if ($setupPassed) {
@@ -1360,6 +1377,7 @@ final class TestFunction
      */
     private static function inCleanup(TestRun $test, \Closure $step): void
     {
+        Errors::ensure();
         self::guarded($step, static function (\Throwable $error) use ($test): void {
             if (!$test->isRecorded($error)) {
                 $test->record(Runtime::exceptionFailure('cleanup', $error));
