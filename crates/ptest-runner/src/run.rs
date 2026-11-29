@@ -145,18 +145,16 @@ pub fn run(
         for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
             state.report_skipped(file, test);
         }
-        let mut tests: Vec<(usize, TestRequest)> = file
+        let tests: Vec<(usize, TestRequest)> = file
             .tests
             .iter()
             .enumerate()
             .filter(|(_, t)| t.skip_reason.is_none())
             .map(|(index, test)| (index, request(test)))
             .collect();
-        let Some((_, last)) = tests.last_mut() else {
+        if tests.is_empty() {
             continue;
-        };
-        // ファイルの最後のテスト関数の後で、省いていた回収を行わせる
-        last.last = true;
+        }
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
         jobs.push(FileJob {
             file: file.absolute.clone(),
@@ -235,7 +233,6 @@ fn request(test: &RunTest) -> TestRequest {
             },
             RunCases::From(function) => CasesRequest::From(function.clone()),
         },
-        last: false,
     }
 }
 

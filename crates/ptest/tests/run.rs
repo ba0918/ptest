@@ -2195,64 +2195,6 @@ fn one_slow_collection_that_collected_nothing_does_not_start_skipping() {
 }
 
 #[test]
-fn collection_still_skipped_when_the_worker_quits_is_made_and_its_destructor_failure_is_on_stderr()
-{
-    // ワーカーが、ファイルの最後の組を見分けられなかったことにする
-    let project = Project::new().tests(
-        "A",
-        &format!(
-            "{WARM}{}\
-             function rows(): array {{ return [[1], [2]]; }}\n\
-             #[Test] #[CasesFrom('rows')] function last(int $x): void {{ assert_true(true); }}\n",
-            leaves_loop("fail('from destructor');")
-        ),
-    );
-    use_worker_hook(
-        &project,
-        "function array_key_last(array $array): int|string|null { return null; }\n",
-    );
-
-    let (lines, code, stderr) =
-        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
-
-    assert_eq!(consistent_summary(&lines)["failed"], 0, "{lines:?}");
-    let outside: Vec<&str> = stderr
-        .lines()
-        .filter(|l| l.contains("テストの外") && l.contains("from destructor"))
-        .collect();
-    assert_eq!(outside.len(), 1, "{stderr}");
-    assert!(outside[0].contains("T\\A\\leaves"), "{stderr}");
-    assert_eq!(code, Some(0));
-}
-
-#[test]
-fn failure_of_a_test_after_a_collection_made_outside_tests_has_no_explanation() {
-    // ワーカーが、ファイルの最後の組を見分けられなかったことにする。A の省いた回収は、B を読み込む前に行う
-    let project = Project::new()
-        .tests(
-            "A",
-            &format!(
-                "{WARM}{}\
-                 function rows(): array {{ return [[1], [2]]; }}\n\
-                 #[Test] #[CasesFrom('rows')] function last(int $x): void {{ assert_true(true); }}\n",
-                leaves_loop("")
-            ),
-        )
-        .tests("B", "#[Test] function fails(): void { fail('mine'); }\n");
-    use_worker_hook(
-        &project,
-        "function array_key_last(array $array): int|string|null { return null; }\n",
-    );
-
-    let (lines, code, _) =
-        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
-
-    let fails = test_line(&lines, "T\\B\\fails");
-    assert_eq!(fails["failures"][0]["message"], "mine", "{fails}");
-    assert_eq!(code, Some(1));
-}
-
-#[test]
 fn test_that_collects_cycles_itself_while_collections_are_skipped_has_the_explanation_on_its_failures()
  {
     let project = Project::new().tests(
@@ -2394,7 +2336,7 @@ fn run_where_collections_are_cheap_says_nothing_about_skipping() {
 }
 
 #[test]
-fn destructors_left_while_collections_are_skipped_surface_within_their_own_file() {
+fn destructors_left_while_collections_are_skipped_surface_at_the_last_test_the_worker_runs() {
     let file = format!(
         "{WARM}{}#[Test] function end(): void {{ assert_true(true); }}\n",
         leaves_loop("fail('from destructor');")
@@ -2404,14 +2346,104 @@ fn destructors_left_while_collections_are_skipped_surface_within_their_own_file(
     let (lines, code, _) =
         project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
 
-    for name in ["A", "B"] {
-        let end = test_line(&lines, &format!("T\\{name}\\end"));
-        assert_eq!(kinds(end), vec!["cleanup"], "{end}");
-        assert_names_skipped_range(
-            &end["failures"][0]["message"],
-            &format!("T\\{name}\\leaves"),
-        );
+    // 回収はワーカーの最後のテストの後に1回だけ行い、2つのファイルのデストラクタがそこで動く
+    let failed = of_type(&lines, "test")
+        .into_iter()
+        .filter(|l| l["status"] == "failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1, "{lines:?}");
+    assert_eq!(
+        kinds(failed[0]),
+        vec!["cleanup", "cleanup"],
+        "{}",
+        failed[0]
+    );
+    for failure in failed[0]["failures"].as_array().expect("失敗がある") {
+        assert_names_skipped_range(&failure["message"], "\\leaves");
     }
+    assert!(
+        failed[0]["id"]
+            .as_str()
+            .expect("id は文字列")
+            .ends_with("\\end"),
+        "{}",
+        failed[0]
+    );
+    assert_eq!(consistent_summary(&lines)["failed"], 1);
+    assert_eq!(code, Some(1));
+}
+
+/// 回収を省いている間に、次のファイルの読み込み(`load`)か `#[CasesFrom]` の関数(`provider`)が、
+/// PHP の自動の回収が動く数の循環参照の候補を作る。前のファイルのデストラクタは、そこでは動かない。
+fn outside_code_that_fills_the_root_buffer(place: &str) {
+    let fill = "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; }";
+    let second = match place {
+        "load" => format!("{fill}\n#[Test] function end(): void {{ assert_true(true); }}\n"),
+        _ => format!(
+            "function rows(): array {{ {fill} return [[1]]; }}\n#[Test] #[CasesFrom('rows')] function end(int $x): void {{ assert_true(true); }}\n"
+        ),
+    };
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{WARM}{}#[Test] function after(): void {{ assert_true(true); }}\n",
+                leaves_loop("fail('from destructor');")
+            ),
+        )
+        .tests("B", &second);
+
+    let (lines, code, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert!(
+        of_type(&lines, "error").is_empty(),
+        "{place}: {lines:?} {stderr}"
+    );
+    let failed = of_type(&lines, "test")
+        .into_iter()
+        .filter(|l| l["status"] == "failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failed.len(), 1, "{place}: {lines:?}");
+    assert!(
+        failed[0]["id"]
+            .as_str()
+            .expect("id は文字列")
+            .starts_with("T\\B\\end"),
+        "{place}: {}",
+        failed[0]
+    );
+    assert_eq!(kinds(failed[0]), vec!["cleanup"], "{place}: {}", failed[0]);
+    assert_names_skipped_range(&failed[0]["failures"][0]["message"], "T\\A\\leaves");
+    assert_eq!(code, Some(1), "{place}");
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_does_not_run_while_the_next_file_is_loaded() {
+    outside_code_that_fills_the_root_buffer("load");
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_does_not_run_inside_a_cases_from_function() {
+    outside_code_that_fills_the_root_buffer("provider");
+}
+
+#[test]
+fn worker_that_ends_in_the_collection_after_its_last_test_is_a_crash_of_that_test() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function end(): void {{ assert_true(true); }}\n",
+            leaves_loop("exit(3);")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let end = test_line(&lines, "T\\A\\end");
+    assert_eq!(kinds(end), vec!["crash"], "{end}");
+    assert_eq!(consistent_summary(&lines)["failed"], 1);
     assert_eq!(code, Some(1));
 }
 

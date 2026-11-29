@@ -101,6 +101,8 @@ pub struct Worker {
     restart: bool,
     /// 最後に受け取った結果で、ワーカーが、循環参照の回収を省いたまま、まだ回収していなかったか。
     deferred: bool,
+    /// 省いた回収の指示を送った。その返事の結果には、失敗が無くても出力を添える(最後のテストの結果に足す)。
+    collecting: bool,
     /// ワーカーが標準出力を読むよう頼んできた回数。
     read_requests: usize,
     /// `WorkerConfig::spin`。
@@ -194,6 +196,7 @@ impl Worker {
             incomplete: false,
             restart: false,
             deferred: false,
+            collecting: false,
             read_requests: 0,
             spin: config.spin,
         })
@@ -207,6 +210,7 @@ impl Worker {
         if let Command::Run(_) = command {
             self.process.stdout.lock().splitter.instructed();
         }
+        self.collecting = matches!(command, Command::Collect);
         self.process.stdout.active();
         match write_message(&mut self.writer, &command.to_value()) {
             Ok(()) => Ok(()),
@@ -250,7 +254,8 @@ impl Worker {
                     self.process.stdout.lock().splitter.take_unfinished()
                 }
             };
-            if !result.failures.is_empty() {
+            // 回収を省いたままの結果は、後の回収で失敗が足されることがあるので、出力も持っておく
+            if !result.failures.is_empty() || result.deferred || self.collecting {
                 result.output = output;
             }
         }

@@ -6,6 +6,7 @@
 //! 失敗にして、同じ番号の新しいワーカーで続ける。どれかのワーカーが続けられなくなったら、全ての
 //! ワーカーを止める。
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::os::unix::process::ExitStatusExt;
@@ -151,6 +152,7 @@ pub fn run(
                     number,
                     sender,
                     stop,
+                    held: RefCell::new(None),
                 };
                 if let Err(stopped) = driver.drive(config, listener, queue) {
                     let _ignored = driver.sender.send(Message::Failed(stopped));
@@ -198,6 +200,10 @@ struct Driver<'a> {
     number: usize,
     sender: mpsc::Sender<Message>,
     stop: &'a AtomicBool,
+    /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
+    /// (次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
+    /// そこで表に出た失敗と出力を足してから渡す。
+    held: RefCell<Option<(usize, usize, CaseResult)>>,
 }
 
 /// 準備ファイルを読み込ませたワーカーと、読み込ませたテストファイル。
@@ -248,6 +254,88 @@ impl Driver<'_> {
         let _ignored = self.sender.send(Message::Event(event));
     }
 
+    /// テスト1件の結果を呼び出し側に渡す。回収を省いたままの結果は、次の指示を送るまで持っておく。
+    fn result(&self, file: usize, test: usize, result: CaseResult) {
+        self.release();
+        if result.deferred {
+            *self.held.borrow_mut() = Some((file, test, result));
+        } else {
+            self.event(Event::Result {
+                worker: self.number,
+                file,
+                test,
+                result,
+            });
+        }
+    }
+
+    /// 持っておいた結果があれば、そのまま渡す。
+    fn release(&self) {
+        if let Some((file, test, result)) = self.held.borrow_mut().take() {
+            self.event(Event::Result {
+                worker: self.number,
+                file,
+                test,
+                result,
+            });
+        }
+    }
+
+    /// 配るファイルがもう無いワーカーに、省いた回収を行わせ、表に出た失敗と出力を、持っておいた結果に
+    /// 足してから渡す。ワーカーが作り直しを求めたら、終わらせる。
+    fn collect(&self, live: &mut Option<Live>) {
+        let Some((file, test, mut result)) = self.held.borrow_mut().take() else {
+            return;
+        };
+        if let Some(current) = live.as_mut() {
+            let running = Some(Running {
+                file,
+                test,
+                case: result.case,
+            });
+            let worker = &mut current.worker;
+            let collected = worker
+                .send(&Command::Collect)
+                .and_then(|()| self.receive(worker, running));
+            match collected {
+                Ok(Reply::Result(collected)) => {
+                    result.failures.extend(collected.failures);
+                    result.output.extend(collected.output);
+                    if collected.restart
+                        && let Some(ended) = live.take()
+                    {
+                        ended.worker.retire();
+                    }
+                }
+                Ok(reply) => {
+                    result.failures.push(failure(
+                        FailureKind::Crash,
+                        format!("php ワーカーが、省いた循環参照の回収の指示に、結果でない返事をしました: {reply:?}"),
+                    ));
+                    *live = None;
+                }
+                Err(WorkerError::Exited { status, .. }) => {
+                    result.failures.push(crash_failure(status, true));
+                    result.output.extend(worker.crash_output());
+                    *live = None;
+                }
+                Err(error) => {
+                    result.failures.push(failure(
+                        FailureKind::Crash,
+                        format!("php ワーカーに、省いた循環参照の回収を行わせられませんでした: {error:?}"),
+                    ));
+                    *live = None;
+                }
+            }
+        }
+        self.event(Event::Result {
+            worker: self.number,
+            file,
+            test,
+            result,
+        });
+    }
+
     /// 次の返事を待つ。deprecation と warning は、実行中のテストと一緒に呼び出し側に渡す。
     fn receive(&self, worker: &mut Worker, running: Option<Running>) -> Result<Reply, WorkerError> {
         loop {
@@ -264,6 +352,7 @@ impl Driver<'_> {
 
     /// テスト関数の外での指示と返事。ワーカーが終わったら、続けられない。
     fn exchange(&self, worker: &mut Worker, command: &Command) -> Result<Reply, Stopped> {
+        self.release();
         worker
             .send(command)
             .and_then(|()| self.receive(worker, None))
@@ -286,6 +375,11 @@ impl Driver<'_> {
         let worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
         let mut live = Some(self.prepare(config, worker)?);
         let served = self.serve(config, queue, &mut live);
+        if let Ok(true) = served {
+            self.collect(&mut live);
+        }
+        // 実行を中止するときも、受け取った結果は渡す
+        self.release();
         match (served, live) {
             (Ok(true), Some(live)) => live
                 .worker
@@ -503,11 +597,10 @@ impl Driver<'_> {
                         Vec::new(),
                     ),
                 };
-                self.event(Event::Result {
-                    worker: self.number,
+                self.result(
                     file,
                     test,
-                    result: CaseResult {
+                    CaseResult {
                         case,
                         failures: vec![failure],
                         duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
@@ -516,7 +609,7 @@ impl Driver<'_> {
                         handler: None,
                         deferred: false,
                     },
-                });
+                );
             }
             if progress.finished() {
                 return Ok(());
@@ -554,6 +647,7 @@ impl Driver<'_> {
             self.stopped(Some(running(progress)), StopReason::Unexpected(reason))
         };
         let mut mark = Instant::now();
+        self.release();
         if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
             return self.after_exit(worker, error, mark, Some(running(progress)));
         }
@@ -577,12 +671,7 @@ impl Driver<'_> {
                     progress
                         .result(result.case)
                         .map_err(|reason| mismatch(progress, reason))?;
-                    self.event(Event::Result {
-                        worker: self.number,
-                        file,
-                        test,
-                        result,
-                    });
+                    self.result(file, test, result);
                     if worker.needs_restart() {
                         return Ok(Attempt::Restart);
                     }
@@ -950,7 +1039,6 @@ mod tests {
             before_each: Vec::new(),
             throws: None,
             cases: CasesRequest::None,
-            last: false,
         }
     }
 

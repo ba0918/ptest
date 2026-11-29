@@ -405,7 +405,7 @@ final class Worker
                     self::$file = (string) $message['bootstrap'];
                     return true;
                 case 'load':
-                    Cycles::outside('次のテストファイルを読み込む前');
+                    Cycles::outsideBegin();
                     self::$loadingBootstrap = false;
                     self::$file = (string) $message['file'];
                     return true;
@@ -414,6 +414,9 @@ final class Worker
                     if ((new TestFunction($message))->run(self::$channel)) {
                         self::$channel->send(['type' => 'done']);
                     }
+                    break;
+                case 'collect':
+                    TestFunction::collectPending(self::$channel);
                     break;
                 case 'quit':
                     Cycles::outside('ワーカーが終わる前');
@@ -427,6 +430,7 @@ final class Worker
 
     public static function fileLoaded(): void
     {
+        Cycles::outsideEnd();
         $left = Output::settle();
         if ($left !== null) {
             self::$channel->send(['type' => 'load_failed', 'message' => $left]);
@@ -437,9 +441,10 @@ final class Worker
 
     public static function fileFailed(\Throwable $error): void
     {
+        $note = Cycles::outsideEnd();
         self::$channel->send([
             'type' => 'load_failed',
-            'message' => Trace::describe($error) . ' (' . $error->getFile() . ':' . $error->getLine() . ')',
+            'message' => Trace::describe($error) . ' (' . $error->getFile() . ':' . $error->getLine() . ')' . $note,
         ]);
     }
 }
@@ -455,8 +460,11 @@ final class Worker
  * 回収したときに、何かを回収したら、ふだんの状態に戻る。
  *
  * 省いた状態から出るのは、境界の回収(上の条件を満たさなくなったとき、可能性のある根が `ROOTS_LIMIT`
- * 個以上溜まったとき、使っているメモリが `MEMORY_GROWTH` 以上増えたとき)と、ファイルの最後のテストと、作り直すワーカーの最後のテストで行う回収である。
- * ワーカーが終了するときにデストラクタが動くと、どのテストの結果にもならないため。
+ * 個以上溜まったとき、使っているメモリが `MEMORY_GROWTH` 以上増えたとき)と、作り直すワーカーの最後の
+ * テストと、本体の `collect` の指示(配るファイルがもう無いとき。本体は、表に出た失敗と出力を、その
+ * ワーカーの最後のテストの結果に足す)で行う回収である。ワーカーが終了するときにデストラクタが動くと、
+ * どのテストの結果にもならないため。省いた回収は、次のファイルに持ち越すことがある。その間のテストの外の
+ * コードでは、自動の回収を止める(`outsideBegin()`)。
  * その回収で表に出た失敗には、省いたテストの範囲を説明に足し(`Runtime::$deferred`)、出力は前後に
  * 説明の行を付けて書く。
  */
@@ -545,18 +553,16 @@ final class Cycles
     }
 
     /**
-     * 組 `$case` の境界の回収。`$force` は省かずに回収するか。省いたら true、回収したら、決まった回数の
-     * 中で終わったかを返す。
+     * 組 `$case` の境界の回収。省いたら true、回収したら、決まった回数の中で終わったかを返す。
      *
      * @param \Closure(\Throwable): void $failed
      */
-    public static function boundary(TestFunction $function, ?int $case, bool $force, \Closure $failed): bool
+    public static function boundary(TestFunction $function, ?int $case, \Closure $failed): bool
     {
         $now = \hrtime(true);
         self::$since ??= $now;
         if (
-            !$force
-            && self::$slowRun >= self::$entry
+            self::$slowRun >= self::$entry
             && self::$spent * 100 > ($now - self::$since) * self::$sharePercent
             && \gc_status()['roots'] < self::ROOTS_LIMIT
             && (self::$first === null || \memory_get_usage() - self::$memory < self::MEMORY_GROWTH)
@@ -622,9 +628,62 @@ final class Cycles
         return $done;
     }
 
+    /** テストの外のコードの前に止めた自動の回収が、止める前に有効だったか。止めていなければ null。 */
+    private static ?bool $outsideAutomatic = null;
+
+    /** テストの外のコードの前の、回収の回数。 */
+    private static int $outsideRuns = 0;
+
+    /**
+     * 省いた回収が残っている間に、テストの外のコード(テストファイルの読み込み、`#[CasesFrom]` の関数、
+     * 組の値を作る、使わなかった組の値を捨てる)を動かす前に呼ぶ。そのコードの中で PHP の自動の回収が
+     * 動くと、前のテストのデストラクタの失敗が、どのテストの結果にもならないので、自動の回収を止める。
+     * テストの外のコードの後に `outsideEnd()` を呼ぶ。
+     */
+    public static function outsideBegin(): void
+    {
+        if (self::$first === null || self::$outsideAutomatic !== null) {
+            return;
+        }
+        self::$outsideAutomatic = \gc_enabled();
+        \gc_disable();
+        self::$outsideRuns = \gc_status()['runs'];
+    }
+
+    /**
+     * テストの外のコードが終わった。その間にコード自身が回収を動かしていたら、その間の失敗の説明に
+     * 足す文を返す(前のテストのデストラクタで起きたものかもしれない)。止めた自動の回収は、次のテストの
+     * 開始(`begin()`)まで戻さない。戻すと、溜まった根ですぐに自動の回収が動き、その時に実行している
+     * ワーカーの処理(テストの外)の中でデストラクタが動くため。
+     */
+    public static function outsideEnd(): string
+    {
+        if (self::$outsideAutomatic === null) {
+            return '';
+        }
+        $note = \gc_status()['runs'] !== self::$outsideRuns ? self::describe() : '';
+        self::$outsideRuns = \gc_status()['runs'];
+        return $note;
+    }
+
+    /**
+     * テストの外のコードの前に止めた自動の回収を戻す。テストの前準備を始める直前に呼ぶ(戻すとすぐに
+     * 自動の回収が動くことがあり、そこで動くデストラクタの失敗をテストのものとして受け止めるため)。
+     */
+    public static function automaticAgain(): void
+    {
+        if (self::$outsideAutomatic === null) {
+            return;
+        }
+        if (self::$outsideAutomatic) {
+            \gc_enable();
+        }
+        self::$outsideAutomatic = null;
+    }
+
     /**
      * 回収を省いたテストが、どのテストの境界でも回収されないまま残っていたら、テストの外(`$when`)で
-     * 回収する。ふつうはファイルの最後のテストで回収するので、ここには来ない。デストラクタが例外を
+     * 回収する。ふつうは本体の `collect` の指示で回収するので、ここには来ない。デストラクタが例外を
      * 投げたり、warning を出したり、出力したりしたら、どのテストの結果にもならないので、標準エラー出力に
      * そのことを1行出す(出力はその後に続ける)。
      */
@@ -749,8 +808,6 @@ final class TestFunction
     private ?string $throws;
     /** @var array<string, mixed> */
     private array $cases;
-    /** このファイルで最後に実行するテスト関数か。最後の組の境界では、回収を省かない。 */
-    private bool $last;
     /** @var list<string> 組の `[キー]` の中身。分かっていれば。 */
     private array $labels = [];
 
@@ -758,7 +815,6 @@ final class TestFunction
     public function __construct(array $message)
     {
         $this->function = (string) $message['function'];
-        $this->last = (bool) ($message['last'] ?? false);
         $this->beforeEach = array_values(array_map('strval', $message['before_each']));
         $this->throws = $message['throws'] === null ? null : (string) $message['throws'];
         $this->cases = $message['cases'];
@@ -777,7 +833,7 @@ final class TestFunction
         switch ($this->cases['kind']) {
             case 'none':
                 $arguments = [];
-                return $this->runCase($channel, null, $arguments, $this->last);
+                return $this->runCase($channel, null, $arguments);
             case 'listed':
                 return $this->runListed($channel);
             case 'from':
@@ -793,9 +849,9 @@ final class TestFunction
      *
      * @param list<mixed> $arguments
      */
-    private function runCase(Channel $channel, ?int $case, array &$arguments, bool $force): bool
+    private function runCase(Channel $channel, ?int $case, array &$arguments): bool
     {
-        $outcome = $this->execute($arguments, $case, $force);
+        $outcome = $this->execute($arguments, $case);
         $channel->send($this->result($case, $outcome));
         return !$outcome['restart'];
     }
@@ -807,13 +863,15 @@ final class TestFunction
         $this->labels = $labels;
         $selected = array_values($this->cases['selected']);
         Output::received();
+        Cycles::outsideBegin();
         try {
             $attributes = (new \ReflectionFunction($this->function))->getAttributes(\Ptest\Cases::class);
             $cases = $attributes[0]->newInstance()->cases;
+            Cycles::outsideEnd();
         } catch (\Throwable $error) {
             // 組の値を作れなかった。対象の組を1件ずつ、データの準備の失敗にする
             $failure = Runtime::exceptionFailure('data', $error);
-            $failure['message'] = '#[Cases] の組の値を作れません: ' . $failure['message'];
+            $failure['message'] = '#[Cases] の組の値を作れません: ' . $failure['message'] . Cycles::outsideEnd();
             foreach ($selected as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
             }
@@ -829,10 +887,9 @@ final class TestFunction
             ]);
             return true;
         }
-        $final = $selected === [] ? null : $selected[count($selected) - 1];
         foreach ($selected as $index) {
             $arguments = self::take($rows, $index);
-            if (!$this->runCase($channel, $index, $arguments, $this->last && $index === $final)) {
+            if (!$this->runCase($channel, $index, $arguments)) {
                 return false;
             }
         }
@@ -920,7 +977,6 @@ final class TestFunction
     private function runRows(Channel $channel, array &$rows): bool
     {
         $reflection = new \ReflectionFunction($this->function);
-        $final = array_key_last($rows);
         foreach (array_keys($rows) as $index) {
             $count = count($rows[$index]);
             $tooFew = $count < $reflection->getNumberOfRequiredParameters();
@@ -942,7 +998,7 @@ final class TestFunction
                 continue;
             }
             $arguments = self::take($rows, $index);
-            if (!$this->runCase($channel, $index, $arguments, $this->last && $index === $final)) {
+            if (!$this->runCase($channel, $index, $arguments)) {
                 return false;
             }
         }
@@ -975,6 +1031,22 @@ final class TestFunction
      * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}
      */
     private function provide(string $name): array
+    {
+        Cycles::outsideBegin();
+        $cases = $this->provideRows($name);
+        $note = Cycles::outsideEnd();
+        if ($note !== '' && isset($cases['failure'])) {
+            $cases['failure']['message'] .= $note;
+        }
+        return $cases;
+    }
+
+    /**
+     * `provide()` の中身。
+     *
+     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}
+     */
+    private function provideRows(string $name): array
     {
         $namespace = str_contains($this->function, '\\') ? substr($this->function, 0, strrpos($this->function, '\\')) : '';
         $candidates = $namespace !== '' && !str_starts_with($name, '\\') ? ["{$namespace}\\{$name}"] : [];
@@ -1097,27 +1169,39 @@ final class TestFunction
      */
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
-        if (!$this->last || !Cycles::pending()) {
-            Output::none();
-            $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
-            return;
-        }
-        // ファイルの最後のテスト関数で、回収を省いたテストがある。この結果で回収し、表に出た失敗と出力を入れる
+        Output::none();
+        $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
+    }
+
+    /**
+     * 本体の `collect` の指示: ワーカーに次のファイルが無いので、回収を省いたテストがあれば回収する。
+     * 本体は、この結果の失敗と出力を、そのワーカーの最後のテストの結果に足す。デストラクタは、テストの
+     * 片付けの区間と同じく扱う。
+     */
+    public static function collectPending(Channel $channel): void
+    {
         Output::begin();
         $test = Runtime::begin();
         $test->phase = Phase::Cleanup;
         $test->releasing = true;
-        $test->failures[] = $failure;
         Cycles::begin();
         $done = Cycles::late($test, static function (\Throwable $error) use ($test): void {
             self::caught($test, $error);
         });
+        Runtime::end();
+        Cycles::automaticAgain();
         if (!$done) {
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
         }
-        Runtime::end();
         Output::finish();
-        $channel->send($this->result($case, ['failures' => $test->failures, 'duration_ns' => $durationNs, 'restart' => !$done, 'handler' => null]));
+        $channel->send([
+            'type' => 'result',
+            'case' => null,
+            'failures' => $test->failures,
+            'duration_ns' => 0,
+            'restart' => !$done,
+            'handler' => null,
+        ]);
     }
 
     /** 回収が決まった回数の中で終わらなかったことの説明。 */
@@ -1162,7 +1246,7 @@ final class TestFunction
      * @param list<mixed> $arguments
      * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string}
      */
-    private function execute(array &$arguments, ?int $case, bool $force): array
+    private function execute(array &$arguments, ?int $case): array
     {
         Output::begin();
         $start = hrtime(true);
@@ -1173,6 +1257,7 @@ final class TestFunction
 
         $test->phase = Phase::Setup;
         $setupPassed = true;
+        Cycles::automaticAgain();
         $thrown = null;
         foreach ($this->beforeEach as $function) {
             try {
@@ -1230,7 +1315,7 @@ final class TestFunction
         Errors::end($failed);
         error_reporting($reporting);
         $problems = [];
-        $collected = Cycles::boundary($this, $case, $force, $failed);
+        $collected = Cycles::boundary($this, $case, $failed);
         $handler = Errors::finish($failed);
         if (!$collected) {
             $problems[] = self::unfinished();
@@ -1288,9 +1373,11 @@ final class TestFunction
      */
     private static function discardUnused(\Closure $step): void
     {
+        Cycles::outsideBegin();
         self::guarded($step, static function (\Throwable $error): void {
             fwrite(STDERR, 'ptest: テストの引数にならなかった組の値を捨てるときに、例外が投げられました: ' . Trace::describe($error) . "\n");
         });
+        Cycles::outsideEnd();
     }
 
     /**

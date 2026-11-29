@@ -42,7 +42,6 @@ impl Project {
                     before_each: Vec::new(),
                     throws: None,
                     cases: CasesRequest::None,
-                    last: false,
                 })
                 .collect(),
         }
@@ -704,4 +703,54 @@ fn worker_started_again_after_a_crash_spins_like_the_first_one() {
     assert_eq!(results[0].2.failures[0].kind, FailureKind::Crash);
     assert_eq!(results[1].2.failures, Vec::new());
     assert_eq!(project.spin_values(1), vec!["1", "1"]);
+}
+
+#[test]
+fn result_left_with_a_skipped_collection_reaches_the_caller_before_the_next_file_of_the_worker_runs()
+ {
+    let project = Project::new();
+    let wrapper = project.dir.path().join("php-skipping");
+    // 何も回収しない回収が1回あれば、それ以降の境界の回収を省く
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nPTEST_COLLECT_LIMITS=0:0:1 exec php \"$@\"\n",
+    )
+    .expect("ファイルを書ける");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("実行できる");
+    let marker = project.dir.path().join("first-file-received");
+    let marker_text = marker.to_str().expect("UTF-8").replace('\'', "\\'");
+    let first = project.job(
+        "A",
+        "#[Test] function warm(): void { assert_true(true); }\n\
+         #[Test] function leaves(): void { $o = new \\stdClass(); $o->self = $o; assert_true(true); }\n\
+         #[Test] function end(): void { assert_true(true); }\n",
+        &["warm", "leaves", "end"],
+    );
+    // 次のファイルのテストは、呼び出し側が前のファイルの最後の結果を受け取るまで待つ
+    let second = project.job(
+        "B",
+        &format!(
+            "#[Test] function waits(): void {{ for ($i = 0; $i < 500 && !file_exists('{marker_text}'); $i++) {{ usleep(10000); }} assert_true(file_exists('{marker_text}')); }}\n"
+        ),
+        &["waits"],
+    );
+    let mut config = project.config(1);
+    config.worker.php = wrapper.to_str().expect("UTF-8").to_owned();
+
+    let mut results = Vec::new();
+    pool::run(&config, vec![first, second], &mut |event| {
+        if let Event::Result {
+            file, test, result, ..
+        } = event
+        {
+            if (file, test) == (0, 2) {
+                fs::write(&marker, "").expect("印を書ける");
+            }
+            results.push(result);
+        }
+    })
+    .expect("全て実行できる");
+
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[3].failures, Vec::new(), "{:?}", results[3]);
 }

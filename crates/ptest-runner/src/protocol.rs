@@ -16,6 +16,9 @@ pub enum Command {
     Load(PathBuf),
     /// テスト関数を実行する。返事は、組ごとの `Result`(`#[CasesFrom]` では先に `Cases`)と、最後の `Done`。
     Run(TestRequest),
+    /// 省いた循環参照の回収が残っていれば、テストの外で行う。このワーカーに配るファイルがもう無いときに
+    /// 送る。返事は、組の無い `Result` 1つで、その失敗と出力は、このワーカーの最後のテストの結果に足す。
+    Collect,
     /// 終了する。
     Quit,
 }
@@ -30,10 +33,6 @@ pub struct TestRequest {
     /// `#[Throws]` のクラス名。
     pub throws: Option<String>,
     pub cases: CasesRequest,
-    /// このファイルで最後に実行するテスト関数か。ワーカーは、その最後の組の後で、省いていた循環参照の
-    /// 回収を必ず行う(次のファイルの読み込みや終了の後にデストラクタが動くと、どのテストの結果にも
-    /// ならないか、別のファイルのテストの結果になるため)。
-    pub last: bool,
 }
 
 /// テスト関数の組の扱い。
@@ -80,25 +79,20 @@ impl Command {
                 ("type", Value::str("load")),
                 ("file", path_value(file)),
             ]),
-            Command::Run(request) => Value::map(
-                [
-                    ("type", Value::str("run")),
-                    ("function", Value::str(&request.function)),
-                    (
-                        "before_each",
-                        Value::list(request.before_each.iter().map(Value::str).collect()),
-                    ),
-                    (
-                        "throws",
-                        request.throws.as_ref().map_or(Value::Null, Value::str),
-                    ),
-                    ("cases", cases_value(&request.cases)),
-                ]
-                .into_iter()
-                // 多くのテスト関数では false なので、true のときだけ送る
-                .chain(request.last.then_some(("last", Value::Bool(true))))
-                .collect(),
-            ),
+            Command::Run(request) => Value::map(vec![
+                ("type", Value::str("run")),
+                ("function", Value::str(&request.function)),
+                (
+                    "before_each",
+                    Value::list(request.before_each.iter().map(Value::str).collect()),
+                ),
+                (
+                    "throws",
+                    request.throws.as_ref().map_or(Value::Null, Value::str),
+                ),
+                ("cases", cases_value(&request.cases)),
+            ]),
+            Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
@@ -490,7 +484,6 @@ mod tests {
                 labels: vec!["0".to_owned(), "bulk".to_owned()],
                 selected: vec![1],
             },
-            last: false,
         });
 
         let value = command.to_value();
@@ -584,7 +577,6 @@ mod tests {
                 labels: vec![b"a".to_vec(), b"b\xE9".to_vec()],
                 remaining: vec![1],
             },
-            last: false,
         });
 
         let value = command.to_value();
@@ -679,23 +671,6 @@ mod tests {
 
         assert!(skipping.deferred);
         assert!(!normal.deferred);
-    }
-
-    #[test]
-    fn run_command_tells_whether_it_is_the_last_test_function_of_its_file() {
-        let request = |last| {
-            Command::Run(TestRequest {
-                function: "Tests\\t".to_owned(),
-                before_each: Vec::new(),
-                throws: None,
-                cases: CasesRequest::None,
-                last,
-            })
-            .to_value()
-        };
-
-        assert_eq!(request(true).get("last"), Some(&Value::Bool(true)));
-        assert_eq!(request(false).get("last"), None);
     }
 
     #[test]
