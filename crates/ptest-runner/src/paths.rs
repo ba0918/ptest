@@ -51,16 +51,26 @@ impl Paths {
     }
 }
 
-/// `text` の中の `prefix` を全て取り除く。
+/// `text` の中で、絶対パスの始まりにある `prefix` を取り除く。直前がパスに使われる文字のときは、別の
+/// パスの途中(`/var/www/app/` の `/app/`、パスの中にルートの名前がもう一度出る所)なので残す。
 fn replace_all(text: &[u8], prefix: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.windows(prefix.len()).position(|w| w == prefix) {
-        out.extend_from_slice(&rest[..at]);
-        rest = &rest[at + prefix.len()..];
+    let mut at = 0;
+    while at < text.len() {
+        let starts_a_path = at == 0 || !is_path_byte(text[at - 1]);
+        if starts_a_path && text[at..].starts_with(prefix) {
+            at += prefix.len();
+        } else {
+            out.push(text[at]);
+            at += 1;
+        }
     }
-    out.extend_from_slice(rest);
     out
+}
+
+/// パスの途中に現れる文字か。空白と、パスを囲む記号(括弧、引用符など)以外。
+fn is_path_byte(byte: u8) -> bool {
+    !byte.is_ascii_whitespace() && !b"()[]{}<>'\"`=,".contains(&byte)
 }
 
 fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
@@ -83,5 +93,34 @@ mod tests {
             paths.relative_in(b"in /p/root/b.php:3 and /real/root/c.php, not /p/rootx/d.php");
 
         assert_eq!(text, b"in b.php:3 and c.php, not /p/rootx/d.php");
+    }
+
+    fn rooted_at(root: &str) -> Paths {
+        Paths {
+            root: PathBuf::from(root),
+            real_root: None,
+        }
+    }
+
+    #[test]
+    fn root_that_appears_again_inside_a_path_is_kept_there() {
+        let paths = rooted_at("/p/root");
+
+        let text =
+            paths.relative_in(b"(previously declared in /p/root/tests/x/p/root/lib/helper.php:3)");
+
+        assert_eq!(
+            text,
+            b"(previously declared in tests/x/p/root/lib/helper.php:3)"
+        );
+    }
+
+    #[test]
+    fn root_in_the_middle_of_another_absolute_path_is_kept() {
+        let paths = rooted_at("/app");
+
+        let text = paths.relative_in(b"in /var/www/app/x.php and '/app/y.php'");
+
+        assert_eq!(text, b"in /var/www/app/x.php and 'y.php'");
     }
 }
