@@ -1,0 +1,558 @@
+//! `ptest run` の実行: 対象のテストをワーカーで実行し、テストごとの結果と集計を出力の形にする。
+//!
+//! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
+//! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
+
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use ptest_core::check::{RunCases, RunFile, RunTest};
+use ptest_core::config::Config;
+use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
+use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
+
+use crate::library;
+use crate::pool::{self, Event, FileJob, PoolConfig, Running, StopReason, Stopped};
+use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, Place, TestRequest};
+use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
+
+/// テスト1件の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Passed => "passed",
+            Status::Failed => "failed",
+            Status::Skipped => "skipped",
+        }
+    }
+}
+
+/// テスト1件の結果を、出力に使う形にしたもの。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestOutcome {
+    /// テストの ID(組ごとのテストは `[キー]` 付き)。
+    pub id: String,
+    pub name: String,
+    /// テスト関数のあるファイル(出力に使う形)。
+    pub file: PathBuf,
+    pub line: u32,
+    pub status: Status,
+    pub duration_ms: f64,
+    /// 実行したワーカーの `PTEST_WORKER` の値。スキップでは `None`。
+    pub worker: Option<usize>,
+    /// 失敗の内容。起きた順。
+    pub failures: Vec<FailureOutcome>,
+    /// 失敗したテストが標準出力に書いた内容。
+    pub output: Option<String>,
+    pub skip_reason: Option<String>,
+}
+
+/// 失敗の内容1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureOutcome {
+    pub kind: &'static str,
+    pub message: String,
+    pub location: Option<Location>,
+    pub expected: Option<String>,
+    pub actual: Option<String>,
+    pub trace: Option<Vec<TraceFrame>>,
+}
+
+/// 呼び出しの履歴の要素1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceFrame {
+    pub location: Location,
+    pub function: String,
+}
+
+/// deprecation 1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deprecation {
+    pub message: String,
+    pub location: Option<Location>,
+    /// 出たテストの ID。テストの外で出たものでは `None`。
+    pub id: Option<String>,
+}
+
+/// 実行の最後の集計。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Summary {
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub not_run: usize,
+    pub deprecations: usize,
+    pub warnings: usize,
+    pub duration_ms: f64,
+    pub workers: usize,
+    /// テストの境界の循環参照の回収を、一度でも省いたか。
+    pub collections_skipped: bool,
+}
+
+/// 結果の受け取り手。起きた順に呼ばれる。
+pub trait Reporter {
+    /// 対象のテストの件数が分かった、または変わった(`#[CasesFrom]` の組が分かった)。
+    fn total(&mut self, total: usize);
+    fn test(&mut self, outcome: &TestOutcome);
+    fn deprecation(&mut self, deprecation: &Deprecation);
+}
+
+/// 実行の設定。
+pub struct RunOptions<'a> {
+    pub root: &'a Path,
+    pub config: &'a Config,
+    /// 設定の `php` に問い合わせて分かったこと。
+    pub php: &'a PhpFacts,
+    pub workers: NonZeroUsize,
+    /// ワーカーの標準出力と標準エラー出力の渡し先。
+    pub output: Arc<dyn OutputSink>,
+}
+
+/// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
+pub fn run(
+    options: &RunOptions<'_>,
+    files: &[RunFile],
+    reporter: &mut dyn Reporter,
+) -> Result<Summary, Problem> {
+    let started = Instant::now();
+    let paths = Paths::new(options.root);
+    let mut state = State {
+        paths: &paths,
+        reporter,
+        total: files.iter().flat_map(|f| &f.tests).map(initial_count).sum(),
+        passed: 0,
+        failed: 0,
+        skipped: 0,
+        deprecations: 0,
+        warnings: 0,
+        cases_from: Vec::new(),
+        skipping_told: false,
+        output: Arc::clone(&options.output),
+    };
+    state.reporter.total(state.total);
+    // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない
+    let mut jobs = Vec::new();
+    let mut job_files = Vec::new();
+    for file in files {
+        for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
+            state.report_skipped(file, test);
+        }
+        let tests: Vec<(usize, TestRequest)> = file
+            .tests
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.skip_reason.is_none())
+            .map(|(index, test)| (index, request(test)))
+            .collect();
+        if tests.is_empty() {
+            continue;
+        }
+        job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
+        jobs.push(FileJob {
+            file: file.absolute.clone(),
+            tests: tests.into_iter().map(|(_, r)| r).collect(),
+        });
+    }
+    let workers = if jobs.is_empty() {
+        0
+    } else {
+        let library = library::export(options.root).map_err(|e| e.problem())?;
+        let config = PoolConfig {
+            worker: WorkerConfig {
+                php: options.config.php.clone(),
+                root: options.root.to_path_buf(),
+                library,
+                output: Arc::clone(&options.output),
+                // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
+                xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
+                ticker: Arc::new(Ticker::start()),
+                // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
+                spin: false,
+            },
+            bootstrap: options
+                .config
+                .bootstrap
+                .as_ref()
+                .map(|b| absolute(options.root, b)),
+            fail_on_warning: options.config.fail_on_warning,
+            workers: options.workers,
+            spin: options.config.spin,
+        };
+        pool::run(&config, jobs, &mut |event| {
+            state.on_event(&job_files, event)
+        })
+        .map_err(|stopped| state.stopped_problem(&job_files, &stopped))?
+    };
+    Ok(Summary {
+        total: state.total,
+        passed: state.passed,
+        failed: state.failed,
+        skipped: state.skipped,
+        not_run: 0,
+        deprecations: state.deprecations,
+        warnings: state.warnings,
+        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        workers,
+        collections_skipped: state.skipping_told,
+    })
+}
+
+fn absolute(root: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+/// テストの件数の初めの値。`#[CasesFrom]` のテストは、組が分かるまで1件と数える。
+fn initial_count(test: &RunTest) -> usize {
+    match &test.cases {
+        RunCases::Listed { selected, .. } => selected.len(),
+        RunCases::None | RunCases::From(_) => 1,
+    }
+}
+
+fn request(test: &RunTest) -> TestRequest {
+    TestRequest {
+        function: test.id.clone(),
+        before_each: test.before_each.clone(),
+        throws: test.throws.clone(),
+        cases: match &test.cases {
+            RunCases::None => CasesRequest::None,
+            RunCases::Listed { labels, selected } => CasesRequest::Listed {
+                labels: labels.clone(),
+                selected: selected.clone(),
+            },
+            RunCases::From(function) => CasesRequest::From(function.clone()),
+        },
+    }
+}
+
+/// php が報告したパスを、出力に使う形にする。
+struct Paths {
+    root: PathBuf,
+    /// リンクを解決したルート。php はリンクを解決したパスを報告する。
+    real_root: Option<PathBuf>,
+}
+
+impl Paths {
+    fn new(root: &Path) -> Paths {
+        Paths {
+            root: root.to_path_buf(),
+            real_root: std::fs::canonicalize(root).ok(),
+        }
+    }
+
+    fn display(&self, bytes: &[u8]) -> PathBuf {
+        let path = PathBuf::from(bytes_to_os(bytes));
+        for root in std::iter::once(&self.root).chain(&self.real_root) {
+            if let Ok(relative) = path.strip_prefix(root) {
+                return relative.to_path_buf();
+            }
+        }
+        path
+    }
+
+    fn location(&self, place: &Place) -> Location {
+        Location {
+            file: self.display(&place.file),
+            line: place.line,
+        }
+    }
+}
+
+fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(bytes).to_owned()
+}
+
+struct State<'a> {
+    paths: &'a Paths,
+    reporter: &'a mut dyn Reporter,
+    total: usize,
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    deprecations: usize,
+    warnings: usize,
+    /// 組が分かった `#[CasesFrom]` のテスト: (ファイルの位置, テストの位置, 組の `[キー]` の中身)。
+    cases_from: Vec<(usize, usize, Vec<String>)>,
+    /// テストの後の循環参照の回収を省いたことを、標準エラー出力に出したか。実行ごとに1回だけ出す。
+    skipping_told: bool,
+    /// ワーカーの標準出力と標準エラー出力の渡し先。ワーカーを作り直した理由もここに出す。
+    output: Arc<dyn OutputSink>,
+}
+
+type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
+
+impl State<'_> {
+    fn report_skipped(&mut self, file: &RunFile, test: &RunTest) {
+        let ids: Vec<String> = match &test.cases {
+            RunCases::Listed { labels, selected } => selected
+                .iter()
+                .map(|&i| format!("{}[{}]", test.id, labels[i]))
+                .collect(),
+            RunCases::None | RunCases::From(_) => vec![test.id.clone()],
+        };
+        for id in ids {
+            self.skipped += 1;
+            let outcome = TestOutcome {
+                id,
+                name: test.name.clone(),
+                file: file.path.clone(),
+                line: test.line,
+                status: Status::Skipped,
+                duration_ms: 0.0,
+                worker: None,
+                failures: Vec::new(),
+                output: None,
+                skip_reason: test.skip_reason.clone(),
+            };
+            self.reporter.test(&outcome);
+        }
+    }
+
+    /// ワーカーに渡したファイルとテストの位置から、元のファイルとテスト。
+    fn target<'b>(
+        &self,
+        job_files: &'b JobFiles<'_>,
+        file: usize,
+        test: usize,
+    ) -> (&'b RunFile, &'b RunTest) {
+        let (run_file, indexes) = &job_files[file];
+        (run_file, &run_file.tests[indexes[test]])
+    }
+
+    /// 実行中のテストの、組を含む ID。
+    fn id(&self, job_files: &JobFiles<'_>, running: Running) -> String {
+        let (_, test) = self.target(job_files, running.file, running.test);
+        match running.case {
+            None => test.id.clone(),
+            Some(case) => format!(
+                "{}[{}]",
+                test.id,
+                self.label(test, running.file, running.test, case)
+            ),
+        }
+    }
+
+    fn label(&self, test: &RunTest, file: usize, index: usize, case: usize) -> String {
+        match &test.cases {
+            RunCases::Listed { labels, .. } => labels.get(case).cloned().unwrap_or_default(),
+            RunCases::From(_) => self
+                .cases_from
+                .iter()
+                .find(|(f, t, _)| *f == file && *t == index)
+                .and_then(|(_, _, labels)| labels.get(case).cloned())
+                .unwrap_or_default(),
+            RunCases::None => String::new(),
+        }
+    }
+
+    fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) {
+        match event {
+            Event::Cases { file, test, labels } => {
+                let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
+                // 1件と数えていたテストを、組の数で数え直す
+                self.total = self.total - 1 + labels.len();
+                self.cases_from.push((file, test, labels));
+                self.reporter.total(self.total);
+            }
+            Event::Result {
+                worker,
+                file,
+                test,
+                result,
+            } => {
+                let running = Running {
+                    file,
+                    test,
+                    case: result.case,
+                };
+                let id = self.id(job_files, running);
+                if let Some(reason) = &result.handler {
+                    // テストの失敗にはしないが、同じファイルの次のテストから static の状態が無くなるので、
+                    // 利用者が原因を追えるように出す
+                    let line = format!(
+                        "ptest: テスト {id} の後で、php ワーカー {worker} を作り直しました: {}\n",
+                        bytes_text(reason)
+                    );
+                    self.output.write(worker, line.as_bytes());
+                }
+                if result.deferred && !self.skipping_told {
+                    self.skipping_told = true;
+                    let line = format!(
+                        "ptest: テストの後の循環参照の回収に時間がかかり、何も回収しなかったので、一部のテストの後で\
+                         回収を省きました(最初は、php ワーカー {worker} のテスト {id} の後)。省いた間に残された\
+                         オブジェクトのデストラクタは、後のテストの境界の回収か、後のテストの中で PHP の自動の回収が\
+                         動いたときに動き、そのテストの結果に入ります。その失敗の説明には、省いたことを書きます\n"
+                    );
+                    self.output.write(worker, line.as_bytes());
+                }
+                let (run_file, run_test) = self.target(job_files, file, test);
+                let outcome = self.outcome(id, run_file, run_test, worker, &result);
+                match outcome.status {
+                    Status::Passed => self.passed += 1,
+                    Status::Failed => self.failed += 1,
+                    Status::Skipped => self.skipped += 1,
+                }
+                self.reporter.test(&outcome);
+            }
+            Event::Notice {
+                running, notice, ..
+            } => match notice.kind {
+                NoticeKind::Warning => self.warnings += 1,
+                NoticeKind::Deprecation => {
+                    self.deprecations += 1;
+                    let id = running
+                        .filter(|_| notice.in_test)
+                        .map(|r| self.id(job_files, r));
+                    let deprecation = Deprecation {
+                        message: bytes_text(&notice.message),
+                        location: notice.place.as_ref().map(|p| self.paths.location(p)),
+                        id,
+                    };
+                    self.reporter.deprecation(&deprecation);
+                }
+            },
+        }
+    }
+
+    fn outcome(
+        &self,
+        id: String,
+        file: &RunFile,
+        test: &RunTest,
+        worker: usize,
+        result: &CaseResult,
+    ) -> TestOutcome {
+        let failed = !result.failures.is_empty();
+        TestOutcome {
+            id,
+            name: test.name.clone(),
+            file: file.path.clone(),
+            line: test.line,
+            status: if failed {
+                Status::Failed
+            } else {
+                Status::Passed
+            },
+            duration_ms: nanos_to_ms(result.duration_ns),
+            worker: Some(worker),
+            failures: result.failures.iter().map(|f| self.failure(f)).collect(),
+            output: (failed && !result.output.is_empty()).then(|| bytes_text(&result.output)),
+            skip_reason: None,
+        }
+    }
+
+    fn failure(&self, failure: &Failure) -> FailureOutcome {
+        FailureOutcome {
+            kind: failure.kind.as_str(),
+            message: bytes_text(&failure.message),
+            location: failure.place.as_ref().map(|p| self.paths.location(p)),
+            expected: failure.expected.as_deref().map(bytes_text),
+            actual: failure.actual.as_deref().map(bytes_text),
+            trace: failure.trace.as_ref().map(|frames| {
+                frames
+                    .iter()
+                    .map(|frame| TraceFrame {
+                        location: self.paths.location(&frame.place),
+                        function: bytes_text(&frame.function),
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    /// 実行を続けられなくなったときの問題。
+    fn stopped_problem(&self, job_files: &JobFiles<'_>, stopped: &Stopped) -> Problem {
+        let worker = stopped.worker;
+        let during = stopped
+            .running
+            .map(|r| format!("実行中のテスト: {}。", self.id(job_files, r)))
+            .unwrap_or_default();
+        let mut locations = Vec::new();
+        let (reason, output) = match &stopped.reason {
+            StopReason::Worker(WorkerError::Exited { status, output }) => {
+                let status = status.map_or_else(|| "不明".to_owned(), |s| s.to_string());
+                (
+                    format!(
+                        "php ワーカー {worker} が、結果を返さずに終わりました(終了の状態: {status})。{during}"
+                    ),
+                    output.clone(),
+                )
+            }
+            StopReason::Worker(WorkerError::Spawn(error)) => (
+                format!(
+                    "php ワーカーを起動できません({error})。ptest.toml の php を確認してください。"
+                ),
+                Vec::new(),
+            ),
+            StopReason::Worker(WorkerError::Io(error)) => (
+                format!("php ワーカー {worker} と通信できません({error})。{during}"),
+                stopped.output.clone(),
+            ),
+            StopReason::Worker(WorkerError::Protocol(error)) => (
+                format!(
+                    "php ワーカー {worker} の返事を読めません({})。{during}",
+                    error.reason
+                ),
+                stopped.output.clone(),
+            ),
+            StopReason::BootstrapFailed(message) => (
+                format!(
+                    "準備ファイルの読み込みに失敗しました: {}",
+                    bytes_text(message)
+                ),
+                stopped.output.clone(),
+            ),
+            StopReason::LoadFailed { file, message } => {
+                let (run_file, _) = &job_files[*file];
+                locations.push(Location {
+                    file: run_file.path.clone(),
+                    line: 1,
+                });
+                (
+                    format!(
+                        "テストファイル {} の読み込みに失敗しました: {}",
+                        path_text(&run_file.path),
+                        bytes_text(message)
+                    ),
+                    stopped.output.clone(),
+                )
+            }
+            StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
+                format!("{}。{during}", bytes_text(message)),
+                stopped.output.clone(),
+            ),
+            StopReason::Unexpected(reply) => (
+                format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
+                stopped.output.clone(),
+            ),
+        };
+        let mut message = reason;
+        if !output.is_empty() {
+            message.push_str(&format!(
+                "\nワーカーが最後に出した内容:\n{}",
+                bytes_text(&output)
+            ));
+        }
+        Problem::new(ProblemKind::Internal, message, locations)
+    }
+}
+
+fn nanos_to_ms(nanos: u64) -> f64 {
+    // f64 の仮数(53 ビット)を超えるのは約 104 日より長い実行時間だけで、表示の精度は足りる
+    nanos as f64 / 1_000_000.0
+}

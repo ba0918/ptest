@@ -1,0 +1,1377 @@
+//! 複数の php ワーカーを起動し、テストファイルを配って、結果を集める。
+//!
+//! ファイルは1つずつ、手の空いたワーカーに配る。1つのファイルのテストは、同じワーカーで書いた順に
+//! 実行する。ワーカーごとのスレッドが、今どのファイルのどのテスト(どの組)を実行しているかを持ち、
+//! 結果は届いた時点で呼び出し側に渡す。ワーカーがテスト関数の実行中に終わったら、失われた結果を
+//! 失敗にして、同じ番号の新しいワーカーで続ける。どれかのワーカーが続けられなくなったら、全ての
+//! ワーカーを止める。
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use ptest_core::config::Spin;
+
+use crate::protocol::{
+    CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Reply, TestRequest,
+};
+use crate::worker::{Listener, Stopper, Worker, WorkerConfig, WorkerError};
+
+/// 実行の設定。
+#[derive(Clone)]
+pub struct PoolConfig {
+    pub worker: WorkerConfig,
+    /// 準備ファイルの絶対パス。
+    pub bootstrap: Option<PathBuf>,
+    pub fail_on_warning: bool,
+    /// 起動するワーカーの数の上限。配るファイルの数を超えては起動しない。
+    pub workers: NonZeroUsize,
+    /// 返事を待つとき、眠る前にスピン待ちするか。`worker.spin` は使わず、実際に起動するワーカーの数と
+    /// CPU のコア数から、実行ごとに1回決める。
+    pub spin: Spin,
+}
+
+/// 1つのテストファイルで実行するもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileJob {
+    /// ワーカーが読み込む絶対パス。
+    pub file: PathBuf,
+    /// 実行するテスト関数。書いた順。
+    pub tests: Vec<TestRequest>,
+}
+
+/// 実行中のテスト。`file` と `test` は、渡した `FileJob` とその `tests` の位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Running {
+    pub file: usize,
+    pub test: usize,
+    /// 組の位置(`CaseResult::case` と同じ数え方)。組の無いテストと、組が分かる前は `None`。
+    pub case: Option<usize>,
+}
+
+/// 実行中に起きたこと。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// `#[CasesFrom]` のテストの組が分かった。
+    Cases {
+        file: usize,
+        test: usize,
+        labels: Vec<Vec<u8>>,
+    },
+    /// テスト1件の結果。`worker` は実行したワーカーの `PTEST_WORKER` の値。
+    Result {
+        worker: usize,
+        file: usize,
+        test: usize,
+        result: CaseResult,
+    },
+    /// deprecation か、失敗にしなかった warning と notice。`running` は、そのとき実行していたテスト。
+    Notice {
+        worker: usize,
+        running: Option<Running>,
+        notice: Notice,
+    },
+}
+
+/// 実行を続けられなくなった。
+#[derive(Debug)]
+pub struct Stopped {
+    /// 続けられなくなったワーカーの `PTEST_WORKER` の値。
+    pub worker: usize,
+    /// そのとき実行していたテスト。
+    pub running: Option<Running>,
+    pub reason: StopReason,
+    /// そのワーカーが最後に標準出力と標準エラー出力に出した内容。
+    pub output: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum StopReason {
+    /// ワーカーを起動できなかった、またはワーカーがテスト関数の外で返事をしないまま終わった。
+    Worker(WorkerError),
+    /// 準備ファイルの読み込みで例外が投げられた。
+    BootstrapFailed(Vec<u8>),
+    /// テストファイルの読み込みで例外が投げられた。`file` は `FileJob` の位置。
+    LoadFailed { file: usize, message: Vec<u8> },
+    /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
+    Mismatch(Vec<u8>),
+    /// テストの外の処理(`#[CasesFrom]` の関数)が、ワーカーで続けられない状態を残した。
+    Unrecoverable(Vec<u8>),
+    /// ワーカーが、その場面で来るはずのない返事をした。
+    Unexpected(String),
+}
+
+enum Message {
+    Started(Stopper),
+    Event(Event),
+    Failed(Stopped),
+}
+
+/// 全てのファイルを実行し、起動したワーカーの数(作り直したワーカーは数えない)を返す。`on_event`
+/// には、起きた順に渡す。
+pub fn run(
+    config: &PoolConfig,
+    jobs: Vec<FileJob>,
+    on_event: &mut dyn FnMut(Event),
+) -> Result<usize, Stopped> {
+    let count = config.workers.get().min(jobs.len());
+    if count == 0 {
+        return Ok(0);
+    }
+    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let config = &PoolConfig {
+        worker: WorkerConfig {
+            spin: config.spin.enabled(count, cores),
+            ..config.worker.clone()
+        },
+        ..config.clone()
+    };
+    // 全てのワーカーが接続するか起動に失敗すると、どのスレッドも手放しているので、閉じる
+    let listener = Arc::new(Listener::new().map_err(|error| Stopped {
+        worker: 1,
+        running: None,
+        reason: StopReason::Worker(WorkerError::Io(error)),
+        output: Vec::new(),
+    })?);
+    let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        for number in 1..=count {
+            let sender = sender.clone();
+            let listener = Arc::clone(&listener);
+            let (queue, stop) = (&queue, &stop);
+            scope.spawn(move || {
+                let mut driver = Driver {
+                    number,
+                    sender,
+                    stop,
+                    held: RefCell::new(None),
+                };
+                if let Err(stopped) = driver.drive(config, listener, queue) {
+                    let _ignored = driver.sender.send(Message::Failed(stopped));
+                }
+            });
+        }
+        drop(listener);
+        drop(sender);
+        let mut stoppers = Vec::new();
+        let mut first = None;
+        // 全てのワーカーのスレッドが終わると、受け取りも終わる
+        for message in receiver {
+            match message {
+                Message::Started(stopper) => {
+                    if first.is_some() {
+                        stopper.stop();
+                    }
+                    stoppers.push(stopper);
+                }
+                Message::Event(event) => {
+                    if first.is_none() {
+                        on_event(event);
+                    }
+                }
+                Message::Failed(stopped) => {
+                    if first.is_none() {
+                        first = Some(stopped);
+                        stop.store(true, Ordering::SeqCst);
+                        for stopper in &stoppers {
+                            stopper.stop();
+                        }
+                    }
+                }
+            }
+        }
+        match first {
+            Some(stopped) => Err(stopped),
+            None => Ok(count),
+        }
+    })
+}
+
+/// ワーカー1つを動かすスレッドの状態。
+struct Driver<'a> {
+    number: usize,
+    sender: mpsc::Sender<Message>,
+    stop: &'a AtomicBool,
+    /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
+    /// (次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
+    /// そこで表に出た失敗と出力を足してから渡す。
+    held: RefCell<Option<(usize, usize, CaseResult)>>,
+}
+
+/// 準備ファイルを読み込ませたワーカーと、読み込ませたテストファイル。
+struct Live {
+    worker: Worker,
+    /// 読み込ませたテストファイルの、`FileJob` の位置。
+    loaded: Option<usize>,
+}
+
+/// テスト関数1つの実行を、1つのワーカーで試みた結果。
+enum Attempt {
+    /// 全ての結果が届いた。
+    Done,
+    /// 結果が揃う前にワーカーが終わった。`elapsed` は、テスト関数の指示を送ってから(返事が届いた後なら、
+    /// 最後に届いた返事から)終わったと分かるまでの時間。
+    Ended {
+        status: Option<ExitStatus>,
+        elapsed: Duration,
+        /// ワーカーが指示を受け取ったことが、標準出力の区切りで分かったか。
+        received: bool,
+        /// 結果の届かなかったテストの出力。
+        output: Vec<u8>,
+        /// ワーカーが最後に標準出力と標準エラー出力に出した内容。
+        last_output: Vec<u8>,
+        /// ワーカーが、前のテストの後の循環参照の回収を省いたまま終わったか。
+        deferred: bool,
+    },
+    /// 結果を受け取ったが、その出力の終わりの区切りが届かなかったか、ワーカーが作り直しを求めた。この
+    /// ワーカーでは続けない。
+    Restart,
+}
+
+impl Driver<'_> {
+    fn stopped(&self, running: Option<Running>, reason: StopReason) -> Stopped {
+        Stopped {
+            worker: self.number,
+            running,
+            reason,
+            output: Vec::new(),
+        }
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn event(&self, event: Event) {
+        let _ignored = self.sender.send(Message::Event(event));
+    }
+
+    /// テスト1件の結果を呼び出し側に渡す。回収を省いたままの結果は、次の指示を送るまで持っておく。
+    fn result(&self, file: usize, test: usize, result: CaseResult) {
+        self.release();
+        if result.deferred {
+            *self.held.borrow_mut() = Some((file, test, result));
+        } else {
+            self.event(Event::Result {
+                worker: self.number,
+                file,
+                test,
+                result,
+            });
+        }
+    }
+
+    /// テストの外で動いた前のテストのデストラクタの失敗 `failures` を、持っておいた結果に足して渡す。
+    /// 持っておいた結果が無ければ(ふつうは無い)、標準エラー出力に出す。
+    fn attach(&self, config: &PoolConfig, failures: Vec<Failure>) {
+        let held = self.held.borrow_mut().take();
+        match held {
+            Some((file, test, mut result)) => {
+                result.failures.extend(failures);
+                self.event(Event::Result {
+                    worker: self.number,
+                    file,
+                    test,
+                    result,
+                });
+            }
+            None => {
+                for failure in failures {
+                    let line = format!(
+                        "ptest: php ワーカー {} で、テストの外で前のテストのデストラクタが失敗しました。どのテストの結果にもなっていません: {}\n",
+                        self.number,
+                        String::from_utf8_lossy(&failure.message)
+                    );
+                    config.worker.output.write(self.number, line.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// 持っておいた結果があれば、そのまま渡す。
+    fn release(&self) {
+        if let Some((file, test, result)) = self.held.borrow_mut().take() {
+            self.event(Event::Result {
+                worker: self.number,
+                file,
+                test,
+                result,
+            });
+        }
+    }
+
+    /// 配るファイルがもう無いワーカーに、省いた回収を行わせ、表に出た失敗と出力を、持っておいた結果に
+    /// 足してから渡す。ワーカーが作り直しを求めたら、終わらせる。
+    fn collect(&self, live: &mut Option<Live>) {
+        let Some((file, test, mut result)) = self.held.borrow_mut().take() else {
+            return;
+        };
+        if let Some(current) = live.as_mut() {
+            let running = Some(Running {
+                file,
+                test,
+                case: result.case,
+            });
+            let worker = &mut current.worker;
+            let collected = worker
+                .send(&Command::Collect)
+                .and_then(|()| self.receive(worker, running));
+            match collected {
+                Ok(Reply::Result(collected)) => {
+                    result.failures.extend(collected.failures);
+                    result.output.extend(collected.output);
+                    if collected.restart
+                        && let Some(ended) = live.take()
+                    {
+                        ended.worker.retire();
+                    }
+                }
+                Ok(reply) => {
+                    result.failures.push(failure(
+                        FailureKind::Crash,
+                        format!("php ワーカーが、省いた循環参照の回収の指示に、結果でない返事をしました: {reply:?}"),
+                    ));
+                    *live = None;
+                }
+                Err(WorkerError::Exited { status, .. }) => {
+                    result.failures.push(crash_failure(status, true));
+                    result.output.extend(worker.crash_output());
+                    *live = None;
+                }
+                Err(error) => {
+                    result.failures.push(failure(
+                        FailureKind::Crash,
+                        format!("php ワーカーに、省いた循環参照の回収を行わせられませんでした: {error:?}"),
+                    ));
+                    *live = None;
+                }
+            }
+        }
+        self.event(Event::Result {
+            worker: self.number,
+            file,
+            test,
+            result,
+        });
+    }
+
+    /// 次の返事を待つ。deprecation と warning は、実行中のテストと一緒に呼び出し側に渡す。
+    fn receive(&self, worker: &mut Worker, running: Option<Running>) -> Result<Reply, WorkerError> {
+        loop {
+            match worker.receive() {
+                Ok(Reply::Notice(notice)) => self.event(Event::Notice {
+                    worker: self.number,
+                    running,
+                    notice,
+                }),
+                result => return result,
+            }
+        }
+    }
+
+    /// テスト関数の外での指示と返事。ワーカーが終わったら、続けられない。
+    fn exchange(&self, worker: &mut Worker, command: &Command) -> Result<Reply, Stopped> {
+        self.release();
+        worker
+            .send(command)
+            .and_then(|()| self.receive(worker, None))
+            .map_err(|error| self.stopped(None, StopReason::Worker(error)))
+    }
+
+    fn unexpected(&self, running: Option<Running>, reply: &Reply) -> Stopped {
+        self.stopped(running, StopReason::Unexpected(format!("{reply:?}")))
+    }
+
+    fn drive(
+        &mut self,
+        config: &PoolConfig,
+        listener: Arc<Listener>,
+        queue: &Mutex<VecDeque<(usize, FileJob)>>,
+    ) -> Result<(), Stopped> {
+        let started = Worker::start_on(&listener, &config.worker, self.number, &|| self.stopping());
+        // テストを実行する間は、待つソケットを開いたままにしない
+        drop(listener);
+        let worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+        let mut live = Some(self.prepare(config, worker)?);
+        let served = self.serve(config, queue, &mut live);
+        if let Ok(true) = served {
+            self.collect(&mut live);
+        }
+        // 実行を中止するときも、受け取った結果は渡す
+        self.release();
+        match (served, live) {
+            (Ok(true), Some(live)) => live
+                .worker
+                .quit_unless(&|| self.stopping())
+                .map_err(|error| self.stopped(None, StopReason::Worker(error))),
+            (Ok(true | false), None) => Ok(()),
+            // 実行を中止するところ。それまでに書かれたテストの外の出力は流す
+            (Ok(false), Some(mut live)) => {
+                live.worker.read_outside();
+                Ok(())
+            }
+            (Err(mut stopped), live) => {
+                if let Some(mut live) = live {
+                    stopped.output = live.worker.last_output();
+                }
+                Err(stopped)
+            }
+        }
+    }
+
+    /// 起動したワーカーを止められるようにして、準備ファイルを読み込ませる。
+    fn prepare(&self, config: &PoolConfig, mut worker: Worker) -> Result<Live, Stopped> {
+        if let Ok(stopper) = worker.stopper() {
+            let _ignored = self.sender.send(Message::Started(stopper));
+        }
+        let init = Command::Init {
+            bootstrap: config.bootstrap.clone(),
+            fail_on_warning: config.fail_on_warning,
+        };
+        let failed = |mut stopped: Stopped, worker: &mut Worker| {
+            stopped.output = worker.last_output();
+            stopped
+        };
+        match self.exchange(&mut worker, &init) {
+            Ok(Reply::Ready) => Ok(Live {
+                worker,
+                loaded: None,
+            }),
+            Ok(Reply::LoadFailed { message, .. }) => Err(failed(
+                self.stopped(None, StopReason::BootstrapFailed(message)),
+                &mut worker,
+            )),
+            Ok(
+                reply @ (Reply::Hello { .. }
+                | Reply::Loaded
+                | Reply::Cases { .. }
+                | Reply::Result(_)
+                | Reply::Done
+                | Reply::Mismatch { .. }
+                | Reply::Unrecoverable { .. }
+                | Reply::Notice(_)),
+            ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
+            Err(stopped) => Err(failed(stopped, &mut worker)),
+        }
+    }
+
+    /// 配られたファイルを順に実行させる。全てのファイルを終えたら true、止めるよう言われたら false を
+    /// 返す。ワーカーが作り直しのために無いときは、`live` は `None`。
+    fn serve(
+        &mut self,
+        config: &PoolConfig,
+        queue: &Mutex<VecDeque<(usize, FileJob)>>,
+        live: &mut Option<Live>,
+    ) -> Result<bool, Stopped> {
+        loop {
+            if self.stopping() {
+                return Ok(false);
+            }
+            let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+            let Some((index, job)) = next else {
+                break;
+            };
+            self.ready(config, live, index, &job.file)?;
+            for (test, request) in job.tests.iter().enumerate() {
+                if self.stopping() {
+                    return Ok(false);
+                }
+                self.run_test(config, live, (index, &job.file), test, request)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// テストファイル `file`(`FileJob` の位置)を読み込ませたワーカーを返す。ワーカーが無ければ、同じ
+    /// 番号で起動し直し、準備ファイルから読み込ませる。
+    fn ready<'w>(
+        &self,
+        config: &PoolConfig,
+        live: &'w mut Option<Live>,
+        file: usize,
+        path: &Path,
+    ) -> Result<&'w mut Worker, Stopped> {
+        let mut reloaded = false;
+        loop {
+            let mut current = match live.take() {
+                Some(current) => current,
+                None => {
+                    let worker =
+                        Worker::start_unless(&config.worker, self.number, &|| self.stopping())
+                            .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+                    self.prepare(config, worker)?
+                }
+            };
+            if current.loaded == Some(file) {
+                return Ok(&mut live.insert(current).worker);
+            }
+            // 持っておいた結果は、読み込みの返事の後で渡す(読み込みの間に動いた、前のテストのデストラクタの
+            // 失敗を足すことがある)
+            let reply = current
+                .worker
+                .send(&Command::Load(path.to_path_buf()))
+                .and_then(|()| self.receive(&mut current.worker, None));
+            match reply {
+                Ok(Reply::Loaded) => {
+                    self.release();
+                    current.loaded = Some(file);
+                    return Ok(&mut live.insert(current).worker);
+                }
+                Ok(Reply::LoadFailed { failures, .. }) if !failures.is_empty() && !reloaded => {
+                    // 前のテストのデストラクタが読み込みを止めたのかもしれない。その失敗を前の結果に足し、
+                    // そのデストラクタの無い新しいワーカーで読み込み直す
+                    self.attach(config, failures);
+                    current.worker.retire();
+                    reloaded = true;
+                }
+                Ok(Reply::LoadFailed { message, .. }) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.stopped(None, StopReason::LoadFailed { file, message }));
+                }
+                Ok(
+                    reply @ (Reply::Hello { .. }
+                    | Reply::Ready
+                    | Reply::Cases { .. }
+                    | Reply::Result(_)
+                    | Reply::Done
+                    | Reply::Mismatch { .. }
+                    | Reply::Unrecoverable { .. }
+                    | Reply::Notice(_)),
+                ) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.unexpected(None, &reply));
+                }
+                Err(error) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.stopped(None, StopReason::Worker(error)));
+                }
+            }
+        }
+    }
+
+    /// テスト関数1つを実行させ、結果を呼び出し側に渡す。途中でワーカーが終わったら、失われた結果を
+    /// 失敗として渡し、残りの組があれば新しいワーカーで続ける。
+    fn run_test(
+        &self,
+        config: &PoolConfig,
+        live: &mut Option<Live>,
+        (file, path): (usize, &Path),
+        test: usize,
+        request: &TestRequest,
+    ) -> Result<(), Stopped> {
+        let mut progress = Progress::new(&request.cases);
+        loop {
+            let worker = self.ready(config, live, file, path)?;
+            let running = Running {
+                file,
+                test,
+                case: progress.current(),
+            };
+            let attempt = match self.attempt(worker, file, test, request, &mut progress) {
+                Ok(attempt) => attempt,
+                Err(stopped) => {
+                    // 実行を中止するので、省いた回収は行われない
+                    if worker.deferred() {
+                        self.lost_skipped(config);
+                    }
+                    return Err(stopped);
+                }
+            };
+            if let Attempt::Done = attempt {
+                return Ok(());
+            }
+            // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
+            // 終わらせて、最後の区切りの後に書いた内容は捨てる
+            let ended = live.take();
+            let (status, elapsed, received, mut output, last_output, deferred) = match attempt {
+                Attempt::Done => return Ok(()),
+                Attempt::Restart => {
+                    if let Some(ended) = ended {
+                        if ended.worker.deferred() {
+                            self.lost_skipped(config);
+                        }
+                        ended.worker.retire();
+                    }
+                    progress.restarted();
+                    if progress.finished() {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Attempt::Ended {
+                    status,
+                    elapsed,
+                    received,
+                    output,
+                    last_output,
+                    deferred,
+                } => (status, elapsed, received, output, last_output, deferred),
+            };
+            let lost = match progress.ended(received) {
+                AfterEnd::Retry => {
+                    if deferred {
+                        self.lost_skipped(config);
+                    }
+                    continue;
+                }
+                AfterEnd::GiveUp => {
+                    let mut stopped = self.stopped(
+                        Some(running),
+                        StopReason::Worker(WorkerError::Exited {
+                            status,
+                            output: last_output.clone(),
+                        }),
+                    );
+                    stopped.output = last_output;
+                    return Err(stopped);
+                }
+                AfterEnd::Lost(lost) => lost,
+            };
+            // 異常終了の失敗があれば、その説明に書く
+            if deferred && !lost.iter().any(|l| matches!(l, Lost::Crash(_))) {
+                self.lost_skipped(config);
+            }
+            for lost in lost {
+                let (case, failure, duration, output) = match lost {
+                    Lost::Crash(case) => (
+                        case,
+                        crash_failure(status, deferred),
+                        elapsed,
+                        std::mem::take(&mut output),
+                    ),
+                    Lost::Data(case) => (
+                        Some(case),
+                        recall_failure(status),
+                        Duration::ZERO,
+                        Vec::new(),
+                    ),
+                };
+                self.result(
+                    file,
+                    test,
+                    CaseResult {
+                        case,
+                        failures: vec![failure],
+                        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+                        output,
+                        restart: false,
+                        handler: None,
+                        deferred: false,
+                    },
+                );
+            }
+            if progress.finished() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// ワーカーが、テストの後の循環参照の回収を省いたまま、異常終了の失敗を付けずに終わった(本体が
+    /// 作り直した)ことを、標準エラー出力に出す。省いた回収で動くはずだったデストラクタは、どのテストの
+    /// 結果にもならない。
+    fn lost_skipped(&self, config: &PoolConfig) {
+        let line = format!(
+            "ptest: php ワーカー {} が、テストの後の循環参照の回収を省いたまま終わりました。省いたテストが残した\
+             オブジェクトのデストラクタの失敗と出力は、あっても報告されません\n",
+            self.number
+        );
+        config.worker.output.write(self.number, line.as_bytes());
+    }
+
+    /// テスト関数1つの、まだ結果の無い組を `worker` に実行させる。
+    fn attempt(
+        &self,
+        worker: &mut Worker,
+        file: usize,
+        test: usize,
+        request: &TestRequest,
+        progress: &mut Progress,
+    ) -> Result<Attempt, Stopped> {
+        let running = |progress: &Progress| Running {
+            file,
+            test,
+            case: progress.current(),
+        };
+        let mismatch = |progress: &Progress, reason: String| {
+            self.stopped(Some(running(progress)), StopReason::Unexpected(reason))
+        };
+        let mut mark = Instant::now();
+        self.release();
+        if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
+            return self.after_exit(worker, error, mark, Some(running(progress)));
+        }
+        loop {
+            let reply = match self.receive(worker, Some(running(progress))) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    return self.after_exit(worker, error, mark, Some(running(progress)));
+                }
+            };
+            match reply {
+                Reply::Cases { labels } => {
+                    let first = progress
+                        .cases(&labels)
+                        .map_err(|reason| mismatch(progress, reason))?;
+                    if first {
+                        self.event(Event::Cases { file, test, labels });
+                    }
+                }
+                Reply::Result(result) => {
+                    progress
+                        .result(result.case)
+                        .map_err(|reason| mismatch(progress, reason))?;
+                    self.result(file, test, result);
+                    if worker.needs_restart() {
+                        return Ok(Attempt::Restart);
+                    }
+                }
+                Reply::Done => {
+                    progress
+                        .done()
+                        .map_err(|reason| mismatch(progress, reason))?;
+                    return Ok(Attempt::Done);
+                }
+                Reply::Mismatch { message } => {
+                    return Err(
+                        self.stopped(Some(running(progress)), StopReason::Mismatch(message))
+                    );
+                }
+                Reply::Unrecoverable { message } => {
+                    return Err(
+                        self.stopped(Some(running(progress)), StopReason::Unrecoverable(message))
+                    );
+                }
+                reply @ (Reply::Hello { .. }
+                | Reply::Ready
+                | Reply::Loaded
+                | Reply::LoadFailed { .. }
+                | Reply::Notice(_)) => return Err(self.unexpected(Some(running(progress)), &reply)),
+            }
+            mark = Instant::now();
+        }
+    }
+
+    /// テスト関数の実行中にワーカーとのやり取りが切れた。ワーカーが終わったのなら続け、実行を中止する
+    /// ところ(止めるために接続を切った)か、通信や返事の誤りなら、続けられない。
+    fn after_exit(
+        &self,
+        worker: &mut Worker,
+        error: WorkerError,
+        mark: Instant,
+        running: Option<Running>,
+    ) -> Result<Attempt, Stopped> {
+        match error {
+            WorkerError::Exited { status, output } if !self.stopping() => Ok(Attempt::Ended {
+                status,
+                elapsed: mark.elapsed(),
+                received: worker.received(),
+                output: worker.crash_output(),
+                last_output: output,
+                deferred: worker.deferred(),
+            }),
+            error => Err(self.stopped(running, StopReason::Worker(error))),
+        }
+    }
+}
+
+/// ワーカーの終了の状態の説明。
+fn exit_status_text(status: Option<ExitStatus>) -> String {
+    match status.map(|s| (s.code(), s.signal())) {
+        Some((Some(code), _)) => format!("終了コード {code}"),
+        Some((None, Some(signal))) => format!("シグナル {signal} で終了"),
+        Some((None, None)) => "終了の状態は不明".to_owned(),
+        None => "接続が切れた後も終わらなかったので、本体が止めました".to_owned(),
+    }
+}
+
+fn failure(kind: FailureKind, message: String) -> Failure {
+    Failure {
+        kind,
+        message: message.into_bytes(),
+        place: None,
+        expected: None,
+        actual: None,
+        trace: None,
+    }
+}
+
+/// テストの実行中にワーカーが終わった。
+fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
+    let mut message = format!(
+        "php ワーカーが、結果を返さずに終わりました({})",
+        exit_status_text(status)
+    );
+    if deferred {
+        // 省いた回収で動くはずだったデストラクタは、どのテストの結果にもならない
+        message.push_str(
+            "。このワーカーは、前のテストの後の循環参照の回収を、時間がかかり何も回収しなかったので省いて\
+             いました。それらのテストが残したオブジェクトのデストラクタの失敗と出力は、あっても報告されません",
+        );
+    }
+    failure(FailureKind::Crash, message)
+}
+
+/// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
+fn recall_failure(status: Option<ExitStatus>) -> Failure {
+    failure(
+        FailureKind::Data,
+        format!(
+            "ワーカーを作り直した後に #[CasesFrom] の関数を呼び直している間に、php ワーカーが終わりました({})",
+            exit_status_text(status)
+        ),
+    )
+}
+
+/// テスト関数1つの進み具合。届いた返事が頼んだ内容と合うかを確かめ(合わない返事をそのまま数えると、
+/// 別のテストの結果として報告したり、集計が対象の件数と合わなくなったりする)、ワーカーが終わったときに
+/// どの組の結果が失われたかを決める。ワーカーを作り直しても引き継ぐ。
+#[derive(Debug)]
+struct Progress {
+    source: Source,
+    /// まだ結果の無い組の位置。結果が届く順。組の無いテストと、組が分かる前の `#[CasesFrom]` の
+    /// テストは、`None` の1つ。
+    pending: VecDeque<Option<usize>>,
+    phase: Phase,
+    /// 直前に終わったワーカーが、指示を受け取る前に終わっていたか。
+    retried: bool,
+}
+
+/// ワーカーが終わったときに、テスト関数をどう続けるか。
+#[derive(Debug, PartialEq, Eq)]
+enum AfterEnd {
+    /// 指示を受け取る前に終わった。何も失われていないので、新しいワーカーで同じ指示をやり直す。
+    Retry,
+    /// やり直した先でも、指示を受け取る前に終わった。続けられない。
+    GiveUp,
+    /// 失われた結果。残りの組があれば、新しいワーカーで続ける。
+    Lost(Vec<Lost>),
+}
+
+#[derive(Debug)]
+enum Source {
+    None,
+    Listed {
+        labels: Vec<String>,
+    },
+    /// `#[CasesFrom]`。`labels` は、組が分かった後だけある。
+    From {
+        function: String,
+        labels: Option<Vec<Vec<u8>>>,
+    },
+}
+
+/// 今のワーカーが、テスト関数のどこを実行しているか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// 指示を送った後、まだ何も届いていない(`#[CasesFrom]` では、関数を呼んでいる)。
+    Requested,
+    /// 作り直したワーカーが、`#[CasesFrom]` の関数を呼び直している。
+    Recalling,
+    /// 組の一覧か、組の結果が届いた後(次の組を実行している間、使わなかった組の値を捨てている間)。
+    Between,
+}
+
+/// ワーカーが終わって失われた結果。
+#[derive(Debug, PartialEq, Eq)]
+enum Lost {
+    /// その組(組の無いテストでは `None`)は、異常終了。
+    Crash(Option<usize>),
+    /// `#[CasesFrom]` の関数の呼び直しの途中で終わったので、その組は、データの準備の失敗。
+    Data(usize),
+}
+
+impl Progress {
+    fn new(cases: &CasesRequest) -> Progress {
+        let (source, pending, phase) = match cases {
+            CasesRequest::None => (Source::None, VecDeque::from([None]), Phase::Requested),
+            CasesRequest::Listed { labels, selected } => (
+                Source::Listed {
+                    labels: labels.clone(),
+                },
+                selected.iter().copied().map(Some).collect(),
+                Phase::Requested,
+            ),
+            CasesRequest::From(function) => (
+                Source::From {
+                    function: function.clone(),
+                    labels: None,
+                },
+                VecDeque::from([None]),
+                Phase::Requested,
+            ),
+            CasesRequest::Again {
+                function,
+                labels,
+                remaining,
+            } => (
+                Source::From {
+                    function: function.clone(),
+                    labels: Some(labels.clone()),
+                },
+                remaining.iter().copied().map(Some).collect(),
+                Phase::Recalling,
+            ),
+        };
+        Progress {
+            source,
+            pending,
+            phase,
+            retried: false,
+        }
+    }
+
+    /// まだ結果の無い組を実行させる指示。
+    fn request(&self, base: &TestRequest) -> TestRequest {
+        let positions = || self.pending.iter().flatten().copied().collect();
+        let cases = match &self.source {
+            Source::None => CasesRequest::None,
+            Source::Listed { labels } => CasesRequest::Listed {
+                labels: labels.clone(),
+                selected: positions(),
+            },
+            Source::From {
+                function,
+                labels: None,
+            } => CasesRequest::From(function.clone()),
+            Source::From {
+                function,
+                labels: Some(labels),
+            } => CasesRequest::Again {
+                function: function.clone(),
+                labels: labels.clone(),
+                remaining: positions(),
+            },
+        };
+        TestRequest {
+            cases,
+            ..base.clone()
+        }
+    }
+
+    /// 実行中か、次に実行する組。
+    fn current(&self) -> Option<usize> {
+        self.pending.front().copied().flatten()
+    }
+
+    /// 組の一覧が届いた。初めて分かったときは true を返す(呼び直しで同じ組が分かったときは false)。
+    fn cases(&mut self, labels: &[Vec<u8>]) -> Result<bool, String> {
+        match (&mut self.source, self.phase) {
+            (
+                Source::From {
+                    labels: known @ None,
+                    ..
+                },
+                Phase::Requested,
+            ) => {
+                *known = Some(labels.to_vec());
+                self.pending = (0..labels.len()).map(Some).collect();
+                self.phase = Phase::Between;
+                Ok(true)
+            }
+            (
+                Source::From {
+                    labels: Some(known),
+                    ..
+                },
+                Phase::Recalling,
+            ) if known == labels => {
+                self.phase = Phase::Between;
+                Ok(false)
+            }
+            (Source::None | Source::Listed { .. } | Source::From { .. }, _) => {
+                Err("組の一覧が、来るはずのない場面で届きました".to_owned())
+            }
+        }
+    }
+
+    /// 組 `case` の結果が届いた。
+    fn result(&mut self, case: Option<usize>) -> Result<(), String> {
+        if self.pending.front() != Some(&case) {
+            return Err(format!(
+                "頼んだ内容と合わない結果が届きました(組: {case:?}、まだ結果の無い組: {:?})",
+                self.pending
+            ));
+        }
+        self.pending.pop_front();
+        self.phase = Phase::Between;
+        Ok(())
+    }
+
+    fn done(&self) -> Result<(), String> {
+        if self.pending.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "結果が揃わないまま、テストの終わりが届きました(まだ結果の無い組: {:?})",
+                self.pending
+            ))
+        }
+    }
+
+    /// ワーカーが終わった。`received` は、最後の指示をワーカーが受け取ったことが、標準出力の区切りで
+    /// 分かったか。受け取る前に終わったなら、何も失われていないので、同じ指示をやり直す(テストと
+    /// テストの間で終わったワーカー)。2回続けてそうなったら、続けられない。それ以外は、失われた結果を
+    /// 返し、残りの組を新しいワーカーで続けられるようにする。
+    fn ended(&mut self, received: bool) -> AfterEnd {
+        let waiting = matches!(self.phase, Phase::Requested | Phase::Recalling);
+        if waiting && !received {
+            let again = self.retried;
+            self.retried = true;
+            return if again {
+                AfterEnd::GiveUp
+            } else {
+                AfterEnd::Retry
+            };
+        }
+        self.retried = false;
+        let lost = match (&self.source, self.phase) {
+            // 呼び直しの途中で終わったら、もう呼び直さない
+            (_, Phase::Recalling) => self.pending.drain(..).flatten().map(Lost::Data).collect(),
+            // 関数を呼んでいる間、または組の一覧を知らせる前に終わったら、組の無いテストの異常終了
+            (Source::From { labels: None, .. }, Phase::Requested) => {
+                self.pending.clear();
+                vec![Lost::Crash(None)]
+            }
+            // それ以外は、まだ結果の無い次の組の異常終了。組の実行中(開始の区切りの後)と、組と組の
+            // 間(組の値を作っている間、使わなかった組の値を捨てている間)を分けない
+            (Source::None | Source::Listed { .. } | Source::From { .. }, _) => self
+                .pending
+                .pop_front()
+                .map(Lost::Crash)
+                .into_iter()
+                .collect(),
+        };
+        self.restarted();
+        AfterEnd::Lost(lost)
+    }
+
+    /// ワーカーを作り直す。残りの組を、新しいワーカーで続けられるようにする。
+    fn restarted(&mut self) {
+        self.phase = match self.source {
+            Source::From {
+                labels: Some(_), ..
+            } => Phase::Recalling,
+            Source::None | Source::Listed { .. } | Source::From { labels: None, .. } => {
+                Phase::Requested
+            }
+        };
+    }
+
+    /// 全ての組の結果が届いたか、失われた。
+    fn finished(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(selected: &[usize]) -> CasesRequest {
+        CasesRequest::Listed {
+            labels: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+            selected: selected.to_vec(),
+        }
+    }
+
+    fn from() -> CasesRequest {
+        CasesRequest::From("provider".to_owned())
+    }
+
+    fn labels(count: usize) -> Vec<Vec<u8>> {
+        (0..count).map(|i| i.to_string().into_bytes()).collect()
+    }
+
+    fn base() -> TestRequest {
+        TestRequest {
+            function: "T\\t".to_owned(),
+            before_each: Vec::new(),
+            throws: None,
+            cases: CasesRequest::None,
+        }
+    }
+
+    #[test]
+    fn test_without_cases_has_exactly_one_result() {
+        let mut once = Progress::new(&CasesRequest::None);
+        assert!(once.result(None).is_ok());
+        assert!(once.done().is_ok());
+
+        let mut twice = Progress::new(&CasesRequest::None);
+        assert!(twice.result(None).is_ok());
+        assert!(twice.result(None).is_err());
+
+        assert!(Progress::new(&CasesRequest::None).done().is_err());
+        assert!(Progress::new(&CasesRequest::None).result(Some(0)).is_err());
+        assert!(
+            Progress::new(&CasesRequest::None)
+                .cases(&labels(1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn listed_cases_have_one_result_per_selected_case_in_order() {
+        let mut check = Progress::new(&listed(&[0, 2]));
+        assert!(check.result(Some(0)).is_ok());
+        assert!(check.result(Some(2)).is_ok());
+        assert!(check.done().is_ok());
+
+        let mut extra = Progress::new(&listed(&[0]));
+        assert!(extra.result(Some(0)).is_ok());
+        assert!(extra.result(Some(0)).is_err());
+
+        assert!(Progress::new(&listed(&[0, 2])).result(Some(2)).is_err());
+        assert!(Progress::new(&listed(&[0])).result(None).is_err());
+        let mut missing = Progress::new(&listed(&[0, 2]));
+        assert!(missing.result(Some(0)).is_ok());
+        assert!(missing.done().is_err());
+    }
+
+    #[test]
+    fn cases_from_results_follow_the_reported_cases_in_order() {
+        let mut check = Progress::new(&from());
+        assert_eq!(check.cases(&labels(2)), Ok(true));
+        assert!(check.result(Some(0)).is_ok());
+        assert!(check.result(Some(1)).is_ok());
+        assert!(check.done().is_ok());
+
+        let mut skipped = Progress::new(&from());
+        assert_eq!(skipped.cases(&labels(2)), Ok(true));
+        assert!(skipped.result(Some(1)).is_err());
+
+        let mut again = Progress::new(&from());
+        assert_eq!(again.cases(&labels(2)), Ok(true));
+        assert!(again.cases(&labels(2)).is_err());
+
+        let mut missing = Progress::new(&from());
+        assert_eq!(missing.cases(&labels(2)), Ok(true));
+        assert!(missing.result(Some(0)).is_ok());
+        assert!(missing.done().is_err());
+    }
+
+    #[test]
+    fn cases_from_that_failed_before_its_cases_were_known_has_one_result_without_a_case() {
+        let mut failed = Progress::new(&from());
+        assert!(failed.result(None).is_ok());
+        assert!(failed.done().is_ok());
+
+        let mut then_cases = Progress::new(&from());
+        assert!(then_cases.result(None).is_ok());
+        assert!(then_cases.cases(&labels(1)).is_err());
+
+        assert!(Progress::new(&from()).result(Some(0)).is_err());
+    }
+
+    #[test]
+    fn worker_that_ends_after_a_result_loses_the_next_case_and_the_rest_continue() {
+        let mut progress = Progress::new(&listed(&[0, 1, 2]));
+        assert!(progress.result(Some(0)).is_ok());
+
+        let lost = progress.ended(true);
+
+        assert_eq!(lost, AfterEnd::Lost(vec![Lost::Crash(Some(1))]));
+        assert!(!progress.finished());
+        assert_eq!(progress.request(&base()).cases, listed(&[2]));
+        assert!(progress.result(Some(2)).is_ok());
+        assert!(progress.done().is_ok());
+    }
+
+    #[test]
+    fn worker_that_ends_during_a_test_without_cases_loses_that_test() {
+        let mut progress = Progress::new(&CasesRequest::None);
+
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(None)])
+        );
+        assert!(progress.finished());
+    }
+
+    #[test]
+    fn worker_that_ends_before_the_first_result_loses_the_first_case() {
+        let mut progress = Progress::new(&listed(&[0, 2]));
+
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
+        assert_eq!(progress.request(&base()).cases, listed(&[2]));
+    }
+
+    #[test]
+    fn worker_that_ends_after_the_last_result_loses_nothing() {
+        let mut progress = Progress::new(&listed(&[0]));
+        assert!(progress.result(Some(0)).is_ok());
+
+        assert_eq!(progress.ended(true), AfterEnd::Lost(Vec::new()));
+        assert!(progress.finished());
+    }
+
+    #[test]
+    fn worker_that_ends_in_the_cases_from_function_loses_the_test_without_a_key_only() {
+        let mut progress = Progress::new(&from());
+
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(None)])
+        );
+        assert!(progress.finished());
+    }
+
+    #[test]
+    fn worker_that_ends_in_a_case_of_cases_from_continues_with_the_function_called_again() {
+        let mut progress = Progress::new(&from());
+        assert_eq!(progress.cases(&labels(3)), Ok(true));
+        assert!(progress.result(Some(0)).is_ok());
+
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(1))])
+        );
+
+        assert_eq!(
+            progress.request(&base()).cases,
+            CasesRequest::Again {
+                function: "provider".to_owned(),
+                labels: labels(3),
+                remaining: vec![2],
+            }
+        );
+        assert!(progress.cases(&labels(2)).is_err(), "違う組で続けた");
+        assert_eq!(progress.cases(&labels(3)), Ok(false));
+        assert!(progress.result(Some(2)).is_ok());
+        assert!(progress.done().is_ok());
+    }
+
+    #[test]
+    fn worker_that_ends_while_calling_the_function_again_loses_the_remaining_cases_as_data() {
+        let mut progress = Progress::new(&from());
+        assert_eq!(progress.cases(&labels(3)), Ok(true));
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
+
+        let lost = progress.ended(true);
+
+        assert_eq!(lost, AfterEnd::Lost(vec![Lost::Data(1), Lost::Data(2)]));
+        assert!(progress.finished());
+    }
+
+    #[test]
+    fn worker_that_ends_before_receiving_the_instruction_loses_nothing_and_it_is_sent_again() {
+        for cases in [CasesRequest::None, listed(&[0, 2]), from()] {
+            let mut progress = Progress::new(&cases);
+            let request = progress.request(&base());
+
+            assert_eq!(progress.ended(false), AfterEnd::Retry, "{cases:?}");
+            assert!(!progress.finished());
+            assert_eq!(progress.request(&base()), request, "{cases:?}");
+        }
+    }
+
+    #[test]
+    fn worker_that_ends_twice_in_a_row_before_receiving_the_instruction_cannot_go_on() {
+        let mut progress = Progress::new(&listed(&[0, 2]));
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+
+        assert_eq!(progress.ended(false), AfterEnd::GiveUp);
+    }
+
+    #[test]
+    fn worker_that_ends_before_receiving_the_instruction_again_after_a_lost_case_is_retried_once_more()
+     {
+        let mut progress = Progress::new(&listed(&[0, 1, 2]));
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
+
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+        assert!(progress.result(Some(1)).is_ok());
+        assert_eq!(
+            progress.ended(false),
+            AfterEnd::Lost(vec![Lost::Crash(Some(2))])
+        );
+    }
+
+    #[test]
+    fn worker_that_ends_before_receiving_the_call_of_the_function_again_is_retried() {
+        let mut progress = Progress::new(&from());
+        assert_eq!(progress.cases(&labels(3)), Ok(true));
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Crash(Some(0))])
+        );
+
+        assert_eq!(progress.ended(false), AfterEnd::Retry);
+        assert_eq!(
+            progress.ended(true),
+            AfterEnd::Lost(vec![Lost::Data(1), Lost::Data(2)])
+        );
+    }
+
+    #[test]
+    fn worker_started_again_after_a_result_whose_output_did_not_end_continues_with_the_rest() {
+        let mut listed_cases = Progress::new(&listed(&[0, 1, 2]));
+        assert!(listed_cases.result(Some(0)).is_ok());
+        listed_cases.restarted();
+        assert_eq!(listed_cases.request(&base()).cases, listed(&[1, 2]));
+
+        let mut from_cases = Progress::new(&from());
+        assert_eq!(from_cases.cases(&labels(2)), Ok(true));
+        assert!(from_cases.result(Some(0)).is_ok());
+        from_cases.restarted();
+        assert_eq!(
+            from_cases.request(&base()).cases,
+            CasesRequest::Again {
+                function: "provider".to_owned(),
+                labels: labels(2),
+                remaining: vec![1],
+            }
+        );
+        assert_eq!(from_cases.cases(&labels(2)), Ok(false));
+        assert!(from_cases.result(Some(1)).is_ok());
+        assert!(from_cases.done().is_ok());
+    }
+
+    #[test]
+    fn remaining_cases_failed_by_the_worker_after_calling_the_function_again_are_accepted() {
+        // 呼び直した結果のキーが違うと、ワーカーは組の一覧を返さずに、残りの組を失敗にする
+        let mut progress = Progress::new(&CasesRequest::Again {
+            function: "provider".to_owned(),
+            labels: labels(3),
+            remaining: vec![1, 2],
+        });
+
+        assert!(progress.result(Some(1)).is_ok());
+        assert!(progress.result(Some(2)).is_ok());
+        assert!(progress.done().is_ok());
+    }
+
+    #[test]
+    fn exit_status_is_described_by_its_code_or_its_signal() {
+        assert_eq!(
+            exit_status_text(Some(ExitStatus::from_raw(3 << 8))),
+            "終了コード 3"
+        );
+        assert_eq!(
+            exit_status_text(Some(ExitStatus::from_raw(9))),
+            "シグナル 9 で終了"
+        );
+        assert!(exit_status_text(None).contains("止めました"));
+    }
+}

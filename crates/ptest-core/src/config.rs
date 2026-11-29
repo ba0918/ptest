@@ -29,6 +29,38 @@ pub struct Config {
     pub workers: NonZeroUsize,
     pub timeout_secs: NonZeroU64,
     pub fail_on_warning: bool,
+    pub spin: Spin,
+}
+
+/// 返事を待つとき、眠る前に短い間だけスピン待ちするか(`spin`)。眠ったプロセスを起こすには時間が
+/// かかるので、すぐに届く返事は、スピン待ちするほうが早く受け取れる。CPU のコアが足りないと、
+/// スピン待ちするプロセスが、返事を書くプロセスの CPU を奪って遅くなる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spin {
+    /// 起動するワーカーの数の2倍が CPU のコア数以下ならスピン待ちする。
+    Auto,
+    On,
+    Off,
+}
+
+impl Spin {
+    /// `workers` 個のワーカーを起動し、CPU のコアが `cores` 個あるとき、スピン待ちするか。
+    pub fn enabled(self, workers: usize, cores: usize) -> bool {
+        match self {
+            Spin::Auto => workers.saturating_mul(2) <= cores,
+            Spin::On => true,
+            Spin::Off => false,
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Spin> {
+        match name {
+            "auto" => Some(Spin::Auto),
+            "on" => Some(Spin::On),
+            "off" => Some(Spin::Off),
+            _ => None,
+        }
+    }
 }
 
 /// 設定の項目。
@@ -41,10 +73,11 @@ enum Key {
     Workers,
     Timeout,
     FailOnWarning,
+    Spin,
 }
 
 impl Key {
-    const ALL: [Key; 7] = [
+    const ALL: [Key; 8] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -52,6 +85,7 @@ impl Key {
         Key::Workers,
         Key::Timeout,
         Key::FailOnWarning,
+        Key::Spin,
     ];
 
     fn name(self) -> &'static str {
@@ -63,6 +97,7 @@ impl Key {
             Key::Workers => "workers",
             Key::Timeout => "timeout",
             Key::FailOnWarning => "fail_on_warning",
+            Key::Spin => "spin",
         }
     }
 
@@ -81,6 +116,7 @@ impl Config {
             workers: cpu_count,
             timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
             fail_on_warning: true,
+            spin: Spin::Auto,
         }
     }
 }
@@ -244,6 +280,11 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
             DeValue::Boolean(b) => config.fail_on_warning = *b,
             _ => return Err("真偽値(true か false)"),
         },
+        Key::Spin => {
+            config.spin = string(value)
+                .and_then(Spin::from_name)
+                .ok_or("\"auto\"、\"on\"、\"off\" のどれか")?;
+        }
     }
     Ok(())
 }
@@ -313,8 +354,49 @@ mod tests {
                 workers: CPUS,
                 timeout_secs: NonZeroU64::new(60).unwrap(),
                 fail_on_warning: true,
+                spin: Spin::Auto,
             }
         );
+    }
+
+    #[test]
+    fn spin_accepts_auto_on_and_off() {
+        for (text, expected) in [("auto", Spin::Auto), ("on", Spin::On), ("off", Spin::Off)] {
+            let dir = project();
+            write_config(&dir, &format!("spin = \"{text}\"\n"));
+
+            let config = load(dir.path(), CPUS).unwrap();
+
+            assert_eq!(config.spin, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn spin_other_than_auto_on_and_off_is_a_config_error() {
+        for text in ["\"fast\"", "\"On\"", "true", "1"] {
+            let dir = project();
+            write_config(&dir, &format!("spin = {text}\n"));
+
+            let problems = problems(&dir);
+
+            assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+            assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
+        }
+    }
+
+    #[test]
+    fn spin_auto_is_on_while_twice_the_workers_fit_in_the_cores() {
+        assert!(Spin::Auto.enabled(1, 2));
+        assert!(Spin::Auto.enabled(5, 10));
+        assert!(!Spin::Auto.enabled(6, 10));
+        assert!(!Spin::Auto.enabled(1, 1));
+        assert!(!Spin::Auto.enabled(10, 10));
+    }
+
+    #[test]
+    fn spin_on_and_off_do_not_depend_on_workers_or_cores() {
+        assert!(Spin::On.enabled(10, 1));
+        assert!(!Spin::Off.enabled(1, 64));
     }
 
     fn write_config(dir: &tempfile::TempDir, text: &str) {

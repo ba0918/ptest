@@ -145,6 +145,7 @@ name = "ptest"
 version = "0.1.0"
 dependencies = [
  "ptest-core",
+ "ptest-runner",
  "serde",
  "serde_json",
  "tempfile",
@@ -159,6 +160,16 @@ dependencies = [
  "php-rs-parser",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "ptest-runner"
+version = "0.1.0"
+dependencies = [
+ "ptest-core",
+ "rustix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

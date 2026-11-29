@@ -1,20 +1,28 @@
 mod args;
 mod output;
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use args::{Command, Format, ListArgs};
+use args::{Command, Format, ListArgs, RunArgs};
 use ptest_core::problem::{Problem, ProblemKind};
+use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
+use ptest_runner::worker::OutputSink;
 
-/// 実行前のエラーで終わるときの終了コード。
+/// 失敗したテストがあったときの終了コード。
+const EXIT_TEST_FAILED: u8 = 1;
+
+/// 実行前のエラーで終わるとき、または実行を中止したときの終了コード。
 const EXIT_PRE_RUN_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     match args::parse(&raw) {
         Ok(Command::List(list)) => run_list(&list),
+        Ok(Command::Run(run)) => run_run(&run),
         Err(error) => {
             let problem = Problem::new(ProblemKind::Usage, error.message, Vec::new());
             report_problems(&[problem], error.format);
@@ -23,20 +31,29 @@ fn main() -> ExitCode {
     }
 }
 
+/// プロジェクトのルート(カレントディレクトリ)。取得できなければ設定の誤り。
+fn project_root() -> Result<PathBuf, Problem> {
+    std::env::current_dir().map_err(|error| {
+        let message = format!(
+            "カレントディレクトリを取得できません({error})。プロジェクトのルートで実行してください。"
+        );
+        Problem::new(ProblemKind::Config, message, Vec::new())
+    })
+}
+
+fn cpu_count() -> NonZeroUsize {
+    std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
 fn run_list(args: &ListArgs) -> ExitCode {
-    let root = match std::env::current_dir() {
+    let root = match project_root() {
         Ok(root) => root,
-        Err(error) => {
-            let message = format!(
-                "カレントディレクトリを取得できません({error})。プロジェクトのルートで実行してください。"
-            );
-            let problem = Problem::new(ProblemKind::Config, message, Vec::new());
+        Err(problem) => {
             report_problems(&[problem], args.format);
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
-    let cpu_count = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    match ptest_core::list_tests(&root, cpu_count, &args.paths, args.filter.as_deref()) {
+    match ptest_core::list_tests(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
         Ok(tests) => {
             let text: String = match args.format {
                 Format::Jsonl => tests.iter().map(|t| output::test_line(t) + "\n").collect(),
@@ -49,6 +66,183 @@ fn run_list(args: &ListArgs) -> ExitCode {
             report_problems(&problems, args.format);
             ExitCode::from(EXIT_PRE_RUN_ERROR)
         }
+    }
+}
+
+fn run_run(args: &RunArgs) -> ExitCode {
+    let root = match project_root() {
+        Ok(root) => root,
+        Err(problem) => {
+            report_problems(&[problem], args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
+    let plan = match ptest_core::plan_run(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
+        Ok(plan) => plan,
+        Err(problems) => {
+            report_problems(&problems, args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
+    let options = RunOptions {
+        root: &root,
+        config: &plan.config,
+        php: &plan.php,
+        workers: args.workers.unwrap_or(plan.config.workers),
+        output: Arc::new(StderrSink),
+    };
+    let mut jsonl = JsonlReporter {
+        verbose: args.verbose,
+    };
+    let mut text = TextReporter {
+        verbose: args.verbose,
+        progress: std::io::stdout().is_terminal(),
+        total: 0,
+        done: 0,
+        failed: Vec::new(),
+        deprecations: Vec::new(),
+    };
+    let reporter: &mut dyn Reporter = match args.format {
+        Format::Jsonl => &mut jsonl,
+        Format::Text => &mut text,
+    };
+    let result = run::run(&options, &plan.files, reporter);
+    if args.format == Format::Text {
+        text.clear_progress();
+    }
+    match result {
+        Ok(summary) => {
+            let out = match args.format {
+                Format::Jsonl => output::summary_line(&summary) + "\n",
+                Format::Text => text.finish(&summary),
+            };
+            write_all(&mut std::io::stdout().lock(), &out);
+            if summary.failed > 0 {
+                ExitCode::from(EXIT_TEST_FAILED)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(problem) => {
+            if args.format == Format::Text {
+                write_all(&mut std::io::stdout().lock(), &text.failures());
+            }
+            report_problems(&[problem], args.format);
+            ExitCode::from(EXIT_PRE_RUN_ERROR)
+        }
+    }
+}
+
+/// ワーカーの標準出力と標準エラー出力を、出た時点で ptest の標準エラー出力に流す。
+struct StderrSink;
+
+impl OutputSink for StderrSink {
+    fn write(&self, _worker: usize, bytes: &[u8]) {
+        let mut stderr = std::io::stderr().lock();
+        let _ignored = stderr.write_all(bytes).and_then(|()| stderr.flush());
+    }
+}
+
+/// JSONL の行を、届いた時点で標準出力に出す。
+struct JsonlReporter {
+    verbose: bool,
+}
+
+impl Reporter for JsonlReporter {
+    fn total(&mut self, _total: usize) {}
+
+    fn test(&mut self, outcome: &TestOutcome) {
+        if outcome.status == Status::Failed || self.verbose {
+            write_all(
+                &mut std::io::stdout().lock(),
+                &(output::run_test_line(outcome) + "\n"),
+            );
+        }
+    }
+
+    fn deprecation(&mut self, deprecation: &Deprecation) {
+        if self.verbose {
+            write_all(
+                &mut std::io::stdout().lock(),
+                &(output::deprecation_line(deprecation) + "\n"),
+            );
+        }
+    }
+}
+
+/// text 形式で出す。失敗したテストは最後にまとめて出し、標準出力が端末なら途中経過を書き換えながら出す。
+struct TextReporter {
+    verbose: bool,
+    /// 途中経過を出すか(標準出力が端末のときだけ)。
+    progress: bool,
+    total: usize,
+    done: usize,
+    failed: Vec<TestOutcome>,
+    deprecations: Vec<Deprecation>,
+}
+
+impl TextReporter {
+    fn show_progress(&self) {
+        if self.progress {
+            write_all(
+                &mut std::io::stdout().lock(),
+                &format!("\r\u{1b}[K{}/{} 件", self.done, self.total),
+            );
+        }
+    }
+
+    fn clear_progress(&self) {
+        if self.progress {
+            write_all(&mut std::io::stdout().lock(), "\r\u{1b}[K");
+        }
+    }
+
+    /// それまでに出た deprecation(`--verbose` のとき)と、失敗したテスト。実行を中止したときも出す。
+    fn failures(&self) -> String {
+        let mut text = String::new();
+        if self.verbose && !self.deprecations.is_empty() {
+            text.push('\n');
+            text.extend(self.deprecations.iter().map(output::deprecation_text));
+        }
+        for outcome in &self.failed {
+            text.push('\n');
+            text.push_str(&output::failed_test_text(outcome));
+        }
+        text
+    }
+
+    /// 実行が終わった後に出す内容。
+    fn finish(&self, summary: &run::Summary) -> String {
+        let mut text = self.failures();
+        text.push('\n');
+        text.push_str(&output::summary_text(summary));
+        text
+    }
+}
+
+impl Reporter for TextReporter {
+    fn total(&mut self, total: usize) {
+        self.total = total;
+        self.show_progress();
+    }
+
+    fn test(&mut self, outcome: &TestOutcome) {
+        self.done += 1;
+        if self.verbose {
+            self.clear_progress();
+            write_all(
+                &mut std::io::stdout().lock(),
+                &output::test_status_text(outcome),
+            );
+        }
+        if outcome.status == Status::Failed {
+            self.failed.push(outcome.clone());
+        }
+        self.show_progress();
+    }
+
+    fn deprecation(&mut self, deprecation: &Deprecation) {
+        self.deprecations.push(deprecation.clone());
     }
 }
 

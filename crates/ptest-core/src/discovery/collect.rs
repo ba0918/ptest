@@ -131,6 +131,23 @@ pub struct UnknownPtestFact {
 pub struct SyntaxError {
     pub line: u32,
     pub message: String,
+    pub cause: SyntaxCause,
+}
+
+/// ファイルを解析できないと判定した条件。php が受け付けるファイルでも ptest が拒否するのは、
+/// `Parse` 以外の条件に当たる場合である。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxCause {
+    /// 解析器が PHP の構文として解析できなかった。
+    Parse,
+    /// 文や式の入れ子、またはつながりが深すぎる。
+    TooDeep,
+    /// PHP のコードの外に短い開始タグがある。
+    ShortOpenTag,
+    /// 開始タグが1つも無い。
+    NoOpenTag,
+    /// `use` で取り込んだ名前と、宣言の名前が衝突する。
+    ImportCollision,
 }
 
 /// テスト関数1つについて、ソースから読み取った情報。
@@ -144,7 +161,8 @@ pub struct TestInfo {
     pub line: u32,
     /// 掛かる `#[BeforeEach]` の関数(名前空間込み)。実行される順。
     pub before_each: Vec<String>,
-    pub isolated: bool,
+    /// `#[Isolated]` の属性の名前のある行。付いていなければ `None`。
+    pub isolated: Option<u32>,
     /// `#[Skip]` の理由。
     pub skip_reason: Option<String>,
     /// `#[Throws]` のクラス名。
@@ -178,9 +196,14 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
     let options = ParseOptions::default().version(parser_version(syntax));
     let result = php_rs_parser::parse_arena_with(&arena, source, &options);
     if let Some(error) = result.errors.first() {
+        let cause = match error {
+            php_rs_parser::diagnostics::ParseError::NestingTooDeep { .. } => SyntaxCause::TooDeep,
+            _ => SyntaxCause::Parse,
+        };
         return Err(SyntaxError {
             line: line_of(&result.source_map, error.span().start),
             message: error.to_string(),
+            cause,
         });
     }
     let mut collector = Collector {
@@ -202,6 +225,7 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
             return Err(SyntaxError {
                 line: line_of(&result.source_map, offset),
                 message: "式や文の入れ子、または演算や呼び出しのつながりが深すぎます。式を分けて書いてください".to_owned(),
+                cause: SyntaxCause::TooDeep,
             });
         }
     }
@@ -209,6 +233,7 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
         return Err(SyntaxError {
             line: line_of(&result.source_map, offset),
             message: "PHP のコードの外に短い開始タグ <? があります。php の short_open_tag の設定によってはコードとして読まれるので、<?php と書いてください".to_owned(),
+            cause: SyntaxCause::ShortOpenTag,
         });
     }
     // 短い開始タグは上で弾いたので、ここまで来たファイルの `<?` は `<?php` か `<?=` である。1つも無ければ、
@@ -217,6 +242,7 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
         return Err(SyntaxError {
             line: 1,
             message: "開始タグ <?php がありません。このファイルは PHP のコードとして読まれないので、先頭に <?php を書いてください".to_owned(),
+            cause: SyntaxCause::NoOpenTag,
         });
     }
     if let Some(error) = first_import_collision(&collector.imports, &collector.names) {
@@ -299,7 +325,14 @@ fn first_import_collision(imports: &[Import], names: &[Declared]) -> Option<Synt
                     "{} {} の名前が、use で取り込んだ {} の名前 {} と重なっていて、PHP がこのファイルをコンパイルできません。宣言の名前を変えるか、取り込みに別の名前を付けてください",
                     declared.what, declared.qualified_name, import.target, import.local
                 );
-                found = Some((offset, SyntaxError { line, message }));
+                found = Some((
+                    offset,
+                    SyntaxError {
+                        line,
+                        message,
+                        cause: SyntaxCause::ImportCollision,
+                    },
+                ));
             }
         }
     }
@@ -338,7 +371,7 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                 name: function.name.clone(),
                 line: function.line,
                 before_each: before_each.clone(),
-                isolated: false,
+                isolated: None,
                 skip_reason: None,
                 throws: None,
                 cases: None,
@@ -350,7 +383,7 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                     is_test = true;
                 }
                 if attribute.kind == AttrKind::Isolated {
-                    info.isolated = true;
+                    info.isolated = Some(attribute.line);
                 }
                 // 引数が書ける式でないものは、実行前のエラーとして別に報告する
                 let Ok(args) = &attribute.args else {
@@ -1051,7 +1084,7 @@ function t(): void {}
         );
 
         assert_eq!(test.skip_reason, Some("外部 API が未実装".to_owned()));
-        assert!(test.isolated);
+        assert_eq!(test.isolated, Some(5));
         assert_eq!(test.throws, Some("Domain\\Errors\\Invalid".to_owned()));
     }
 
@@ -1060,7 +1093,7 @@ function t(): void {}
         let test = only_test("<?php\nuse Ptest\\Test;\n#[Test] function t(): void {}\n");
 
         assert_eq!(test.skip_reason, None);
-        assert!(!test.isolated);
+        assert_eq!(test.isolated, None);
         assert_eq!(test.throws, None);
         assert_eq!(test.cases, None);
         assert_eq!(test.cases_from, None);

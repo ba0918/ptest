@@ -1,0 +1,10 @@
+//! ptest の本体のうち、php ワーカーを起動してテストを実行する部分。
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+pub mod library;
+pub mod pool;
+pub mod protocol;
+pub mod run;
+pub mod stdout;
+pub mod wire;
+pub mod worker;

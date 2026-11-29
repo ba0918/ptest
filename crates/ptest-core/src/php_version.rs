@@ -1,9 +1,22 @@
-//! 設定の `php` のコマンドにバージョンを問い合わせ、解析に使う構文バージョンを決める。
+//! 設定の `php` のコマンドに、バージョンと Xdebug の有効なモードを問い合わせ、解析に使う構文バージョンと、
+//! ワーカーの `XDEBUG_MODE` を決める。
 
 use std::path::Path;
 use std::process::Command;
 
 use crate::problem::{Problem, ProblemKind, bytes_text};
+
+/// 1行目にバージョン、2行目に Xdebug の有効なモードをカンマ区切りで出す(Xdebug が無ければ空)。
+const QUERY: &str = "echo PHP_VERSION, \"\\n\", function_exists('xdebug_info') ? implode(',', xdebug_info('mode')) : '';";
+
+/// 設定の `php` に問い合わせて分かったこと。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhpFacts {
+    pub syntax: SyntaxVersion,
+    /// Xdebug の、実際に有効なモード(環境変数 `XDEBUG_MODE` と ini の設定を反映したもの)。Xdebug が
+    /// 入っていないか、どのモードも有効でなければ空。
+    pub xdebug_modes: Vec<String>,
+}
 
 /// 解析に使う PHP の構文バージョン。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,6 +36,11 @@ pub struct TooOld;
 
 /// `php` のコマンドを `root` で起動してバージョンを得て、構文バージョンを決める。
 pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Problem> {
+    inspect(php, root).map(|facts| facts.syntax)
+}
+
+/// `php` のコマンドを `root` で1回起動して、バージョンと Xdebug の有効なモードを得る。
+pub fn inspect(php: &str, root: &Path) -> Result<PhpFacts, Problem> {
     let unavailable = |reason: String| {
         let message = format!(
             "設定の php のコマンド {php} が使えません({reason})。PHP 8.5 以降のコマンドを、ptest.toml の php に指定してください。"
@@ -31,7 +49,7 @@ pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Proble
     };
     let output = Command::new(php)
         .arg("-r")
-        .arg("echo PHP_VERSION;")
+        .arg(QUERY)
         .current_dir(root)
         .output()
         .map_err(|error| unavailable(format!("起動できません: {error}")))?;
@@ -41,9 +59,13 @@ pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Proble
             output.status
         )));
     }
-    let version = bytes_text(&output.stdout);
-    match syntax_for_version(&version) {
-        Some(Ok(syntax)) => Ok(syntax),
+    let answer = bytes_text(&output.stdout);
+    let (version, xdebug_modes) = split_answer(&answer);
+    match syntax_for_version(version) {
+        Some(Ok(syntax)) => Ok(PhpFacts {
+            syntax,
+            xdebug_modes,
+        }),
         Some(Err(TooOld)) => Err(unavailable(format!(
             "バージョン {} は 8.5 より古いです",
             version.trim()
@@ -53,6 +75,36 @@ pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Proble
             version.trim()
         ))),
     }
+}
+
+/// 問い合わせの答えを、バージョンと Xdebug の有効なモードに分ける。モードの行が無ければ、モードは空。
+fn split_answer(answer: &str) -> (&str, Vec<String>) {
+    let (version, modes) = answer.split_once('\n').unwrap_or((answer, ""));
+    let modes = modes
+        .trim()
+        .split(',')
+        .filter(|mode| !mode.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (version, modes)
+}
+
+/// ワーカーの環境変数 `XDEBUG_MODE` にする値。有効なモードに `develop` があれば、それを除いたもの
+/// (除くと空なら `off`)。`develop` が無ければ `None`(環境変数に触らない)。
+pub fn worker_xdebug_mode(modes: &[String]) -> Option<String> {
+    if !modes.iter().any(|mode| mode == "develop") {
+        return None;
+    }
+    let rest: Vec<&str> = modes
+        .iter()
+        .map(String::as_str)
+        .filter(|&mode| mode != "develop")
+        .collect();
+    Some(if rest.is_empty() {
+        "off".to_owned()
+    } else {
+        rest.join(",")
+    })
 }
 
 /// `PHP_VERSION` の文字列から構文バージョンを決める。読めなければ `None`。
@@ -154,5 +206,48 @@ mod tests {
         assert_eq!(syntax_for_version("7.4.33"), Some(Err(TooOld)));
         assert_eq!(syntax_for_version("not a version"), None);
         assert_eq!(syntax_for_version(""), None);
+    }
+
+    fn modes(modes: &[&str]) -> Vec<String> {
+        modes.iter().map(|&m| m.to_owned()).collect()
+    }
+
+    #[test]
+    fn answer_of_only_a_version_has_no_xdebug_modes() {
+        assert_eq!(split_answer("8.5.12"), ("8.5.12", Vec::new()));
+        assert_eq!(split_answer("8.5.12\n"), ("8.5.12", Vec::new()));
+    }
+
+    #[test]
+    fn answer_lists_the_xdebug_modes_after_the_version() {
+        assert_eq!(
+            split_answer("8.5.12\ndebug,develop"),
+            ("8.5.12", modes(&["debug", "develop"]))
+        );
+        assert_eq!(
+            split_answer("8.5.12\ncoverage\n"),
+            ("8.5.12", modes(&["coverage"]))
+        );
+    }
+
+    #[test]
+    fn worker_xdebug_mode_is_the_modes_without_develop() {
+        let mode = |list: &[&str]| worker_xdebug_mode(&modes(list));
+
+        assert_eq!(mode(&["develop"]), Some("off".to_owned()));
+        assert_eq!(mode(&["debug", "develop"]), Some("debug".to_owned()));
+        assert_eq!(
+            mode(&["coverage", "develop", "trace"]),
+            Some("coverage,trace".to_owned())
+        );
+    }
+
+    #[test]
+    fn worker_xdebug_mode_is_left_alone_without_develop() {
+        let mode = |list: &[&str]| worker_xdebug_mode(&modes(list));
+
+        assert_eq!(mode(&[]), None);
+        assert_eq!(mode(&["coverage"]), None);
+        assert_eq!(mode(&["debug", "trace"]), None);
     }
 }

@@ -8,3 +8,5 @@
 /poc/results/
 # Rust のビルド出力
 /target/
+# ptest が作るファイル(サンプルのプロジェクトで実行したときのもの)
+.ptest/
