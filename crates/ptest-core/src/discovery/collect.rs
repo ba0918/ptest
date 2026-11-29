@@ -173,7 +173,7 @@ pub struct TestInfo {
     pub cases_from: Option<String>,
 }
 
-fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
+pub(crate) fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
     match syntax {
         SyntaxVersion::Php85 => PhpVersion::Php85,
         SyntaxVersion::Php86 => PhpVersion::Php86,
@@ -183,7 +183,7 @@ fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
 /// 収集で歩く文と式の入れ子の上限。解析器は二項演算やメソッド呼び出しの長いつながりを入れ子の深さに
 /// 数えないので、収集の側でも上限を設けて、スタックが尽きる前に止める。二項演算のつながりで測ると、
 /// 1段に使うスタックはデバッグビルドで 1 KiB 未満で、上限まで歩いても `discover` のスタックに収まる。
-const MAX_WALK_DEPTH: usize = 4096;
+pub(crate) const MAX_WALK_DEPTH: usize = 4096;
 
 /// 収集の入れ子が上限を超えた。`offset` は超えた文か式の始まり。
 struct TooDeep {
@@ -428,7 +428,25 @@ fn case_labels(cases: &[CaseFact]) -> Vec<String> {
         .collect()
 }
 
-fn line_of(lines: &SourceMap, offset: u32) -> u32 {
+/// 左へ続く二項演算のつながり(`a . b . c` など)を、つながりの長さだけ再帰せずに、書いた順に歩く。
+pub(crate) fn walk_binary_chain<'arena, 'src, V: Visitor<'arena, 'src>>(
+    visitor: &mut V,
+    expr: &Expr<'arena, 'src>,
+) -> ControlFlow<V::Break> {
+    let mut rights = Vec::new();
+    let mut left = expr;
+    while let ExprKind::Binary(binary) = &left.kind {
+        rights.push(binary.right);
+        left = binary.left;
+    }
+    visitor.visit_expr(left)?;
+    for right in rights.into_iter().rev() {
+        visitor.visit_expr(right)?;
+    }
+    ControlFlow::Continue(())
+}
+
+pub(crate) fn line_of(lines: &SourceMap, offset: u32) -> u32 {
     lines.offset_to_line_col(offset).line + 1
 }
 
@@ -620,21 +638,6 @@ impl Collector<'_> {
         }
     }
 
-    /// 左へ続く二項演算のつながり(`a . b . c` など)を、つながりの長さだけ再帰せずに、書いた順に歩く。
-    fn visit_binary_chain(&mut self, expr: &Expr<'_, '_>) -> ControlFlow<TooDeep> {
-        let mut rights = Vec::new();
-        let mut left = expr;
-        while let ExprKind::Binary(binary) = &left.kind {
-            rights.push(binary.right);
-            left = binary.left;
-        }
-        self.visit_expr(left)?;
-        for right in rights.into_iter().rev() {
-            self.visit_expr(right)?;
-        }
-        ControlFlow::Continue(())
-    }
-
     /// `target` の中を、属性の対象を `target` にして歩く。
     fn within<T>(&mut self, target: Target, body: bool, walk: impl FnOnce(&mut Self) -> T) -> T {
         self.targets.push(target);
@@ -735,7 +738,7 @@ impl Collector<'_> {
 
     fn visit_expr_kind(&mut self, expr: &Expr<'_, '_>) -> ControlFlow<TooDeep> {
         match &expr.kind {
-            ExprKind::Binary(_) => self.visit_binary_chain(expr),
+            ExprKind::Binary(_) => walk_binary_chain(self, expr),
             ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => {
                 self.within(Target::Closure, true, |this| walk_expr(this, expr))
             }
