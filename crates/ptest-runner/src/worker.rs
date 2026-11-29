@@ -863,7 +863,7 @@ struct Pending {
 /// 合言葉のメッセージ(長さの 4 バイトを含む)の大きさの上限。php の `hello` は 100 バイトほど。
 const HELLO_BYTES: usize = 1024;
 
-/// 合言葉を読み終えていない接続を持つ数の上限。超えて届いた接続は閉じる。
+/// 合言葉を読み終えていない接続を持つ数の上限。超えたら、最も古いものを閉じる。
 const PENDING_LIMIT: usize = 256;
 
 /// 読んだ分 `read` から分かる、合言葉のメッセージの状態。
@@ -919,23 +919,39 @@ impl Listener {
 
     /// 届いている接続を待たずに受け付け、合言葉を待たずに読める分だけ読む。読み終えたら、その合言葉の
     /// ワーカーに渡す。合わないもの、上限より長いもの、`HELLO_TIMEOUT` を過ぎても読み終えないものは閉じる。
+    /// 合言葉を読み終えていない接続が上限まであるときは、読める分を読んだ後で、最も古いものを閉じて新しい
+    /// 接続を入れる(合言葉を送らない接続が溜まっても、後から届くワーカーの接続を閉じないように)。
     fn greet(&self) -> io::Result<()> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match self.socket.accept() {
                 Ok((stream, _)) => {
-                    if pending.len() < PENDING_LIMIT && stream.set_nonblocking(true).is_ok() {
-                        pending.push(Pending {
-                            stream,
-                            read: Vec::new(),
-                            since: Instant::now(),
-                        });
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
                     }
+                    if pending.len() >= PENDING_LIMIT {
+                        self.read_greetings(&mut pending);
+                    }
+                    if pending.len() >= PENDING_LIMIT {
+                        pending.remove(0);
+                    }
+                    pending.push(Pending {
+                        stream,
+                        read: Vec::new(),
+                        since: Instant::now(),
+                    });
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error),
             }
         }
+        self.read_greetings(&mut pending);
+        Ok(())
+    }
+
+    /// 合言葉を読み終えていない接続から、読める分を読む。読み終えた接続はその合言葉のワーカーに渡し、
+    /// 合わないもの、閉じたもの、`HELLO_TIMEOUT` を過ぎたものは閉じる。
+    fn read_greetings(&self, pending: &mut Vec<Pending>) {
         pending.retain_mut(|connection| match read_greeting(connection) {
             Some(Greeting::Token(token)) => {
                 if let Ok(stream) = connection.stream.try_clone()
@@ -948,7 +964,6 @@ impl Listener {
             Some(Greeting::Rejected) | None => false,
             Some(Greeting::Incomplete(_)) => connection.since.elapsed() < HELLO_TIMEOUT,
         });
-        Ok(())
     }
 
     /// ワーカーが接続するアドレス(`PTEST_CONNECT`)。
@@ -1484,7 +1499,11 @@ mod tests {
 
     /// `listener` に接続して、合言葉 `token` の `hello` を送る。
     fn hello_from(listener: &Listener, token: &str) -> TcpStream {
-        let mut client = TcpStream::connect(listener.address()).expect("接続できる");
+        hello_from_address(listener.address(), token)
+    }
+
+    fn hello_from_address(address: SocketAddr, token: &str) -> TcpStream {
+        let mut client = TcpStream::connect(address).expect("接続できる");
         let hello = crate::wire::Value::map(vec![
             ("type", crate::wire::Value::str("hello")),
             ("token", crate::wire::Value::str(token)),
@@ -1623,6 +1642,34 @@ mod tests {
         let stream = a.wait(&mut within(LIMIT)).expect("待てる");
 
         assert!(is_from(stream.as_ref(), &client));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 合言葉を待つ接続の上限より多く、何も送らない接続が先に届いても、待っている側の接続は閉じられない。
+    #[test]
+    fn more_silent_connections_than_the_pending_limit_do_not_crowd_out_the_waiter() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let address = listener.address();
+        let (stream, started) = std::thread::scope(|scope| {
+            let connecting = scope.spawn(move || {
+                let silent: Vec<TcpStream> = (0..PENDING_LIMIT + 50)
+                    .map(|_| TcpStream::connect(address).expect("接続できる"))
+                    .collect();
+                let client = hello_from_address(address, "a");
+                (silent, client, Instant::now())
+            });
+            let stream = a.wait(&mut within(LIMIT)).expect("待てる");
+            let (_silent, client, started) = connecting.join().expect("スレッドが終わる");
+            assert!(is_from(stream.as_ref(), &client));
+            (stream, started)
+        });
+
+        assert!(stream.is_some());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "{:?}",

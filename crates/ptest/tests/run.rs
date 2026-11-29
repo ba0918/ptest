@@ -4015,3 +4015,26 @@ fn fail_fast_does_not_wait_the_time_limit_for_an_isolated_process_to_end() {
     assert_counts(&lines, 1, 1, 0, 1);
     assert_eq!(code, Some(1));
 }
+
+#[test]
+fn many_silent_connections_do_not_crowd_out_isolated_processes() {
+    // 待つソケットの受け付けの待ち行列に入りきらない接続は、後から何度かに分けて届く
+    let mut body = String::from(
+        "#[Test] function connects(): void {\n\
+           preg_match('/PTEST_CONNECT=([^\\x00]+)/', file_get_contents('/proc/self/environ'), $m);\n\
+           for ($i = 0; $i < 300; $i++) { $GLOBALS['kept'][] = stream_socket_client('tcp://' . $m[1], $code, $error, 5, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT); }\n\
+           assert_true(true);\n\
+         }\n",
+    );
+    for i in 0..60 {
+        body.push_str(&format!(
+            "#[Test, Isolated] function alone{i}(): void {{ usleep(30000); assert_true(true); }}\n"
+        ));
+    }
+    let project = Project::new().tests("A", &body);
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 61, "{lines:?}");
+    assert_eq!(code, Some(0));
+}
