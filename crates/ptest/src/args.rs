@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ptest_core::problem::bytes_text;
 
 const USAGE: &str = "使い方:
-  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--format <text|jsonl>] [--verbose]
+  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]";
 
 /// 出力の形式(`--format`)。
@@ -35,6 +35,8 @@ pub struct RunArgs {
     pub workers: Option<NonZeroUsize>,
     pub format: Format,
     pub verbose: bool,
+    /// 最初の失敗の後に、新しいテストを始めないか。
+    pub fail_fast: bool,
 }
 
 /// 読み取ったサブコマンド。
@@ -80,6 +82,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             workers: options.workers,
             format: options.format,
             verbose: options.verbose,
+            fail_fast: options.fail_fast,
         }))
     } else {
         Err(format!("知らないサブコマンド {} です。", text(subcommand)))
@@ -100,6 +103,7 @@ struct Options {
     workers: Option<NonZeroUsize>,
     format: Format,
     verbose: bool,
+    fail_fast: bool,
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
@@ -151,7 +155,8 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 options.workers = Some(workers);
             }
             "--verbose" if run => options.verbose = true,
-            "--fail-fast" | "--coverage" if run => {
+            "--fail-fast" if run => options.fail_fast = true,
+            "--coverage" if run => {
                 return Err(format!(
                     "{option} は、この版の ptest ではまだ使えません。{option} を外して実行してください。"
                 ));
@@ -249,6 +254,7 @@ mod tests {
                 workers: NonZeroUsize::new(3),
                 format: Format::Jsonl,
                 verbose: true,
+                fail_fast: false,
             }))
         );
     }
@@ -265,6 +271,7 @@ mod tests {
                 workers: None,
                 format: Format::Text,
                 verbose: false,
+                fail_fast: false,
             }))
         );
     }
@@ -281,8 +288,20 @@ mod tests {
 
     #[test]
     fn options_of_later_versions_are_usage_errors_for_now() {
-        assert!(parse(&args(&["run", "--fail-fast"])).is_err());
         assert!(parse(&args(&["run", "--coverage"])).is_err());
+    }
+
+    #[test]
+    fn fail_fast_is_read_for_run_only() {
+        let Ok(Command::Run(run)) = parse(&args(&["run", "--fail-fast"])) else {
+            panic!();
+        };
+        assert!(run.fail_fast);
+        let Ok(Command::Run(run)) = parse(&args(&["run"])) else {
+            panic!();
+        };
+        assert!(!run.fail_fast);
+        assert!(parse(&args(&["list", "--fail-fast"])).is_err());
     }
 
     #[test]
@@ -345,7 +364,7 @@ mod tests {
         assert_eq!(error(&["list", "--format", "xml"]), Format::Text);
         assert_eq!(error(&["bogus", "--format", "jsonl"]), Format::Jsonl);
         assert_eq!(
-            error(&["run", "--format", "jsonl", "--fail-fast"]),
+            error(&["run", "--format", "jsonl", "--coverage"]),
             Format::Jsonl
         );
     }

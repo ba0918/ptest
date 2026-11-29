@@ -2,6 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod library;
+mod paths;
 pub mod pool;
 pub mod protocol;
 pub mod run;

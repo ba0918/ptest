@@ -6,7 +6,7 @@
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
@@ -14,8 +14,9 @@ use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
 use crate::library;
-use crate::pool::{self, Event, FileJob, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, Place, TestRequest};
+use crate::paths::Paths;
+use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
+use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -114,6 +115,8 @@ pub struct RunOptions<'a> {
     /// 設定の `php` に問い合わせて分かったこと。
     pub php: &'a PhpFacts,
     pub workers: NonZeroUsize,
+    /// 失敗の結果を1件受け取ったら、新しいテストを始めないか(`--fail-fast`)。
+    pub fail_fast: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。
     pub output: Arc<dyn OutputSink>,
 }
@@ -138,29 +141,48 @@ pub fn run(
         cases_from: Vec::new(),
         skipping_told: false,
         output: Arc::clone(&options.output),
+        bootstrap: options
+            .config
+            .bootstrap
+            .as_ref()
+            .map(|b| paths.display(absolute(options.root, b).as_os_str().as_encoded_bytes())),
     };
     state.reporter.total(state.total);
-    // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない
+    // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない。
+    // `--fail-fast` では、止まった後に位置に来なかったスキップのテストを未実行に数えるので、ワーカーが
+    // その位置に来たときに数える。スキップのテストしか無いファイルは配らず、止まらずに終わったときだけ
+    // スキップに数える(どのワーカーも、止まった後にはファイルに進まないため)
     let mut jobs = Vec::new();
     let mut job_files = Vec::new();
+    let mut skip_only = Vec::new();
     for file in files {
-        for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
-            state.report_skipped(file, test);
+        let runs = file.tests.iter().any(|t| t.skip_reason.is_none());
+        if !runs && options.fail_fast {
+            skip_only.push(file);
+            continue;
         }
-        let tests: Vec<(usize, TestRequest)> = file
+        if !options.fail_fast {
+            for test in file.tests.iter().filter(|t| t.skip_reason.is_some()) {
+                state.report_skipped(file, test);
+            }
+        }
+        if !runs {
+            continue;
+        }
+        let tests: Vec<(usize, JobTest)> = file
             .tests
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.skip_reason.is_none())
-            .map(|(index, test)| (index, request(test)))
+            .filter_map(|(index, test)| match test.skip_reason {
+                None if test.isolated.is_some() => Some((index, JobTest::Isolated(request(test)))),
+                None => Some((index, JobTest::Run(request(test)))),
+                Some(_) => options.fail_fast.then_some((index, JobTest::Skip)),
+            })
             .collect();
-        if tests.is_empty() {
-            continue;
-        }
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
         jobs.push(FileJob {
             file: file.absolute.clone(),
-            tests: tests.into_iter().map(|(_, r)| r).collect(),
+            tests: tests.into_iter().map(|(_, t)| t).collect(),
         });
     }
     let workers = if jobs.is_empty() {
@@ -187,18 +209,35 @@ pub fn run(
             fail_on_warning: options.config.fail_on_warning,
             workers: options.workers,
             spin: options.config.spin,
+            timeout: Duration::from_secs(options.config.timeout_secs.get()),
+            fail_fast: options.fail_fast,
         };
         pool::run(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
         })
         .map_err(|stopped| state.stopped_problem(&job_files, &stopped))?
     };
+    // `--fail-fast` では、失敗を受け取ったら止まる
+    if state.failed == 0 {
+        for file in skip_only {
+            for test in &file.tests {
+                state.report_skipped(file, test);
+            }
+        }
+    }
     Ok(Summary {
         total: state.total,
         passed: state.passed,
         failed: state.failed,
         skipped: state.skipped,
-        not_run: 0,
+        // `--fail-fast` で始めなかったテスト。組が分かる前の `#[CasesFrom]` のテストは1件と数える
+        not_run: if options.fail_fast {
+            state
+                .total
+                .saturating_sub(state.passed + state.failed + state.skipped)
+        } else {
+            0
+        },
         deprecations: state.deprecations,
         warnings: state.warnings,
         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -239,44 +278,6 @@ fn request(test: &RunTest) -> TestRequest {
     }
 }
 
-/// php が報告したパスを、出力に使う形にする。
-struct Paths {
-    root: PathBuf,
-    /// リンクを解決したルート。php はリンクを解決したパスを報告する。
-    real_root: Option<PathBuf>,
-}
-
-impl Paths {
-    fn new(root: &Path) -> Paths {
-        Paths {
-            root: root.to_path_buf(),
-            real_root: std::fs::canonicalize(root).ok(),
-        }
-    }
-
-    fn display(&self, bytes: &[u8]) -> PathBuf {
-        let path = PathBuf::from(bytes_to_os(bytes));
-        for root in std::iter::once(&self.root).chain(&self.real_root) {
-            if let Ok(relative) = path.strip_prefix(root) {
-                return relative.to_path_buf();
-            }
-        }
-        path
-    }
-
-    fn location(&self, place: &Place) -> Location {
-        Location {
-            file: self.display(&place.file),
-            line: place.line,
-        }
-    }
-}
-
-fn bytes_to_os(bytes: &[u8]) -> std::ffi::OsString {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::OsStr::from_bytes(bytes).to_owned()
-}
-
 struct State<'a> {
     paths: &'a Paths,
     reporter: &'a mut dyn Reporter,
@@ -292,6 +293,8 @@ struct State<'a> {
     skipping_told: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。ワーカーを作り直した理由もここに出す。
     output: Arc<dyn OutputSink>,
+    /// 準備ファイル(出力に使う形)。
+    bootstrap: Option<PathBuf>,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -362,6 +365,10 @@ impl State<'_> {
 
     fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) {
         match event {
+            Event::Skipped { file, test } => {
+                let (run_file, run_test) = self.target(job_files, file, test);
+                self.report_skipped(run_file, run_test);
+            }
             Event::Cases { file, test, labels } => {
                 let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
                 // 1件と数えていたテストを、組の数で数え直す
@@ -468,7 +475,7 @@ impl State<'_> {
                     .iter()
                     .map(|frame| TraceFrame {
                         location: self.paths.location(&frame.place),
-                        function: bytes_text(&frame.function),
+                        function: bytes_text(&self.paths.relative_in(&frame.function)),
                     })
                     .collect()
             }),
@@ -483,6 +490,7 @@ impl State<'_> {
             .map(|r| format!("実行中のテスト: {}。", self.id(job_files, r)))
             .unwrap_or_default();
         let mut locations = Vec::new();
+        let mut kind = ProblemKind::Internal;
         let (reason, output) = match &stopped.reason {
             StopReason::Worker(WorkerError::Exited { status, output }) => {
                 let status = status.map_or_else(|| "不明".to_owned(), |s| s.to_string());
@@ -501,44 +509,46 @@ impl State<'_> {
             ),
             StopReason::Worker(WorkerError::Io(error)) => (
                 format!("php ワーカー {worker} と通信できません({error})。{during}"),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
+            ),
+            StopReason::Worker(WorkerError::TimedOut) => (
+                format!("php ワーカー {worker} の返事が、上限時間までに届きませんでした。{during}"),
+                stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Worker(WorkerError::Protocol(error)) => (
                 format!(
                     "php ワーカー {worker} の返事を読めません({})。{during}",
                     error.reason
                 ),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
-            StopReason::BootstrapFailed(message) => (
-                format!(
-                    "準備ファイルの読み込みに失敗しました: {}",
-                    bytes_text(message)
-                ),
-                stopped.output.clone(),
-            ),
-            StopReason::LoadFailed { file, message } => {
-                let (run_file, _) = &job_files[*file];
-                locations.push(Location {
-                    file: run_file.path.clone(),
-                    line: 1,
-                });
+            StopReason::BootstrapFailed { detail, place } => {
+                kind = ProblemKind::Bootstrap;
+                let bootstrap = self.bootstrap.clone().unwrap_or_default();
+                // 例外と fatal error の場所が分からなければ、準備ファイルを指す
+                locations.push(place.as_ref().map_or_else(
+                    || Location {
+                        file: bootstrap.clone(),
+                        line: 1,
+                    },
+                    |p| self.paths.location(p),
+                ));
                 (
                     format!(
-                        "テストファイル {} の読み込みに失敗しました: {}",
-                        path_text(&run_file.path),
-                        bytes_text(message)
+                        "準備ファイル {} の読み込みに失敗しました: {}",
+                        path_text(&bootstrap),
+                        bytes_text(detail)
                     ),
-                    stopped.output.clone(),
+                    stopped.output.clone().unwrap_or_default(),
                 )
             }
             StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
                 format!("{}。{during}", bytes_text(message)),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Unexpected(reply) => (
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
-                stopped.output.clone(),
+                stopped.output.clone().unwrap_or_default(),
             ),
         };
         let mut message = reason;
@@ -548,7 +558,7 @@ impl State<'_> {
                 bytes_text(&output)
             ));
         }
-        Problem::new(ProblemKind::Internal, message, locations)
+        Problem::new(kind, message, locations)
     }
 }
 

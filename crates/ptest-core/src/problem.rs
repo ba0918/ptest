@@ -12,6 +12,8 @@ pub enum ProblemKind {
     Attribute,
     Filter,
     Usage,
+    /// 準備ファイルの読み込みに失敗して、実行を中止した場合。
+    Bootstrap,
     /// 本体が続けられなくなった場合。
     Internal,
 }
@@ -27,6 +29,7 @@ impl ProblemKind {
             ProblemKind::Attribute => "attribute",
             ProblemKind::Filter => "filter",
             ProblemKind::Usage => "usage",
+            ProblemKind::Bootstrap => "bootstrap",
             ProblemKind::Internal => "internal",
         }
     }

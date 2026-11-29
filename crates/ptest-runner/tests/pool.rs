@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use ptest_core::config::Spin;
 use ptest_core::php_version::{inspect, worker_xdebug_mode};
-use ptest_runner::pool::{self, Event, FileJob, PoolConfig, StopReason};
+use ptest_runner::pool::{self, Event, FileJob, JobTest, PoolConfig, StopReason};
 use ptest_runner::protocol::{CaseResult, CasesRequest, FailureKind, TestRequest};
 use ptest_runner::worker::{CollectedOutput, Ticker, WorkerConfig};
 
@@ -37,11 +37,13 @@ impl Project {
             file,
             tests: functions
                 .iter()
-                .map(|f| TestRequest {
-                    function: format!("{name}\\{f}"),
-                    before_each: Vec::new(),
-                    throws: None,
-                    cases: CasesRequest::None,
+                .map(|f| {
+                    JobTest::Run(TestRequest {
+                        function: format!("{name}\\{f}"),
+                        before_each: Vec::new(),
+                        throws: None,
+                        cases: CasesRequest::None,
+                    })
                 })
                 .collect(),
         }
@@ -69,6 +71,8 @@ impl Project {
             fail_on_warning: true,
             workers: NonZeroUsize::new(workers).expect("1 以上"),
             spin: Spin::Auto,
+            timeout: std::time::Duration::from_secs(60),
+            fail_fast: false,
         }
     }
 }
@@ -278,13 +282,12 @@ fn test_that_calls_exit_is_a_crash_the_run_goes_on_and_no_worker_process_is_left
     }
 }
 
-/// 読み込まれると、`mark` が作られるまで(長くても 10 秒)待ってから例外を投げるテストファイルの中身。
-fn load_fails_after(mark: &str) -> String {
+/// 読み込まれると、`mark` が作られるまで(長くても 10 秒)待つテストファイルの中身。本体が実行させる
+/// テスト関数 `t` を宣言していないので、本体が渡した内容と合わず、実行を続けられなくなる。
+fn mismatch_after(mark: &str) -> String {
     format!(
         "for ($i = 0; $i < 1000 && !file_exists('{mark}'); $i++) {{ usleep(10000); }}\n\
-         $GLOBALS['exiting'] = true;\n\
-         throw new \\RuntimeException('読み込みの失敗');\n\
-         #[Test] function t(): void {{ assert_true(true); }}\n"
+         $GLOBALS['exiting'] = true;\n"
     )
 }
 
@@ -298,7 +301,7 @@ fn stopping_one_worker_stops_the_others_without_leaving_processes() {
         &format!("#[Test] function slow(): void {{ file_put_contents('{pid_text}', (string) getmypid()); sleep(30); assert_true(true); }}\n"),
         &["slow"],
     );
-    let fails = project.job("Fails", &load_fails_after(&pid_text), &["t"]);
+    let fails = project.job("Fails", &mismatch_after(&pid_text), &["t"]);
 
     let started = std::time::Instant::now();
     let stopped = pool::run(&project.config(2), vec![slow, fails], &mut |_| {});
@@ -326,7 +329,7 @@ fn stopping_the_run_stops_a_worker_started_again_without_leaving_processes() {
         ),
         &["exits", "slow"],
     );
-    let fails = project.job("Fails", &load_fails_after(&pid_text), &["t"]);
+    let fails = project.job("Fails", &mismatch_after(&pid_text), &["t"]);
 
     let started = std::time::Instant::now();
     let stopped = pool::run(&project.config(2), vec![slow, fails], &mut |_| {});
@@ -334,7 +337,7 @@ fn stopping_the_run_stops_a_worker_started_again_without_leaving_processes() {
     assert!(
         matches!(
             stopped.as_ref().map_err(|s| &s.reason),
-            Err(StopReason::LoadFailed { .. })
+            Err(StopReason::Mismatch(_))
         ),
         "{stopped:?}"
     );
@@ -447,7 +450,7 @@ fn stopping_the_run_does_not_wait_for_the_shutdown_functions_of_other_workers() 
     );
     // どちらのファイルをどのワーカーが取っても、他方のワーカーは配るファイルが無くなって終わりに向かう。
     // そのワーカーが shutdown 関数を実行し始めてから(長くても 10 秒待って)終わる
-    let fails = project.job("Fails", &load_fails_after("in-shutdown"), &["t"]);
+    let fails = project.job("Fails", &mismatch_after("in-shutdown"), &["t"]);
     let mut config = project.config(2);
     config.bootstrap = Some(bootstrap);
 
@@ -488,8 +491,8 @@ fn stopping_the_run_stops_a_worker_that_has_not_connected_yet() {
         .permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
     fs::set_permissions(&wrapper, permissions).expect("実行できるようにできる");
-    // どちらのファイルを取ったワーカーも、ワーカー 1 が待ち始めてから(長くても 10 秒待って)読み込みに失敗する
-    let fails = load_fails_after("prepend-pid");
+    // どちらのファイルを取ったワーカーも、ワーカー 1 が待ち始めてから(長くても 10 秒待って)続けられなくなる
+    let fails = mismatch_after("prepend-pid");
     let jobs = vec![
         project.job("A", &fails, &["t"]),
         project.job("B", &fails, &["t"]),

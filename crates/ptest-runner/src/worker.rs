@@ -64,13 +64,33 @@ pub enum WorkerError {
     Io(io::Error),
     /// ワーカーの返事が読めなかった。
     Protocol(ProtocolError),
+    /// 返事が、`set_deadline` で決めた時刻までに届かなかった。ワーカーは止めた。
+    TimedOut,
 }
 
 /// 終わったワーカーの出力のうち、メッセージに含める末尾の長さ(バイト)。
 const TAIL_BYTES: usize = 4096;
 
-/// 接続が切れたワーカー、終了を指示したワーカーが終わるのを待つ回数(5 ミリ秒ごと)。過ぎたら止める。
-const EXIT_WAIT_STEPS: usize = 200;
+/// 接続が切れたワーカー、終了を指示したワーカーが終わるのを待つ上限。過ぎたら止める。
+const EXIT_WAIT: Duration = Duration::from_secs(1);
+
+/// ワーカーが終わったかを確かめる間隔の、最初と最大。ワーカーは終了の指示の後すぐに終わることが多いので、
+/// 最初は短く確かめ、倍にしていく(`#[Isolated]` のテストごとにプロセスを終わらせるので、最初から最大の
+/// 間隔で待つと、1件ごとにその分だけ遅れる)。
+const EXIT_POLL_FIRST: Duration = Duration::from_micros(100);
+const EXIT_POLL_MAX: Duration = Duration::from_millis(5);
+
+/// ワーカーが終わるのを待つ間の、確かめる合間に眠る時間。合計は `limit` を少し超える。
+fn exit_wait_pauses(limit: Duration) -> impl Iterator<Item = Duration> {
+    let mut total = Duration::ZERO;
+    std::iter::successors(Some(EXIT_POLL_FIRST), |p| Some((*p * 2).min(EXIT_POLL_MAX))).take_while(
+        move |pause| {
+            let more = total < limit;
+            total += *pause;
+            more
+        },
+    )
+}
 
 /// ワーカーが終わってから、標準出力と標準エラー出力のパイプを読み終えるのを待つ回数(5 ミリ秒ごと)。
 /// テストが残したプロセスがパイプを持っていると読み終わらないので、過ぎたら待たずに進む。
@@ -87,7 +107,7 @@ const END_POLL: Duration = Duration::from_millis(1);
 /// 送るので、ふつうは待たずに届いている。
 const END_WAIT: Duration = Duration::from_secs(1);
 
-/// 合言葉を送ってこない接続を待つ上限。
+/// 受け付けた接続が合言葉を送り終えるのを待つ上限。過ぎたら閉じる。
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 起動中の php ワーカー1つ。
@@ -107,6 +127,11 @@ pub struct Worker {
     read_requests: usize,
     /// `WorkerConfig::spin`。
     spin: bool,
+    /// 返事を待つ上限の時刻。過ぎたらワーカーを止める。
+    deadline: Option<Instant>,
+    /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
+    /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
+    check_deadline: bool,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -199,7 +224,29 @@ impl Worker {
             collecting: false,
             read_requests: 0,
             spin: config.spin,
+            deadline: None,
+            check_deadline: false,
         })
+    }
+
+    /// 返事を待つ上限の時刻を決める(`None` なら上限なし)。次に決めるまで、全ての返事に使う。
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// 上限の時刻を過ぎたか。
+    fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// 上限の時刻を過ぎたワーカーを止める。テストが SIGTERM を無視できるので、SIGKILL で止める。テストが
+    /// 起動したプロセスは止めない。標準出力は、届いている分だけを読む(そのプロセスがパイプを開いたまま
+    /// でも、閉じるのを待たない)。
+    fn time_out(&mut self) -> WorkerError {
+        self.process.kill();
+        self.process.read_rest();
+        WorkerError::TimedOut
     }
 
     pub fn number(&self) -> usize {
@@ -222,6 +269,9 @@ impl Worker {
     /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。テスト1件の結果には、
     /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
+        if self.check_deadline && self.past_deadline() {
+            return Err(self.time_out());
+        }
         let value = loop {
             // 読み込み済みのメッセージがあれば、待たずに読める
             if self.spin && self.reader.buffer().is_empty() {
@@ -231,8 +281,14 @@ impl Worker {
                 reader: &mut self.reader,
                 process: &mut self.process,
                 exited: false,
+                deadline: self.deadline,
+                timed_out: false,
             };
-            let value = match read_message(&mut watched) {
+            let read = read_message(&mut watched);
+            if watched.timed_out {
+                return Err(self.time_out());
+            }
+            let value = match read {
                 Ok(Some(value)) => value,
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
@@ -242,8 +298,12 @@ impl Worker {
             }
             self.read_requests += 1;
             self.process.stdout.lock().read_available();
+            if self.past_deadline() {
+                return Err(self.time_out());
+            }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
+        self.check_deadline = matches!(reply, Reply::Notice(_));
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;
@@ -309,13 +369,45 @@ impl Worker {
     /// 終了を指示して、終わるのを待つ。一定時間で終わらないか、待つ間に `abandon` が true を返したら
     /// (実行を中止するとき)、止める。終了を指示するのは全ての結果を受け取った後なので、終わり方
     /// (止めたか、終了の状態が 0 以外か)にかかわらず成功として扱う。
-    pub fn quit_unless(mut self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
+    pub fn quit_unless(self, abandon: &dyn Fn() -> bool) -> Result<(), WorkerError> {
+        self.quit_within(EXIT_WAIT, abandon, &|| false).map(|_| ())
+    }
+
+    /// 終了を指示して、`limit` の間、終わるのを待つ。待つ間に `hurry` が true を返したら、待つのはそこから
+    /// 長くても `EXIT_WAIT` にする。終わらないか、`abandon` が true を返したら止める。どう終わったかを返す。
+    pub fn quit_within(
+        mut self,
+        limit: Duration,
+        abandon: &dyn Fn() -> bool,
+        hurry: &dyn Fn() -> bool,
+    ) -> Result<Quit, WorkerError> {
         self.send(&Command::Quit)?;
-        if self.process.wait_exit(abandon).is_none() {
+        let started = Instant::now();
+        let mut limit = limit;
+        let mut hurried = false;
+        let mut pause = EXIT_POLL_FIRST;
+        let quit = loop {
+            if let Ok(Some(_)) = self.process.child.try_wait() {
+                break Quit::Ended;
+            }
+            if abandon() {
+                break Quit::Abandoned;
+            }
+            if !hurried && hurry() {
+                hurried = true;
+                limit = limit.min(started.elapsed() + EXIT_WAIT);
+            }
+            if started.elapsed() >= limit {
+                break if hurried { Quit::Hurried } else { Quit::Limit };
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(EXIT_POLL_MAX);
+        };
+        if quit != Quit::Ended {
             self.process.kill();
         }
         self.process.read_rest();
-        Ok(())
+        Ok(quit)
     }
 
     /// ワーカーを止める。止まるまで待つ。
@@ -341,6 +433,19 @@ impl Worker {
             stream: self.writer.get_ref().try_clone().map_err(WorkerError::Io)?,
         })
     }
+}
+
+/// 終了を指示したワーカーが、どう終わったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quit {
+    /// 自分で終わった。
+    Ended,
+    /// 上限まで待っても終わらなかったので止めた。
+    Limit,
+    /// 急ぐことになった後、`EXIT_WAIT` 待っても終わらなかったので止めた。
+    Hurried,
+    /// 待つのをやめて止めた(実行を中止するとき)。
+    Abandoned,
 }
 
 /// ワーカーを別のスレッドから止めるためのもの。接続を切ると、返事を待っている側が、ワーカーが
@@ -407,16 +512,25 @@ impl Process {
 
     /// プロセスが終わるのを、一定時間か、`abandon` が true を返すまで待つ。
     fn wait_exit(&mut self, abandon: &dyn Fn() -> bool) -> Option<ExitStatus> {
-        for step in 0..=EXIT_WAIT_STEPS {
+        self.wait_exit_within(EXIT_WAIT, abandon)
+    }
+
+    /// プロセスが終わるのを、`limit` の間か、`abandon` が true を返すまで待つ。
+    fn wait_exit_within(
+        &mut self,
+        limit: Duration,
+        abandon: &dyn Fn() -> bool,
+    ) -> Option<ExitStatus> {
+        for pause in exit_wait_pauses(limit) {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return Some(status);
             }
-            if step == EXIT_WAIT_STEPS || abandon() {
-                break;
+            if abandon() {
+                return None;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(pause);
         }
-        None
+        self.child.try_wait().ok().flatten()
     }
 
     /// 終わったワーカーの標準出力と標準エラー出力を、閉じるまで、少しだけ待って読む。読み終えない
@@ -734,6 +848,55 @@ pub struct Listener {
     socket: TcpListener,
     address: SocketAddr,
     arrivals: Arrivals<TcpStream>,
+    /// 受け付けて、合言葉をまだ読み終えていない接続。待たずに読める分だけ読み進める(何も送らない接続や、
+    /// 少しずつ送る接続が、待っている側を止めないように)。
+    pending: Mutex<Vec<Pending>>,
+}
+
+/// 合言葉を読み終えていない接続と、読んだ分。
+struct Pending {
+    stream: TcpStream,
+    read: Vec<u8>,
+    since: Instant,
+}
+
+/// 合言葉のメッセージ(長さの 4 バイトを含む)の大きさの上限。php の `hello` は 100 バイトほど。
+const HELLO_BYTES: usize = 1024;
+
+/// 合言葉を読み終えていない接続を持つ数の上限。超えたら、最も古いものを閉じる。
+const PENDING_LIMIT: usize = 256;
+
+/// 読んだ分 `read` から分かる、合言葉のメッセージの状態。
+#[derive(Debug, PartialEq, Eq)]
+enum Greeting {
+    /// まだ足りない。全部で何バイト要るか。
+    Incomplete(usize),
+    Token(Vec<u8>),
+    /// 合言葉のメッセージではないか、上限より長い。
+    Rejected,
+}
+
+fn greeting(read: &[u8]) -> Greeting {
+    let Some(length) = read.first_chunk::<4>() else {
+        return Greeting::Incomplete(4);
+    };
+    let total = usize::try_from(u32::from_be_bytes(*length))
+        .ok()
+        .and_then(|length| length.checked_add(4))
+        .filter(|total| *total <= HELLO_BYTES);
+    let Some(total) = total else {
+        return Greeting::Rejected;
+    };
+    if read.len() < total {
+        return Greeting::Incomplete(total);
+    }
+    let reply = crate::wire::Value::decode(&read[4..])
+        .ok()
+        .and_then(|value| Reply::from_value(&value).ok());
+    match reply {
+        Some(Reply::Hello { token }) if read.len() == total => Greeting::Token(token),
+        _ => Greeting::Rejected,
+    }
 }
 
 impl Listener {
@@ -750,7 +913,57 @@ impl Listener {
             socket,
             address,
             arrivals: Arrivals::default(),
+            pending: Mutex::new(Vec::new()),
         })
+    }
+
+    /// 届いている接続を待たずに受け付け、合言葉を待たずに読める分だけ読む。読み終えたら、その合言葉の
+    /// ワーカーに渡す。合わないもの、上限より長いもの、`HELLO_TIMEOUT` を過ぎても読み終えないものは閉じる。
+    /// 合言葉を読み終えていない接続が上限まであるときは、読める分を読んだ後で、最も古いものを閉じて新しい
+    /// 接続を入れる(合言葉を送らない接続が溜まっても、後から届くワーカーの接続を閉じないように)。
+    fn greet(&self) -> io::Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match self.socket.accept() {
+                Ok((stream, _)) => {
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
+                    }
+                    if pending.len() >= PENDING_LIMIT {
+                        self.read_greetings(&mut pending);
+                    }
+                    if pending.len() >= PENDING_LIMIT {
+                        pending.remove(0);
+                    }
+                    pending.push(Pending {
+                        stream,
+                        read: Vec::new(),
+                        since: Instant::now(),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        self.read_greetings(&mut pending);
+        Ok(())
+    }
+
+    /// 合言葉を読み終えていない接続から、読める分を読む。読み終えた接続はその合言葉のワーカーに渡し、
+    /// 合わないもの、閉じたもの、`HELLO_TIMEOUT` を過ぎたものは閉じる。
+    fn read_greetings(&self, pending: &mut Vec<Pending>) {
+        pending.retain_mut(|connection| match read_greeting(connection) {
+            Some(Greeting::Token(token)) => {
+                if let Ok(stream) = connection.stream.try_clone()
+                    && let Some(stream) = connected(stream)
+                {
+                    self.arrivals.deliver(&token, stream);
+                }
+                false
+            }
+            Some(Greeting::Rejected) | None => false,
+            Some(Greeting::Incomplete(_)) => connection.since.elapsed() < HELLO_TIMEOUT,
+        });
     }
 
     /// ワーカーが接続するアドレス(`PTEST_CONNECT`)。
@@ -775,32 +988,22 @@ struct Expected<'a> {
 }
 
 impl Expected<'_> {
-    /// 自分の合言葉の接続が届くまで待つ。待つ間は、届いた接続を受け付けて合言葉を読み、その合言葉の
-    /// ワーカーに渡す。合言葉を読む間は何も占有しないので、何も送らない接続は、それを受け付けた
-    /// スレッドだけを(長くても `HELLO_TIMEOUT`)待たせる。受け付ける接続が無いときに `give_up` が
-    /// true を返したら、`None` を返す。
+    /// 自分の合言葉の接続が届くまで待つ。待つ間は、届いた接続を受け付けて合言葉を待たずに読み、その
+    /// 合言葉のワーカーに渡す(`Listener::greet`)。合言葉を送らない接続は、誰も待たせない。自分の接続が
+    /// まだ無いときに `give_up` が true を返したら、`None` を返す。
     fn wait(&self, give_up: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<Option<TcpStream>> {
-        let Listener {
-            socket, arrivals, ..
-        } = self.listener;
         loop {
-            if let Some(stream) = arrivals.take(&self.token) {
+            if let Some(stream) = self.listener.arrivals.take(&self.token) {
                 return Ok(Some(stream));
             }
-            match socket.accept() {
-                Ok((stream, _)) => {
-                    if let Some((stream, token)) = hello(stream) {
-                        arrivals.deliver(&token, stream);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if give_up()? {
-                        return Ok(None);
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => return Err(error),
+            self.listener.greet()?;
+            if let Some(stream) = self.listener.arrivals.take(&self.token) {
+                return Ok(Some(stream));
             }
+            if give_up()? {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
@@ -904,32 +1107,34 @@ fn listen_on_ipv6_loopback() -> io::Result<TcpListener> {
     Ok(listener)
 }
 
-/// 接続の最初のメッセージが `hello` なら、接続と、送ってきた合言葉を返す。
-fn hello(stream: TcpStream) -> Option<(TcpStream, Vec<u8>)> {
-    stream.set_nonblocking(false).ok()?;
-    stream.set_read_timeout(Some(HELLO_TIMEOUT)).ok()?;
-    let mut reader = &stream;
-    let value = read_message(&mut reader).ok()??;
-    match Reply::from_value(&value) {
-        Ok(Reply::Hello { token }) => {
-            stream.set_read_timeout(Some(POLL_INTERVAL)).ok()?;
-            // 小さいメッセージを送るたびに、Nagle のアルゴリズムで相手の ACK を待たないようにする
-            stream.set_nodelay(true).ok()?;
-            Some((stream, token))
+/// 合言葉のメッセージの、待たずに読める分を読む。読み終えたか、足りないか、合わないかを返す。接続が
+/// 閉じたか読めなければ `None`。必要な分より先は読まない。
+fn read_greeting(connection: &mut Pending) -> Option<Greeting> {
+    loop {
+        let needed = match greeting(&connection.read) {
+            Greeting::Incomplete(total) => total - connection.read.len(),
+            done => return Some(done),
+        };
+        let mut buffer = [0; HELLO_BYTES];
+        match connection.stream.read(&mut buffer[..needed]) {
+            Ok(0) => return None,
+            Ok(count) => connection.read.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Some(Greeting::Incomplete(connection.read.len() + needed));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
         }
-        Ok(
-            Reply::Ready
-            | Reply::Loaded
-            | Reply::LoadFailed { .. }
-            | Reply::Cases { .. }
-            | Reply::Result(_)
-            | Reply::Done
-            | Reply::Mismatch { .. }
-            | Reply::Unrecoverable { .. }
-            | Reply::Notice(_),
-        )
-        | Err(_) => None,
     }
+}
+
+/// 合言葉を読み終えた接続を、やり取りに使う形にする。
+fn connected(stream: TcpStream) -> Option<TcpStream> {
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(POLL_INTERVAL)).ok()?;
+    // 小さいメッセージを送るたびに、Nagle のアルゴリズムで相手の ACK を待たないようにする
+    stream.set_nodelay(true).ok()?;
+    Some(stream)
 }
 
 /// ワーカーの返事を読む。返事が来ない間は、ワーカーのプロセスが終わったかを確かめ、終わっていて
@@ -940,6 +1145,10 @@ struct Watched<'a> {
     process: &'a mut Process,
     /// プロセスが終わったのを見たか。見た後にもう一度読んで、終わる前に書かれたものを読み残さない。
     exited: bool,
+    /// 返事を待つ上限の時刻。
+    deadline: Option<Instant>,
+    /// 上限の時刻を過ぎたので、読むのをやめたか。
+    timed_out: bool,
 }
 
 impl Read for Watched<'_> {
@@ -954,6 +1163,13 @@ impl Read for Watched<'_> {
                 {
                     if self.exited {
                         return Ok(0);
+                    }
+                    if self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        self.timed_out = true;
+                        return Err(io::ErrorKind::TimedOut.into());
                     }
                     self.exited = matches!(self.process.child.try_wait(), Ok(Some(_)));
                 }
@@ -1143,6 +1359,19 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_worker_to_end_checks_soon_at_first_and_gives_up_after_the_limit() {
+        let pauses: Vec<Duration> = exit_wait_pauses(EXIT_WAIT).collect();
+
+        assert!(pauses[0] <= Duration::from_micros(200), "{pauses:?}");
+        assert!(pauses.iter().all(|p| *p <= Duration::from_millis(5)));
+        let total: Duration = pauses.iter().sum();
+        assert!(
+            (EXIT_WAIT..EXIT_WAIT + Duration::from_millis(10)).contains(&total),
+            "{total:?}"
+        );
+    }
+
+    #[test]
     fn ticker_reads_the_pipe_of_a_worker_only_after_a_tick_without_exchanges() {
         let (registry, stdout, reads) = watched_once();
 
@@ -1270,7 +1499,11 @@ mod tests {
 
     /// `listener` に接続して、合言葉 `token` の `hello` を送る。
     fn hello_from(listener: &Listener, token: &str) -> TcpStream {
-        let mut client = TcpStream::connect(listener.address()).expect("接続できる");
+        hello_from_address(listener.address(), token)
+    }
+
+    fn hello_from_address(address: SocketAddr, token: &str) -> TcpStream {
+        let mut client = TcpStream::connect(address).expect("接続できる");
         let hello = crate::wire::Value::map(vec![
             ("type", crate::wire::Value::str("hello")),
             ("token", crate::wire::Value::str(token)),
@@ -1367,11 +1600,89 @@ mod tests {
     }
 
     #[test]
+    fn greeting_longer_than_the_bound_is_rejected_from_its_length_alone() {
+        let mut long = u32::try_from(HELLO_BYTES).unwrap().to_be_bytes().to_vec();
+        long.push(b'a');
+
+        assert_eq!(greeting(&long), Greeting::Rejected);
+        assert_eq!(greeting(&[0xff, 0xff, 0xff, 0xff]), Greeting::Rejected);
+        assert_eq!(greeting(&[0, 0]), Greeting::Incomplete(4));
+        assert_eq!(greeting(&[0, 0, 0, 3, b'x']), Greeting::Incomplete(7));
+        assert_eq!(greeting(&[0, 0, 0, 1, b'x']), Greeting::Rejected);
+    }
+
+    #[test]
+    fn greeting_with_a_token_is_read_when_it_is_complete() {
+        let hello = crate::wire::Value::map(vec![
+            ("type", crate::wire::Value::str("hello")),
+            ("token", crate::wire::Value::str("a")),
+        ]);
+        let mut frame = Vec::new();
+        write_message(&mut frame, &hello).expect("書ける");
+
+        assert_eq!(greeting(&frame), Greeting::Token(b"a".to_vec()));
+    }
+
+    /// 合言葉を送らない(何も送らない、合わないものを送る、少しずつ送り続ける)接続が先に届いても、
+    /// 1つだけ待っている側は、自分の接続をすぐに受け取る。
+    #[test]
+    fn strangers_that_connect_first_do_not_delay_the_only_waiter() {
+        use std::io::Write as _;
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let _silent = TcpStream::connect(listener.address()).expect("接続できる");
+        let mut garbage = TcpStream::connect(listener.address()).expect("接続できる");
+        garbage.write_all(&[0xff; 4096]).expect("書ける");
+        let mut drip = TcpStream::connect(listener.address()).expect("接続できる");
+        drip.write_all(&[0, 0, 0, 100]).expect("書ける");
+        std::thread::sleep(Duration::from_millis(20));
+        let client = hello_from(&listener, "a");
+
+        let started = Instant::now();
+        let stream = a.wait(&mut within(LIMIT)).expect("待てる");
+
+        assert!(is_from(stream.as_ref(), &client));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 合言葉を待つ接続の上限より多く、何も送らない接続が先に届いても、待っている側の接続は閉じられない。
+    #[test]
+    fn more_silent_connections_than_the_pending_limit_do_not_crowd_out_the_waiter() {
+        let listener = Listener::new().expect("待てる");
+        let a = listener.expect(b"a".to_vec());
+        let address = listener.address();
+        let (stream, started) = std::thread::scope(|scope| {
+            let connecting = scope.spawn(move || {
+                let silent: Vec<TcpStream> = (0..PENDING_LIMIT + 50)
+                    .map(|_| TcpStream::connect(address).expect("接続できる"))
+                    .collect();
+                let client = hello_from_address(address, "a");
+                (silent, client, Instant::now())
+            });
+            let stream = a.wait(&mut within(LIMIT)).expect("待てる");
+            let (_silent, client, started) = connecting.join().expect("スレッドが終わる");
+            assert!(is_from(stream.as_ref(), &client));
+            (stream, started)
+        });
+
+        assert!(stream.is_some());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn silent_connection_does_not_delay_the_worker_that_did_not_accept_it() {
         let listener = Listener::new().expect("待てる");
         let a = listener.expect(b"a".to_vec());
         let b = listener.expect(b"b".to_vec());
-        // 何も送らない接続を先に受け付けた側は、合言葉を待つ(最長 HELLO_TIMEOUT)
+        // 何も送らない接続が先に届いても、どちらの側も待たされない
         let silent = TcpStream::connect(listener.address()).expect("接続できる");
         let client_a = hello_from(&listener, "a");
         let client_b = hello_from(&listener, "b");
@@ -1386,9 +1697,9 @@ mod tests {
                     stream.expect("待てる")
                 })
             });
-            // もう一方は、合言葉を待っている間に、自分の接続を受け取って終わる
+            // どちらも、何も送らない接続を閉じる前に、自分の接続を受け取って終わる
             let first = finished.recv_timeout(Duration::from_secs(2));
-            // 何も送らない接続を閉じて、合言葉を待っている側を先に進める
+            // 何も送らない接続を閉じる
             drop(silent);
             let [of_a, of_b] = threads.map(|t| t.join().expect("スレッドが終わる"));
             (of_a, of_b, first)

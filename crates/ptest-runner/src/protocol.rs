@@ -11,6 +11,11 @@ pub enum Command {
     Init {
         bootstrap: Option<PathBuf>,
         fail_on_warning: bool,
+        /// 組が失敗したら、同じテスト関数の残りの組を始めずに `Done` を返すか(`--fail-fast`)。
+        fail_fast: bool,
+        /// `#[Isolated]` のテスト用のプロセスか。テストの境界の循環参照の回収を省かない(テスト関数1つで
+        /// 終わるので、省いた回収を持ち越す先が無い)。
+        isolated: bool,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -67,6 +72,8 @@ impl Command {
             Command::Init {
                 bootstrap,
                 fail_on_warning,
+                fail_fast,
+                isolated,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -74,6 +81,8 @@ impl Command {
                     bootstrap.as_deref().map_or(Value::Null, path_value),
                 ),
                 ("fail_on_warning", Value::Bool(*fail_on_warning)),
+                ("fail_fast", Value::Bool(*fail_fast)),
+                ("isolated", Value::Bool(*isolated)),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),
@@ -147,12 +156,15 @@ pub enum Reply {
     Ready,
     /// テストファイルを読み込んだ。
     Loaded,
-    /// 準備ファイルかテストファイルの読み込みで、例外が投げられた。`failures` は、省いた循環参照の回収が
-    /// 残っている間の読み込みで、前のテストのデストラクタが起こしたかもしれない失敗(読み込みを止めた
-    /// 例外を含む)。空でなければ、本体はそれをこのワーカーの前の結果に足し、新しいワーカーで読み込み直す。
+    /// 準備ファイルかテストファイルの読み込みで、例外か fatal error が起きた。`failure` は、その読み込みの
+    /// 失敗(種別は `load`)。fatal error では `fatal` が true で、`failure` の場所は fatal error の場所。
+    /// ワーカーはこの後に終わる。`failures` は、省いた循環参照の回収が残っている間の読み込みで、前の
+    /// テストのデストラクタが起こしたかもしれない失敗(読み込みを止めた例外を含む)。空でなければ、本体は
+    /// それをこのワーカーの前の結果に足し、新しいワーカーで読み込み直す。
     LoadFailed {
-        message: Vec<u8>,
+        failure: Failure,
         failures: Vec<Failure>,
+        fatal: bool,
     },
     /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
     Cases { labels: Vec<Vec<u8>> },
@@ -200,6 +212,10 @@ pub enum FailureKind {
     Setup,
     Cleanup,
     Data,
+    /// テストファイルの読み込みに失敗した。
+    Load,
+    /// 上限時間を超えた。本体だけが作る。
+    Timeout,
     /// ワーカーが結果を返さずに終わった。本体だけが作る。
     Crash,
     /// テストが、ptest の仕組みを元どおりにできない状態を残した。
@@ -217,6 +233,8 @@ impl FailureKind {
             FailureKind::Setup => "setup",
             FailureKind::Cleanup => "cleanup",
             FailureKind::Data => "data",
+            FailureKind::Load => "load",
+            FailureKind::Timeout => "timeout",
             FailureKind::Crash => "crash",
             FailureKind::Harness => "harness",
         }
@@ -232,6 +250,7 @@ impl FailureKind {
             FailureKind::Setup,
             FailureKind::Cleanup,
             FailureKind::Data,
+            FailureKind::Load,
             FailureKind::Harness,
         ]
         .into_iter()
@@ -369,7 +388,11 @@ impl Reply {
             b"ready" => Ok(Reply::Ready),
             b"loaded" => Ok(Reply::Loaded),
             b"load_failed" => Ok(Reply::LoadFailed {
-                message: bytes(value, "message")?,
+                failure: failure(value.get("failure").ok_or_else(|| invalid("failure"))?)?,
+                fatal: match value.get("fatal") {
+                    None => false,
+                    Some(fatal) => fatal.as_bool().ok_or_else(|| invalid("fatal"))?,
+                },
                 failures: match value.get("failures") {
                     None => Vec::new(),
                     Some(failures) => failures
@@ -688,13 +711,19 @@ mod tests {
 
     #[test]
     fn load_failure_may_carry_failures_of_destructors_of_earlier_tests() {
-        let plain = Value::map(vec![
-            ("type", Value::str("load_failed")),
-            ("message", Value::str("m")),
-        ]);
+        let load = || {
+            (
+                "failure",
+                Value::map(vec![
+                    ("kind", Value::str("load")),
+                    ("message", Value::str("m")),
+                ]),
+            )
+        };
+        let plain = Value::map(vec![("type", Value::str("load_failed")), load()]);
         let carrying = Value::map(vec![
             ("type", Value::str("load_failed")),
-            ("message", Value::str("m")),
+            load(),
             (
                 "failures",
                 Value::list(vec![Value::map(vec![
@@ -714,6 +743,32 @@ mod tests {
         assert!(none.is_empty());
         assert_eq!(some.len(), 1);
         assert_eq!(some[0].kind, FailureKind::Cleanup);
+    }
+
+    #[test]
+    fn load_failure_carries_its_failure_and_whether_it_was_a_fatal_error() {
+        let value = Value::map(vec![
+            ("type", Value::str("load_failed")),
+            (
+                "failure",
+                Value::map(vec![
+                    ("kind", Value::str("load")),
+                    ("message", Value::str("Fatal error: m")),
+                    ("file", Value::str("/p/t.php")),
+                    ("line", Value::Int(6)),
+                ]),
+            ),
+            ("fatal", Value::Bool(true)),
+        ]);
+
+        let Reply::LoadFailed { failure, fatal, .. } = Reply::from_value(&value).unwrap() else {
+            panic!();
+        };
+
+        assert_eq!(failure.kind, FailureKind::Load);
+        assert_eq!(FailureKind::Load.as_str(), "load");
+        assert_eq!(failure.place.map(|p| p.line), Some(6));
+        assert!(fatal);
     }
 
     #[test]

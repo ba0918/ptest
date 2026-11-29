@@ -57,6 +57,8 @@ impl Project {
             .send(&Command::Init {
                 bootstrap,
                 fail_on_warning,
+                fail_fast: false,
+                isolated: false,
             })
             .expect("指示を送れる");
         let deadline = deadline(&worker);
@@ -263,6 +265,7 @@ fn describe(error: &WorkerError) -> String {
         }
         WorkerError::Spawn(e) | WorkerError::Io(e) => e.to_string(),
         WorkerError::Protocol(e) => e.reason.clone(),
+        WorkerError::TimedOut => "timed out".to_owned(),
     }
 }
 
@@ -603,11 +606,17 @@ fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
         .send(&Command::Init {
             bootstrap: Some(bootstrap),
             fail_on_warning: true,
+            fail_fast: false,
+            isolated: false,
         })
         .expect("指示を送れる");
     let reply = worker.receive().expect("返事がある");
 
-    let Reply::LoadFailed { message, .. } = reply else {
+    let Reply::LoadFailed {
+        failure: Failure { message, .. },
+        ..
+    } = reply
+    else {
         panic!("{reply:?}");
     };
     assert!(
@@ -1525,6 +1534,8 @@ fn exception_thrown_while_loading_is_reported() {
         .send(&Command::Init {
             bootstrap: None,
             fail_on_warning: true,
+            fail_fast: false,
+            isolated: false,
         })
         .unwrap();
     assert_eq!(worker.receive().unwrap(), Reply::Ready);
@@ -1532,7 +1543,11 @@ fn exception_thrown_while_loading_is_reported() {
     worker.send(&Command::Load(file)).unwrap();
     let reply = worker.receive().unwrap();
 
-    let Reply::LoadFailed { message, .. } = reply else {
+    let Reply::LoadFailed {
+        failure: Failure { message, .. },
+        ..
+    } = reply
+    else {
         panic!("{reply:?}");
     };
     assert!(String::from_utf8_lossy(&message).contains("読み込み"));

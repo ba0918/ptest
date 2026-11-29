@@ -149,34 +149,7 @@ pub fn check_for_run(
             })
         })
         .collect();
-    let problems: Vec<Problem> = files
-        .iter()
-        .flat_map(|file| {
-            file.tests
-                .iter()
-                .filter(|test| test.skip_reason.is_none())
-                .filter_map(|test| {
-                    let line = test.isolated?;
-                    Some(Problem::new(
-                        ProblemKind::Attribute,
-                        format!(
-                            "{} の #[Isolated] は、この版の ptest run ではまだ実行できません。#[Isolated] を外すか、パスか --filter でこのテストを対象から外してください。",
-                            test.id
-                        ),
-                        vec![Location {
-                            file: file.path.clone(),
-                            line,
-                        }],
-                    ))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    if problems.is_empty() {
-        Ok(files)
-    } else {
-        Err(problems)
-    }
+    Ok(files)
 }
 
 /// テスト関数を、`--filter` で絞り込んで実行の形にする。対象の組が無ければ `None`。
@@ -1430,27 +1403,15 @@ mod tests {
     }
 
     #[test]
-    fn isolated_test_to_run_is_an_attribute_error_at_the_attribute() {
+    fn isolated_test_to_run_carries_the_line_of_its_attribute() {
         let project = Project::new().file(
             "tests/a.php",
             &format!("{TEST_USE}#[Test]\n#[Isolated]\nfunction alone(): void {{}}\n#[Test] function other(): void {{}}\n"),
         );
 
-        let problems = run_files(&project, &[], None).unwrap_err();
+        let files = run_files(&project, &[], None).unwrap();
 
-        assert_eq!(kinds(&problems), vec![ProblemKind::Attribute]);
-        assert_eq!(problems[0].locations, vec![at("tests/a.php", 4)]);
-    }
-
-    #[test]
-    fn isolated_test_that_is_skipped_or_filtered_out_is_not_an_error() {
-        let project = Project::new().file(
-            "tests/a.php",
-            &format!("{TEST_USE}#[Test, Isolated, Skip('理由')] function skipped(): void {{}}\n#[Test, Isolated] function alone(): void {{}}\n#[Test] function other(): void {{}}\n"),
-        );
-
-        assert!(run_files(&project, &[], Some("other")).is_ok());
-        let problems = run_files(&project, &[], Some("skipped")).err();
-        assert_eq!(problems, None);
+        let isolated: Vec<Option<u32>> = files[0].tests.iter().map(|t| t.isolated).collect();
+        assert_eq!(isolated, vec![Some(4), None]);
     }
 }

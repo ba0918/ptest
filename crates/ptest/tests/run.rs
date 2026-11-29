@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_true, fail};\n";
+const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_false, assert_true, fail};\n";
 
 struct Project {
     dir: tempfile::TempDir,
@@ -354,38 +354,15 @@ fn nothing_but_json_lines_reach_stdout_when_tests_and_the_bootstrap_print() {
 }
 
 #[test]
-fn fail_fast_and_coverage_are_usage_errors_for_now() {
+fn coverage_is_a_usage_error_for_now() {
     let project = Project::new().tests("A", "#[Test] function a(): void { assert_true(true); }\n");
 
-    for option in ["--fail-fast", "--coverage"] {
-        let (lines, code) = project.jsonl(&[option]);
-
-        assert_eq!(lines.len(), 1, "{option}: {lines:?}");
-        assert_eq!(lines[0]["type"], "error");
-        assert_eq!(lines[0]["kind"], "usage");
-        assert_eq!(code, Some(2));
-    }
-}
-
-#[test]
-fn isolated_test_to_run_is_an_attribute_error_and_nothing_runs() {
-    let project = Project::new().tests(
-        "A",
-        "#[Test]\n#[Isolated]\nfunction alone(): void { assert_true(true); }\n\
-         #[Test] function writes(): void { file_put_contents(__DIR__ . '/../ran', 'x'); assert_true(true); }\n",
-    );
-
-    let (lines, code) = project.jsonl(&[]);
+    let (lines, code) = project.jsonl(&["--coverage"]);
 
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["type"], "error");
-    assert_eq!(lines[0]["kind"], "attribute");
-    assert_eq!(
-        lines[0]["locations"],
-        serde_json::json!([{"file": "tests/A.php", "line": 6}])
-    );
+    assert_eq!(lines[0]["kind"], "usage");
     assert_eq!(code, Some(2));
-    assert!(!project.dir.path().join("ran").exists());
 }
 
 #[test]
@@ -805,6 +782,7 @@ fn bootstrap_that_fails_in_a_worker_started_again_stops_the_run_after_the_earlie
     let errors = of_type(&lines, "error");
     assert_eq!(errors.len(), 1, "{lines:?}");
     assert_eq!(lines.last(), Some(errors[0]));
+    assert_eq!(errors[0]["kind"], "bootstrap");
     let message = errors[0]["message"].as_str().expect("文字列");
     assert!(message.contains("二度目の準備ファイル"), "{message}");
     assert!(of_type(&lines, "summary").is_empty());
@@ -1598,10 +1576,16 @@ fn text_pre_run_error_goes_to_stderr_and_stdout_stays_empty() {
 
 #[test]
 fn text_abort_goes_to_stderr_without_the_summary() {
-    let project = Project::new().tests(
-        "A",
-        "throw new \\RuntimeException('読み込みの例外');\n#[Test] function exits(): void { assert_true(true); }\n",
-    );
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nthrow new \\RuntimeException('準備ファイルの例外');\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function exits(): void { assert_true(true); }\n",
+        );
 
     let (stdout, stderr, code) = text(&project, &[]);
 
@@ -1645,76 +1629,315 @@ fn text_abort_still_shows_the_tests_that_failed_before_it() {
     assert_eq!(code, Some(2));
 }
 
-#[test]
-fn bootstrap_that_throws_stops_the_run_with_one_internal_error() {
-    let project = Project::new()
+/// 準備ファイル `tests/bootstrap.php` の中身が `$bootstrap` のプロジェクト。テストは、実行されると
+/// `ran` を作る。
+fn project_with_bootstrap(bootstrap: &str) -> Project {
+    Project::new()
         .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
-        .file(
-            "tests/bootstrap.php",
-            "<?php\nthrow new \\RuntimeException('準備ファイルの例外');\n",
-        )
+        .file("tests/bootstrap.php", &format!("<?php\n{bootstrap}\n"))
         .tests(
             "A",
-            "#[Test] function a(): void { fail('実行されない'); }\n",
-        );
-
-    let (lines, code) = project.jsonl(&[]);
-
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["type"], "error");
-    assert_eq!(lines[0]["kind"], "internal");
-    assert!(
-        lines[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("準備ファイルの例外")
-    );
-    assert_eq!(code, Some(2));
+            "#[Test] function a(): void { touch('ran'); fail('実行されない'); }\n",
+        )
 }
 
 #[test]
-fn output_of_a_bootstrap_or_a_test_file_that_throws_reaches_stderr_and_the_error() {
-    let bootstrap = Project::new()
+fn bootstrap_that_fails_stops_the_run_with_one_bootstrap_error_at_where_it_failed() {
+    for (name, bootstrap, line, message) in [
+        (
+            "exception",
+            "\nthrow new \\RuntimeException('準備ファイルの例外');",
+            3,
+            "準備ファイルの例外",
+        ),
+        (
+            "fatal",
+            "interface I { function m(); }\nclass C implements I {}",
+            3,
+            "abstract method",
+        ),
+        ("exit", "exit(3);", 1, "終了コード 3"),
+    ] {
+        let project = project_with_bootstrap(bootstrap);
+
+        let (lines, code) = project.jsonl(&[]);
+
+        assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+        assert_eq!(lines[0]["type"], "error", "{name}");
+        assert_eq!(lines[0]["kind"], "bootstrap", "{name}: {}", lines[0]);
+        assert_eq!(
+            lines[0]["locations"],
+            serde_json::json!([{"file": "tests/bootstrap.php", "line": line}]),
+            "{name}"
+        );
+        let text = lines[0]["message"].as_str().expect("文字列");
+        assert!(text.contains(message), "{name}: {text}");
+        assert_no_absolute_root(&project, &lines);
+        assert!(!project.dir.path().join("ran").exists(), "{name}");
+        assert_eq!(code, Some(2), "{name}");
+    }
+}
+
+#[test]
+fn output_of_a_bootstrap_that_throws_reaches_stderr_and_the_error() {
+    let project = Project::new()
         .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
         .file(
             "tests/bootstrap.php",
             "<?php\necho \"bootstrap says\\n\";\nthrow new \\RuntimeException('準備ファイルの例外');\n",
         )
         .tests("A", "#[Test] function a(): void { fail('実行されない'); }\n");
-    let test_file = Project::new().tests(
-        "A",
-        "echo \"test file says\\n\";\nthrow new \\RuntimeException('読み込みの例外');\n#[Test] function a(): void { fail('実行されない'); }\n",
-    );
 
-    for (project, said) in [(bootstrap, "bootstrap says"), (test_file, "test file says")] {
-        let (lines, code, stderr) = project.jsonl_with_stderr(&[]);
+    let (lines, code, stderr) = project.jsonl_with_stderr(&[]);
 
-        assert_eq!(code, Some(2));
-        assert!(stderr.contains(said), "{said}: {stderr}");
-        let message = lines[0]["message"].as_str().expect("文字列");
-        assert!(message.contains(said), "{said}: {message}");
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("bootstrap says"), "{stderr}");
+    let message = lines[0]["message"].as_str().expect("文字列");
+    assert!(message.contains("bootstrap says"), "{message}");
+}
+
+#[test]
+fn output_of_a_test_file_that_fails_to_load_reaches_stderr_and_not_stdout() {
+    for top in [
+        "throw new \\RuntimeException('読み込みの例外');",
+        "exit(3);",
+    ] {
+        let project = Project::new().tests(
+            "A",
+            &format!("echo \"test file says\\n\";\n{top}\n#[Test] function a(): void {{ fail('実行されない'); }}\n"),
+        );
+
+        let output = project.run(&["--format", "jsonl"]);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("test file says"), "{top}: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(!stdout.contains("test file says"), "{top}: {stdout}");
+        assert_eq!(output.status.code(), Some(1), "{top}");
+    }
+}
+
+/// 読み込みの最上位で `$top` を実行するファイル `A`(テスト2件)と、成功するテストのファイル `B`。
+fn project_whose_file_fails_to_load(top: &str) -> Project {
+    Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{top}\n#[Test] function one(): void {{ fail('実行されない'); }}\n\
+                 #[Test] function two(): void {{ fail('実行されない'); }}\n"
+            ),
+        )
+        .tests(
+            "B",
+            "#[Test] function passes(): void { assert_true(true); }\n",
+        )
+}
+
+#[test]
+fn every_test_of_a_file_that_fails_to_load_is_a_load_failure_and_the_next_file_runs() {
+    for (name, top, message) in [
+        (
+            "exception",
+            "throw new \\RuntimeException('読み込みの例外');",
+            "読み込みの例外",
+        ),
+        ("exit", "exit(3);", "終了コード 3"),
+        (
+            "fatal",
+            "interface I { function m(); }\nclass C implements I {}",
+            "abstract method",
+        ),
+    ] {
+        let project = project_whose_file_fails_to_load(top);
+
+        let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+        assert!(of_type(&lines, "error").is_empty(), "{name}: {lines:?}");
+        for id in ["T\\A\\one", "T\\A\\two"] {
+            let line = test_line(&lines, id);
+            assert_eq!(line["status"], "failed", "{name}: {line}");
+            assert_eq!(kinds(line), vec!["load"], "{name}: {line}");
+            let text = line["failures"][0]["message"].as_str().expect("文字列");
+            assert!(text.contains(message), "{name}: {text}");
+        }
+        assert_eq!(test_line(&lines, "T\\B\\passes")["status"], "passed");
+        let summary = consistent_summary(&lines);
+        assert_eq!(summary["total"], 3, "{name}");
+        assert_eq!(summary["failed"], 2, "{name}");
+        assert_eq!(summary["workers"], 1, "{name}");
+        assert_no_absolute_root(&project, &lines);
+        assert_eq!(code, Some(1), "{name}");
     }
 }
 
 #[test]
-fn test_file_that_throws_while_loading_stops_the_run_with_one_internal_error() {
+fn load_failure_by_an_exception_points_at_where_it_was_thrown() {
+    let project =
+        project_whose_file_fails_to_load("throw new \\RuntimeException('読み込みの例外');");
+
+    let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+    let failure = &test_line(&lines, "T\\A\\one")["failures"][0];
+    assert_eq!(failure["file"], "tests/A.php", "{failure}");
+    assert_eq!(failure["line"], 5, "{failure}");
+    assert!(failure["trace"].is_array(), "{failure}");
+}
+
+#[test]
+fn load_failure_by_exit_or_a_fatal_error_has_no_place_and_a_fatal_error_names_it_in_the_message() {
+    for (name, top) in [
+        ("exit", "exit(3);"),
+        (
+            "fatal",
+            "interface I { function m(); }\nclass C implements I {}",
+        ),
+    ] {
+        let project = project_whose_file_fails_to_load(top);
+
+        let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+        let failure = &test_line(&lines, "T\\A\\one")["failures"][0];
+        assert!(failure.get("file").is_none(), "{name}: {failure}");
+        if name == "fatal" {
+            let message = failure["message"].as_str().expect("文字列");
+            assert!(message.contains("tests/A.php:6"), "{message}");
+        }
+    }
+}
+
+#[test]
+fn fatal_error_while_loading_does_not_reach_stdout_outside_the_failure() {
+    let project =
+        project_whose_file_fails_to_load("interface I { function m(); }\nclass C implements I {}");
+
+    let output = project.run(&["--format", "jsonl", "--workers", "1"]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let value: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}"));
+        assert_ne!(value["type"], "error", "{line}");
+    }
+    assert!(!stdout.contains("Stack trace"), "{stdout}");
+}
+
+#[test]
+fn cases_of_a_file_that_fails_to_load_are_one_failure_each_and_cases_from_is_one_without_a_key() {
     let project = Project::new().tests(
         "A",
-        "throw new \\RuntimeException('読み込みの例外');\n#[Test] function a(): void { fail('実行されない'); }\n",
+        "function rows(): array { return [[1], [2]]; }\n\
+         throw new \\RuntimeException('読み込みの例外');\n\
+         #[Test, Cases(['a' => [1], 'b' => [2], 'c' => [3]])] function listed(int $x): void { assert_true(true); }\n\
+         #[Test, CasesFrom('rows')] function from(int $x): void { assert_true(true); }\n",
     );
 
-    let (lines, code) = project.jsonl(&[]);
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
 
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["kind"], "internal");
-    assert!(
-        lines[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("読み込みの例外")
+    for id in [
+        "T\\A\\listed[a]",
+        "T\\A\\listed[b]",
+        "T\\A\\listed[c]",
+        "T\\A\\from",
+    ] {
+        assert_eq!(kinds(test_line(&lines, id)), vec!["load"], "{id}");
+    }
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["total"], 4);
+    assert_eq!(summary["failed"], 4);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn tests_after_a_crash_whose_file_fails_to_load_again_are_load_failures() {
+    let project = Project::new()
+        .tests(
+            "A",
+            "if (file_exists('crashed')) { throw new \\RuntimeException('二度目の読み込み'); }\n\
+             #[Test] function first(): void { assert_true(true); }\n\
+             #[Test, Cases(['a' => [1], 'b' => [2], 'c' => [3]])] function listed(int $x): void { if ($x === 1) { touch('crashed'); exit(1); } assert_true(true); }\n\
+             #[Test] function last(): void { assert_true(true); }\n",
+        )
+        .tests("B", "#[Test] function passes(): void { assert_true(true); }\n");
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(test_line(&lines, "T\\A\\first")["status"], "passed");
+    assert_eq!(kinds(test_line(&lines, "T\\A\\listed[a]")), vec!["crash"]);
+    for id in ["T\\A\\listed[b]", "T\\A\\listed[c]", "T\\A\\last"] {
+        let line = test_line(&lines, id);
+        assert_eq!(kinds(line), vec!["load"], "{line}");
+    }
+    assert_eq!(test_line(&lines, "T\\B\\passes")["status"], "passed");
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["total"], 6);
+    assert_eq!(summary["failed"], 4);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn file_that_fails_to_load_while_collections_are_skipped_explains_that_on_its_first_test() {
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+                leaves_loop("")
+            ),
+        )
+        .tests(
+            "B",
+            "throw new \\RuntimeException('読み込みの例外');\n\
+             #[Test] function one(): void { assert_true(true); }\n\
+             #[Test] function two(): void { assert_true(true); }\n",
+        );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(
+        test_line(&lines, "T\\A\\last")["status"],
+        "passed",
+        "{lines:?}"
     );
-    assert!(of_type(&lines, "summary").is_empty());
-    assert_eq!(code, Some(2));
+    let one = test_line(&lines, "T\\B\\one");
+    assert_eq!(kinds(one), vec!["load"]);
+    let message = one["failures"][0]["message"].as_str().expect("文字列");
+    assert!(message.contains("省いて"), "{message}");
+    assert_eq!(kinds(test_line(&lines, "T\\B\\two")), vec!["load"]);
+    assert_eq!(consistent_summary(&lines)["total"], 5);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn file_whose_load_fails_again_on_a_new_worker_after_a_destructor_ran_in_it_is_a_load_failure() {
+    // 読み込みの中で自動の回収が動き、前のファイルのテストのデストラクタも動く。読み込みは、新しい
+    // ワーカーでも例外で止まる
+    let fill = "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; }";
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{WARM}{}#[Test] function after(): void {{ assert_true(true); }}\n",
+                leaves_loop("fail('from destructor');")
+            ),
+        )
+        .tests(
+            "B",
+            &format!(
+                "{fill}\nthrow new \\RuntimeException('読み込みの例外');\n#[Test] function end(): void {{ assert_true(true); }}\n"
+            ),
+        );
+
+    let (lines, code, stderr) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert!(of_type(&lines, "error").is_empty(), "{lines:?} {stderr}");
+    let end = test_line(&lines, "T\\B\\end");
+    assert_eq!(kinds(end), vec!["load"], "{end}");
+    let message = end["failures"][0]["message"].as_str().expect("文字列");
+    assert!(message.contains("読み込みの例外"), "{message}");
+    assert_no_absolute_root(&project, &lines);
+    assert_eq!(consistent_summary(&lines)["total"], 4);
+    assert_eq!(code, Some(1));
 }
 
 fn php_has_pcntl() -> bool {
@@ -2061,6 +2284,21 @@ fn leaves_loop(destructor: &str) -> String {
         "final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ {destructor} }} }}\n\
          #[Test] function leaves(): void {{ new Loop(); assert_true(true); }}\n"
     )
+}
+
+/// 出力の行のどこにも、プロジェクトのルートの絶対パスが無いこと。
+fn assert_no_absolute_root(project: &Project, lines: &[Value]) {
+    let roots = [
+        project.dir.path().to_path_buf(),
+        fs::canonicalize(project.dir.path()).expect("ルートを解決できる"),
+    ];
+    for line in lines {
+        let text = line.to_string();
+        for root in &roots {
+            let root = root.to_str().expect("UTF-8");
+            assert!(!text.contains(root), "{text}");
+        }
+    }
 }
 
 /// 省いた回収の後に表に出た失敗の説明に、省いたことと、省いた範囲の最初のテストが書かれていること。
@@ -2454,6 +2692,7 @@ fn destructor_run_by_outside_code_that_fills_the_root_buffer(place: &str, destru
     let message = failure["message"].as_str().expect("文字列");
     assert!(message.contains("from destructor"), "{name}: {message}");
     assert_names_skipped_range(&failure["message"], "T\\A\\leaves");
+    assert_no_absolute_root(&project, &lines);
     assert_eq!(consistent_summary(&lines)["total"], 4, "{name}");
     assert_eq!(code, Some(1), "{name}");
 }
@@ -2748,4 +2987,1111 @@ fn suppressed_excluded_and_deprecated_after_the_test_removed_every_handler_fail_
     }
     assert_eq!(consistent_summary(&lines)["deprecations"], 1);
     assert_eq!(code, Some(0));
+}
+
+/// 上限時間を 1 秒にした設定。
+const ONE_SECOND: &str = "timeout = 1\n";
+
+#[test]
+fn test_over_the_time_limit_is_a_timeout_and_the_next_test_runs_on_a_new_worker() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        "#[Test] function first(): void { assert_true(true); }\n\
+         #[Test] function loops(): void { file_put_contents('loops-pid', (string) getmypid()); echo 'before the loop'; while (true) {} }\n\
+         #[Test] function third(): void { file_put_contents('third-pid', (string) getmypid()); assert_true(true); }\n",
+    );
+
+    let started = Instant::now();
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(test_line(&lines, "T\\A\\first")["status"], "passed");
+    let loops = test_line(&lines, "T\\A\\loops");
+    assert_eq!(kinds(loops), vec!["timeout"], "{loops}");
+    assert!(loops["failures"][0].get("file").is_none(), "{loops}");
+    assert_eq!(loops["output"], "before the loop");
+    assert_eq!(test_line(&lines, "T\\A\\third")["status"], "passed");
+    let read =
+        |name: &str| fs::read_to_string(project.dir.path().join(name)).expect("書かれている");
+    let (loops_pid, third_pid) = (read("loops-pid"), read("third-pid"));
+    assert_ne!(loops_pid, third_pid, "同じワーカーで続けた");
+    assert!(
+        !Path::new(&format!("/proc/{loops_pid}")).exists(),
+        "止めたワーカー {loops_pid} が残っている"
+    );
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["workers"], 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_that_ignores_sigterm_is_stopped_at_the_time_limit() {
+    if !php_has_pcntl() {
+        return;
+    }
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        "#[Test] function ignores(): void { pcntl_signal(SIGTERM, SIG_IGN); while (true) { pcntl_signal_dispatch(); } }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\ignores")), vec!["timeout"]);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_over_the_time_limit_with_a_child_holding_its_stdout_does_not_keep_the_run_waiting() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        "#[Test] function spawns(): void { $p = proc_open(['sleep', '30'], [1 => STDOUT], $pipes); file_put_contents('child-pid', (string) proc_get_status($p)['pid']); while (true) {} }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+
+    let started = Instant::now();
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+    let elapsed = started.elapsed();
+
+    if let Ok(pid) = fs::read_to_string(project.dir.path().join("child-pid")) {
+        let _ignored = Command::new("kill").arg(pid.trim()).status();
+    }
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    assert_eq!(kinds(test_line(&lines, "T\\A\\spawns")), vec!["timeout"]);
+    assert_eq!(consistent_summary(&lines)["passed"], 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn destructor_that_does_not_end_after_the_test_is_a_timeout_of_that_test() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "{}#[Test] function next(): void {{ assert_true(true); }}\n",
+            leaves_loop("while (true) {}")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\leaves")), vec!["timeout"]);
+    assert_eq!(test_line(&lines, "T\\A\\next")["status"], "passed");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn time_limit_is_counted_for_each_case() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        "#[Test, Cases([[1], [2], [3]])] function half(int $x): void { usleep(500000); assert_true(true); }\n\
+         function rows(): array { return [[1], [2], [3]]; }\n\
+         #[Test, CasesFrom('rows')] function from(int $x): void { usleep(500000); assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 6, "{lines:?}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn test_over_the_time_limit_while_collections_are_skipped_explains_that_in_its_timeout() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function loops(): void {{ while (true) {{}} }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let loops = test_line(&lines, "T\\A\\loops");
+    assert_eq!(kinds(loops), vec!["timeout"]);
+    let message = loops["failures"][0]["message"].as_str().expect("文字列");
+    assert!(message.contains("省いて"), "{message}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn collection_carried_over_past_the_last_test_that_does_not_end_adds_a_timeout_to_that_test() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+            leaves_loop("while (true) {}")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let last = test_line(&lines, "T\\A\\last");
+    assert_eq!(kinds(last), vec!["timeout"], "{last}");
+    let message = last["failures"][0]["message"].as_str().expect("文字列");
+    assert!(message.contains("持ち越した"), "{message}");
+    assert_eq!(consistent_summary(&lines)["failed"], 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_file_whose_load_does_not_end_is_a_load_failure_of_each_test_and_the_next_file_runs() {
+    let project = Project::new()
+        .file("ptest.toml", ONE_SECOND)
+        .tests(
+            "A",
+            "while (true) {}\n#[Test] function one(): void { assert_true(true); }\n\
+             #[Test] function two(): void { assert_true(true); }\n",
+        )
+        .tests(
+            "B",
+            "#[Test] function passes(): void { assert_true(true); }\n",
+        );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    for id in ["T\\A\\one", "T\\A\\two"] {
+        let line = test_line(&lines, id);
+        assert_eq!(kinds(line), vec!["load"], "{line}");
+        let message = line["failures"][0]["message"].as_str().expect("文字列");
+        assert!(message.contains("上限時間"), "{message}");
+    }
+    assert_eq!(test_line(&lines, "T\\B\\passes")["status"], "passed");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn bootstrap_that_does_not_end_stops_the_run_with_a_bootstrap_error() {
+    let project = project_with_bootstrap("while (true) {}");
+    fs::write(
+        project.dir.path().join("ptest.toml"),
+        format!("bootstrap = \"tests/bootstrap.php\"\n{ONE_SECOND}"),
+    )
+    .expect("ファイルを書ける");
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["kind"], "bootstrap");
+    assert_eq!(
+        lines[0]["locations"],
+        serde_json::json!([{"file": "tests/bootstrap.php", "line": 1}])
+    );
+    let message = lines[0]["message"].as_str().expect("文字列");
+    assert!(message.contains("上限時間"), "{message}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn cases_from_function_that_does_not_end_is_a_data_failure_of_the_test_without_a_key() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        "function rows(): array { while (true) {} }\n\
+         #[Test, CasesFrom('rows')] function from(int $x): void { assert_true(true); }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    let from = test_line(&lines, "T\\A\\from");
+    assert_eq!(kinds(from), vec!["data"], "{from}");
+    let message = from["failures"][0]["message"].as_str().expect("文字列");
+    assert!(message.contains("上限時間"), "{message}");
+    assert_eq!(test_line(&lines, "T\\A\\next")["status"], "passed");
+    assert_eq!(consistent_summary(&lines)["total"], 2);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_that_keeps_raising_deprecations_or_writing_is_still_stopped_at_the_time_limit() {
+    for (name, body) in [
+        (
+            "deprecations",
+            "while (true) { trigger_error('old', E_USER_DEPRECATED); }",
+        ),
+        ("output", "while (true) { echo str_repeat('x', 65536); }"),
+    ] {
+        let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+            "A",
+            &format!("#[Test] function keeps(): void {{ {body} }}\n"),
+        );
+
+        let started = Instant::now();
+        let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{name}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            kinds(test_line(&lines, "T\\A\\keeps")),
+            vec!["timeout"],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn remaining_cases_are_data_failures_when_calling_the_function_again_does_not_end() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        "function rows(): array { if (file_exists('crashed')) { while (true) {} } return [[1], [2], [3]]; }\n\
+         #[Test, CasesFrom('rows')] function from(int $x): void { if ($x === 1) { touch('crashed'); exit(1); } assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\from[0]")), vec!["crash"]);
+    for id in ["T\\A\\from[1]", "T\\A\\from[2]"] {
+        let line = test_line(&lines, id);
+        assert_eq!(kinds(line), vec!["data"], "{line}");
+        let message = line["failures"][0]["message"].as_str().expect("文字列");
+        assert!(message.contains("上限時間"), "{message}");
+    }
+    assert_eq!(consistent_summary(&lines)["total"], 3);
+    assert_eq!(code, Some(1));
+}
+
+/// 実行されると、プロジェクトのルートに `ran-{name}` を作って成功するテスト `name`。
+fn marks(name: &str) -> String {
+    format!("#[Test] function {name}(): void {{ touch('ran-{name}'); assert_true(true); }}\n")
+}
+
+fn ran(project: &Project, name: &str) -> bool {
+    project.dir.path().join(format!("ran-{name}")).exists()
+}
+
+/// 未実行の件数を確かめる。
+fn assert_counts(lines: &[Value], passed: u64, failed: u64, skipped: u64, not_run: u64) {
+    let summary = consistent_summary(lines);
+    assert_eq!(
+        [
+            &summary["passed"],
+            &summary["failed"],
+            &summary["skipped"],
+            &summary["not_run"]
+        ],
+        [passed, failed, skipped, not_run],
+        "{summary}"
+    );
+}
+
+#[test]
+fn fail_fast_starts_no_test_after_the_first_failure() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{}#[Test] function fails(): void {{ fail('x'); }}\n{}{}{}",
+            marks("one"),
+            marks("three"),
+            marks("four"),
+            marks("five")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert_counts(&lines, 1, 1, 0, 3);
+    assert!(ran(&project, "one"));
+    for name in ["three", "four", "five"] {
+        assert!(!ran(&project, name), "{name} が実行された");
+    }
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_with_several_workers_counts_every_test() {
+    let mut project = Project::new();
+    for file in ["A", "B", "C", "D"] {
+        let mut body = String::new();
+        for i in 0..5 {
+            body.push_str(&marks(&format!("{}{i}", file.to_lowercase())));
+        }
+        if file == "A" {
+            body.push_str("#[Test] function fails(): void { fail('x'); }\n");
+        }
+        project = project.tests(file, &body);
+    }
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "3"]);
+
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["total"], 21);
+    assert!(summary["failed"].as_u64() >= Some(1), "{summary}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_stops_at_a_crash_a_timeout_and_a_load_failure() {
+    for (name, body) in [
+        ("crash", "#[Test] function stops(): void { exit(1); }\n"),
+        (
+            "timeout",
+            "#[Test] function stops(): void { while (true) {} }\n",
+        ),
+        (
+            "warning",
+            "#[Test] function stops(): void { $a = []; $b = $a['x']; assert_true(true); }\n",
+        ),
+    ] {
+        let project = Project::new()
+            .file("ptest.toml", ONE_SECOND)
+            .tests("A", &format!("{}{body}{}", marks("one"), marks("after")))
+            .tests("B", &marks("other"));
+
+        let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+        assert_counts(&lines, 1, 1, 0, 2);
+        assert!(!ran(&project, "after"), "{name}");
+        assert!(!ran(&project, "other"), "{name}");
+        assert_eq!(code, Some(1), "{name}");
+    }
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "throw new \\RuntimeException('x');\n{}{}",
+                marks("one"),
+                marks("two")
+            ),
+        )
+        .tests("B", &marks("other"));
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert_counts(&lines, 0, 2, 0, 1);
+    assert!(!ran(&project, "other"));
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_while_a_collection_is_carried_over_still_reports_its_destructor_failure() {
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "{WARM}{}#[Test] function fails(): void {{ fail('本体'); }}\n",
+                leaves_loop("fail('from destructor');")
+            ),
+        )
+        .tests("B", &marks("other"));
+
+    let (lines, code, _) = project.jsonl_with_env(
+        &["--fail-fast", "--verbose", "--workers", "1"],
+        &SKIP_COLLECTIONS,
+    );
+
+    let fails = test_line(&lines, "T\\A\\fails");
+    assert_eq!(kinds(fails), vec!["assertion", "cleanup"], "{fails}");
+    assert!(!ran(&project, "other"));
+    assert_counts(&lines, 2, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_does_not_start_the_next_test_after_a_failure_held_while_collections_are_skipped() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "{WARM}{}#[Test] function fails(): void {{ fail('本体'); }}\n{}",
+            leaves_loop(""),
+            marks("next")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--fail-fast", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert!(!ran(&project, "next"));
+    assert_counts(&lines, 2, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_does_not_start_the_cases_after_a_failed_case() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test, Cases([[1], [2], [3], [4]])] function listed(int $x): void { touch(\"ran-listed-{$x}\"); assert_true($x !== 2); }\n\
+         function rows(): array { return [[1], [2], [3], [4]]; }\n\
+         #[Test, CasesFrom('rows')] function from(int $x): void { touch(\"ran-from-{$x}\"); assert_true($x !== 2); }\n",
+    );
+
+    for (filter, name) in [("listed", "listed"), ("from", "from")] {
+        let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1", "--filter", filter]);
+
+        assert_counts(&lines, 1, 1, 0, 2);
+        assert!(ran(&project, &format!("{name}-2")), "{name}");
+        for x in [3, 4] {
+            assert!(!ran(&project, &format!("{name}-{x}")), "{name}-{x}");
+        }
+        assert_eq!(code, Some(1));
+    }
+}
+
+#[test]
+fn fail_fast_counts_skipped_tests_before_the_failure_as_skipped_and_those_after_as_not_run() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "#[Test, Skip('先')] function before(): void {{}}\n{}\
+             #[Test] function fails(): void {{ fail('x'); }}\n\
+             #[Test, Skip('後')] function after(): void {{}}\n{}",
+            marks("one"),
+            marks("last")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--verbose", "--workers", "1"]);
+
+    assert_eq!(test_line(&lines, "T\\A\\before")["status"], "skipped");
+    assert!(
+        of_type(&lines, "test")
+            .iter()
+            .all(|l| l["id"] != "T\\A\\after"),
+        "{lines:?}"
+    );
+    assert_counts(&lines, 1, 1, 1, 2);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn text_after_fail_fast_shows_the_tests_not_run() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "#[Test] function fails(): void {{ fail('x'); }}\n{}{}",
+            marks("a"),
+            marks("b")
+        ),
+    );
+
+    let (stdout, _, code) = text(&project, &["--fail-fast", "--workers", "1"]);
+
+    assert!(stdout.contains("未実行 2"), "{stdout}");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn isolated_test_does_not_see_the_state_left_by_earlier_tests_and_leaves_none_for_later_ones() {
+    let project = Project::new().tests(
+        "A",
+        "final class Box { public static ?string $value = null; }\n\
+         #[Test] function sets(): void { Box::$value = 'from sets'; assert_true(true); }\n\
+         #[Test, Isolated] function alone(): void { assert_eq(null, Box::$value); Box::$value = 'from alone'; }\n\
+         #[Test] function reads(): void { assert_eq('from sets', Box::$value); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    for id in ["T\\A\\sets", "T\\A\\alone", "T\\A\\reads"] {
+        assert_eq!(test_line(&lines, id)["status"], "passed", "{id}: {lines:?}");
+    }
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn isolated_test_runs_in_another_process_with_the_ptest_worker_of_its_file() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function before(): void { file_put_contents('before', getmypid() . ' ' . getenv('PTEST_WORKER')); assert_true(true); }\n\
+         #[Test, Isolated] function alone(): void { file_put_contents('alone', getmypid() . ' ' . getenv('PTEST_WORKER')); assert_true(true); }\n\
+         #[Test, Isolated] function exits(): void { exit(1); }\n\
+         #[Test] function after(): void { file_put_contents('after', getmypid() . ' ' . getenv('PTEST_WORKER')); assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "2"]);
+
+    let read = |name: &str| -> Vec<String> {
+        fs::read_to_string(project.dir.path().join(name))
+            .expect("書かれている")
+            .split(' ')
+            .map(str::to_owned)
+            .collect()
+    };
+    let (before, alone, after) = (read("before"), read("alone"), read("after"));
+    assert_ne!(before[0], alone[0], "同じプロセスで実行した");
+    assert_eq!(before[0], after[0], "ファイルのワーカーが作り直された");
+    assert_eq!(before[1], alone[1]);
+    assert_eq!(kinds(test_line(&lines, "T\\A\\exits")), vec!["crash"]);
+    assert_eq!(test_line(&lines, "T\\A\\after")["status"], "passed");
+    let summary = consistent_summary(&lines);
+    assert_eq!(summary["workers"], 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn cases_of_an_isolated_test_run_in_one_process_that_calls_the_cases_from_function_once() {
+    let project = Project::new().tests(
+        "A",
+        "function rows(): array { file_put_contents('calls', getmypid() . \"\\n\", FILE_APPEND); return [[1], [2], [3]]; }\n\
+         #[Test, Isolated, CasesFrom('rows')] function from(int $x): void { file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND); assert_true(true); }\n\
+         #[Test, Isolated, Cases([[1], [2]])] function listed(int $x): void { file_put_contents('listed', getmypid() . \"\\n\", FILE_APPEND); assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    let read = |name: &str| -> Vec<String> {
+        fs::read_to_string(project.dir.path().join(name))
+            .expect("書かれている")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    let (calls, pids, listed) = (read("calls"), read("pids"), read("listed"));
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(pids, vec![calls[0].clone(); 3]);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0], listed[1]);
+    assert_ne!(listed[0], calls[0]);
+    assert_eq!(consistent_summary(&lines)["passed"], 5);
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn isolated_case_that_exits_is_a_crash_and_the_remaining_cases_run_in_a_new_process() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test, Isolated, Cases([[1], [2], [3]])] function each(int $x): void { if ($x === 2) { exit(1); } assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(test_line(&lines, "T\\A\\each[0]")["status"], "passed");
+    assert_eq!(kinds(test_line(&lines, "T\\A\\each[1]")), vec!["crash"]);
+    assert_eq!(test_line(&lines, "T\\A\\each[2]")["status"], "passed");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn isolated_test_over_the_time_limit_is_a_timeout() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "{}#[Test, Isolated] function loops(): void {{ while (true) {{}} }}\n{}",
+            marks("before"),
+            marks("after")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\loops")), vec!["timeout"]);
+    assert_eq!(test_line(&lines, "T\\A\\after")["status"], "passed");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn output_and_warnings_of_an_isolated_test_are_in_its_result_and_those_outside_are_counted() {
+    let project = Project::new().tests(
+        "A",
+        "trigger_error('読み込みの deprecation', E_USER_DEPRECATED);\n\
+         #[Test, Isolated] function prints(): void { echo 'from isolated'; fail('x'); }\n\
+         #[Test, Isolated] function warns(): void { $a = []; $b = $a['x']; assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(test_line(&lines, "T\\A\\prints")["output"], "from isolated");
+    assert_eq!(kinds(test_line(&lines, "T\\A\\warns")), vec!["warning"]);
+    // ファイルのワーカーと、2つの #[Isolated] のプロセスが読み込む
+    assert_eq!(consistent_summary(&lines)["deprecations"], 3);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn bootstrap_that_fails_in_an_isolated_process_stops_the_run() {
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nif (file_exists('isolating')) { throw new \\RuntimeException('別プロセスの準備ファイル'); }\n",
+        )
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function first(): void {{ touch('isolating'); fail('先'); }}\n\
+                 #[Test, Isolated] function alone(): void {{ assert_true(true); }}\n{}",
+                marks("after")
+            ),
+        );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(lines[0]["id"], "T\\A\\first");
+    let errors = of_type(&lines, "error");
+    assert_eq!(errors.len(), 1, "{lines:?}");
+    assert_eq!(errors[0]["kind"], "bootstrap");
+    assert!(of_type(&lines, "summary").is_empty());
+    assert!(!ran(&project, "after"));
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn file_that_fails_to_load_only_in_an_isolated_process_fails_only_that_test() {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "if (file_exists('isolating')) {{ throw new \\RuntimeException('二度目の読み込み'); }}\n\
+             #[Test] function first(): void {{ touch('isolating'); assert_true(true); }}\n\
+             #[Test, Isolated, Cases([[1], [2]])] function alone(int $x): void {{ assert_true(true); }}\n{}",
+            marks("after")
+        ),
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    for id in ["T\\A\\alone[0]", "T\\A\\alone[1]"] {
+        assert_eq!(kinds(test_line(&lines, id)), vec!["load"], "{id}");
+    }
+    assert_eq!(test_line(&lines, "T\\A\\first")["status"], "passed");
+    assert_eq!(test_line(&lines, "T\\A\\after")["status"], "passed");
+    assert_eq!(consistent_summary(&lines)["total"], 4);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn fail_fast_starts_no_isolated_process_after_the_first_failure() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function fails(): void { fail('x'); }\n\
+         #[Test, Isolated] function alone(): void { touch('ran-alone'); assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert!(!ran(&project, "alone"));
+    assert_counts(&lines, 0, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn isolated_process_collects_cycles_at_every_boundary_even_where_a_worker_would_skip() {
+    // ワーカーなら回収を省き始める設定でも、#[Isolated] のプロセスでは組ごとに回収する
+    let project = Project::new().tests(
+        "A",
+        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { fail('from destructor'); } }\n\
+         #[Test, Isolated, Cases([[1], [2], [3], [4]])] function each(int $x): void { if ($x === 3) { new Loop(); } assert_true(true); }\n",
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\each[2]")), vec!["cleanup"]);
+    for id in ["T\\A\\each[0]", "T\\A\\each[1]", "T\\A\\each[3]"] {
+        assert_eq!(test_line(&lines, id)["status"], "passed", "{id}");
+    }
+    assert_eq!(consistent_summary(&lines)["collections_skipped"], false);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn next_test_starts_only_after_the_isolated_process_has_ended() {
+    // #[Isolated] のテストは、プロセスが終わるときに(shutdown 関数で)後始末をする。次のテストは、それが
+    // 終わってから始まる
+    let project = Project::new().tests(
+        "A",
+        "#[Test, Isolated] function cleans_up_at_exit(): void { $dir = getcwd() . '/shared'; @mkdir($dir); register_shutdown_function(static function () use ($dir): void { usleep(50000); @unlink(\"$dir/data\"); @rmdir($dir); }); assert_true(true); }\n\
+         #[Test] function uses_the_same_place(): void { $dir = getcwd() . '/shared'; @mkdir($dir); file_put_contents(\"$dir/data\", 'b'); usleep(100000); assert_eq('b', @file_get_contents(\"$dir/data\")); }\n\
+         #[Test, Isolated] function isolated_too(): void { $dir = getcwd() . '/shared'; assert_eq('b', @file_get_contents(\"$dir/data\")); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    for id in [
+        "T\\A\\cleans_up_at_exit",
+        "T\\A\\uses_the_same_place",
+        "T\\A\\isolated_too",
+    ] {
+        assert_eq!(test_line(&lines, id)["status"], "passed", "{id}: {lines:?}");
+    }
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn isolated_process_whose_end_does_not_finish_within_the_time_limit_is_stopped_and_the_test_keeps_its_result()
+ {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "#[Test, Isolated] function never_ends(): void {{ file_put_contents('pid', (string) getmypid()); register_shutdown_function(static function (): void {{ while (true) {{}} }}); assert_true(true); }}\n{}",
+            marks("after")
+        ),
+    );
+
+    let started = Instant::now();
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(test_line(&lines, "T\\A\\never_ends")["status"], "passed");
+    assert_eq!(test_line(&lines, "T\\A\\after")["status"], "passed");
+    assert!(stderr.contains("T\\A\\never_ends"), "{stderr}");
+    let pid = fs::read_to_string(project.dir.path().join("pid")).expect("書かれている");
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "{pid} が残っている"
+    );
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn time_limit_too_large_for_a_deadline_means_no_limit() {
+    let project = Project::new()
+        .file("ptest.toml", "timeout = 9223372036854775807\n")
+        .tests(
+            "A",
+            &format!(
+                "{}function rows(): array {{ return [[1]]; }}\n#[Test, CasesFrom('rows')] function from(int $x): void {{ assert_true(true); }}\n",
+                marks("one")
+            ),
+        );
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 2, "{lines:?}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn destructor_left_while_collections_are_skipped_still_surfaces_after_an_isolated_test_fails_to_load()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "if (file_exists('loaded')) {{ throw new \\RuntimeException('二度目の読み込み'); }}\ntouch('loaded');\n\
+             {WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n\
+             #[Test, Isolated] function iso(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    for fail_fast in [false, true] {
+        let _ignored = fs::remove_file(project.dir.path().join("loaded"));
+        let mut args = vec!["--verbose", "--workers", "1"];
+        if fail_fast {
+            args.push("--fail-fast");
+        }
+        let (lines, code, stderr) = project.jsonl_with_env(&args, &SKIP_COLLECTIONS);
+
+        assert_eq!(
+            kinds(test_line(&lines, "T\\A\\iso")),
+            vec!["load"],
+            "{lines:?}"
+        );
+        let last = test_line(&lines, "T\\A\\last");
+        assert_eq!(kinds(last), vec!["cleanup"], "{fail_fast}: {last} {stderr}");
+        assert_names_skipped_range(&last["failures"][0]["message"], "T\\A\\leaves");
+        assert_eq!(code, Some(1));
+    }
+}
+
+#[test]
+fn fail_fast_counts_files_of_only_skipped_tests_as_not_run_once_stopped() {
+    let skip_only = "#[Test, Skip('後で')] function s1(): void {}\n\
+                     #[Test, Skip('後で')] function s2(): void {}\n";
+    let stopped = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function boom(): void {{ fail('x'); }}\n{}#[Test, Skip('後で')] function skipped_after(): void {{}}\n",
+                marks("after")
+            ),
+        )
+        .tests("Z", skip_only);
+    let passing = Project::new()
+        .tests("A", &marks("one"))
+        .tests("Z", skip_only);
+
+    let (lines, code) = stopped.jsonl(&["--fail-fast", "--workers", "1"]);
+    let (all, all_code) = passing.jsonl(&["--fail-fast", "--workers", "1"]);
+
+    assert_counts(&lines, 0, 1, 0, 4);
+    assert_eq!(consistent_summary(&lines)["workers"], 1);
+    assert_eq!(code, Some(1));
+    assert_counts(&all, 1, 0, 2, 0);
+    assert_eq!(all_code, Some(0));
+}
+
+#[test]
+fn paths_inside_the_project_in_a_fatal_error_message_are_relative() {
+    let test_file = Project::new()
+        .file("ptest.toml", "bootstrap = \"b.php\"\n")
+        .file(
+            "b.php",
+            "<?php\nnamespace T\\A;\nfunction helper(): void {}\n",
+        )
+        .tests(
+            "A",
+            "function helper(): void {}\n#[Test] function t(): void { assert_true(true); }\n",
+        );
+    let bootstrap = Project::new()
+        .file("ptest.toml", "bootstrap = \"b.php\"\n")
+        .file("helpers.php", "<?php\nfunction helper(): void {}\n")
+        .file(
+            "b.php",
+            "<?php\nrequire __DIR__ . '/helpers.php';\nfunction helper(): void {}\n",
+        )
+        .tests("A", "#[Test] function t(): void { assert_true(true); }\n");
+
+    for (name, project, previous) in [
+        ("test file", &test_file, "b.php:3"),
+        ("bootstrap", &bootstrap, "previously declared in b.php:3"),
+    ] {
+        let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+        let text = serde_json::to_string(&lines).expect("JSON にできる");
+        assert!(text.contains(previous), "{name}: {text}");
+        assert_no_absolute_root(project, &lines);
+    }
+}
+
+#[test]
+fn bootstrap_that_fails_in_an_isolated_process_shows_the_output_of_that_process() {
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nif (file_exists('isolating')) { echo \"isolated says\\n\"; throw new \\RuntimeException('x'); }\necho \"worker says\\n\";\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function first(): void { touch('isolating'); assert_true(true); }\n\
+             #[Test, Isolated] function alone(): void { assert_true(true); }\n",
+        );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    let errors = of_type(&lines, "error");
+    let message = errors[0]["message"].as_str().expect("文字列");
+    assert!(message.contains("isolated says"), "{message}");
+    assert!(!message.contains("worker says"), "{message}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn fail_fast_stops_when_a_held_passing_result_fails_in_the_last_collection() {
+    let project = Project::new()
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function sync(): void {{ for ($i = 0; $i < 500 && !file_exists('b-running'); $i++) {{ usleep(10000); }} assert_true(true); }}\n{WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n",
+                leaves_loop("touch('collected'); fail('from destructor');")
+            ),
+        )
+        .tests(
+            "B",
+            &format!(
+                "#[Test] function waits(): void {{ touch('b-running'); for ($i = 0; $i < 500 && !file_exists('collected'); $i++) {{ usleep(10000); }} usleep(300000); assert_true(true); }}\n{}{}",
+                marks("b1"),
+                marks("b2")
+            ),
+        );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--fail-fast", "--workers", "2"], &SKIP_COLLECTIONS);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\last")), vec!["cleanup"]);
+    assert!(!ran(&project, "b1") && !ran(&project, "b2"), "{lines:?}");
+    assert_counts(&lines, 4, 1, 0, 2);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn cases_from_function_over_the_time_limit_while_collections_are_skipped_explains_that() {
+    let project = Project::new().file("ptest.toml", ONE_SECOND).tests(
+        "A",
+        &format!(
+            "{WARM}{}function rows(): array {{ while (true) {{}} }}\n\
+             #[Test, CasesFrom('rows')] function from(int $x): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, _) =
+        project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
+
+    let from = test_line(&lines, "T\\A\\from");
+    assert_eq!(kinds(from), vec!["data"], "{from}");
+    let message = from["failures"][0]["message"].as_str().expect("文字列");
+    assert!(
+        message.contains("上限時間") && message.contains("省いて"),
+        "{message}"
+    );
+    assert_eq!(code, Some(1));
+}
+
+/// テストの中から、本体がワーカーの接続を待つアドレスに接続を `count` 個開き、それぞれに `send` を書いて、
+/// 開いたままにする(`$GLOBALS` に持つ)。
+fn strangers_on_the_listener(count: usize, send: &str) -> String {
+    format!(
+        "#[Test] function connects(): void {{\n\
+           preg_match('/PTEST_CONNECT=([^\\x00]+)/', file_get_contents('/proc/self/environ'), $m);\n\
+           for ($i = 0; $i < {count}; $i++) {{ $s = stream_socket_client('tcp://' . $m[1]); fwrite($s, {send}); $GLOBALS['kept'][] = $s; }}\n\
+           assert_true(true);\n\
+         }}\n\
+         #[Test, Isolated] function alone(): void {{ assert_true(true); }}\n\
+         #[Test, Isolated] function again(): void {{ assert_true(true); }}\n"
+    )
+}
+
+#[test]
+fn connections_that_send_no_valid_greeting_do_not_delay_isolated_processes() {
+    for (name, send) in [
+        ("silent", "''"),
+        ("garbage", "random_bytes(100000)"),
+        ("huge length", "\"\\xff\\xff\\xff\\xff\""),
+    ] {
+        let project = Project::new()
+            .file("ptest.toml", ONE_SECOND)
+            .tests("A", &strangers_on_the_listener(3, send));
+
+        let started = Instant::now();
+        let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{name}: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(consistent_summary(&lines)["passed"], 3, "{name}: {lines:?}");
+        assert_eq!(code, Some(0), "{name}");
+    }
+}
+
+#[test]
+fn run_stopped_by_an_isolated_process_does_not_wait_the_time_limit_for_it_to_end() {
+    let project = Project::new().file("ptest.toml", "timeout = 4\n").tests(
+        "A",
+        "function rows(): array { register_shutdown_function(static function (): void { while (true) {} }); ob_start(null, 0, 0); return [[1]]; }\n\
+         #[Test, Isolated, CasesFrom('rows')] function from(int $x): void { assert_true(true); }\n",
+    );
+
+    let started = Instant::now();
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(of_type(&lines, "error").len(), 1, "{lines:?}");
+    assert!(!stderr.contains("結果を返した後"), "{stderr}");
+    assert_eq!(code, Some(2));
+}
+
+#[test]
+fn fail_fast_does_not_wait_the_time_limit_for_an_isolated_process_to_end() {
+    let project = Project::new()
+        .tests(
+            "A",
+            "#[Test] function fails(): void { for ($i = 0; $i < 500 && !file_exists('isolated-ran'); $i++) { usleep(10000); } usleep(200000); fail('x'); }\n",
+        )
+        .tests(
+            "B",
+            &format!(
+                "#[Test, Isolated] function slow_to_end(): void {{ register_shutdown_function(static function (): void {{ sleep(6); }}); touch('isolated-ran'); assert_true(true); }}\n{}",
+                marks("after")
+            ),
+        );
+
+    let started = Instant::now();
+    let (lines, code, stderr) = project.jsonl_with_stderr(&["--fail-fast", "--workers", "2"]);
+
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!ran(&project, "after"));
+    assert!(!stderr.contains("結果を返した後"), "{stderr}");
+    assert_counts(&lines, 1, 1, 0, 1);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn many_silent_connections_do_not_crowd_out_isolated_processes() {
+    // 待つソケットの受け付けの待ち行列に入りきらない接続は、後から何度かに分けて届く
+    let mut body = String::from(
+        "#[Test] function connects(): void {\n\
+           preg_match('/PTEST_CONNECT=([^\\x00]+)/', file_get_contents('/proc/self/environ'), $m);\n\
+           for ($i = 0; $i < 300; $i++) { $GLOBALS['kept'][] = stream_socket_client('tcp://' . $m[1], $code, $error, 5, STREAM_CLIENT_CONNECT | STREAM_CLIENT_ASYNC_CONNECT); }\n\
+           assert_true(true);\n\
+         }\n",
+    );
+    for i in 0..60 {
+        body.push_str(&format!(
+            "#[Test, Isolated] function alone{i}(): void {{ usleep(30000); assert_true(true); }}\n"
+        ));
+    }
+    let project = Project::new().tests("A", &body);
+
+    let (lines, code) = project.jsonl(&["--workers", "1"]);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 61, "{lines:?}");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn closure_name_in_a_load_failure_message_has_a_relative_path() {
+    let project = Project::new().tests(
+        "A",
+        "$f = function (int $x): void {};\n$f();\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+    let message = test_line(&lines, "T\\A\\t")["failures"][0]["message"]
+        .as_str()
+        .expect("文字列")
+        .to_owned();
+    assert!(message.contains("{closure:tests/A.php:5}"), "{message}");
+}
+
+#[test]
+fn closure_names_in_a_trace_have_relative_paths() {
+    let project = Project::new().tests(
+        "A",
+        "$f = function (): void { throw new \\RuntimeException('x'); };\n$f();\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+    let trace = test_line(&lines, "T\\A\\t")["failures"][0]["trace"].to_string();
+    assert!(trace.contains("{closure:tests/A.php:5}"), "{trace}");
+    assert_no_absolute_root(&project, &lines);
+}
+
+#[test]
+fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
+    let load = Project::new().tests(
+        "A",
+        "$o = new class { public function go(): void { throw new \\RuntimeException('x'); } };\n$o->go();\n#[Test] function t(): void { assert_true(true); }\n",
+    );
+    let inside = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n(new class { public function go(): void { throw new \\RuntimeException('y'); } })->go();\n}\n",
+    );
+
+    for (name, project, line) in [("load", &load, 5), ("test", &inside, 6)] {
+        let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+        let function = test_line(&lines, "T\\A\\t")["failures"][0]["trace"][0]["function"]
+            .as_str()
+            .expect("文字列")
+            .to_owned();
+        let prefix = format!("class@anonymous\0tests/A.php:{line}$");
+        assert!(
+            function.starts_with(&prefix) && function.ends_with("::go"),
+            "{name}: {function:?}"
+        );
+        assert_no_absolute_root(project, &lines);
+    }
 }
