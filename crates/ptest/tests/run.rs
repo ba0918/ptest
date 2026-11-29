@@ -3732,3 +3732,36 @@ fn time_limit_too_large_for_a_deadline_means_no_limit() {
     assert_eq!(consistent_summary(&lines)["passed"], 2, "{lines:?}");
     assert_eq!(code, Some(0));
 }
+
+#[test]
+fn destructor_left_while_collections_are_skipped_still_surfaces_after_an_isolated_test_fails_to_load()
+ {
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "if (file_exists('loaded')) {{ throw new \\RuntimeException('二度目の読み込み'); }}\ntouch('loaded');\n\
+             {WARM}{}#[Test] function last(): void {{ assert_true(true); }}\n\
+             #[Test, Isolated] function iso(): void {{ assert_true(true); }}\n",
+            leaves_loop("fail('from destructor');")
+        ),
+    );
+
+    for fail_fast in [false, true] {
+        let _ignored = fs::remove_file(project.dir.path().join("loaded"));
+        let mut args = vec!["--verbose", "--workers", "1"];
+        if fail_fast {
+            args.push("--fail-fast");
+        }
+        let (lines, code, stderr) = project.jsonl_with_env(&args, &SKIP_COLLECTIONS);
+
+        assert_eq!(
+            kinds(test_line(&lines, "T\\A\\iso")),
+            vec!["load"],
+            "{lines:?}"
+        );
+        let last = test_line(&lines, "T\\A\\last");
+        assert_eq!(kinds(last), vec!["cleanup"], "{fail_fast}: {last} {stderr}");
+        assert_names_skipped_range(&last["failures"][0]["message"], "T\\A\\leaves");
+        assert_eq!(code, Some(1));
+    }
+}

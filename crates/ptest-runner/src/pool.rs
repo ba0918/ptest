@@ -717,18 +717,7 @@ impl Driver<'_> {
                 let request = match entry {
                     JobTest::Run(request) => request,
                     JobTest::Isolated(request) => {
-                        // そのプロセスでだけ読み込めなかったら、そのテストだけを読み込みの失敗にする
-                        if let Some((pending, unloaded)) =
-                            self.run_isolated(config, (index, &job.file), test, request)?
-                        {
-                            self.unloaded(
-                                index,
-                                &job.tests[..=test],
-                                test,
-                                Some(pending),
-                                &unloaded,
-                            );
-                        }
+                        self.run_isolated(config, (index, &job.file), &job.tests, test, request)?;
                         continue;
                     }
                     JobTest::Skip => {
@@ -1085,9 +1074,10 @@ impl Driver<'_> {
         &self,
         config: &PoolConfig,
         (file, path): (usize, &Path),
+        tests: &[JobTest],
         test: usize,
         request: &TestRequest,
-    ) -> Result<Option<Unfinished>, Stopped> {
+    ) -> Result<(), Stopped> {
         self.reap(false);
         let held = self.held.borrow_mut().take();
         let mut process = None;
@@ -1101,6 +1091,13 @@ impl Driver<'_> {
         {
             self.quitting.borrow_mut().push((quitting, _registered));
         }
+        // そのプロセスでだけ読み込めなかったら、そのテストだけを読み込みの失敗にする。待たせている結果を
+        // 戻す前に渡す(戻した後に渡すと、待たせている結果が、後の回収の失敗を足されないまま渡される)
+        let ran = ran.map(|unfinished| {
+            if let Some((pending, unloaded)) = unfinished {
+                self.unloaded(file, &tests[..=test], test, Some(pending), &unloaded);
+            }
+        });
         *self.held.borrow_mut() = held;
         ran
     }
