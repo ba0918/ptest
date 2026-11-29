@@ -6,7 +6,7 @@
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
@@ -193,6 +193,7 @@ pub fn run(
             fail_on_warning: options.config.fail_on_warning,
             workers: options.workers,
             spin: options.config.spin,
+            timeout: Duration::from_secs(options.config.timeout_secs.get()),
         };
         pool::run(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
@@ -472,6 +473,10 @@ impl State<'_> {
             ),
             StopReason::Worker(WorkerError::Io(error)) => (
                 format!("php ワーカー {worker} と通信できません({error})。{during}"),
+                stopped.output.clone(),
+            ),
+            StopReason::Worker(WorkerError::TimedOut) => (
+                format!("php ワーカー {worker} の返事が、上限時間までに届きませんでした。{during}"),
                 stopped.output.clone(),
             ),
             StopReason::Worker(WorkerError::Protocol(error)) => (

@@ -64,6 +64,8 @@ pub enum WorkerError {
     Io(io::Error),
     /// ワーカーの返事が読めなかった。
     Protocol(ProtocolError),
+    /// 返事が、`set_deadline` で決めた時刻までに届かなかった。ワーカーは止めた。
+    TimedOut,
 }
 
 /// 終わったワーカーの出力のうち、メッセージに含める末尾の長さ(バイト)。
@@ -107,6 +109,11 @@ pub struct Worker {
     read_requests: usize,
     /// `WorkerConfig::spin`。
     spin: bool,
+    /// 返事を待つ上限の時刻。過ぎたらワーカーを止める。
+    deadline: Option<Instant>,
+    /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
+    /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
+    check_deadline: bool,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -199,7 +206,29 @@ impl Worker {
             collecting: false,
             read_requests: 0,
             spin: config.spin,
+            deadline: None,
+            check_deadline: false,
         })
+    }
+
+    /// 返事を待つ上限の時刻を決める(`None` なら上限なし)。次に決めるまで、全ての返事に使う。
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// 上限の時刻を過ぎたか。
+    fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// 上限の時刻を過ぎたワーカーを止める。テストが SIGTERM を無視できるので、SIGKILL で止める。テストが
+    /// 起動したプロセスは止めない。標準出力は、届いている分だけを読む(そのプロセスがパイプを開いたまま
+    /// でも、閉じるのを待たない)。
+    fn time_out(&mut self) -> WorkerError {
+        self.process.kill();
+        self.process.read_rest();
+        WorkerError::TimedOut
     }
 
     pub fn number(&self) -> usize {
@@ -222,6 +251,9 @@ impl Worker {
     /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。テスト1件の結果には、
     /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
+        if self.check_deadline && self.past_deadline() {
+            return Err(self.time_out());
+        }
         let value = loop {
             // 読み込み済みのメッセージがあれば、待たずに読める
             if self.spin && self.reader.buffer().is_empty() {
@@ -231,8 +263,14 @@ impl Worker {
                 reader: &mut self.reader,
                 process: &mut self.process,
                 exited: false,
+                deadline: self.deadline,
+                timed_out: false,
             };
-            let value = match read_message(&mut watched) {
+            let read = read_message(&mut watched);
+            if watched.timed_out {
+                return Err(self.time_out());
+            }
+            let value = match read {
                 Ok(Some(value)) => value,
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
@@ -242,8 +280,12 @@ impl Worker {
             }
             self.read_requests += 1;
             self.process.stdout.lock().read_available();
+            if self.past_deadline() {
+                return Err(self.time_out());
+            }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
+        self.check_deadline = matches!(reply, Reply::Notice(_));
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;
@@ -940,6 +982,10 @@ struct Watched<'a> {
     process: &'a mut Process,
     /// プロセスが終わったのを見たか。見た後にもう一度読んで、終わる前に書かれたものを読み残さない。
     exited: bool,
+    /// 返事を待つ上限の時刻。
+    deadline: Option<Instant>,
+    /// 上限の時刻を過ぎたので、読むのをやめたか。
+    timed_out: bool,
 }
 
 impl Read for Watched<'_> {
@@ -954,6 +1000,13 @@ impl Read for Watched<'_> {
                 {
                     if self.exited {
                         return Ok(0);
+                    }
+                    if self
+                        .deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                    {
+                        self.timed_out = true;
+                        return Err(io::ErrorKind::TimedOut.into());
                     }
                     self.exited = matches!(self.process.child.try_wait(), Ok(Some(_)));
                 }

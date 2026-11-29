@@ -263,6 +263,7 @@ fn describe(error: &WorkerError) -> String {
         }
         WorkerError::Spawn(e) | WorkerError::Io(e) => e.to_string(),
         WorkerError::Protocol(e) => e.reason.clone(),
+        WorkerError::TimedOut => "timed out".to_owned(),
     }
 }
 

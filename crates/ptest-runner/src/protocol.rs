@@ -205,6 +205,8 @@ pub enum FailureKind {
     Data,
     /// テストファイルの読み込みに失敗した。
     Load,
+    /// 上限時間を超えた。本体だけが作る。
+    Timeout,
     /// ワーカーが結果を返さずに終わった。本体だけが作る。
     Crash,
     /// テストが、ptest の仕組みを元どおりにできない状態を残した。
@@ -223,6 +225,7 @@ impl FailureKind {
             FailureKind::Cleanup => "cleanup",
             FailureKind::Data => "data",
             FailureKind::Load => "load",
+            FailureKind::Timeout => "timeout",
             FailureKind::Crash => "crash",
             FailureKind::Harness => "harness",
         }

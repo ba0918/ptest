@@ -69,6 +69,7 @@ impl Project {
             fail_on_warning: true,
             workers: NonZeroUsize::new(workers).expect("1 以上"),
             spin: Spin::Auto,
+            timeout: std::time::Duration::from_secs(60),
         }
     }
 }

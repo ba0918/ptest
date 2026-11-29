@@ -38,6 +38,9 @@ pub struct PoolConfig {
     /// 返事を待つとき、眠る前にスピン待ちするか。`worker.spin` は使わず、実際に起動するワーカーの数と
     /// CPU のコア数から、実行ごとに1回決める。
     pub spin: Spin,
+    /// テスト1件(組1つ)、準備ファイルの読み込み、テストファイル1つの読み込み、`#[CasesFrom]` の関数の
+    /// 呼び出し、持ち越した循環参照の回収の、それぞれの上限時間。
+    pub timeout: Duration,
 }
 
 /// 1つのテストファイルで実行するもの。
@@ -159,6 +162,7 @@ pub fn run(
                     sender,
                     stop,
                     paths,
+                    timeout: config.timeout,
                     held: RefCell::new(None),
                 };
                 if let Err(stopped) = driver.drive(config, listener, queue) {
@@ -209,6 +213,8 @@ struct Driver<'a> {
     stop: &'a AtomicBool,
     /// 読み込みの失敗の説明に書く場所を、出力の形にする。
     paths: &'a Paths,
+    /// `PoolConfig::timeout`。
+    timeout: Duration,
     /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
     /// (次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
     /// そこで表に出た失敗と出力を足してから渡す。
@@ -258,6 +264,8 @@ enum Attempt {
         last_output: Vec<u8>,
         /// ワーカーが、前のテストの後の循環参照の回収を省いたまま終わったか。
         deferred: bool,
+        /// 上限時間を超えたので、本体が止めたか。
+        timed_out: bool,
     },
     /// 結果を受け取ったが、その出力の終わりの区切りが届かなかったか、ワーカーが作り直しを求めた。この
     /// ワーカーでは続けない。
@@ -349,6 +357,7 @@ impl Driver<'_> {
                 case: result.case,
             });
             let worker = &mut current.worker;
+            self.limit(worker, Instant::now());
             let collected = worker
                 .send(&Command::Collect)
                 .and_then(|()| self.receive(worker, running));
@@ -371,6 +380,17 @@ impl Driver<'_> {
                 }
                 Err(WorkerError::Exited { status, .. }) => {
                     result.failures.push(crash_failure(status, true));
+                    result.output.extend(worker.crash_output());
+                    *live = None;
+                }
+                Err(WorkerError::TimedOut) => {
+                    result.failures.push(failure(
+                        FailureKind::Timeout,
+                        format!(
+                            "テストの後に持ち越した循環参照の回収が、上限時間({})を超えたので、php ワーカーを止めました",
+                            seconds(self.timeout)
+                        ),
+                    ));
                     result.output.extend(worker.crash_output());
                     *live = None;
                 }
@@ -412,6 +432,11 @@ impl Driver<'_> {
             .send(command)
             .and_then(|()| self.receive(worker, None))
             .map_err(|error| self.stopped(None, StopReason::Worker(error)))
+    }
+
+    /// `worker` の返事を待つ上限を、`from` から `timeout` の後にする。
+    fn limit(&self, worker: &mut Worker, from: Instant) {
+        worker.set_deadline(Some(from + self.timeout));
     }
 
     fn unexpected(&self, running: Option<Running>, reply: &Reply) -> Stopped {
@@ -468,6 +493,7 @@ impl Driver<'_> {
             stopped.output = worker.last_output();
             stopped
         };
+        self.limit(&mut worker, Instant::now());
         match self.exchange(&mut worker, &init) {
             Ok(Reply::Ready) => Ok(Live {
                 worker,
@@ -516,6 +542,23 @@ impl Driver<'_> {
                 stopped.output = output;
                 Err(stopped)
             }
+            Err(Stopped {
+                reason: StopReason::Worker(WorkerError::TimedOut),
+                ..
+            }) if !self.stopping() => Err(failed(
+                self.stopped(
+                    None,
+                    StopReason::BootstrapFailed {
+                        detail: format!(
+                            "上限時間({})を超えたので、php ワーカーを止めました",
+                            seconds(self.timeout)
+                        )
+                        .into_bytes(),
+                        place: None,
+                    },
+                ),
+                &mut worker,
+            )),
             Err(stopped) => Err(failed(stopped, &mut worker)),
         }
     }
@@ -618,6 +661,7 @@ impl Driver<'_> {
             }
             // 持っておいた結果は、読み込みの返事の後で渡す(読み込みの間に動いた、前のテストのデストラクタの
             // 失敗を足すことがある)
+            self.limit(&mut current.worker, Instant::now());
             let reply = current
                 .worker
                 .send(&Command::Load(path.to_path_buf()))
@@ -654,6 +698,19 @@ impl Driver<'_> {
                             format!(
                                 "テストファイルの読み込み中に、php ワーカーが終わりました({})",
                                 exit_status_text(status)
+                            ),
+                        ),
+                        deferred: current.worker.deferred(),
+                    }));
+                }
+                Err(WorkerError::TimedOut) if !self.stopping() => {
+                    self.release();
+                    return Ok(Loaded::Failed(Unloaded {
+                        failure: failure(
+                            FailureKind::Load,
+                            format!(
+                                "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
+                                seconds(self.timeout)
                             ),
                         ),
                         deferred: current.worker.deferred(),
@@ -720,30 +777,40 @@ impl Driver<'_> {
             // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
             // 終わらせて、最後の区切りの後に書いた内容は捨てる
             let ended = live.take();
-            let (status, elapsed, received, mut output, last_output, deferred) = match attempt {
-                Attempt::Done => return Ok(None),
-                Attempt::Restart => {
-                    if let Some(ended) = ended {
-                        if ended.worker.deferred() {
-                            self.lost_skipped(config);
+            let (status, elapsed, received, mut output, last_output, deferred, timed_out) =
+                match attempt {
+                    Attempt::Done => return Ok(None),
+                    Attempt::Restart => {
+                        if let Some(ended) = ended {
+                            if ended.worker.deferred() {
+                                self.lost_skipped(config);
+                            }
+                            ended.worker.retire();
                         }
-                        ended.worker.retire();
+                        progress.restarted();
+                        if progress.finished() {
+                            return Ok(None);
+                        }
+                        continue;
                     }
-                    progress.restarted();
-                    if progress.finished() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                Attempt::Ended {
-                    status,
-                    elapsed,
-                    received,
-                    output,
-                    last_output,
-                    deferred,
-                } => (status, elapsed, received, output, last_output, deferred),
-            };
+                    Attempt::Ended {
+                        status,
+                        elapsed,
+                        received,
+                        output,
+                        last_output,
+                        deferred,
+                        timed_out,
+                    } => (
+                        status,
+                        elapsed,
+                        received,
+                        output,
+                        last_output,
+                        deferred,
+                        timed_out,
+                    ),
+                };
             let lost = match progress.ended(received) {
                 AfterEnd::Retry => {
                     if deferred {
@@ -764,21 +831,60 @@ impl Driver<'_> {
                 }
                 AfterEnd::Lost(lost) => lost,
             };
-            // 異常終了の失敗があれば、その説明に書く
-            if deferred && !lost.iter().any(|l| matches!(l, Lost::Crash(_))) {
+            // 異常終了かタイムアウトの失敗があれば、その説明に書く
+            if deferred
+                && !lost
+                    .iter()
+                    .any(|l| matches!(l, Lost::Crash(_) | Lost::Provider))
+            {
                 self.lost_skipped(config);
             }
             for lost in lost {
                 let (case, failure, duration, output) = match lost {
                     Lost::Crash(case) => (
                         case,
+                        if timed_out {
+                            self.timeout_failure(deferred)
+                        } else {
+                            crash_failure(status, deferred)
+                        },
+                        elapsed,
+                        std::mem::take(&mut output),
+                    ),
+                    Lost::Provider if timed_out => {
+                        let mut message = format!(
+                            "#[CasesFrom] の関数の呼び出しが、上限時間({})を超えたので、php ワーカーを止めました",
+                            seconds(self.timeout)
+                        );
+                        if deferred {
+                            message.push_str(SKIPPED_LOST);
+                        }
+                        (
+                            None,
+                            failure(FailureKind::Data, message),
+                            elapsed,
+                            Vec::new(),
+                        )
+                    }
+                    Lost::Provider => (
+                        None,
                         crash_failure(status, deferred),
                         elapsed,
                         std::mem::take(&mut output),
                     ),
                     Lost::Data(case) => (
                         Some(case),
-                        recall_failure(status),
+                        if timed_out {
+                            failure(
+                                FailureKind::Data,
+                                format!(
+                                    "ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが、上限時間({})を超えたので、php ワーカーを止めました",
+                                    seconds(self.timeout)
+                                ),
+                            )
+                        } else {
+                            recall_failure(status)
+                        },
                         Duration::ZERO,
                         Vec::new(),
                     ),
@@ -824,6 +930,18 @@ impl Driver<'_> {
         failure
     }
 
+    /// テスト1件が上限時間を超えた。
+    fn timeout_failure(&self, deferred: bool) -> Failure {
+        let mut message = format!(
+            "テストの実行時間が、上限時間({})を超えたので、php ワーカーを止めました",
+            seconds(self.timeout)
+        );
+        if deferred {
+            message.push_str(SKIPPED_LOST);
+        }
+        failure(FailureKind::Timeout, message)
+    }
+
     /// ワーカーが、テストの後の循環参照の回収を省いたまま、異常終了の失敗を付けずに終わった(本体が
     /// 作り直した)ことを、標準エラー出力に出す。省いた回収で動くはずだったデストラクタは、どのテストの
     /// 結果にもならない。
@@ -854,6 +972,7 @@ impl Driver<'_> {
             self.stopped(Some(running(progress)), StopReason::Unexpected(reason))
         };
         let mut mark = Instant::now();
+        self.limit(worker, mark);
         self.release();
         if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
             return self.after_exit(worker, error, mark, Some(running(progress)));
@@ -905,7 +1024,9 @@ impl Driver<'_> {
                 | Reply::LoadFailed { .. }
                 | Reply::Notice(_)) => return Err(self.unexpected(Some(running(progress)), &reply)),
             }
+            // 上限は組ごとに数える。境界の処理(循環参照の回収など)の時間も、その組に含める
             mark = Instant::now();
+            self.limit(worker, mark);
         }
     }
 
@@ -926,10 +1047,26 @@ impl Driver<'_> {
                 output: worker.crash_output(),
                 last_output: output,
                 deferred: worker.deferred(),
+                timed_out: false,
+            }),
+            WorkerError::TimedOut if !self.stopping() => Ok(Attempt::Ended {
+                status: None,
+                elapsed: mark.elapsed(),
+                // 止めたのは本体なので、指示の前に終わったのではない
+                received: true,
+                output: worker.crash_output(),
+                last_output: worker.last_output(),
+                deferred: worker.deferred(),
+                timed_out: true,
             }),
             error => Err(self.stopped(running, StopReason::Worker(error))),
         }
     }
+}
+
+/// 上限時間の表し方。
+fn seconds(limit: Duration) -> String {
+    format!("{} 秒", limit.as_secs())
 }
 
 /// ワーカーの終了の状態の説明。
@@ -1033,8 +1170,11 @@ enum Phase {
 /// ワーカーが終わって失われた結果。
 #[derive(Debug, PartialEq, Eq)]
 enum Lost {
-    /// その組(組の無いテストでは `None`)は、異常終了。
+    /// その組(組の無いテストでは `None`)は、異常終了(本体が止めたなら、タイムアウト)。
     Crash(Option<usize>),
+    /// `#[CasesFrom]` の関数を呼んでいる間、または組の一覧を知らせる前に終わった。組の無いテストの
+    /// 異常終了(本体が止めたなら、データの準備の失敗)。
+    Provider,
     /// `#[CasesFrom]` の関数の呼び直しの途中で終わったので、その組は、データの準備の失敗。
     Data(usize),
 }
@@ -1189,7 +1329,7 @@ impl Progress {
             // 関数を呼んでいる間、または組の一覧を知らせる前に終わったら、組の無いテストの異常終了
             (Source::From { labels: None, .. }, Phase::Requested) => {
                 self.pending.clear();
-                vec![Lost::Crash(None)]
+                vec![Lost::Provider]
             }
             // それ以外は、まだ結果の無い次の組の異常終了。組の実行中(開始の区切りの後)と、組と組の
             // 間(組の値を作っている間、使わなかった組の値を捨てている間)を分けない
@@ -1376,10 +1516,7 @@ mod tests {
     fn worker_that_ends_in_the_cases_from_function_loses_the_test_without_a_key_only() {
         let mut progress = Progress::new(&from());
 
-        assert_eq!(
-            progress.ended(true),
-            AfterEnd::Lost(vec![Lost::Crash(None)])
-        );
+        assert_eq!(progress.ended(true), AfterEnd::Lost(vec![Lost::Provider]));
         assert!(progress.finished());
     }
 
