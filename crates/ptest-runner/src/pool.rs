@@ -269,6 +269,33 @@ impl Driver<'_> {
         }
     }
 
+    /// テストの外で動いた前のテストのデストラクタの失敗 `failures` を、持っておいた結果に足して渡す。
+    /// 持っておいた結果が無ければ(ふつうは無い)、標準エラー出力に出す。
+    fn attach(&self, config: &PoolConfig, failures: Vec<Failure>) {
+        let held = self.held.borrow_mut().take();
+        match held {
+            Some((file, test, mut result)) => {
+                result.failures.extend(failures);
+                self.event(Event::Result {
+                    worker: self.number,
+                    file,
+                    test,
+                    result,
+                });
+            }
+            None => {
+                for failure in failures {
+                    let line = format!(
+                        "ptest: php ワーカー {} で、テストの外で前のテストのデストラクタが失敗しました。どのテストの結果にもなっていません: {}\n",
+                        self.number,
+                        String::from_utf8_lossy(&failure.message)
+                    );
+                    config.worker.output.write(self.number, line.as_bytes());
+                }
+            }
+        }
+    }
+
     /// 持っておいた結果があれば、そのまま渡す。
     fn release(&self) {
         if let Some((file, test, result)) = self.held.borrow_mut().take() {
@@ -418,7 +445,7 @@ impl Driver<'_> {
                 worker,
                 loaded: None,
             }),
-            Ok(Reply::LoadFailed { message }) => Err(failed(
+            Ok(Reply::LoadFailed { message, .. }) => Err(failed(
                 self.stopped(None, StopReason::BootstrapFailed(message)),
                 &mut worker,
             )),
@@ -472,32 +499,65 @@ impl Driver<'_> {
         file: usize,
         path: &Path,
     ) -> Result<&'w mut Worker, Stopped> {
-        let current = match live.take() {
-            Some(current) => current,
-            None => {
-                let worker = Worker::start_unless(&config.worker, self.number, &|| self.stopping())
-                    .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
-                self.prepare(config, worker)?
+        let mut reloaded = false;
+        loop {
+            let mut current = match live.take() {
+                Some(current) => current,
+                None => {
+                    let worker =
+                        Worker::start_unless(&config.worker, self.number, &|| self.stopping())
+                            .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+                    self.prepare(config, worker)?
+                }
+            };
+            if current.loaded == Some(file) {
+                return Ok(&mut live.insert(current).worker);
             }
-        };
-        let current = live.insert(current);
-        if current.loaded != Some(file) {
-            match self.exchange(&mut current.worker, &Command::Load(path.to_path_buf()))? {
-                Reply::Loaded => current.loaded = Some(file),
-                Reply::LoadFailed { message } => {
+            // 持っておいた結果は、読み込みの返事の後で渡す(読み込みの間に動いた、前のテストのデストラクタの
+            // 失敗を足すことがある)
+            let reply = current
+                .worker
+                .send(&Command::Load(path.to_path_buf()))
+                .and_then(|()| self.receive(&mut current.worker, None));
+            match reply {
+                Ok(Reply::Loaded) => {
+                    self.release();
+                    current.loaded = Some(file);
+                    return Ok(&mut live.insert(current).worker);
+                }
+                Ok(Reply::LoadFailed { failures, .. }) if !failures.is_empty() && !reloaded => {
+                    // 前のテストのデストラクタが読み込みを止めたのかもしれない。その失敗を前の結果に足し、
+                    // そのデストラクタの無い新しいワーカーで読み込み直す
+                    self.attach(config, failures);
+                    current.worker.retire();
+                    reloaded = true;
+                }
+                Ok(Reply::LoadFailed { message, .. }) => {
+                    self.release();
+                    *live = Some(current);
                     return Err(self.stopped(None, StopReason::LoadFailed { file, message }));
                 }
-                reply @ (Reply::Hello { .. }
-                | Reply::Ready
-                | Reply::Cases { .. }
-                | Reply::Result(_)
-                | Reply::Done
-                | Reply::Mismatch { .. }
-                | Reply::Unrecoverable { .. }
-                | Reply::Notice(_)) => return Err(self.unexpected(None, &reply)),
+                Ok(
+                    reply @ (Reply::Hello { .. }
+                    | Reply::Ready
+                    | Reply::Cases { .. }
+                    | Reply::Result(_)
+                    | Reply::Done
+                    | Reply::Mismatch { .. }
+                    | Reply::Unrecoverable { .. }
+                    | Reply::Notice(_)),
+                ) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.unexpected(None, &reply));
+                }
+                Err(error) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.stopped(None, StopReason::Worker(error)));
+                }
             }
         }
-        Ok(&mut current.worker)
     }
 
     /// テスト関数1つを実行させ、結果を呼び出し側に渡す。途中でワーカーが終わったら、失われた結果を

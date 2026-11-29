@@ -156,6 +156,9 @@ final class Errors
 
     private static function handle(?TestRun $test, int $type, string $message, string $file, int $line): bool
     {
+        if ($test !== null && $test->outside) {
+            $test = null;
+        }
         if (!(error_reporting() & $type) || !(self::HANDLED & $type)) {
             return false;
         }
@@ -445,7 +448,9 @@ final class Worker
 
     public static function fileLoaded(): void
     {
-        Cycles::outsideEnd();
+        if (!self::$loadingBootstrap) {
+            Cycles::outsideEnd();
+        }
         $left = Output::settle();
         if ($left !== null) {
             self::$channel->send(['type' => 'load_failed', 'message' => $left]);
@@ -456,10 +461,24 @@ final class Worker
 
     public static function fileFailed(\Throwable $error): void
     {
-        $note = Cycles::outsideEnd();
+        $note = '';
+        if (!self::$loadingBootstrap) {
+            Cycles::forget($error);
+            $note = Cycles::outsideEnd();
+        }
+        $message = Trace::describe($error) . ' (' . $error->getFile() . ':' . $error->getLine() . ')';
+        if ($note === '') {
+            self::$channel->send(['type' => 'load_failed', 'message' => $message]);
+            return;
+        }
+        // 読み込みの間に省いた回収が動いた。前のテストのデストラクタが読み込みを止めたのかもしれないので、
+        // その失敗を本体に渡す(本体は、このワーカーの前の結果に足し、新しいワーカーで読み込み直す)
+        $failure = Runtime::exceptionFailure('cleanup', $error);
+        $failure['message'] = "テストファイル " . self::$file . " の読み込みが、例外で止まりました: {$failure['message']}{$note}";
         self::$channel->send([
             'type' => 'load_failed',
-            'message' => Trace::describe($error) . ' (' . $error->getFile() . ':' . $error->getLine() . ')' . $note,
+            'message' => $message . $note,
+            'failures' => [...Cycles::takeSunk(), $failure],
         ]);
     }
 }
@@ -479,7 +498,7 @@ final class Worker
  * テストと、本体の `collect` の指示(配るファイルがもう無いとき。本体は、表に出た失敗と出力を、その
  * ワーカーの最後のテストの結果に足す)で行う回収である。ワーカーが終了するときにデストラクタが動くと、
  * どのテストの結果にもならないため。省いた回収は、次のファイルに持ち越すことがある。その間のテストの外の
- * コードでは、自動の回収を止める(`outsideBegin()`)。
+ * コードで動いたデストラクタの検証の失敗は受け止めて、次の結果に入れる(`outsideBegin()`)。
  * その回収で表に出た失敗には、省いたテストの範囲を説明に足し(`Runtime::$deferred`)、出力は前後に
  * 説明の行を付けて書く。
  */
@@ -579,7 +598,7 @@ final class Cycles
         if (
             self::$slowRun >= self::$entry
             && self::$spent * 100 > ($now - self::$since) * self::$sharePercent
-            && \gc_status()['roots'] < self::ROOTS_LIMIT
+            && self::fewRoots()
             && (self::$first === null || \memory_get_usage() - self::$memory < self::MEMORY_GROWTH)
         ) {
             $name = $function->name($case);
@@ -615,6 +634,16 @@ final class Cycles
         return false;
     }
 
+    /**
+     * 可能性のある根が、省いてよいほど少ないか。`ROOTS_LIMIT` 未満で、自動の回収が動く数(`threshold`)
+     * までに `ROOTS_MARGIN` 以上の余裕がある(次のテストの前の ptest 自身のコードで動かないように)。
+     */
+    private static function fewRoots(): bool
+    {
+        $status = \gc_status();
+        return $status['roots'] < self::ROOTS_LIMIT && $status['roots'] + self::ROOTS_MARGIN < $status['threshold'];
+    }
+
     /** 何も回収しなかった回収にかかった時間 `$ns` を、省くかどうかの判断に入れる。 */
     private static function slow(int $ns): void
     {
@@ -643,57 +672,112 @@ final class Cycles
         return $done;
     }
 
-    /** テストの外のコードの前に止めた自動の回収が、止める前に有効だったか。止めていなければ null。 */
-    private static ?bool $outsideAutomatic = null;
+    /**
+     * 省いた回収が残っている間に動かすテストの外のコードで、前のテストのデストラクタの失敗を受け止める
+     * 入れ物(`Runtime::$test` に置く)。テストの外のコードを動かしていなければ null。
+     */
+    private static ?TestRun $sink = null;
 
-    /** テストの外のコードの前の、回収の回数。 */
+    /** @var list<array<string, mixed>> 受け止めて、まだどの結果にも入れていない失敗。 */
+    private static array $sunk = [];
+
+    /** `outsideBegin()` の入れ子の深さ。 */
+    private static int $outsideDepth = 0;
+
+    /** テストの外のコードの前の、回収の回数と、省いた範囲の説明。 */
     private static int $outsideRuns = 0;
+    private static string $outsideNote = '';
+
+    /**
+     * 省いている間、自動の回収が動くまでに残しておく根の数。自動の回収が ptest 自身のコード(指示の
+     * 受け取りなど)の中で動くと、デストラクタの例外を受け止められないので、その手前で回収する。
+     */
+    private const ROOTS_MARGIN = 1000;
 
     /**
      * 省いた回収が残っている間に、テストの外のコード(テストファイルの読み込み、`#[CasesFrom]` の関数、
-     * 組の値を作る、使わなかった組の値を捨てる)を動かす前に呼ぶ。そのコードの中で PHP の自動の回収が
-     * 動くと、前のテストのデストラクタの失敗が、どのテストの結果にもならないので、自動の回収を止める。
+     * 組の値を作る処理、使わなかった組の値を捨てる処理)を動かす前に呼ぶ。そのコードの中で PHP の自動の
+     * 回収が動くと、前のテストのデストラクタがそこで動く。その検証の失敗は受け止めて、このワーカーの次の
+     * 結果に、省いた範囲の説明付きで入れる。warning は、今までどおりテストの外のものとして数える。自動の
+     * 回収は止めない(止めると、テストの外のコードが大量の循環参照を作るとメモリ不足になる)。
      * テストの外のコードの後に `outsideEnd()` を呼ぶ。
      */
     public static function outsideBegin(): void
     {
-        if (self::$first === null || self::$outsideAutomatic !== null) {
+        // 入れ子になる(`#[CasesFrom]` の関数の誤りの後に、組の値を捨てる)ので、一番外側だけで扱う
+        if (self::$outsideDepth++ > 0 || self::$first === null) {
             return;
         }
-        self::$outsideAutomatic = \gc_enabled();
-        \gc_disable();
-        self::$outsideRuns = \gc_status()['runs'];
+        $sink = new TestRun();
+        $sink->phase = Phase::Cleanup;
+        $sink->releasing = true;
+        $sink->outside = true;
+        self::$sink = $sink;
+        Runtime::$test = $sink;
+        self::$outsideNote = self::describe();
+        Runtime::$deferred = self::$outsideNote;
+        Runtime::$runs = self::$outsideRuns = \gc_status()['runs'];
     }
 
     /**
-     * テストの外のコードが終わった。その間にコード自身が回収を動かしていたら、その間の失敗の説明に
-     * 足す文を返す(前のテストのデストラクタで起きたものかもしれない)。止めた自動の回収は、次のテストの
-     * 開始(`begin()`)まで戻さない。戻すと、溜まった根ですぐに自動の回収が動き、その時に実行している
-     * ワーカーの処理(テストの外)の中でデストラクタが動くため。
+     * テストの外のコードを止めた例外 `$error` が、受け止めた検証の失敗と同じものなら、受け止めた方を
+     * 消す(呼び出し側が、その例外を読み込みの失敗かデータの準備の失敗として報告する)。
+     */
+    public static function forget(\Throwable $error): void
+    {
+        $sink = self::$sink;
+        if ($sink === null || !$sink->isRecorded($error)) {
+            return;
+        }
+        for ($i = \count($sink->failures) - 1; $i >= 0; $i--) {
+            if (\str_starts_with((string) $sink->failures[$i]['message'], $error->getMessage())) {
+                \array_splice($sink->failures, $i, 1);
+                return;
+            }
+        }
+    }
+
+    /**
+     * テストの外のコードが終わった。その間に回収が動いていたら、その間の失敗の説明に足す文を返す(前の
+     * テストのデストラクタで起きたものかもしれない)。根が自動の回収の閾値に近ければ、ptest 自身のコードの
+     * 中で自動の回収が動かないよう、ここで省いた回収を行う。
      */
     public static function outsideEnd(): string
     {
-        if (self::$outsideAutomatic === null) {
+        if (--self::$outsideDepth > 0) {
             return '';
         }
-        $note = \gc_status()['runs'] !== self::$outsideRuns ? self::describe() : '';
-        self::$outsideRuns = \gc_status()['runs'];
-        return $note;
+        $sink = self::$sink;
+        if ($sink === null) {
+            return '';
+        }
+        $status = \gc_status();
+        if ($status['roots'] + self::ROOTS_MARGIN >= $status['threshold']) {
+            self::collect(static function (\Throwable $error) use ($sink): void {
+                if (!$sink->isRecorded($error)) {
+                    $sink->record(Runtime::exceptionFailure('cleanup', $error));
+                }
+            });
+            $status = \gc_status();
+        }
+        $ran = $status['runs'] !== self::$outsideRuns;
+        Runtime::$test = null;
+        Runtime::$deferred = null;
+        self::$sink = null;
+        \array_push(self::$sunk, ...$sink->failures);
+        return $ran ? self::$outsideNote : '';
     }
 
     /**
-     * テストの外のコードの前に止めた自動の回収を戻す。テストの前準備を始める直前に呼ぶ(戻すとすぐに
-     * 自動の回収が動くことがあり、そこで動くデストラクタの失敗をテストのものとして受け止めるため)。
+     * テストの外のコードで受け止めて、まだどの結果にも入れていない失敗を取り出す。
+     *
+     * @return list<array<string, mixed>>
      */
-    public static function automaticAgain(): void
+    public static function takeSunk(): array
     {
-        if (self::$outsideAutomatic === null) {
-            return;
-        }
-        if (self::$outsideAutomatic) {
-            \gc_enable();
-        }
-        self::$outsideAutomatic = null;
+        $sunk = self::$sunk;
+        self::$sunk = [];
+        return $sunk;
     }
 
     /**
@@ -885,6 +969,7 @@ final class TestFunction
             Cycles::outsideEnd();
         } catch (\Throwable $error) {
             // 組の値を作れなかった。対象の組を1件ずつ、データの準備の失敗にする
+            Cycles::forget($error);
             $failure = Runtime::exceptionFailure('data', $error);
             $failure['message'] = '#[Cases] の組の値を作れません: ' . $failure['message'] . Cycles::outsideEnd();
             foreach ($selected as $index) {
@@ -1112,6 +1197,7 @@ final class TestFunction
                 }
             }
         } catch (\Throwable $error) {
+            Cycles::forget($error);
             $failure = Runtime::exceptionFailure('data', $error);
             $failure['message'] = "#[CasesFrom] の関数 {$provider} が例外を投げました: " . $failure['message'];
             $failure = ['failure' => $failure];
@@ -1165,7 +1251,8 @@ final class TestFunction
         $result = [
             'type' => 'result',
             'case' => $case,
-            'failures' => $outcome['failures'],
+            // テストの外のコードで受け止めた、前のテストのデストラクタの失敗を先に入れる
+            'failures' => [...Cycles::takeSunk(), ...$outcome['failures']],
             'duration_ns' => $outcome['duration_ns'],
             'restart' => $outcome['restart'],
             'handler' => $outcome['handler'],
@@ -1204,7 +1291,6 @@ final class TestFunction
             self::caught($test, $error);
         });
         Runtime::end();
-        Cycles::automaticAgain();
         if (!$done) {
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
         }
@@ -1212,7 +1298,7 @@ final class TestFunction
         $channel->send([
             'type' => 'result',
             'case' => null,
-            'failures' => $test->failures,
+            'failures' => [...Cycles::takeSunk(), ...$test->failures],
             'duration_ns' => 0,
             'restart' => !$done,
             'handler' => null,
@@ -1272,7 +1358,6 @@ final class TestFunction
 
         $test->phase = Phase::Setup;
         $setupPassed = true;
-        Cycles::automaticAgain();
         $thrown = null;
         foreach ($this->beforeEach as $function) {
             try {

@@ -147,8 +147,13 @@ pub enum Reply {
     Ready,
     /// テストファイルを読み込んだ。
     Loaded,
-    /// 準備ファイルかテストファイルの読み込みで、例外が投げられた。
-    LoadFailed { message: Vec<u8> },
+    /// 準備ファイルかテストファイルの読み込みで、例外が投げられた。`failures` は、省いた循環参照の回収が
+    /// 残っている間の読み込みで、前のテストのデストラクタが起こしたかもしれない失敗(読み込みを止めた
+    /// 例外を含む)。空でなければ、本体はそれをこのワーカーの前の結果に足し、新しいワーカーで読み込み直す。
+    LoadFailed {
+        message: Vec<u8>,
+        failures: Vec<Failure>,
+    },
     /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
     Cases { labels: Vec<Vec<u8>> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
@@ -365,6 +370,14 @@ impl Reply {
             b"loaded" => Ok(Reply::Loaded),
             b"load_failed" => Ok(Reply::LoadFailed {
                 message: bytes(value, "message")?,
+                failures: match value.get("failures") {
+                    None => Vec::new(),
+                    Some(failures) => failures
+                        .items()
+                        .ok_or_else(|| invalid("failures"))?
+                        .map(failure)
+                        .collect::<Result<_, _>>()?,
+                },
             }),
             b"cases" => Ok(Reply::Cases {
                 labels: value
@@ -671,6 +684,36 @@ mod tests {
 
         assert!(skipping.deferred);
         assert!(!normal.deferred);
+    }
+
+    #[test]
+    fn load_failure_may_carry_failures_of_destructors_of_earlier_tests() {
+        let plain = Value::map(vec![
+            ("type", Value::str("load_failed")),
+            ("message", Value::str("m")),
+        ]);
+        let carrying = Value::map(vec![
+            ("type", Value::str("load_failed")),
+            ("message", Value::str("m")),
+            (
+                "failures",
+                Value::list(vec![Value::map(vec![
+                    ("kind", Value::str("cleanup")),
+                    ("message", Value::str("d")),
+                ])]),
+            ),
+        ]);
+
+        let (Reply::LoadFailed { failures: none, .. }, Reply::LoadFailed { failures: some, .. }) = (
+            Reply::from_value(&plain).unwrap(),
+            Reply::from_value(&carrying).unwrap(),
+        ) else {
+            panic!();
+        };
+
+        assert!(none.is_empty());
+        assert_eq!(some.len(), 1);
+        assert_eq!(some[0].kind, FailureKind::Cleanup);
     }
 
     #[test]

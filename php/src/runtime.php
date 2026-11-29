@@ -34,6 +34,12 @@ final class TestRun
     /** テストの状態を捨てる段階に入ったか。入った後は、テストの外と同じく cleanup() と context() を受け付けない。 */
     public bool $releasing = false;
 
+    /**
+     * テストではなく、省いた回収が残っている間のテストの外のコードで、前のテストのデストラクタの検証の
+     * 失敗を受け止める入れ物か。warning はテストの外のものとして数える。
+     */
+    public bool $outside = false;
+
     /** @var \WeakMap<\Ptest\AssertionFailed, true> 記録済みの検証の失敗。 */
     private \WeakMap $recorded;
 

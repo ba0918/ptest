@@ -2374,8 +2374,10 @@ fn destructors_left_while_collections_are_skipped_surface_at_the_last_test_the_w
 }
 
 /// 回収を省いている間に、次のファイルの読み込み(`load`)か `#[CasesFrom]` の関数(`provider`)が、
-/// PHP の自動の回収が動く数の循環参照の候補を作る。前のファイルのデストラクタは、そこでは動かない。
-fn outside_code_that_fills_the_root_buffer(place: &str) {
+/// PHP の自動の回収が動く数の循環参照の候補を作る。前のファイルのテストが残したオブジェクトの
+/// デストラクタは `$destructor` をする。そのデストラクタはテストの外で動くが、その失敗は、省いた範囲の
+/// 説明付きでどれかのテストの結果に入り、`error` の行にも異常終了にもならない。
+fn destructor_run_by_outside_code_that_fills_the_root_buffer(place: &str, destructor: &str) {
     let fill = "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; }";
     let second = match place {
         "load" => format!("{fill}\n#[Test] function end(): void {{ assert_true(true); }}\n"),
@@ -2388,7 +2390,7 @@ fn outside_code_that_fills_the_root_buffer(place: &str) {
             "A",
             &format!(
                 "{WARM}{}#[Test] function after(): void {{ assert_true(true); }}\n",
-                leaves_loop("fail('from destructor');")
+                leaves_loop(destructor)
             ),
         )
         .tests("B", &second);
@@ -2396,36 +2398,79 @@ fn outside_code_that_fills_the_root_buffer(place: &str) {
     let (lines, code, stderr) =
         project.jsonl_with_env(&["--verbose", "--workers", "1"], &SKIP_COLLECTIONS);
 
+    let name = format!("{place} {destructor}");
     assert!(
         of_type(&lines, "error").is_empty(),
-        "{place}: {lines:?} {stderr}"
+        "{name}: {lines:?} {stderr}"
     );
-    let failed = of_type(&lines, "test")
+    let failures: Vec<&Value> = of_type(&lines, "test")
         .into_iter()
-        .filter(|l| l["status"] == "failed")
-        .collect::<Vec<_>>();
-    assert_eq!(failed.len(), 1, "{place}: {lines:?}");
-    assert!(
-        failed[0]["id"]
-            .as_str()
-            .expect("id は文字列")
-            .starts_with("T\\B\\end"),
-        "{place}: {}",
-        failed[0]
+        .flat_map(|l| {
+            l["failures"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |_| l)
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{name}: {lines:?}");
+    let failure = &failures[0]["failures"][0];
+    assert_ne!(failure["kind"], "crash", "{name}: {failure}");
+    let message = failure["message"].as_str().expect("文字列");
+    assert!(message.contains("from destructor"), "{name}: {message}");
+    assert_names_skipped_range(&failure["message"], "T\\A\\leaves");
+    assert_eq!(consistent_summary(&lines)["total"], 4, "{name}");
+    assert_eq!(code, Some(1), "{name}");
+}
+
+#[test]
+fn destructor_that_fails_while_the_next_file_is_loaded_is_reported_with_the_explanation() {
+    destructor_run_by_outside_code_that_fills_the_root_buffer("load", "fail('from destructor');");
+}
+
+#[test]
+fn destructor_that_throws_while_the_next_file_is_loaded_is_reported_with_the_explanation() {
+    destructor_run_by_outside_code_that_fills_the_root_buffer(
+        "load",
+        "throw new \\RuntimeException('from destructor');",
     );
-    assert_eq!(kinds(failed[0]), vec!["cleanup"], "{place}: {}", failed[0]);
-    assert_names_skipped_range(&failed[0]["failures"][0]["message"], "T\\A\\leaves");
-    assert_eq!(code, Some(1), "{place}");
 }
 
 #[test]
-fn destructor_left_while_collections_are_skipped_does_not_run_while_the_next_file_is_loaded() {
-    outside_code_that_fills_the_root_buffer("load");
+fn destructor_that_fails_inside_a_cases_from_function_is_reported_with_the_explanation() {
+    destructor_run_by_outside_code_that_fills_the_root_buffer(
+        "provider",
+        "fail('from destructor');",
+    );
 }
 
 #[test]
-fn destructor_left_while_collections_are_skipped_does_not_run_inside_a_cases_from_function() {
-    outside_code_that_fills_the_root_buffer("provider");
+fn destructor_that_throws_inside_a_cases_from_function_is_reported_with_the_explanation() {
+    destructor_run_by_outside_code_that_fills_the_root_buffer(
+        "provider",
+        "throw new \\RuntimeException('from destructor');",
+    );
+}
+
+#[test]
+fn cases_from_function_that_makes_many_cycles_while_collections_are_skipped_stays_within_the_memory_limit()
+ {
+    // 自動の回収が動かなければ、200 万個の循環参照は 64 MiB に収まらない
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "ini_set('memory_limit', '64M');\n{WARM}{}\
+             function rows(): array {{ for ($i = 0; $i < 2000000; $i++) {{ $o = new \\stdClass(); $o->self = $o; }} return [[1]]; }}\n\
+             #[Test] #[CasesFrom('rows')] function many(int $x): void {{ assert_true(true); }}\n",
+            leaves_loop("")
+        ),
+    );
+
+    let (lines, code, _) = project.jsonl_with_env(&["--workers", "1"], &SKIP_COLLECTIONS);
+
+    assert_eq!(consistent_summary(&lines)["passed"], 3, "{lines:?}");
+    assert_eq!(code, Some(0));
 }
 
 #[test]
