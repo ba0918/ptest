@@ -25,9 +25,6 @@ final class Swap
     /** @var array<string, array{string, int}> 元のファイル => [計装済みのファイル, 更新時刻] */
     public static array $map = [];
 
-    /** @var array<string, true> 計装済みのファイルを読ませた元のファイル。 */
-    public static array $swapped = [];
-
     /** @var resource|false */
     private $handle = false;
 
@@ -48,7 +45,6 @@ final class Swap
     {
         // 128 は STREAM_OPEN_FOR_INCLUDE(php の内部の値で、定数は PHP からは見えない)
         if (($options & 128) !== 0 && isset(self::$map[$path])) {
-            self::$swapped[$path] = true;
             [$path, $this->mtime] = self::$map[$path];
         }
         self::off();
@@ -126,9 +122,6 @@ foreach ($entries as $index => $original) {
         $failed[] = ['index' => $index, 'message' => $error['message'], 'file' => $error['file'], 'line' => $error['line']];
     } elseif (!$compiled) {
         $failed[] = ['index' => $index, 'message' => 'コンパイルできませんでした'];
-    } elseif (!isset(Swap::$swapped[$original])) {
-        // このプロセスの中で、計装済みのコードを読ませる前に、元のファイルがコンパイルされていた
-        $failed[] = ['index' => $index, 'message' => '計装済みのコードではなく、元のファイルがキャッシュに入りました(php の起動時に、このファイルが読み込まれていませんか)'];
     }
 }
 Swap::off();

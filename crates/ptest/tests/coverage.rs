@@ -960,3 +960,41 @@ fn source_file_rewritten_during_the_run_does_not_stop_a_worker_started_after_it(
     // 書き換えた後のコードは計装されていないので、通った行は届かない
     assert_eq!(run.covered("T\\A\\after"), Vec::new());
 }
+
+#[test]
+fn source_files_that_the_auto_prepend_file_of_the_user_loads_run_instrumented() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .file(
+            "src/conf.php",
+            "<?php\nreturn function (): int {\n    return 1;\n};\n",
+        )
+        .file(
+            "prepend.php",
+            "<?php\nrequire_once __DIR__ . '/src/twice.php';\n$GLOBALS['conf'] = require __DIR__ . '/src/conf.php';\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function declared(): void { assert_eq(4, \\twice(2)); }\n\
+             #[Test] function returned(): void { assert_eq(1, ($GLOBALS['conf'])()); }\n",
+        );
+    let prepend = project.root().join("prepend.php");
+    wrap_php(
+        &project,
+        &format!("set -- -d auto_prepend_file='{}' \"$@\"", prepend.display()),
+    );
+
+    let plain = project.plain();
+    let run = project.coverage();
+
+    plain.assert_passed(2);
+    run.assert_passed(2);
+    assert_eq!(
+        run.covered("T\\A\\declared"),
+        vec![place("src/twice.php", 4)]
+    );
+    assert_eq!(
+        run.covered("T\\A\\returned"),
+        vec![place("src/conf.php", 3)]
+    );
+}

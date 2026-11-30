@@ -180,7 +180,10 @@ fn prime(
     }
     let processes = setup.processes.clamp(1, count);
     let per = count.div_ceil(processes);
-    let settings = settings(cache, Kind::Primer, max_files);
+    let mut settings = settings(cache, Kind::Primer, max_files);
+    // 利用者の auto_prepend_file が対象のファイルを先に読み込むと、元のコードがキャッシュに入り、計装済みの
+    // コードはキャッシュにあるファイルを上書きしないので、ワーカーが計装されないコードを実行してしまう
+    settings.push("auto_prepend_file=".into());
     let ranges: Vec<(usize, usize)> = (0..count)
         .step_by(per)
         .map(|start| (start, (start + per).min(count)))
