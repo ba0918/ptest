@@ -387,6 +387,25 @@ fn substitution_is_counted_and_nothing_is_counted_as_skipped() {
 }
 
 #[test]
+fn original_changed_to_another_length_after_instrumenting_runs_as_it_is_now_and_is_counted() {
+    let (fixture, map) = fixture_with_b();
+    fixture.file("src/B.php", &B_ORIGINAL.replace("original", "changed"));
+    script(
+        &fixture,
+        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert_eq!(out.stdout, "changed\n", "{out:?}");
+    assert!(out.stderr.starts_with("hits \n"), "{out:?}");
+    assert_eq!(
+        skipped(&out, "changed"),
+        (1, Some(fixture.path("src/B.php").display().to_string()))
+    );
+}
+
+#[test]
 fn original_changed_after_instrumenting_runs_as_it_is_now_and_is_counted_even_with_the_same_size_and_time()
  {
     let (fixture, map) = fixture_with_b();
@@ -559,10 +578,9 @@ fn map_that_keeps_the_contents_leaves_resources_open_files_realpath_cache_and_me
     fixture.file("src/B.php", B_ORIGINAL);
     fixture.file("inst/B.php", B_ORIGINAL);
     let map = fixture.map(&[("src/A.php", "inst/A.php"), ("src/B.php", "inst/B.php")]);
-    fixture.file(
-        "run.php",
-        "<?php
-function show(string $label): void {
+    script(
+        &fixture,
+        "function show(string $label): void {
     $cache = realpath_cache_get();
     ksort($cache);
     $paths = array_map(fn ($entry) => [$entry['realpath'], $entry['is_dir']], $cache);
@@ -584,7 +602,8 @@ show('after');
     let with = fixture.php(Ext::Map(&map, 10), "run.php");
 
     assert_eq!(without.code, Some(0), "{without:?}");
-    assert_eq!(with, without);
+    assert_eq!((&with.stdout, with.code), (&without.stdout, without.code));
+    assert_eq!(status(&with)["substituted"], 2, "{with:?}");
 }
 
 /// 開けないファイルの読み込みの検査で使う、利用者の `file` の stream wrapper。`Failing::$how` が
