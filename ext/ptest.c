@@ -284,22 +284,36 @@ static bool ptest_parse_records(const char *text)
 /*
  * Writes one line for ptest on the standard error, with write() and only while that is still the pipe ptest started
  * the process with (a file a test opened in its place is not touched). The path is preceded by its length, so that
- * the line can be read whatever the path contains. Nothing php or the script can see changes; a failed write is
- * ignored.
+ * the line can be read whatever the path contains. Nothing php or the script can see changes: no allocation, a stack
+ * buffer, a write interrupted by a signal is retried and a short one continued, other failures are ignored. Returns
+ * whether the whole line was written (a line longer than the buffer is not written).
  */
-static void ptest_tell(const char *what, const char *original)
+static bool ptest_tell(const char *what, const char *original)
 {
 	struct stat stderr_stat;
 	char line[MAXPATHLEN + 128];
 	int length;
+	size_t written = 0;
 
 	if (fstat(STDERR_FILENO, &stderr_stat) != 0 || !S_ISFIFO(stderr_stat.st_mode)) {
-		return;
+		return false;
 	}
 	length = snprintf(line, sizeof(line), "ptest-extension: %s %zu:%s\n", what, strlen(original), original);
-	if (length > 0 && (size_t) length < sizeof(line) && write(STDERR_FILENO, line, (size_t) length) < 0) {
-		/* Nothing more can be done. */
+	if (length <= 0 || (size_t) length >= sizeof(line)) {
+		return false;
 	}
+	while (written < (size_t) length) {
+		ssize_t done = write(STDERR_FILENO, line + written, (size_t) length - written);
+
+		if (done < 0 && errno == EINTR) {
+			continue;
+		}
+		if (done <= 0) {
+			return false;
+		}
+		written += (size_t) done;
+	}
+	return true;
 }
 
 /* The process that last told ptest of a read through a wrapper or filter: each process tells it once. */
@@ -314,9 +328,9 @@ static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 	 * A read through a wrapper or filter of the user runs the file uninstrumented; ptest tells the run once. Told
 	 * on the standard error rather than in a reply, so that it arrives even if the process then ends without one.
 	 */
-	if (reason == PTEST_WRAPPER && ptest_told_wrapper != getpid()) {
+	if (reason == PTEST_WRAPPER && ptest_told_wrapper != getpid() && ptest_tell("wrapper", entry->original)) {
+		/* Only once told in full: a process that could not tell ptest yet tells it at the next such read. */
 		ptest_told_wrapper = getpid();
-		ptest_tell("wrapper", entry->original);
 	}
 }
 
@@ -347,7 +361,7 @@ ZEND_COLD ZEND_NORETURN static void ptest_stop(ptest_reason reason, const ptest_
 
 	ptest_skip(reason, entry);
 	snprintf(what, sizeof(what), "unavailable %s", ptest_reason_names[reason]);
-	ptest_tell(what, entry->original);
+	(void) ptest_tell(what, entry->original);
 	zend_error_noreturn(E_ERROR,
 		"ptest: the instrumented code of %s cannot be used (%s); php is stopped so that the file does not run uninstrumented",
 		entry->original, ptest_reason_names[reason]);

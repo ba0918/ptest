@@ -1627,3 +1627,41 @@ fn relative_names_are_told_as_wrapper_reads_only_when_php_left_them_to_the_worki
         assert_eq!(out.stderr, expected, "{name}: {out:?}");
     }
 }
+
+#[test]
+fn read_through_a_wrapper_is_told_later_in_the_process_when_stderr_could_not_take_the_line_at_first()
+ {
+    let fixture = Fixture::new();
+    fixture.file("src/W.php", "<?php\nreturn 'W';\n");
+    fixture.file("inst/W.php", "<?php\nreturn 'W';\n");
+    let map = fixture.map(&[("src/W.php", "inst/W.php")]);
+    let filtered = format!(
+        "'php://filter/read=string.tolower/resource={}'",
+        fixture.path("src/W.php").display()
+    );
+    // 最初の読み込みのときは、標準エラー出力(fd 2)がパイプでない。その後、fd 2 を FIFO にして読み込み直す
+    fixture.file(
+        "run.php",
+        &format!(
+            "<?php\n\
+             fclose(STDERR);\n\
+             $null = fopen('/dev/null', 'w');\n\
+             include {filtered};\n\
+             fclose($null);\n\
+             posix_mkfifo(__DIR__ . '/fifo', 0600);\n\
+             $fifo = fopen(__DIR__ . '/fifo', 'r+');\n\
+             include {filtered};\n\
+             stream_set_blocking($fifo, false);\n\
+             echo fread($fifo, 4096);\n"
+        ),
+    );
+
+    let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    let w = fixture.path("src/W.php").display().to_string();
+    assert_eq!(
+        out.stdout,
+        format!("ptest-extension: wrapper {}:{w}\n", w.len()),
+        "{out:?}"
+    );
+}
