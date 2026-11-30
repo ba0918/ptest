@@ -329,9 +329,17 @@ static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
  * swallows output. Then a fatal error: E_ERROR cannot be handled by set_error_handler() nor turned into an exception,
  * and php ends with status 255 whatever display_errors and log_errors say.
  *
- * Bailing out from the reader or the sizer during compilation is what php does itself when memory_limit is reached
- * there (zend_stream_fixup() allocates through emalloc() between the two calls); the handle being compiled is
- * restored by ptest_compile_file()'s zend_try.
+ * The fatal error bails out from inside the reader or the sizer, during zend_stream_fixup(). What that relies on:
+ * - the handle is not yet in CG(open_files): open_file_for_scanning() adds it only after zend_stream_fixup()
+ *   succeeds (Zend/zend_language_scanner.l), so nothing at request end closes it a second time;
+ * - the stream php opened is a registered resource, closed with the other resources at request end;
+ * - what the extension read is freed before the error is raised (ptest_decide());
+ * - ptest_compile_file()'s zend_try restores the handle being compiled on bailout, at every nesting level;
+ * - the small ptest_source attached to the handle is deliberately left to the end of the process, since the
+ *   handle's closer is not called after the bailout.
+ * This was verified with an AddressSanitizer build and with the system allocator (USE_ZEND_ALLOC=0) over the
+ * include routes (include, require, the _once forms, autoloading, nested includes, the script itself, shutdown
+ * functions, destructors, output callbacks, fibers, a forked child), not inferred from what php does elsewhere.
  */
 ZEND_COLD ZEND_NORETURN static void ptest_stop(ptest_reason reason, const ptest_entry *entry)
 {
