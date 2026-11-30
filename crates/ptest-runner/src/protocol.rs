@@ -178,6 +178,12 @@ pub enum Reply {
     Unrecoverable { message: Vec<u8> },
     /// deprecation か、失敗にしなかった warning と notice。
     Notice(Notice),
+    /// `--coverage` の実行で、計装済みのコードを実行できなくなった(計装の対象のファイルがキャッシュに無い、
+    /// OPcache の共有メモリが満杯になった)。`message` はその説明。
+    CoverageUnavailable { message: Vec<u8> },
+    /// `--coverage` の実行で、テストか準備ファイルが `file` の stream wrapper を差し替えたので、ワーカーは
+    /// その後に読み込むファイルに計装済みのコードを使わなくなった。返事ではない(`notice` と同じく扱う)。
+    WrapperReplaced,
 }
 
 /// テスト1件の結果。
@@ -200,6 +206,8 @@ pub struct CaseResult {
     pub handler: Option<Vec<u8>>,
     /// この結果の後も、ワーカーが、テストの後の循環参照の回収を省いたまま、まだ回収していないか。
     pub deferred: bool,
+    /// `--coverage` の実行で、テスト1件の間に通った行の、通過記録のキー。
+    pub hits: Vec<u32>,
 }
 
 /// 失敗の種別。
@@ -450,6 +458,16 @@ impl Reply {
                         None => false,
                         Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
                     },
+                    hits: match value.get("hits") {
+                        None => Vec::new(),
+                        Some(Value::Str(packed)) if packed.len() % 4 == 0 => packed
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|key| u32::from_le_bytes(*key))
+                            .collect(),
+                        Some(_) => return Err(invalid("hits")),
+                    },
                 }))
             }
             b"done" => Ok(Reply::Done),
@@ -459,6 +477,10 @@ impl Reply {
             b"unrecoverable" => Ok(Reply::Unrecoverable {
                 message: bytes(value, "message")?,
             }),
+            b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {
+                message: bytes(value, "message")?,
+            }),
+            b"wrapper_replaced" => Ok(Reply::WrapperReplaced),
             b"notice" => {
                 let kind = match bytes(value, "kind")?.as_slice() {
                     b"deprecation" => NoticeKind::Deprecation,
@@ -769,6 +791,40 @@ mod tests {
         assert_eq!(FailureKind::Load.as_str(), "load");
         assert_eq!(failure.place.map(|p| p.line), Some(6));
         assert!(fatal);
+    }
+
+    #[test]
+    fn hits_of_a_result_are_keys_of_four_bytes_each() {
+        let mut packed = Vec::new();
+        for key in [1u32, 300, 70_000, u32::MAX] {
+            packed.extend_from_slice(&key.to_le_bytes());
+        }
+        let with = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("hits", Value::str(&packed)),
+            ],
+        );
+        let without = result_value(Vec::new(), vec![("restart", Value::Bool(false))]);
+        let broken = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("hits", Value::str([1, 2, 3])),
+            ],
+        );
+
+        let (Reply::Result(with), Reply::Result(without)) = (
+            Reply::from_value(&with).unwrap(),
+            Reply::from_value(&without).unwrap(),
+        ) else {
+            panic!();
+        };
+
+        assert_eq!(with.hits, vec![1, 300, 70_000, u32::MAX]);
+        assert!(without.hits.is_empty());
+        assert!(Reply::from_value(&broken).is_err());
     }
 
     #[test]

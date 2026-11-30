@@ -98,6 +98,10 @@ pub enum Event {
         running: Option<Running>,
         notice: Notice,
     },
+    /// `--coverage` の実行で、`worker` 番のワーカー(`#[Isolated]` のテストのプロセスを含む)が、テストか
+    /// 準備ファイルが `file` の stream wrapper を差し替えたのを見つけ、その後に読み込むファイルに計装済みの
+    /// コードを使わなくなった。
+    WrapperReplaced { worker: usize },
 }
 
 /// 実行を続けられなくなった。
@@ -130,6 +134,8 @@ pub enum StopReason {
     Unrecoverable(Vec<u8>),
     /// ワーカーが、その場面で来るはずのない返事をした。
     Unexpected(String),
+    /// `--coverage` の実行で、ワーカーが計装済みのコードを実行できなくなった。
+    Coverage(Vec<u8>),
 }
 
 enum Message {
@@ -471,6 +477,8 @@ impl Driver<'_> {
                 Ok(Reply::Result(collected)) => {
                     result.failures.extend(collected.failures);
                     result.output.extend(collected.output);
+                    // 配るファイルが無くなったときの回収で通った行は、その回収を待っていたテストに入れる
+                    result.hits.extend(collected.hits);
                     if collected.restart
                         && let Some(ended) = live.take()
                     {
@@ -525,6 +533,9 @@ impl Driver<'_> {
                     worker: self.number,
                     running,
                     notice,
+                }),
+                Ok(Reply::WrapperReplaced) => self.event(Event::WrapperReplaced {
+                    worker: self.number,
                 }),
                 result => return result,
             }
@@ -619,6 +630,10 @@ impl Driver<'_> {
                 loaded: None,
                 _registered: registered,
             }),
+            Ok(Reply::CoverageUnavailable { message }) => Err(failed(
+                self.stopped(None, StopReason::Coverage(message)),
+                &mut worker,
+            )),
             Ok(Reply::LoadFailed { failure, fatal, .. }) => {
                 let mut stopped = failed(
                     self.stopped(
@@ -645,7 +660,8 @@ impl Driver<'_> {
                 | Reply::Done
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
-                | Reply::Notice(_)),
+                | Reply::Notice(_)
+                | Reply::WrapperReplaced),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -775,6 +791,7 @@ impl Driver<'_> {
                         restart: false,
                         handler: None,
                         deferred: false,
+                        hits: Vec::new(),
                     },
                 );
             }
@@ -875,7 +892,9 @@ impl Driver<'_> {
                     | Reply::Done
                     | Reply::Mismatch { .. }
                     | Reply::Unrecoverable { .. }
-                    | Reply::Notice(_)),
+                    | Reply::Notice(_)
+                    | Reply::CoverageUnavailable { .. }
+                    | Reply::WrapperReplaced),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1056,6 +1075,7 @@ impl Driver<'_> {
                         restart: false,
                         handler: None,
                         deferred: false,
+                        hits: Vec::new(),
                     },
                 );
             }
@@ -1244,11 +1264,19 @@ impl Driver<'_> {
                         self.stopped(Some(running(progress)), StopReason::Unrecoverable(message))
                     );
                 }
+                Reply::CoverageUnavailable { message } => {
+                    return Err(
+                        self.stopped(Some(running(progress)), StopReason::Coverage(message))
+                    );
+                }
                 reply @ (Reply::Hello { .. }
                 | Reply::Ready
                 | Reply::Loaded
                 | Reply::LoadFailed { .. }
-                | Reply::Notice(_)) => return Err(self.unexpected(Some(running(progress)), &reply)),
+                | Reply::Notice(_)
+                | Reply::WrapperReplaced) => {
+                    return Err(self.unexpected(Some(running(progress)), &reply));
+                }
             }
             // 上限は組ごとに数える。境界の処理(循環参照の回収など)の時間も、その組に含める
             mark = Instant::now();

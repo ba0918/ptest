@@ -92,6 +92,7 @@ impl Project {
             ),
             ticker: Arc::new(Ticker::start()),
             spin: self.spin,
+            coverage: None,
         }
     }
 

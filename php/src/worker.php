@@ -374,6 +374,12 @@ final class Worker
     /** ワーカーのプロセス ID。テストが fork した子では、shutdown 関数で何もしない。 */
     private static int $pid = 0;
 
+    /** `--coverage` の実行か。そうなら、テストごとに通過記録を本体に送る。 */
+    public static bool $coverage = false;
+
+    /** `--coverage` の実行で、本体が書いた計装の対象のファイルの一覧。 */
+    private static string $targets = '';
+
     /** 読み込みを止める PHP のエラーの種類。 */
     private const FATAL = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
 
@@ -384,8 +390,13 @@ final class Worker
         $separator = (string) getenv('PTEST_SEPARATOR');
         $spin = getenv('PTEST_SPIN') === '1';
         Cycles::configure((string) getenv('PTEST_COLLECT_LIMITS'));
+        self::$targets = (string) getenv('PTEST_COVERAGE');
+        if (self::$targets !== '') {
+            require_once __DIR__ . '/coverage.php';
+            self::$coverage = true;
+        }
         // テストから見える環境に、やり取りの情報を残さない
-        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN', 'PTEST_COLLECT_LIMITS'] as $name) {
+        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN', 'PTEST_COLLECT_LIMITS', 'PTEST_COVERAGE'] as $name) {
             putenv($name);
             unset($_ENV[$name], $_SERVER[$name]);
         }
@@ -453,6 +464,13 @@ final class Worker
                     if ($message['isolated']) {
                         Cycles::neverSkip();
                     }
+                    if (self::$coverage) {
+                        $missing = Coverage::check(self::$targets, Runtime::$libraryDir . 'ptest.php');
+                        if ($missing !== null) {
+                            self::$channel->send(['type' => 'coverage_unavailable', 'message' => $missing]);
+                            break;
+                        }
+                    }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
                         break;
@@ -489,6 +507,9 @@ final class Worker
     public static function fileLoaded(): void
     {
         self::$loading = false;
+        if (self::$coverage) {
+            self::checkWrapper();
+        }
         if (!self::$loadingBootstrap) {
             Cycles::outsideEnd();
         }
@@ -498,6 +519,30 @@ final class Worker
             return;
         }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
+    }
+
+    /**
+     * `--coverage` の実行で、テストか準備ファイルが `file` の stream wrapper を差し替えていたら、計装済みの
+     * コードを使わなくして、本体に知らせる(プロセスごとに1回)。
+     */
+    public static function checkWrapper(): void
+    {
+        if (Coverage::wrapperReplaced()) {
+            self::$channel->send(['type' => 'wrapper_replaced']);
+        }
+    }
+
+    /** `--coverage` の実行で、OPcache の共有メモリが満杯になっていたら、本体に知らせて true を返す。 */
+    public static function coverageFull(Channel $channel): bool
+    {
+        if (!Coverage::full()) {
+            return false;
+        }
+        $channel->send([
+            'type' => 'coverage_unavailable',
+            'message' => 'OPcache の共有メモリが満杯になり、計装済みのコードを読めなくなりました',
+        ]);
+        return true;
     }
 
     public static function fileFailed(\Throwable $error): void
@@ -1015,6 +1060,9 @@ final class TestFunction
         $outcome = $this->execute($arguments, $case);
         $result = $this->result($case, $outcome);
         $this->failed = $result['failures'] !== [];
+        if (isset($outcome['hits']) && Worker::coverageFull($channel)) {
+            return false;
+        }
         $channel->send($result);
         return !$outcome['restart'];
     }
@@ -1328,7 +1376,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: string} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -1344,6 +1392,9 @@ final class TestFunction
         ];
         if (Cycles::pending()) {
             $result['deferred'] = true;
+        }
+        if (isset($outcome['hits'])) {
+            $result['hits'] = $outcome['hits'];
         }
         return $result;
     }
@@ -1367,6 +1418,9 @@ final class TestFunction
      */
     public static function collectPending(Channel $channel): void
     {
+        if (Worker::$coverage) {
+            Coverage::$hits = [];
+        }
         Output::begin();
         $test = Runtime::begin();
         $test->phase = Phase::Cleanup;
@@ -1387,6 +1441,7 @@ final class TestFunction
             'duration_ns' => 0,
             'restart' => !$done,
             'handler' => null,
+            'hits' => Worker::$coverage ? Coverage::take() : '',
         ]);
     }
 
@@ -1430,10 +1485,14 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: string}
      */
     private function execute(array &$arguments, ?int $case): array
     {
+        if (Worker::$coverage) {
+            // テストの外(テストファイルの読み込み、組の値を作る処理など)で通った行は、どのテストにも入れない
+            Coverage::$hits = [];
+        }
         Output::begin();
         $start = hrtime(true);
         $test = Runtime::begin();
@@ -1458,6 +1517,9 @@ final class TestFunction
             }
             Worker::leaveIfForked();
             Errors::ensure();
+        }
+        if (Worker::$coverage) {
+            Worker::checkWrapper();
         }
 
         if ($setupPassed) {
@@ -1522,7 +1584,11 @@ final class TestFunction
         }
         $duration = hrtime(true) - $start;
         Output::finish();
-        return ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
+        $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
+        if (Worker::$coverage) {
+            $outcome['hits'] = Coverage::take();
+        }
+        return $outcome;
     }
 
     /**

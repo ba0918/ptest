@@ -354,18 +354,6 @@ fn nothing_but_json_lines_reach_stdout_when_tests_and_the_bootstrap_print() {
 }
 
 #[test]
-fn coverage_is_a_usage_error_for_now() {
-    let project = Project::new().tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-
-    let (lines, code) = project.jsonl(&["--coverage"]);
-
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["type"], "error");
-    assert_eq!(lines[0]["kind"], "usage");
-    assert_eq!(code, Some(2));
-}
-
-#[test]
 fn isolated_test_that_is_filtered_out_or_skipped_does_not_stop_the_run() {
     let project = Project::new().tests(
         "A",

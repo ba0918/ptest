@@ -3,6 +3,8 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
+use ptest_core::coverage::CoveragePlan;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
+use crate::coverage::{self, KeyMap, Setup};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
@@ -55,6 +59,9 @@ pub struct TestOutcome {
     /// 失敗したテストが標準出力に書いた内容。
     pub output: Option<String>,
     pub skip_reason: Option<String>,
+    /// `--coverage` の実行で、テストの前準備から境界の処理までに通った行。ファイルの順、行の順。
+    /// `--coverage` でないか、実行しなかったテストでは `None`。
+    pub covered: Option<Vec<Location>>,
 }
 
 /// 失敗の内容1つ。
@@ -119,6 +126,11 @@ pub struct RunOptions<'a> {
     pub fail_fast: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。
     pub output: Arc<dyn OutputSink>,
+    /// `--coverage` の実行で計装するもの。`--coverage` でなければ `None`。
+    pub coverage: Option<&'a CoveragePlan>,
+    /// 検査用: テストごとの通過記録を書き出すファイル。1行がテスト1件で、テストの ID の後に、タブで
+    /// 区切って `ファイル:行` を並べる。カバレッジの保存ができるまで、本体に届いた内容を確かめるのに使う。
+    pub coverage_report: Option<&'a Path>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -141,6 +153,9 @@ pub fn run(
         cases_from: Vec::new(),
         skipping_told: false,
         output: Arc::clone(&options.output),
+        keys: None,
+        report: None,
+        wrapper_told: false,
         bootstrap: options
             .config
             .bootstrap
@@ -189,17 +204,49 @@ pub fn run(
         0
     } else {
         let library = library::export(options.root).map_err(|e| e.problem())?;
+        // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
+        let xdebug_mode = worker_xdebug_mode(&options.php.xdebug_modes);
+        let coverage = match options.coverage {
+            Some(plan) => {
+                let prepared = coverage::prepare(&Setup {
+                    root: options.root,
+                    plan,
+                    php: &options.config.php,
+                    xdebug_mode: xdebug_mode.as_deref(),
+                    library: &library,
+                    processes: options.workers.get().min(jobs.len()),
+                    writable: jobs
+                        .iter()
+                        .any(|job| job.tests.iter().any(|t| matches!(t, JobTest::Isolated(_)))),
+                })?;
+                state.keys = Some(prepared.keys);
+                if let Some(path) = options.coverage_report {
+                    state.report = Some(BufWriter::new(File::create(path).map_err(|error| {
+                        Problem::new(
+                            ProblemKind::Internal,
+                            format!(
+                                "通過記録の検査用の出力 {} を作れません({error})",
+                                path_text(path)
+                            ),
+                            Vec::new(),
+                        )
+                    })?));
+                }
+                Some(prepared.process)
+            }
+            None => None,
+        };
         let config = PoolConfig {
             worker: WorkerConfig {
                 php: options.config.php.clone(),
                 root: options.root.to_path_buf(),
                 library,
                 output: Arc::clone(&options.output),
-                // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
-                xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
+                xdebug_mode,
                 ticker: Arc::new(Ticker::start()),
                 // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
                 spin: false,
+                coverage,
             },
             bootstrap: options
                 .config
@@ -295,6 +342,13 @@ struct State<'a> {
     output: Arc<dyn OutputSink>,
     /// 準備ファイル(出力に使う形)。
     bootstrap: Option<PathBuf>,
+    /// `--coverage` の実行で、通過記録のキーからファイルと行を引く表。
+    keys: Option<KeyMap>,
+    /// `RunOptions::coverage_report` に書き出すもの。
+    report: Option<BufWriter<File>>,
+    /// テストか準備ファイルが `file` の stream wrapper を差し替えたことを、標準エラー出力に出したか。実行
+    /// ごとに1回だけ出す。
+    wrapper_told: bool,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -321,6 +375,7 @@ impl State<'_> {
                 failures: Vec::new(),
                 output: None,
                 skip_reason: test.skip_reason.clone(),
+                covered: None,
             };
             self.reporter.test(&outcome);
         }
@@ -409,12 +464,21 @@ impl State<'_> {
                 }
                 let (run_file, run_test) = self.target(job_files, file, test);
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
+                self.write_report(&outcome);
                 match outcome.status {
                     Status::Passed => self.passed += 1,
                     Status::Failed => self.failed += 1,
                     Status::Skipped => self.skipped += 1,
                 }
                 self.reporter.test(&outcome);
+            }
+            Event::WrapperReplaced { worker } => {
+                if !self.wrapper_told {
+                    self.wrapper_told = true;
+                    let line = "ptest: テストか準備ファイルが、file の stream wrapper を差し替えました。差し替えた後に\
+                         読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n";
+                    self.output.write(worker, line.as_bytes());
+                }
             }
             Event::Notice {
                 running, notice, ..
@@ -460,7 +524,23 @@ impl State<'_> {
             failures: result.failures.iter().map(|f| self.failure(f)).collect(),
             output: (failed && !result.output.is_empty()).then(|| bytes_text(&result.output)),
             skip_reason: None,
+            covered: self.keys.as_ref().map(|keys| keys.places(&result.hits)),
         }
+    }
+
+    /// 検査用の出力に、テスト1件の通過記録を書く。書けなくても実行は続ける。
+    fn write_report(&mut self, outcome: &TestOutcome) {
+        let (Some(report), Some(covered)) = (self.report.as_mut(), outcome.covered.as_ref()) else {
+            return;
+        };
+        let mut line = outcome.id.clone();
+        for place in covered {
+            line.push_str(&format!("\t{}:{}", path_text(&place.file), place.line));
+        }
+        line.push('\n');
+        let _ignored = report
+            .write_all(line.as_bytes())
+            .and_then(|()| report.flush());
     }
 
     fn failure(&self, failure: &Failure) -> FailureOutcome {
@@ -548,6 +628,13 @@ impl State<'_> {
             ),
             StopReason::Unexpected(reply) => (
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
+                stopped.output.clone().unwrap_or_default(),
+            ),
+            StopReason::Coverage(message) => (
+                format!(
+                    "{}。計装されないコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",
+                    bytes_text(&self.paths.relative_in(message))
+                ),
                 stopped.output.clone().unwrap_or_default(),
             ),
         };

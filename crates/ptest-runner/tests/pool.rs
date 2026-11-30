@@ -66,6 +66,7 @@ impl Project {
                 ),
                 ticker: Arc::new(Ticker::start()),
                 spin: false,
+                coverage: None,
             },
             bootstrap: None,
             fail_on_warning: true,

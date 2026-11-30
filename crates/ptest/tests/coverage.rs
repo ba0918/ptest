@@ -1,0 +1,962 @@
+//! 一時的なプロジェクトで `ptest run --coverage` を実行して、計装済みのコードが実行されること、通過記録が
+//! テストごとに本体に届くこと、結果が `--coverage` の有無で変わらないことを確かめる。
+//!
+//! 本体に届いた通過記録は、保存ができるまでの検査用の出力(環境変数 `PTEST_COVERAGE_REPORT` に指定した
+//! ファイル)で見る。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_false, assert_true, fail};\n";
+
+/// 1回の実行を待つ上限。
+const RUN_LIMIT: Duration = Duration::from_secs(120);
+
+struct Project {
+    dir: tempfile::TempDir,
+    /// 検査用の出力と、ptest の出力を受けるファイルの置き場。プロジェクトの外に置く。
+    logs: tempfile::TempDir,
+}
+
+/// 1回の実行の結果。
+struct Run {
+    lines: Vec<Value>,
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    /// テストの ID ごとの、本体に届いた通過記録(ファイルと行)。`--coverage` でなければ空。
+    covered: BTreeMap<String, Vec<(String, u32)>>,
+}
+
+impl Project {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        fs::create_dir(dir.path().join("tests")).expect("tests を作れる");
+        fs::create_dir(dir.path().join("src")).expect("src を作れる");
+        Project {
+            dir,
+            logs: tempfile::tempdir().expect("一時ディレクトリを作れる"),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn file(self, relative: &str, text: &str) -> Self {
+        let path = self.root().join(relative);
+        fs::create_dir_all(path.parent().expect("親がある")).expect("ディレクトリを作れる");
+        fs::write(path, text).expect("ファイルを書ける");
+        self
+    }
+
+    /// `tests/{name}.php` に、名前空間 `T\{name}` のテストを書く。
+    fn tests(self, name: &str, body: &str) -> Self {
+        let header = HEADER.replace("namespace T;", &format!("namespace T\\{name};"));
+        self.file(&format!("tests/{name}.php"), &format!("{header}{body}"))
+    }
+
+    /// `ptest run --format jsonl --verbose` に `args` を付けて、環境に `env` を足して実行する。
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let report = self.logs.path().join("coverage-report");
+        let _ignored = fs::remove_file(&report);
+        let stdout = self.logs.path().join("stdout");
+        let stderr = self.logs.path().join("stderr");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ptest"))
+            .args(["run", "--format", "jsonl", "--verbose"])
+            .args(args)
+            .env("PTEST_COVERAGE_REPORT", &report)
+            .envs(env.iter().copied())
+            .current_dir(self.root())
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
+            .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
+            .spawn()
+            .expect("ptest を起動できる");
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("終了の状態を読める") {
+                break status;
+            }
+            if started.elapsed() > RUN_LIMIT {
+                let _ignored = child.kill();
+                let _ignored = child.wait();
+                panic!("ptest が {RUN_LIMIT:?} で終わらない");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = fs::read_to_string(&stdout).expect("標準出力は UTF-8");
+        let lines = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+            .collect();
+        Run {
+            lines,
+            code: status.code(),
+            stdout,
+            stderr: String::from_utf8_lossy(&fs::read(&stderr).expect("読める")).into_owned(),
+            covered: fs::read_to_string(&report)
+                .map(|text| parse_report(&text))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn coverage(&self) -> Run {
+        self.run(&["--coverage"], &[])
+    }
+
+    fn plain(&self) -> Run {
+        self.run(&[], &[])
+    }
+}
+
+/// 検査用の出力: 1行がテスト1件で、テストの ID の後に、タブで区切って `ファイル:行` が続く。
+fn parse_report(text: &str) -> BTreeMap<String, Vec<(String, u32)>> {
+    text.lines()
+        .map(|line| {
+            let mut fields = line.split('\t');
+            let id = fields.next().expect("ID がある").to_owned();
+            let places = fields
+                .map(|field| {
+                    let (file, line) = field.rsplit_once(':').expect("ファイル:行");
+                    (file.to_owned(), line.parse().expect("行は数"))
+                })
+                .collect();
+            (id, places)
+        })
+        .collect()
+}
+
+impl Run {
+    fn summary(&self) -> &Value {
+        let summary = self.lines.last().expect("行がある");
+        assert_eq!(summary["type"], "summary", "{}{}", self.stdout, self.stderr);
+        summary
+    }
+
+    fn assert_passed(&self, passed: u64) {
+        assert_eq!(self.code, Some(0), "{}{}", self.stdout, self.stderr);
+        assert_eq!(self.summary()["passed"], passed, "{}", self.stdout);
+    }
+
+    /// テスト `id` に届いた通過記録。
+    fn covered(&self, id: &str) -> Vec<(String, u32)> {
+        match self.covered.get(id) {
+            Some(places) => places.clone(),
+            None => panic!(
+                "{id} の通過記録が届いていない: {:?}\n{}",
+                self.covered, self.stderr
+            ),
+        }
+    }
+
+    /// 失敗したテストの行を、ID ごとに、時間を除いて。
+    fn failures(&self) -> BTreeMap<String, Value> {
+        self.lines
+            .iter()
+            .filter(|l| l["type"] == "test" && l["status"] == "failed")
+            .map(|l| {
+                let mut line = l.clone();
+                line["duration_ms"] = Value::Null;
+                (l["id"].as_str().expect("ID").to_owned(), line)
+            })
+            .collect()
+    }
+
+    /// 結果の行(ID、状態、失敗の内容)。時間は除く。
+    fn results(&self) -> BTreeMap<String, Value> {
+        self.lines
+            .iter()
+            .filter(|l| l["type"] == "test")
+            .map(|l| {
+                let mut line = l.clone();
+                line["duration_ms"] = Value::Null;
+                line["worker"] = Value::Null;
+                (l["id"].as_str().expect("ID").to_owned(), line)
+            })
+            .collect()
+    }
+
+    fn assert_no_ptest_paths(&self) {
+        for text in [&self.stdout, &self.stderr] {
+            assert!(!text.contains(".ptest"), "{text}");
+        }
+    }
+}
+
+fn place(file: &str, line: u32) -> (String, u32) {
+    (file.to_owned(), line)
+}
+
+const GREETER: &str = "<?php\nnamespace App;\n\nfinal class Greeter\n{\n    public function greet(string $name): string\n    {\n        if ($name === '') {\n            return 'nobody';\n        }\n        return \"hello {$name}\";\n    }\n}\n";
+
+/// `src` のクラスを、正規化されていないパス(`tests/../src/...`)で読み込むオートローダー。
+const AUTOLOAD: &str = "<?php\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../src/' . substr(strrchr($class, '\\\\'), 1) . '.php';\n    if (is_file($file)) {\n        require $file;\n    }\n});\n";
+
+const TWICE: &str = "<?php\nfunction twice(int $n): int\n{\n    return $n * 2;\n}\n";
+
+fn with_autoload(project: Project) -> Project {
+    project
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file("tests/bootstrap.php", AUTOLOAD)
+}
+
+#[test]
+fn lines_that_a_test_passed_in_a_class_from_the_autoloader_and_in_a_required_file_reach_the_main_program()
+ {
+    let project = with_autoload(Project::new())
+        .file("src/Greeter.php", GREETER)
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            "#[Test] function uses(): void {\n\
+             require_once __DIR__ . '/../src/twice.php';\n\
+             assert_eq('hello a', (new \\App\\Greeter())->greet('a'));\n\
+             assert_eq(4, \\twice(2));\n\
+             }\n",
+        );
+
+    let run = project.coverage();
+
+    run.assert_passed(1);
+    assert_eq!(
+        run.covered("T\\A\\uses"),
+        vec![
+            place("src/Greeter.php", 8),
+            place("src/Greeter.php", 11),
+            place("src/twice.php", 4)
+        ]
+    );
+}
+
+#[test]
+fn file_loaded_by_require_include_and_their_once_forms_and_by_paths_that_are_not_normalized_runs_instrumented()
+ {
+    let mut project = Project::new();
+    let forms = [
+        ("req", "require 'src/req.php';"),
+        ("inc", "include __DIR__ . '/../src/inc.php';"),
+        (
+            "inc_once",
+            "include_once __DIR__ . '/../tests/../src/inc_once.php';",
+        ),
+        ("req_once", "require_once './src/../src/req_once.php';"),
+    ];
+    let mut tests = String::new();
+    for (name, load) in forms {
+        project = project.file(
+            &format!("src/{name}.php"),
+            &format!("<?php\nfunction {name}(): int\n{{\n    return 1;\n}}\n"),
+        );
+        tests.push_str(&format!(
+            "#[Test] function t_{name}(): void {{ {load} assert_eq(1, \\{name}()); }}\n"
+        ));
+    }
+    let project = project.tests("A", &tests);
+
+    let run = project.coverage();
+
+    run.assert_passed(4);
+    for (name, _) in forms {
+        assert_eq!(
+            run.covered(&format!("T\\A\\t_{name}")),
+            vec![place(&format!("src/{name}.php"), 4)],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn line_that_only_an_earlier_test_passed_is_not_in_the_coverage_of_a_later_test() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "require __DIR__ . '/../src/twice.php';\n\
+         #[Test] function first(): void { assert_eq(4, \\twice(2)); }\n\
+         #[Test] function second(): void { assert_true(true); }\n",
+    );
+
+    let run = project.coverage();
+
+    run.assert_passed(2);
+    assert_eq!(run.covered("T\\A\\first"), vec![place("src/twice.php", 4)]);
+    assert_eq!(run.covered("T\\A\\second"), Vec::new());
+}
+
+#[test]
+fn lines_passed_only_while_loading_the_test_file_and_in_the_cases_from_function_are_in_no_test() {
+    let project = Project::new()
+        .file(
+            "src/stages.php",
+            "<?php\nnamespace App;\nfunction atLoad(): void\n{\n    $x = 1;\n}\nfunction inProvider(): array\n{\n    return [[1], [2]];\n}\nfunction inTest(): int\n{\n    return 1;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/stages.php';\n\
+             \\App\\atLoad();\n\
+             function rows(): array { return \\App\\inProvider(); }\n\
+             #[Test, CasesFrom('rows')] function each(int $n): void { assert_eq(1, \\App\\inTest()); }\n\
+             #[Test] function plain(): void { assert_eq(1, \\App\\inTest()); }\n",
+        );
+
+    let run = project.coverage();
+
+    run.assert_passed(3);
+    for id in ["T\\A\\each[0]", "T\\A\\each[1]", "T\\A\\plain"] {
+        assert_eq!(run.covered(id), vec![place("src/stages.php", 13)], "{id}");
+    }
+}
+
+const PROBE: &str = "<?php\nnamespace App;\n\nfinal class Probe\n{\n    public static function where(): array\n    {\n        return [__FILE__, __DIR__, __LINE__];\n    }\n\n    public static function boom(): void\n    {\n        throw new \\RuntimeException('boom');\n    }\n}\n";
+
+#[test]
+fn places_of_the_code_and_of_its_failures_are_the_same_with_and_without_coverage() {
+    let project = with_autoload(Project::new())
+        .file("src/Probe.php", PROBE)
+        .file("var/Probe.original", PROBE)
+        .tests(
+            "A",
+            "#[Test] function throws(): void { \\App\\Probe::boom(); }\n\
+             #[Test] function reports(): void {\n\
+             $file = realpath(__DIR__ . '/../src/Probe.php');\n\
+             try { \\App\\Probe::boom(); } catch (\\RuntimeException $e) { }\n\
+             $seen = [\\App\\Probe::where(), (new \\ReflectionClass(\\App\\Probe::class))->getFileName(), $e->getFile(), $e->getLine(), in_array($file, get_included_files(), true), file_get_contents($file) === file_get_contents(__DIR__ . '/../var/Probe.original')];\n\
+             assert_eq([[$file, dirname($file), 8], $file, $file, 13, true, true], $seen);\n\
+             fail(json_encode($seen));\n\
+             }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    assert_eq!(plain.failures(), covered.failures());
+    let throws = &covered.failures()["T\\A\\throws"];
+    assert_eq!(throws["failures"][0]["file"], "src/Probe.php", "{throws}");
+    assert_eq!(throws["failures"][0]["line"], 13, "{throws}");
+    let reports = &covered.failures()["T\\A\\reports"];
+    assert_eq!(reports["failures"][0]["kind"], "assertion", "{reports}");
+    assert!(
+        reports["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("src\\/Probe.php"),
+        "{reports}"
+    );
+    covered.assert_no_ptest_paths();
+    assert_eq!(
+        covered.covered("T\\A\\throws"),
+        vec![place("src/Probe.php", 13)]
+    );
+}
+
+#[test]
+fn file_functions_behave_as_the_native_ones_inside_a_test_with_coverage() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function natives(): void {\n\
+         $file = tempnam(sys_get_temp_dir(), 'ptest');\n\
+         $handle = fopen($file, 'r+');\n\
+         assert_true(fsync($handle));\n\
+         assert_eq('plainfile', stream_get_meta_data($handle)['wrapper_type']);\n\
+         fclose($handle);\n\
+         unlink($file);\n\
+         }\n\
+         #[Test] function missing(): void { fopen('/ptest/no/such/file', 'r'); }\n\
+         #[Test] function mkdir_fails(): void { mkdir('/ptest/no/such/dir/x'); }\n",
+    );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    assert_eq!(
+        covered.results()["T\\A\\natives"]["status"],
+        "passed",
+        "{}",
+        covered.stdout
+    );
+    assert_eq!(plain.failures(), covered.failures());
+    assert_eq!(covered.failures().len(), 2, "{}", covered.stdout);
+    let missing = &covered.failures()["T\\A\\missing"]["failures"][0];
+    assert_eq!(missing["file"], "tests/A.php", "{missing}");
+}
+
+#[test]
+fn counts_and_failed_tests_of_a_mixed_run_are_the_same_with_and_without_coverage() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .file(
+            "src/late.php",
+            "<?php\nfunction late($a = 1, $b)\n{\n    return $b;\n}\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/twice.php';\n\
+             #[Test] function passes(): void { assert_eq(4, \\twice(2)); }\n\
+             #[Test] function fails(): void { assert_eq(5, \\twice(2)); }\n\
+             #[Test, Skip('later')] function skipped(): void { assert_true(true); }\n\
+             #[Test] function throws(): void { throw new \\LogicException('x'); }\n\
+             #[Test, Cases([[1, 2], [2, 4]])] function cases(int $n, int $m): void { assert_eq($m, \\twice($n)); }\n\
+             #[Test] function exits(): void { exit(3); }\n\
+             #[Test] function compile_time_deprecation(): void { require_once __DIR__ . '/../src/late.php'; assert_eq(2, \\late(1, 2)); }\n",
+        )
+        .tests(
+            "B",
+            "#[Test, Isolated] function alone(): void { assert_eq(4, \\twice(2)); }\n\
+             #[BeforeEach] function load(): void { require_once __DIR__ . '/../src/twice.php'; }\n\
+             #[Test] function after(): void { assert_eq(6, \\twice(3)); }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    for key in [
+        "total",
+        "passed",
+        "failed",
+        "skipped",
+        "not_run",
+        "deprecations",
+        "warnings",
+    ] {
+        assert_eq!(
+            plain.summary()[key],
+            covered.summary()[key],
+            "{key}: {}",
+            covered.stdout
+        );
+    }
+    assert_eq!(covered.summary()["deprecations"], 1, "{}", covered.stdout);
+    let failed = |run: &Run| run.failures().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(failed(&plain), failed(&covered));
+    assert_eq!(
+        failed(&covered),
+        vec!["T\\A\\exits", "T\\A\\fails", "T\\A\\throws"]
+    );
+    assert_eq!(plain.code, covered.code);
+}
+
+/// `.ptest/` の直下の名前。
+fn ptest_dir_names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root.join(".ptest"))
+        .expect(".ptest を読める")
+        .map(|e| {
+            e.expect("読める")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// 設定の `php` を、渡された引数を1回ごとに1行ずつ `php-args.log` に書いてから php を起動するスクリプトにする。
+fn log_php_arguments(project: &Project) {
+    let script = project.root().join("bin/php.sh");
+    fs::create_dir_all(script.parent().expect("親がある")).expect("作れる");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/../php-args.log\"\nexec php \"$@\"\n",
+    )
+    .expect("書ける");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    fs::write(
+        project.root().join("ptest.toml"),
+        format!("php = \"{}\"\n", script.display()),
+    )
+    .expect("書ける");
+}
+
+/// `php-args.log` の行のうち、`script` を実行した行。
+fn php_runs(project: &Project, script: &str) -> Vec<String> {
+    fs::read_to_string(project.root().join("php-args.log"))
+        .expect("php が起動された")
+        .lines()
+        .filter(|line| line.contains(script))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn run_without_coverage_creates_no_instrumented_code_nor_cache_and_passes_no_opcache_setting() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_eq(4, 2 * 2); }\n");
+    log_php_arguments(&project);
+
+    let run = project.plain();
+
+    run.assert_passed(1);
+    assert_eq!(ptest_dir_names(project.root()), vec!["lib"]);
+    let log = fs::read_to_string(project.root().join("php-args.log")).expect("読める");
+    assert!(!log.contains("opcache"), "{log}");
+    assert!(run.covered.is_empty());
+}
+
+#[test]
+fn every_kind_of_php_process_gets_the_opcache_settings_and_workers_may_write_the_cache_only_with_isolated_tests()
+ {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    log_php_arguments(&project);
+    let run = project.coverage();
+    run.assert_passed(1);
+    let primers = php_runs(&project, "prime.php");
+    let workers = php_runs(&project, "worker.php");
+    assert!(!primers.is_empty());
+    for primer in &primers {
+        assert!(primer.contains("-d opcache.file_cache_only=1"), "{primer}");
+        assert!(
+            primer.contains("-d opcache.file_update_protection=0"),
+            "{primer}"
+        );
+    }
+    for worker in &workers {
+        assert!(worker.contains("-d opcache.enable_cli=1"), "{worker}");
+        assert!(worker.contains("-d opcache.file_cache_only=0"), "{worker}");
+        assert!(
+            worker.contains("-d opcache.file_cache_read_only=1"),
+            "{worker}"
+        );
+        assert!(
+            worker.contains("-d opcache.file_update_protection=2"),
+            "{worker}"
+        );
+        assert!(worker.contains("-d opcache.jit=disable"), "{worker}");
+    }
+
+    let isolated = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function a(): void { assert_true(true); }\n\
+         #[Test, Isolated] function b(): void { assert_true(true); }\n",
+    );
+    log_php_arguments(&isolated);
+    isolated.coverage().assert_passed(2);
+    let workers = php_runs(&isolated, "worker.php");
+    assert_eq!(workers.len(), 2, "{workers:?}");
+    for worker in &workers {
+        assert!(
+            worker.contains("-d opcache.file_cache_read_only=0"),
+            "{worker}"
+        );
+    }
+}
+
+#[test]
+fn worker_started_again_and_the_process_of_an_isolated_test_run_the_instrumented_code() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "require_once __DIR__ . '/../src/twice.php';\n\
+         #[Test] function crashes(): void { exit(3); }\n\
+         #[Test] function after(): void { assert_eq(4, \\twice(2)); }\n\
+         #[Test, Isolated] function alone(): void { assert_eq(6, \\twice(3)); }\n",
+    );
+
+    let run = project.coverage();
+
+    assert_eq!(run.summary()["passed"], 2, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.covered("T\\A\\after"), vec![place("src/twice.php", 4)]);
+    assert_eq!(run.covered("T\\A\\alone"), vec![place("src/twice.php", 4)]);
+}
+
+#[test]
+fn missing_sources_directory_with_coverage_is_an_error_before_the_run() {
+    let project = Project::new().tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    fs::remove_dir(project.root().join("src")).expect("消せる");
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    plain.assert_passed(1);
+    assert_eq!(covered.code, Some(2));
+    assert_eq!(covered.lines[0]["type"], "error", "{}", covered.stdout);
+    assert_eq!(covered.lines[0]["kind"], "config");
+}
+
+#[test]
+fn source_file_with_a_syntax_error_with_coverage_is_an_error_before_the_run() {
+    let project = Project::new()
+        .file("src/broken.php", "<?php\nfunction f() {\n  $a = ;\n}\n")
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+
+    let covered = project.coverage();
+
+    assert_eq!(covered.code, Some(2));
+    assert_eq!(covered.lines[0]["kind"], "syntax", "{}", covered.stdout);
+    assert_eq!(covered.lines[0]["locations"][0]["file"], "src/broken.php");
+    assert_eq!(covered.lines[0]["locations"][0]["line"], 3);
+}
+
+#[test]
+fn file_written_just_before_the_run_is_run_instrumented() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+    );
+    // 書いた直後(更新時刻が今)のファイルは、php の既定の設定では2秒の間キャッシュに入れない
+    let project = project.file("src/twice.php", TWICE);
+
+    let run = project.coverage();
+
+    run.assert_passed(1);
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+}
+
+#[test]
+fn file_that_a_test_rewrites_and_includes_again_runs_its_new_content_every_time() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function rewrites(): void {\n\
+         $file = dirname(__DIR__) . '/var/generated.php';\n\
+         @mkdir(dirname($file));\n\
+         $seen = [];\n\
+         for ($i = 0; $i < 50; $i++) {\n\
+             file_put_contents($file, \"<?php return {$i};\");\n\
+             $seen[] = include $file;\n\
+         }\n\
+         assert_eq(range(0, 49), $seen);\n\
+         }\n",
+    );
+
+    project.coverage().assert_passed(1);
+}
+
+#[test]
+fn source_file_that_php_cannot_compile_stops_the_run_with_coverage_and_names_the_file() {
+    let project = Project::new()
+        .file(
+            "src/collide.php",
+            "<?php\nnamespace N;\nuse Other\\X;\nclass X {}\n",
+        )
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    plain.assert_passed(1);
+    assert_eq!(covered.code, Some(2), "{}", covered.stdout);
+    let error = covered.lines.last().expect("行がある");
+    assert_eq!(error["type"], "error", "{}", covered.stdout);
+    assert_eq!(error["locations"][0]["file"], "src/collide.php", "{error}");
+    assert_eq!(error["locations"][0]["line"], 4, "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("Cannot redeclare"),
+        "{error}"
+    );
+    covered.assert_no_ptest_paths();
+}
+
+#[test]
+fn coverage_with_the_opcache_settings_of_the_user_set_against_it_still_reaches_and_leaves_the_cache_of_the_user_alone()
+ {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+        );
+    let ini = project.logs.path().join("ini");
+    let user_cache = project.logs.path().join("user-cache");
+    fs::create_dir_all(&ini).expect("作れる");
+    fs::create_dir_all(&user_cache).expect("作れる");
+    let blacklist = project.logs.path().join("blacklist.txt");
+    fs::write(
+        &blacklist,
+        format!("{}/*\n", project.root().join("src").display()),
+    )
+    .expect("書ける");
+    let preload = project.logs.path().join("preload.php");
+    fs::write(&preload, "<?php\nthrow new Exception('preload');\n").expect("書ける");
+    fs::write(
+        ini.join("zz-hostile.ini"),
+        format!(
+            "opcache.enable=0\nopcache.validate_timestamps=0\nopcache.file_cache_only=1\n\
+             opcache.file_cache={}\nopcache.restrict_api=/nowhere\nopcache.blacklist_filename={}\n\
+             opcache.preload={}\nopcache.jit=tracing\nopcache.jit_buffer_size=16M\nopcache.save_comments=0\n\
+             opcache.memory_consumption=16\nopcache.max_accelerated_files=200\nopcache.record_warnings=0\n\
+             opcache.max_file_size=10\nopcache.revalidate_freq=60\nopcache.file_update_protection=60\n",
+            user_cache.display(),
+            blacklist.display(),
+            preload.display()
+        ),
+    )
+    .expect("書ける");
+    let scan = format!(":{}", ini.display());
+
+    let run = project.run(&["--coverage"], &[("PHP_INI_SCAN_DIR", &scan)]);
+
+    run.assert_passed(1);
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+    assert_eq!(
+        fs::read_dir(&user_cache).expect("読める").count(),
+        0,
+        "利用者のキャッシュの置き場に書かれた"
+    );
+}
+
+/// `file` の stream wrapper を、読み込む PHP のソースから `final ` を取り除くもの(ソースを書き換える道具が
+/// この方法を使う)に差し替える関数 `replace_file_wrapper()`。
+const REWRITING_WRAPPER: &str = r#"<?php
+final class RewritingWrapper
+{
+    /** @var resource|null */
+    public $context;
+    /** @var resource|false */
+    private $handle = false;
+
+    public static function register(): void
+    {
+        stream_wrapper_unregister('file');
+        stream_wrapper_register('file', self::class);
+    }
+
+    private static function native(callable $step): mixed
+    {
+        stream_wrapper_restore('file');
+        try {
+            return $step();
+        } finally {
+            self::register();
+        }
+    }
+
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
+    {
+        $handle = self::native(static fn () => @fopen($path, $mode));
+        if ($handle !== false && ($options & 128) !== 0) {
+            $source = stream_get_contents($handle);
+            fclose($handle);
+            $handle = fopen('php://memory', 'r+');
+            fwrite($handle, str_replace('final class', 'class', $source));
+            rewind($handle);
+        }
+        $this->handle = $handle;
+        return $handle !== false;
+    }
+
+    public function stream_read(int $count): string|false { return fread($this->handle, $count); }
+    public function stream_write(string $data): int|false { return fwrite($this->handle, $data); }
+    public function stream_eof(): bool { return feof($this->handle); }
+    public function stream_close(): void { fclose($this->handle); }
+    public function stream_flush(): bool { return fflush($this->handle); }
+    public function stream_tell(): int|false { return ftell($this->handle); }
+    public function stream_seek(int $offset, int $whence): bool { return fseek($this->handle, $offset, $whence) === 0; }
+    public function stream_stat(): array|false { return fstat($this->handle); }
+    public function stream_set_option(int $option, int $arg1, ?int $arg2): bool { return false; }
+    public function stream_lock(int $operation): bool { return true; }
+    public function url_stat(string $path, int $flags): array|false
+    {
+        return self::native(static fn () => ($flags & STREAM_URL_STAT_LINK) !== 0 ? @lstat($path) : @stat($path));
+    }
+}
+
+function replace_file_wrapper(): void
+{
+    RewritingWrapper::register();
+}
+"#;
+
+const LOCKED: &str = "<?php\nnamespace App;\n\nfinal class Locked\n{\n    public function value(): int\n    {\n        return 1;\n    }\n}\n";
+
+/// `final` を外す wrapper が効いて、`final` のクラスを継承できたかを確かめるテスト。
+const EXTENDS_LOCKED: &str = "#[Test] function rewritten(): void {\n\
+     assert_false((new \\ReflectionClass(\\App\\Locked::class))->isFinal());\n\
+     assert_eq(1, (new \\App\\Locked())->value());\n\
+     }\n";
+
+/// 標準エラー出力の、wrapper を差し替えたことを知らせる行の数。
+fn wrapper_notices(run: &Run) -> usize {
+    run.stderr
+        .matches("stream wrapper を差し替えました")
+        .count()
+}
+
+fn rewriting_project(bootstrap_replaces: bool) -> Project {
+    let bootstrap = if bootstrap_replaces {
+        format!("{AUTOLOAD}\nrequire __DIR__ . '/wrapper.php';\nreplace_file_wrapper();\n")
+    } else {
+        format!("{AUTOLOAD}\nrequire __DIR__ . '/wrapper.php';\n")
+    };
+    Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file("tests/bootstrap.php", &bootstrap)
+        .file("tests/wrapper.php", REWRITING_WRAPPER)
+        .file("src/Locked.php", LOCKED)
+}
+
+#[test]
+fn bootstrap_that_replaces_the_file_wrapper_gets_the_same_results_with_coverage_and_one_line_on_stderr()
+ {
+    let project = rewriting_project(true)
+        .tests("A", EXTENDS_LOCKED)
+        .tests("B", EXTENDS_LOCKED)
+        .tests(
+            "C",
+            &EXTENDS_LOCKED.replace(
+                "#[Test] function rewritten",
+                "#[Test, Isolated] function rewritten",
+            ),
+        );
+
+    for workers in ["1", "3"] {
+        let plain = project.run(&["--workers", workers], &[]);
+        let covered = project.run(&["--coverage", "--workers", workers], &[]);
+
+        plain.assert_passed(3);
+        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+        assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+        assert_eq!(wrapper_notices(&plain), 0, "{}", plain.stderr);
+        covered.assert_no_ptest_paths();
+    }
+}
+
+#[test]
+fn setup_of_a_test_that_replaces_the_file_wrapper_gets_the_same_results_with_coverage() {
+    let project = rewriting_project(false).tests(
+        "A",
+        &format!(
+            "#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); }}\n{EXTENDS_LOCKED}"
+        ),
+    );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    plain.assert_passed(1);
+    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+}
+
+/// 設定の `php` を、`script` の後で php を起動するスクリプトにする。`script` の中では、`$*` が php に渡す引数、
+/// `$root` がプロジェクトのルート。
+fn wrap_php(project: &Project, script: &str) {
+    let path = project.root().join("bin/php.sh");
+    fs::create_dir_all(path.parent().expect("親がある")).expect("作れる");
+    fs::write(
+        &path,
+        format!("#!/bin/sh\nroot=\"$(dirname \"$0\")/..\"\n{script}\nexec php \"$@\"\n"),
+    )
+    .expect("書ける");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    fs::write(
+        project.root().join("ptest.toml"),
+        format!("php = \"{}\"\n", path.display()),
+    )
+    .expect("書ける");
+}
+
+/// 実行の中止(終了コード 2)の行。
+fn stopped(run: &Run) -> &Value {
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    let error = run.lines.last().expect("行がある");
+    assert_eq!(error["type"], "error", "{}", run.stdout);
+    error
+}
+
+#[test]
+fn worker_that_finds_a_target_missing_from_the_cache_stops_the_run() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+    );
+    wrap_php(
+        &project,
+        "case \"$*\" in *worker.php*) find \"$root/.ptest\" -name '*.bin' -delete ;; esac",
+    );
+
+    let run = project.coverage();
+
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("src/twice.php"), "{message}");
+    assert!(message.contains("中止"), "{message}");
+    assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
+    run.assert_no_ptest_paths();
+}
+
+#[test]
+fn shared_memory_of_opcache_that_fills_up_stops_the_run() {
+    let mut project = Project::new();
+    for i in 0..240 {
+        project = project.file(
+            &format!("src/f{i}.php"),
+            &format!("<?php\nfunction f{i}(): int\n{{\n    return {i};\n}}\n"),
+        );
+    }
+    let project = project.tests(
+        "A",
+        "#[Test] function loads(): void {\n\
+         foreach (glob(__DIR__ . '/../src/*.php') as $file) { require_once $file; }\n\
+         assert_eq(1, \\f1());\n\
+         }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    );
+
+    let plain = project.plain();
+    let run = project.run(&["--coverage"], &[("PTEST_OPCACHE_MAX_FILES", "200")]);
+
+    plain.assert_passed(2);
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("満杯"), "{message}");
+    assert_eq!(
+        run.lines.iter().filter(|l| l["type"] == "test").count(),
+        0,
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn php_with_opcache_that_cannot_start_stops_the_run_with_what_php_wrote() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    wrap_php(
+        &project,
+        "case \"$*\" in *opcache.enable=1*worker.php*) echo 'Fatal Error Unable to allocate shared memory segment' >&2; exit 254 ;; esac",
+    );
+
+    let plain = project.plain();
+    let run = project.coverage();
+
+    plain.assert_passed(1);
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(
+        message.contains("Unable to allocate shared memory segment"),
+        "{message}"
+    );
+    assert!(message.contains("254"), "{message}");
+}
+
+#[test]
+fn source_file_rewritten_during_the_run_does_not_stop_a_worker_started_after_it() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function rewrites(): void {\n\
+         $file = __DIR__ . '/../src/twice.php';\n\
+         file_put_contents($file, str_replace('$n * 2', '$n + $n', file_get_contents($file)));\n\
+         touch($file, time() + 10);\n\
+         assert_true(true);\n\
+         }\n\
+         #[Test] function crashes(): void { exit(3); }\n\
+         #[Test] function after(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+    );
+
+    let run = project.coverage();
+
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["passed"], 2, "{}", run.stdout);
+    // 書き換えた後のコードは計装されていないので、通った行は届かない
+    assert_eq!(run.covered("T\\A\\after"), Vec::new());
+}

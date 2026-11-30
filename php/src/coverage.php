@@ -1,0 +1,97 @@
+<?php
+
+declare(strict_types=1);
+
+// `--coverage` のときだけ php ワーカーが読み込む: 通過記録を受けるクラスと、計装済みのコードを実行できるかの確認。
+
+namespace Ptest\Internal;
+
+/**
+ * 計装済みのコードが通過記録を書くクラス(計装が埋め込む文は `\Ptest\Internal\Coverage::$hits[キー]=1;`)。
+ * キーは本体がファイルと行に割り当てた整数で、テスト1件ごとに取り出して捨てる。
+ */
+final class Coverage
+{
+    /** @var array<int, int> 通った行のキー。 */
+    public static array $hits = [];
+
+    /** `file` の stream wrapper が差し替えられたのを見つけて、計装済みのコードを使わなくしたか。 */
+    private static bool $off = false;
+
+    /** stream wrapper の確認に開く、ptest 自身のファイル。 */
+    private static string $probe = '';
+
+    /**
+     * ワーカーの起動時に、計装の対象のファイルが全て OPcache のファイルキャッシュにあるかを確かめる。
+     * `$targets` は、本体が書いた一覧(実体のパスと、計装したときの更新時刻を `\0` で区切って並べたもの)。
+     * 計装した後に更新時刻が変わったファイルは、実行の途中で書き換えられたものなので確かめない。キャッシュに
+     * 無いファイルがあれば、その説明を返す。
+     */
+    public static function check(string $targets, string $probe): ?string
+    {
+        self::$probe = $probe;
+        $list = @file_get_contents($targets);
+        if ($list === false) {
+            return '計装の対象のファイルの一覧を読めません';
+        }
+        $fields = explode("\0", $list);
+        $missing = [];
+        $count = intdiv(count($fields), 2);
+        for ($i = 0; $i < $count; $i++) {
+            $path = $fields[$i * 2];
+            if (\opcache_is_script_cached_in_file_cache($path)) {
+                continue;
+            }
+            $mtime = @filemtime($path);
+            if ($mtime !== false && $mtime !== (int) $fields[$i * 2 + 1]) {
+                continue;
+            }
+            $missing[] = $path;
+        }
+        if ($missing === []) {
+            return null;
+        }
+        $shown = array_slice($missing, 0, 10);
+        $rest = count($missing) - count($shown);
+        return 'php ワーカーが、計装済みのコードを OPcache のファイルキャッシュから読めません(' . implode('、', $shown)
+            . ($rest > 0 ? " ほか {$rest} ファイル" : '') . ')';
+    }
+
+    /** テスト1件の通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて取り出し、捨てる。 */
+    public static function take(): string
+    {
+        $keys = array_keys(self::$hits);
+        self::$hits = [];
+        return $keys === [] ? '' : pack('V*', ...$keys);
+    }
+
+    /** OPcache の共有メモリが満杯になったか。満杯だと、計装済みのコードを読めないことがある。 */
+    public static function full(): bool
+    {
+        $status = \opcache_get_status(false);
+        return is_array($status) && ($status['cache_full'] ?? false) === true;
+    }
+
+    /**
+     * `file` の stream wrapper が差し替えられた(外されただけの場合を含む)かを確かめる。差し替えられて
+     * いたら、このプロセスでは、この後に読み込むファイルに OPcache を使わない(利用者の wrapper を通して
+     * 読み込ませる)。初めて見つけたときだけ true を返す。
+     */
+    public static function wrapperReplaced(): bool
+    {
+        if (self::$off) {
+            return false;
+        }
+        $handle = @fopen(self::$probe, 'rb');
+        if ($handle !== false) {
+            $type = stream_get_meta_data($handle)['wrapper_type'] ?? '';
+            fclose($handle);
+            if ($type === 'plainfile') {
+                return false;
+            }
+        }
+        self::$off = true;
+        ini_set('opcache.enable', '0');
+        return true;
+    }
+}

@@ -7,13 +7,14 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::ffi::OsString;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
@@ -48,6 +49,18 @@ pub struct WorkerConfig {
     /// 返事を待つとき、眠る前に `SPIN_LIMIT` の間スピン待ちするか。本体とワーカーの両方で
     /// スピン待ちする(ワーカーには `PTEST_SPIN` で伝える)。
     pub spin: bool,
+    /// `--coverage` の実行で、php に渡す設定と、計装の対象のファイルの一覧(ワーカーには
+    /// `PTEST_COVERAGE` で伝える)。`--coverage` でなければ `None`。
+    pub coverage: Option<CoverageProcess>,
+}
+
+/// `--coverage` の実行で、ワーカーを起動するときに足すもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageProcess {
+    /// php の設定(`-d` に続ける `名前=値`)。
+    pub settings: Vec<OsString>,
+    /// 計装の対象のファイルの一覧。
+    pub targets: PathBuf,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -170,7 +183,13 @@ impl Worker {
         let nonce = new_token();
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
         let expected = listener.expect(token.clone().into_bytes());
-        let mut child = Process::command(config)
+        let mut command = Process::command(config);
+        // 利用者の環境に同じ名前の変数があっても、`--coverage` の実行でなければ渡さない
+        match &config.coverage {
+            Some(coverage) => command.env("PTEST_COVERAGE", &coverage.targets),
+            None => command.env_remove("PTEST_COVERAGE"),
+        };
+        let mut child = command
             .env("PTEST_WORKER", number.to_string())
             .env("PTEST_CONNECT", listener.address().to_string())
             .env("PTEST_TOKEN", &token)
@@ -303,7 +322,7 @@ impl Worker {
             }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
-        self.check_deadline = matches!(reply, Reply::Notice(_));
+        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::WrapperReplaced);
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;
@@ -461,18 +480,44 @@ impl Stopper {
     }
 }
 
+/// php のプロセスを起動するコマンド。ワーカー、`#[Isolated]` のテストのプロセス、`--coverage` の実行の前に
+/// キャッシュを作るプロセスで共通にする(OPcache のファイルキャッシュは、php の構成ごとに分かれるので、
+/// キャッシュを作るプロセスとワーカーで、`XDEBUG_MODE` とカレントディレクトリを揃える)。`settings` は
+/// `-d` で渡す php の設定。
+pub(crate) fn php_command(
+    php: &str,
+    root: &Path,
+    xdebug_mode: Option<&str>,
+    settings: &[OsString],
+) -> ProcessCommand {
+    let mut command = ProcessCommand::new(php);
+    for setting in settings {
+        command.arg("-d").arg(setting);
+    }
+    command.current_dir(root);
+    if let Some(mode) = xdebug_mode {
+        command.env("XDEBUG_MODE", mode);
+    }
+    command
+}
+
 impl Process {
     fn command(config: &WorkerConfig) -> ProcessCommand {
-        let mut command = ProcessCommand::new(&config.php);
+        let settings = config
+            .coverage
+            .as_ref()
+            .map_or(&[][..], |c| c.settings.as_slice());
+        let mut command = php_command(
+            &config.php,
+            &config.root,
+            config.xdebug_mode.as_deref(),
+            settings,
+        );
         command
             .arg(config.library.join(WORKER))
-            .current_dir(&config.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(mode) = &config.xdebug_mode {
-            command.env("XDEBUG_MODE", mode);
-        }
         command
     }
 
