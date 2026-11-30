@@ -70,6 +70,11 @@ final class Channel
         if (Worker::$coverage) {
             // ptest の拡張が、このプロセスで初めて差し替えなかった種類があれば、最初のファイルを添える(拡張の
             // 報告のファイルを書けなかった場合も、返事で本体に届くように)。整数を1つ読むだけで、何も作らない
+            if ($message['type'] === 'ready') {
+                // 拡張の報告のファイルの名前に入るプロセス ID(設定の php が exec しないスクリプトなら、本体が
+                // 起動したプロセスとは違う)
+                $message['pid'] = getmypid();
+            }
             $new = Coverage::skipped() & ~self::$toldSkipped;
             if ($new !== 0) {
                 self::$toldSkipped |= $new;

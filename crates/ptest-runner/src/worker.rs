@@ -147,7 +147,8 @@ pub struct Worker {
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
     /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
     check_deadline: bool,
-    /// `--coverage` の実行で、このプロセスが計装済みのコードを使えなかったときに、拡張が書く報告。
+    /// `--coverage` の実行で、このプロセスが計装済みのコードを使えなかったときに、拡張が書く報告。php ワーカーが
+    /// 自分のプロセス ID を知らせるまでは `None`。
     unavailable: Option<UnavailableReport>,
     /// `--coverage` の実行で、拡張が差し替えなかったファイルの報告の置き場。
     reports: Option<Reports>,
@@ -232,10 +233,6 @@ impl Worker {
             _registration: Ticker::register(&config.ticker, &stdout),
             stdout,
         };
-        let unavailable = config
-            .coverage
-            .as_ref()
-            .map(|c| c.reports.unavailable_of(process.child.id()));
         let stream = process.accept(&expected, abandon)?;
         let reader = BufReader::new(stream.try_clone().map_err(WorkerError::Io)?);
         Ok(Worker {
@@ -250,7 +247,7 @@ impl Worker {
             spin: config.spin,
             deadline: None,
             check_deadline: false,
-            unavailable,
+            unavailable: None,
             reports: config.coverage.as_ref().map(|c| c.reports.clone()),
         })
     }
@@ -300,9 +297,11 @@ impl Worker {
         let received = self.receive_message();
         // 返事をせずに終わったプロセスは、拡張が書いた報告のファイルか、標準エラー出力の行で見る
         if received.is_err()
-            && let Some(report) = &self.unavailable
-            && let Some(message) = report
-                .message()
+            && self.reports.is_some()
+            && let Some(message) = self
+                .unavailable
+                .as_ref()
+                .and_then(UnavailableReport::message)
                 .or_else(|| unavailable_in_output(&self.process.tail()))
         {
             return Ok(Reply::CoverageUnavailable { message });
@@ -335,10 +334,19 @@ impl Worker {
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             // 拡張が差し替えなかったファイルは、返事に添えて届く。使えなかったなら、受け取ったものを渡さない
-            if let Some(reports) = &self.reports
-                && let Some(message) = reports.note(&value)
-            {
-                return Ok(Reply::CoverageUnavailable { message });
+            if let Some(reports) = &self.reports {
+                if let Some(message) = reports.note(&value) {
+                    return Ok(Reply::CoverageUnavailable { message });
+                }
+                // ワーカーが知らせた自分のプロセス ID。返事をせずに終わったときに、その報告のファイルを見る。
+                // 知らせる前に終わったプロセスは、実行の終わりに全ての報告を見る
+                if let Some(pid) = value
+                    .get("pid")
+                    .and_then(crate::wire::Value::as_int)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                {
+                    self.unavailable = Some(reports.unavailable_of(pid));
+                }
             }
             self.process.stdout.active();
             if !asks_to_read_stdout(&value) {

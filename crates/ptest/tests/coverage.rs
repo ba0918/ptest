@@ -2653,3 +2653,32 @@ fn instrumented_code_that_cannot_be_used_where_the_extension_cannot_write_its_re
         );
     }
 }
+
+#[test]
+fn instrumented_code_read_by_a_worker_started_through_a_php_setting_that_does_not_exec_stops_the_run()
+ {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function exits(): void {{ {} }}\n#[Test] function z_after(): void {{ assert_true(true); }}\n",
+            deletes_and_loads_then("exit(0);")
+        ),
+    );
+    // php を exec せずに子のプロセスとして起動する(ptest が起動したプロセスと、php ワーカーのプロセスが違う)
+    use_script(
+        &project,
+        &format!("'{}' \"$@\"\nexit $?\n", project.php().display()),
+    );
+
+    let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("src/twice.php"), "{message}");
+    assert_eq!(
+        run.lines.iter().filter(|l| l["type"] == "test").count(),
+        0,
+        "{}",
+        run.stdout
+    );
+}
