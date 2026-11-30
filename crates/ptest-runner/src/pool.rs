@@ -43,6 +43,8 @@ pub struct PoolConfig {
     pub timeout: Duration,
     /// 失敗の結果を1件受け取ったら、どのワーカーにも新しいテストを始めさせないか(`--fail-fast`)。
     pub fail_fast: bool,
+    /// テストファイルの全てのテストを終えたことを、`Event::FileDone` で知らせるか。
+    pub files_done: bool,
 }
 
 /// 1つのテストファイルで実行するもの。
@@ -98,6 +100,17 @@ pub enum Event {
         running: Option<Running>,
         notice: Notice,
     },
+    /// ファイル `file` の全てのテストを終え、その結果を全て渡した(`PoolConfig::files_done` のときだけ)。
+    /// `--fail-fast` で途中で止まったファイルと、実行の中止で終わらなかったファイルでは渡さない。
+    FileDone { file: usize },
+}
+
+/// `run_until` の呼び出し側が、実行を続けるかどうか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    Continue,
+    /// 全てのワーカーを止めて、実行を中止する。
+    Stop,
 }
 
 /// 実行を続けられなくなった。
@@ -133,6 +146,8 @@ pub enum StopReason {
     /// `--coverage` の実行で、ワーカーが計装済みのコードを実行できなくなった(計装済みのコードを読めない、
     /// 内容が違う)。
     Coverage(Vec<u8>),
+    /// `run_until` の呼び出し側が、`Flow::Stop` を返した。
+    Requested,
 }
 
 enum Message {
@@ -203,6 +218,18 @@ pub fn run(
     jobs: Vec<FileJob>,
     on_event: &mut dyn FnMut(Event),
 ) -> Result<usize, Stopped> {
+    run_until(config, jobs, &mut |event| {
+        on_event(event);
+        Flow::Continue
+    })
+}
+
+/// [`run`] と同じ。`on_event` が `Flow::Stop` を返したら、実行を中止して、`StopReason::Requested` を返す。
+pub fn run_until(
+    config: &PoolConfig,
+    jobs: Vec<FileJob>,
+    on_event: &mut dyn FnMut(Event) -> Flow,
+) -> Result<usize, Stopped> {
     let count = config.workers.get().min(jobs.len());
     if count == 0 {
         return Ok(0);
@@ -254,6 +281,8 @@ pub fn run(
                     listener: shared,
                     timeout: config.timeout,
                     held: RefCell::new(None),
+                    files_done: config.files_done,
+                    done: RefCell::new(Vec::new()),
                 };
                 if let Err(stopped) = driver.drive(config, listener, queue) {
                     let _ignored = driver.sender.send(Message::Failed(stopped));
@@ -267,8 +296,15 @@ pub fn run(
         for message in receiver {
             match message {
                 Message::Event(event) => {
-                    if first.is_none() {
-                        on_event(event);
+                    if first.is_none() && on_event(event) == Flow::Stop {
+                        first = Some(Stopped {
+                            worker: 0,
+                            running: None,
+                            reason: StopReason::Requested,
+                            output: Some(Vec::new()),
+                        });
+                        stop.store(true, Ordering::SeqCst);
+                        stoppers.stop_all();
                     }
                 }
                 Message::Failed(stopped) => {
@@ -309,6 +345,10 @@ struct Driver<'a> {
     /// (次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
     /// そこで表に出た失敗と出力を足してから渡す。
     held: RefCell<Option<(usize, usize, CaseResult)>>,
+    /// `PoolConfig::files_done`。
+    files_done: bool,
+    /// 全てのテストを終えたが、`held` の結果を渡すまで `Event::FileDone` を待たせているファイル。
+    done: RefCell<Vec<usize>>,
 }
 
 /// 準備ファイルを読み込ませたワーカーと、読み込ませたテストファイル。
@@ -429,6 +469,7 @@ impl Driver<'_> {
                     test,
                     result,
                 });
+                self.tell_done();
             }
             None => {
                 for failure in failures {
@@ -445,13 +486,34 @@ impl Driver<'_> {
 
     /// 持っておいた結果があれば、そのまま渡す。
     fn release(&self) {
-        if let Some((file, test, result)) = self.held.borrow_mut().take() {
+        let held = self.held.borrow_mut().take();
+        if let Some((file, test, result)) = held {
             self.event(Event::Result {
                 worker: self.number,
                 file,
                 test,
                 result,
             });
+            self.tell_done();
+        }
+    }
+
+    /// ファイル `file` の全てのテストを終えた。持っておいた結果があれば、それを渡した後に知らせる。
+    fn file_done(&self, file: usize) {
+        if !self.files_done {
+            return;
+        }
+        self.done.borrow_mut().push(file);
+        if self.held.borrow().is_none() {
+            self.tell_done();
+        }
+    }
+
+    /// 待たせていた `Event::FileDone` を渡す。
+    fn tell_done(&self) {
+        let done = std::mem::take(&mut *self.done.borrow_mut());
+        for file in done {
+            self.event(Event::FileDone { file });
         }
     }
 
@@ -531,6 +593,7 @@ impl Driver<'_> {
             test,
             result,
         });
+        self.tell_done();
         Ok(())
     }
 
@@ -727,13 +790,16 @@ impl Driver<'_> {
             };
             if let Loaded::Failed(unloaded) = self.ready(config, live, index, &job.file, false)? {
                 self.unloaded(index, &job.tests, 0, None, &unloaded);
+                self.file_done(index);
                 continue;
             }
+            let mut finished = true;
             for (test, entry) in job.tests.iter().enumerate() {
                 if self.stopping() {
                     return Ok(false);
                 }
                 if self.halted() {
+                    finished = false;
                     break;
                 }
                 let request = match entry {
@@ -753,6 +819,9 @@ impl Driver<'_> {
                     self.unloaded(index, &job.tests, test, Some(pending), &unloaded);
                     break;
                 }
+            }
+            if finished {
+                self.file_done(index);
             }
         }
         Ok(true)

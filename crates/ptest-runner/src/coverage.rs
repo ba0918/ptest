@@ -756,43 +756,71 @@ fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> 
 /// 通過記録のキーから、ファイルと行を引く表。
 #[derive(Debug, Clone)]
 pub struct KeyMap {
-    /// (基準の番号, 行数, 出力に使う形のパス)。基準の番号の昇順。
-    files: Vec<(u32, u32, PathBuf)>,
+    /// 基準の番号の昇順。
+    files: Vec<KeyedFile>,
+}
+
+#[derive(Debug, Clone)]
+struct KeyedFile {
+    /// キーの基準の番号。
+    base: u32,
+    /// 出力に使う形のパス。
+    path: PathBuf,
+    /// 通過記録を置いた行。昇順。
+    lines: Vec<u32>,
 }
 
 impl KeyMap {
     /// `plan` の対象のうち、位置が `left_out` のものを除いた表。
     pub fn new(plan: &CoveragePlan, left_out: &[usize]) -> KeyMap {
-        let mut files: Vec<(u32, u32, PathBuf)> = plan
+        let mut files: Vec<KeyedFile> = plan
             .targets
             .iter()
             .enumerate()
             .filter(|(index, _)| !left_out.contains(index))
-            .map(|(_, t)| (t.keys.base(), t.keys.lines(), t.path.clone()))
+            .map(|(_, t)| KeyedFile {
+                base: t.keys.base(),
+                path: t.path.clone(),
+                lines: t.lines.clone(),
+            })
             .collect();
-        files.sort_by_key(|(base, _, _)| *base);
+        files.sort_by_key(|file| file.base);
         KeyMap { files }
     }
 
-    /// `keys` のファイルと行。ファイルの順、行の順に並べ、重複は除く。どのファイルの範囲にも無いキーは
-    /// 除く。
-    pub fn places(&self, keys: &[u32]) -> Vec<Location> {
-        let mut places: Vec<(usize, u32)> = keys
-            .iter()
-            .filter_map(|&key| {
-                let index = self.files.partition_point(|(base, _, _)| *base < key);
-                let index = index.checked_sub(1)?;
-                let (base, lines, _) = &self.files[index];
-                let line = key - base;
-                (1..=*lines).contains(&line).then_some((index, line))
-            })
-            .collect();
+    /// キー `key` のファイル(表の位置)と行。通過記録を置いた行のキーでなければ `None`。
+    pub fn place(&self, key: u32) -> Option<(usize, u32)> {
+        let index = self.files.partition_point(|file| file.base < key);
+        let index = index.checked_sub(1)?;
+        let file = &self.files[index];
+        let line = key - file.base;
+        file.lines
+            .binary_search(&line)
+            .is_ok()
+            .then_some((index, line))
+    }
+
+    /// 表の位置 `index` のファイルの、出力に使う形のパス。
+    pub fn path(&self, index: usize) -> &Path {
+        &self.files[index].path
+    }
+
+    /// `keys` のファイル(表の位置)と行。ファイルの順、行の順に並べ、重複は除く。通過記録を置いた行の
+    /// キーでないものは除く。
+    pub fn positions(&self, keys: &[u32]) -> Vec<(usize, u32)> {
+        let mut places: Vec<(usize, u32)> =
+            keys.iter().filter_map(|&key| self.place(key)).collect();
         places.sort_unstable();
         places.dedup();
         places
+    }
+
+    /// `keys` のファイルと行。並びは [`KeyMap::positions`] と同じ。
+    pub fn places(&self, keys: &[u32]) -> Vec<Location> {
+        self.positions(keys)
             .into_iter()
             .map(|(index, line)| Location {
-                file: self.files[index].2.clone(),
+                file: self.files[index].path.clone(),
                 line,
             })
             .collect()
@@ -815,10 +843,11 @@ mod tests {
                     real: PathBuf::from(path),
                     original: Fingerprint::of(b""),
                     code: Vec::new(),
-                    lines: Vec::new(),
+                    lines: (1..=u32::try_from(*lines).unwrap()).collect(),
                     keys: space.reserve(*lines).unwrap(),
                 })
                 .collect(),
+            tests: Default::default(),
         }
     }
 
@@ -1023,6 +1052,12 @@ mod tests {
         let plan = plan(&[("a.php", 3), ("b.php", 2)]);
 
         assert_eq!(records(&plan), Ok(6));
-        assert_eq!(records(&CoveragePlan { targets: vec![] }), Ok(1));
+        assert_eq!(
+            records(&CoveragePlan {
+                targets: vec![],
+                tests: Default::default()
+            }),
+            Ok(1)
+        );
     }
 }

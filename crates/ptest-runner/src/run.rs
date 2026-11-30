@@ -17,10 +17,11 @@ use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
 use crate::coverage::{self, KeyMap, Reports, Setup};
-use crate::library;
+use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
-use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
+use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
 use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
+use crate::saving::Saving;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -157,6 +158,8 @@ pub fn run(
         output: Arc::clone(&options.output),
         keys: None,
         report: None,
+        saving: None,
+        save_failed: None,
         bootstrap: options
             .config
             .bootstrap
@@ -216,6 +219,19 @@ pub fn run(
                     load_extension: options.load_extension,
                     processes: options.workers.get(),
                 })?;
+                state.saving = Some(
+                    Saving::new(options.root, prepared.keys.clone(), &plan.tests).map_err(
+                        |error| {
+                            Problem::new(
+                                ProblemKind::Internal,
+                                format!(
+                                    "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                                ),
+                                Vec::new(),
+                            )
+                        },
+                    )?,
+                );
                 state.keys = Some(prepared.keys);
                 if let Some(path) = options.coverage_report {
                     state.report = Some(BufWriter::new(File::create(path).map_err(|error| {
@@ -256,11 +272,23 @@ pub fn run(
             spin: options.config.spin,
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
+            files_done: options.coverage.is_some(),
         };
-        let ran = pool::run(&config, jobs, &mut |event| {
+        let ran = pool::run_until(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
         })
-        .map_err(|stopped| state.stopped_problem(&job_files, &stopped));
+        .map_err(|stopped| match stopped.reason {
+            StopReason::Requested => state
+                .save_failed
+                .take()
+                .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
+            _ => state.stopped_problem(&job_files, &stopped),
+        });
+        // 実行を中止するときも、それまでに結果が出たテストの分は保存する
+        let saved = match state.saving.as_mut().map(Saving::finish) {
+            Some(Err((test_file, error))) => Err(save_problem(&test_file, &error)),
+            _ => Ok(()),
+        };
         if let Some(reports) = &reports {
             tell_skipped(reports, &paths, options.output.as_ref());
             // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
@@ -277,7 +305,9 @@ pub fn run(
                 ));
             }
         }
-        ran?
+        let workers = ran?;
+        saved?;
+        workers
     };
     // `--fail-fast` では、失敗を受け取ったら止まる
     if state.failed == 0 {
@@ -376,9 +406,35 @@ struct State<'a> {
     keys: Option<KeyMap>,
     /// `RunOptions::coverage_report` に書き出すもの。
     report: Option<BufWriter<File>>,
+    /// `--coverage` の実行で、テスト単位のカバレッジを保存するもの。
+    saving: Option<Saving<'a>>,
+    /// カバレッジを保存できずに実行を中止するときの問題。
+    save_failed: Option<Problem>,
+}
+
+/// テストファイル `test_file` のカバレッジを保存できなかったので、実行を中止する問題。
+fn save_problem(test_file: &Path, error: &std::io::Error) -> Problem {
+    Problem::new(
+        ProblemKind::Internal,
+        format!(
+            "テストファイル {} のカバレッジを保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。",
+            path_text(test_file)
+        ),
+        Vec::new(),
+    )
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
+
+/// ワーカーに渡したファイルとテストの位置から、元のファイルとテスト。
+fn job_target<'b>(
+    job_files: &'b JobFiles<'_>,
+    file: usize,
+    test: usize,
+) -> (&'b RunFile, &'b RunTest) {
+    let (run_file, indexes) = &job_files[file];
+    (run_file, &run_file.tests[indexes[test]])
+}
 
 impl State<'_> {
     fn report_skipped(&mut self, file: &RunFile, test: &RunTest) {
@@ -415,8 +471,7 @@ impl State<'_> {
         file: usize,
         test: usize,
     ) -> (&'b RunFile, &'b RunTest) {
-        let (run_file, indexes) = &job_files[file];
-        (run_file, &run_file.tests[indexes[test]])
+        job_target(job_files, file, test)
     }
 
     /// 実行中のテストの、組を含む ID。
@@ -445,7 +500,7 @@ impl State<'_> {
         }
     }
 
-    fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) {
+    fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) -> Flow {
         match event {
             Event::Skipped { file, test } => {
                 let (run_file, run_test) = self.target(job_files, file, test);
@@ -453,6 +508,10 @@ impl State<'_> {
             }
             Event::Cases { file, test, labels } => {
                 let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
+                if let Some(saving) = self.saving.as_mut() {
+                    let (run_file, run_test) = job_target(job_files, file, test);
+                    saving.cases(file, &run_file.path, &run_test.id, &labels);
+                }
                 // 1件と数えていたテストを、組の数で数え直す
                 self.total = self.total - 1 + labels.len();
                 self.cases_from.push((file, test, labels));
@@ -489,7 +548,10 @@ impl State<'_> {
                     );
                     self.output.write(worker, line.as_bytes());
                 }
-                let (run_file, run_test) = self.target(job_files, file, test);
+                let (run_file, run_test) = job_target(job_files, file, test);
+                if let Some(saving) = self.saving.as_mut() {
+                    saving.result(file, &run_file.path, run_test, id.clone(), &result);
+                }
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
                 self.write_report(&outcome);
                 match outcome.status {
@@ -516,7 +578,16 @@ impl State<'_> {
                     self.reporter.deprecation(&deprecation);
                 }
             },
+            Event::FileDone { file } => {
+                if let Some(saving) = self.saving.as_mut()
+                    && let Err((test_file, error)) = saving.file_done(file)
+                {
+                    self.save_failed = Some(save_problem(&test_file, &error));
+                    return Flow::Stop;
+                }
+            }
         }
+        Flow::Continue
     }
 
     fn outcome(
@@ -649,6 +720,8 @@ impl State<'_> {
                 format!("{}。{during}", bytes_text(message)),
                 stopped.output.clone().unwrap_or_default(),
             ),
+            // 中止を求めたときは、その理由を先に覚えているので、ここには来ない
+            StopReason::Requested => ("実行を中止しました。".to_owned(), Vec::new()),
             StopReason::Unexpected(reply) => (
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
                 stopped.output.clone().unwrap_or_default(),

@@ -74,6 +74,7 @@ impl Project {
             spin: Spin::Auto,
             timeout: std::time::Duration::from_secs(60),
             fail_fast: false,
+            files_done: false,
         }
     }
 }
@@ -188,6 +189,42 @@ fn no_more_workers_than_files_are_started_and_workers_running_at_once_have_diffe
     for result in &results {
         assert_eq!(result.failures, Vec::new(), "{result:?}");
     }
+}
+
+#[test]
+fn end_of_each_file_is_told_after_its_results_only_when_asked() {
+    let project = Project::new();
+    let (body, functions) = recording_tests(2);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let jobs = || {
+        vec![
+            project.job("A", &body, &functions),
+            project.job("B", &body, &functions),
+        ]
+    };
+    let mut config = project.config(1);
+    let order = |config: &PoolConfig| {
+        let mut order = Vec::new();
+        pool::run(config, jobs(), &mut |event| match event {
+            Event::Result { file, .. } => order.push(format!("result {file}")),
+            Event::FileDone { file } => order.push(format!("done {file}")),
+            _ => {}
+        })
+        .expect("全て実行できる");
+        order
+    };
+
+    let without = order(&config);
+    config.files_done = true;
+    let with = order(&config);
+
+    assert_eq!(without, ["result 0", "result 0", "result 1", "result 1"]);
+    assert_eq!(
+        with,
+        [
+            "result 0", "result 0", "done 0", "result 1", "result 1", "done 1"
+        ]
+    );
 }
 
 #[test]

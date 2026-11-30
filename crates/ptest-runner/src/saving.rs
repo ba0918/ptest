@@ -1,0 +1,183 @@
+//! `--coverage` の実行で届いたテストの通過記録を、テストファイルごとにまとめて保存する。
+//!
+//! テストファイルの結果が全て出たら([`Saving::file_done`])、前回の内容に今回の分を反映して書く。実行の
+//! 終わりには([`Saving::finish`])、まだ書いていないテストファイルを、結果が出たテストの分だけ反映して書く。
+//!
+//! - 成功したテストと失敗したテストは、今回の分で置き換える。タイムアウト、異常終了、読み込みの失敗に
+//!   なったテストは、前回の分を消す。結果の出なかったテストは、前回の分を残す。
+//! - テストファイルに今は無いテストと組の、前回の分は消す。`#[CasesFrom]` のテストは、組が分かったら、今の
+//!   組に無いキーの前回の分を消す。組に分かれない結果になったら、全ての組の前回の分を消す。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ptest_core::check::{RunCases, RunTest};
+use ptest_core::coverage::{KnownCases, KnownTest};
+use ptest_core::problem::Location;
+
+use crate::coverage::KeyMap;
+use crate::protocol::{CaseResult, FailureKind};
+use crate::store::{self, TestFileCoverage};
+
+/// 保存するもの。
+pub struct Saving<'a> {
+    dir: PathBuf,
+    keys: KeyMap,
+    /// テストファイルごとの、ファイルにある全てのテスト関数。
+    known: &'a HashMap<PathBuf, Vec<KnownTest>>,
+    /// まだ書いていないテストファイルの、今回の分。ワーカーに渡したファイルの位置ごと。
+    pending: BTreeMap<usize, Changes>,
+}
+
+/// テストファイル1つの、今回の分。
+struct Changes {
+    test_file: PathBuf,
+    /// テストの ID ごとの、置き換える内容(ファイルの位置と行)。`None` は消す。
+    results: BTreeMap<String, Option<Vec<(usize, u32)>>>,
+    /// 組に分かれない結果になった `#[CasesFrom]` のテスト関数の ID。
+    wiped: HashSet<String>,
+    /// 組が分かった `#[CasesFrom]` のテスト関数の ID と、組の `[キー]` の中身。
+    labels: HashMap<String, Vec<String>>,
+}
+
+impl<'a> Saving<'a> {
+    /// プロジェクトのルート `root` の置き場所を作る。作れなければエラー。
+    pub fn new(
+        root: &Path,
+        keys: KeyMap,
+        known: &'a HashMap<PathBuf, Vec<KnownTest>>,
+    ) -> io::Result<Saving<'a>> {
+        let dir = store::dir(root);
+        fs::create_dir_all(&dir)?;
+        Ok(Saving {
+            dir,
+            keys,
+            known,
+            pending: BTreeMap::new(),
+        })
+    }
+
+    fn changes(&mut self, file: usize, test_file: &Path) -> &mut Changes {
+        self.pending.entry(file).or_insert_with(|| Changes {
+            test_file: test_file.to_path_buf(),
+            results: BTreeMap::new(),
+            wiped: HashSet::new(),
+            labels: HashMap::new(),
+        })
+    }
+
+    /// ワーカーに渡したファイルの位置 `file` の、テストファイル `test_file` のテスト関数 `test` の結果
+    /// `result` が届いた。`id` は、組を含むテストの ID。
+    pub fn result(
+        &mut self,
+        file: usize,
+        test_file: &Path,
+        test: &RunTest,
+        id: String,
+        result: &CaseResult,
+    ) {
+        let positions = self.keys.positions(&result.hits);
+        let lost = result.failures.iter().any(|failure| {
+            matches!(
+                failure.kind,
+                FailureKind::Timeout | FailureKind::Crash | FailureKind::Load
+            )
+        });
+        let changes = self.changes(file, test_file);
+        if matches!(test.cases, RunCases::From(_)) && result.case.is_none() {
+            changes.wiped.insert(test.id.clone());
+        } else if lost {
+            changes.results.insert(id, None);
+        } else {
+            changes.results.insert(id, Some(positions));
+        }
+    }
+
+    /// `#[CasesFrom]` のテスト関数 `function` の組が分かった。
+    pub fn cases(&mut self, file: usize, test_file: &Path, function: &str, labels: &[String]) {
+        self.changes(file, test_file)
+            .labels
+            .insert(function.to_owned(), labels.to_vec());
+    }
+
+    /// ワーカーに渡したファイルの位置 `file` のテストファイルの、全ての結果が出た。そのファイルを書く。
+    pub fn file_done(&mut self, file: usize) -> Result<(), (PathBuf, io::Error)> {
+        match self.pending.remove(&file) {
+            Some(changes) => self.write(&changes),
+            None => Ok(()),
+        }
+    }
+
+    /// まだ書いていない全てのテストファイルを書く。書けなかったものがあれば、最初のもの。
+    pub fn finish(&mut self) -> Result<(), (PathBuf, io::Error)> {
+        let mut first = Ok(());
+        for changes in std::mem::take(&mut self.pending).into_values() {
+            let written = self.write(&changes);
+            if first.is_ok() {
+                first = written;
+            }
+        }
+        first
+    }
+
+    fn write(&self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
+        let previous = store::load(&self.dir, &changes.test_file);
+        let known = self.known.get(&changes.test_file);
+        let mut tests: BTreeMap<String, Vec<Location>> = previous
+            .tests
+            .into_iter()
+            .filter(|(id, _)| known.is_none_or(|known| still_there(id, known, changes)))
+            .collect();
+        for (id, result) in &changes.results {
+            match result {
+                Some(positions) => {
+                    let places = positions
+                        .iter()
+                        .map(|&(index, line)| Location {
+                            file: self.keys.path(index).to_path_buf(),
+                            line,
+                        })
+                        .collect();
+                    tests.insert(id.clone(), places);
+                }
+                None => {
+                    tests.remove(id);
+                }
+            }
+        }
+        let coverage = TestFileCoverage {
+            test_file: changes.test_file.clone(),
+            tests,
+        };
+        store::save(&self.dir, &coverage).map_err(|error| (changes.test_file.clone(), error))
+    }
+}
+
+/// 前回保存したテスト `id` が、テストファイルの今のテスト関数 `known` と、今回の分 `changes` から見て、まだ
+/// あるか。
+fn still_there(id: &str, known: &[KnownTest], changes: &Changes) -> bool {
+    let (function, key) = match id.split_once('[') {
+        Some((function, rest)) => match rest.strip_suffix(']') {
+            Some(key) => (function, Some(key)),
+            None => return false,
+        },
+        None => (id, None),
+    };
+    let Some(test) = known.iter().find(|test| test.id == function) else {
+        return false;
+    };
+    match (&test.cases, key) {
+        (KnownCases::None, None) => true,
+        (KnownCases::Listed(labels), Some(key)) => labels.iter().any(|label| label == key),
+        (KnownCases::From, Some(key)) => {
+            !changes.wiped.contains(function)
+                && changes
+                    .labels
+                    .get(function)
+                    .is_none_or(|labels| labels.iter().any(|label| label == key))
+        }
+        _ => false,
+    }
+}

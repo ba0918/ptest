@@ -1,6 +1,6 @@
 //! `--coverage` の実行の計画: 設定の `sources` 以下から計装の対象のファイルを選び、計装する。PHP は実行しない。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,51 @@ const EXCLUDED_DIRS: [&str; 2] = ["vendor", ".ptest"];
 pub struct CoveragePlan {
     /// 計装の対象のファイル。パスのバイト列の昇順。
     pub targets: Vec<Target>,
+    /// テストファイル(出力に使う形のパス)ごとの、ファイルにある全てのテスト関数(絞り込みの前)。保存した
+    /// カバレッジから、ファイルに今は無いテストの分を除くのに使う。
+    pub tests: HashMap<PathBuf, Vec<KnownTest>>,
+}
+
+/// テストファイルにあるテスト関数1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownTest {
+    /// テストの ID(`[キー]` なし)。
+    pub id: String,
+    pub cases: KnownCases,
+}
+
+/// テスト関数の組の形。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownCases {
+    None,
+    /// `#[Cases]`。全ての組の `[キー]` の中身。
+    Listed(Vec<String>),
+    /// `#[CasesFrom]`。組は実行するまで分からない。
+    From,
+}
+
+/// `discovery` のテストファイルごとの、全てのテスト関数。
+fn known_tests(discovery: &Discovery) -> HashMap<PathBuf, Vec<KnownTest>> {
+    discovery
+        .files
+        .iter()
+        .filter(|file| file.is_test_file())
+        .map(|file| {
+            let tests = file
+                .tests()
+                .into_iter()
+                .map(|test| KnownTest {
+                    id: test.id,
+                    cases: match (test.cases, test.cases_from) {
+                        (Some(labels), _) => KnownCases::Listed(labels),
+                        (None, Some(_)) => KnownCases::From,
+                        (None, None) => KnownCases::None,
+                    },
+                })
+                .collect();
+            (file.file.path.clone(), tests)
+        })
+        .collect()
 }
 
 /// 計装の対象のファイル1つ。
@@ -125,7 +170,10 @@ pub fn plan(
         instrumented.map_err(|error| vec![thread_problem(&error.to_string())])?;
     problems.extend(found);
     if problems.is_empty() {
-        Ok(CoveragePlan { targets })
+        Ok(CoveragePlan {
+            targets,
+            tests: known_tests(discovery),
+        })
     } else {
         Err(problems)
     }
