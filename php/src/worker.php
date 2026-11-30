@@ -508,7 +508,7 @@ final class Worker
     {
         self::$loading = false;
         if (self::$coverage) {
-            self::checkCoverageOff();
+            self::checkCoverageOff(true);
         }
         if (!self::$loadingBootstrap) {
             Cycles::outsideEnd();
@@ -523,11 +523,12 @@ final class Worker
 
     /**
      * `--coverage` の実行で、テストか準備ファイルが OPcache を止めたか、`file` の stream wrapper を差し替えて
-     * いたら、計装済みのコードを使わなくして、本体に知らせる(プロセスごとに1回)。
+     * いたら、計装済みのコードを使わなくして、本体に知らせる(プロセスごとに1回)。`$afterLoad` は、準備
+     * ファイルかテストファイルを読み込んだ直後の確認か。
      */
-    public static function checkCoverageOff(): void
+    public static function checkCoverageOff(bool $afterLoad = false): void
     {
-        $off = Coverage::turnedOff();
+        $off = Coverage::turnedOff($afterLoad);
         if ($off !== null) {
             self::$channel->send(['type' => 'coverage_off'] + $off);
         }

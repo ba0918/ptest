@@ -24,7 +24,7 @@ final class Coverage
     /** 本体が書いた、計装の対象のファイルの一覧。 */
     private static string $targetsFile = '';
 
-    /** 前回の確認の時点で、読み込まれていたファイルの数(`get_included_files()` の数)。 */
+    /** 準備ファイルかテストファイルを最後に読み込んだ時点で、読み込まれていたファイルの数。 */
     private static int $seen = 0;
 
     /**
@@ -79,36 +79,37 @@ final class Coverage
      * テストか準備ファイルが、OPcache を止めたか、`file` の stream wrapper を差し替えた(外しただけの場合を
      * 含む)かを確かめる。wrapper が差し替えられていたら、このプロセスでは、この後に読み込むファイルに
      * OPcache を使わない(利用者の wrapper を通して読み込ませる)。初めて見つけたときだけ、その理由
-     * (`opcache` か `wrapper`)を返す。wrapper のときは、前回の確認の後に初めて読み込まれた計装の対象の
-     * ファイルも返す(差し替えの後に読み込まれたなら、利用者の wrapper を通らずに計装済みのコードで
-     * 実行されている)。
+     * (`opcache` か `wrapper`)を返す。wrapper のときは、準備ファイルかテストファイルを最後に読み込んだ後に
+     * 初めて読み込まれた計装の対象のファイルも返す(差し替えの後に読み込まれたなら、利用者の wrapper を
+     * 通らずに計装済みのコードで実行されている)。`$afterLoad` は、準備ファイルかテストファイルを読み込んだ
+     * 直後の確認か(そこを次の起点にする。テストごとには `get_included_files()` を呼ばない)。
      *
      * @return array{cause: string, loaded: list<string>}|null
      */
-    public static function turnedOff(): ?array
+    public static function turnedOff(bool $afterLoad): ?array
     {
         if (self::$off) {
             return null;
         }
-        $included = get_included_files();
-        $since = self::$seen;
-        self::$seen = count($included);
-        $status = \opcache_get_status(false);
-        if (!is_array($status) || ($status['opcache_enabled'] ?? false) !== true) {
-            self::$off = true;
-            return ['cause' => 'opcache', 'loaded' => []];
+        // ptest は opcache.enable=1 で起動するので、値が変わっていなければ止められていない
+        if (ini_get('opcache.enable') !== '1') {
+            $status = \opcache_get_status(false);
+            if (!is_array($status) || ($status['opcache_enabled'] ?? false) !== true) {
+                self::$off = true;
+                return ['cause' => 'opcache', 'loaded' => []];
+            }
         }
         $handle = @fopen(self::$probe, 'rb');
         if ($handle !== false) {
             $type = stream_get_meta_data($handle)['wrapper_type'] ?? '';
             fclose($handle);
             if ($type === 'plainfile') {
-                return null;
+                return self::rebase($afterLoad);
             }
         } elseif (in_array('file', stream_get_wrappers(), true) && (string) ini_get('open_basedir') !== '') {
             // テストが open_basedir を狭めて開けないときは確かめられないので、差し替えられていないものと
             // して扱う(外されただけなら、`file` が一覧に無い)
-            return null;
+            return self::rebase($afterLoad);
         }
         self::$off = true;
         ini_set('opcache.enable', '0');
@@ -118,11 +119,20 @@ final class Coverage
             $targets[$fields[$i]] = true;
         }
         $loaded = [];
-        foreach (array_slice($included, $since) as $file) {
+        foreach (array_slice(get_included_files(), self::$seen) as $file) {
             if (isset($targets[$file])) {
                 $loaded[] = $file;
             }
         }
         return ['cause' => 'wrapper', 'loaded' => $loaded];
+    }
+
+    /** `$afterLoad` なら、今読み込まれているファイルの数を、差し替えを見つけたときの起点にする。 */
+    private static function rebase(bool $afterLoad): null
+    {
+        if ($afterLoad) {
+            self::$seen = count(get_included_files());
+        }
+        return null;
     }
 }
