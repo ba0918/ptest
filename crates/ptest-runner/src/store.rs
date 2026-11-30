@@ -126,8 +126,13 @@ pub(crate) fn load(dir: &Path, test_file: &Path) -> Compact {
 pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
     let name = file_name(&coverage.test_file);
     let temporary = dir.join(format!("{name}.tmp"));
-    fs::write(&temporary, encode_compact(coverage))?;
-    fs::rename(&temporary, dir.join(name))
+    let written = fs::write(&temporary, encode_compact(coverage))
+        .and_then(|()| fs::rename(&temporary, dir.join(name)));
+    if written.is_err() {
+        // 書きかけの一時ファイルを残さない(消せなくても、元のエラーを返す)
+        let _ignored = fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// `dir` にファイルを作って消せるかを確かめる(ディレクトリがあっても書き込めない場合がある)。
@@ -398,6 +403,19 @@ mod tests {
             vec![at("src/a.php", 3), at("src/a.php", 5), at("src/b.php", 2)],
         );
         assert_eq!(read, Some(expected));
+    }
+
+    #[test]
+    fn temporary_file_of_a_write_that_failed_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let coverage = Compact::of(&sample());
+        let name = file_name(&coverage.test_file);
+        // 名前を替える先がディレクトリなので、rename が失敗する
+        fs::create_dir(dir.path().join(&name)).unwrap();
+
+        assert!(save(dir.path(), &coverage).is_err());
+
+        assert!(!dir.path().join(format!("{name}.tmp")).exists());
     }
 
     #[test]
