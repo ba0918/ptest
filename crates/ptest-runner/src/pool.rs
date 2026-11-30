@@ -458,10 +458,11 @@ impl Driver<'_> {
     }
 
     /// 配るファイルがもう無いワーカーに、省いた回収を行わせ、表に出た失敗と出力を、持っておいた結果に
-    /// 足してから渡す。ワーカーが作り直しを求めたら、終わらせる。
-    fn collect(&self, live: &mut Option<Live>) {
+    /// 足してから渡す。ワーカーが作り直しを求めたら、終わらせる。`--coverage` の実行で、ワーカーが計装済みの
+    /// コードを実行できなくなったと返したら、持っておいた結果を渡さずに、実行を続けられないことを返す。
+    fn collect(&self, live: &mut Option<Live>) -> Result<(), Stopped> {
         let Some((file, test, mut result)) = self.held.borrow_mut().take() else {
-            return;
+            return Ok(());
         };
         if let Some(current) = live.as_mut() {
             let running = Some(Running {
@@ -485,6 +486,9 @@ impl Driver<'_> {
                     {
                         ended.worker.retire();
                     }
+                }
+                Ok(Reply::CoverageUnavailable { message }) => {
+                    return Err(self.stopped(running, StopReason::Coverage(message)));
                 }
                 Ok(reply) => {
                     result.failures.push(failure(
@@ -524,6 +528,7 @@ impl Driver<'_> {
             test,
             result,
         });
+        Ok(())
     }
 
     /// 次の返事を待つ。deprecation と warning は、実行中のテストと一緒に呼び出し側に渡す。
@@ -576,9 +581,10 @@ impl Driver<'_> {
         let mut live = Some(self.prepare(config, worker, false)?);
         let served = self.serve(config, queue, &mut live);
         self.listener = None;
-        if let Ok(true) = served {
-            self.collect(&mut live);
-        }
+        let served = match served {
+            Ok(true) => self.collect(&mut live).map(|()| true),
+            other => other,
+        };
         // 実行を中止するときも、受け取った結果は渡す
         self.release();
         match (served, live) {

@@ -2225,3 +2225,86 @@ fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_wi
     );
     assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
 }
+
+/// 計装済みのコードを全て消すテストの関数 `name`。
+fn deletes_instrumented_code(name: &str) -> String {
+    format!(
+        "#[Test] function {name}(): void {{ foreach (glob(dirname(__DIR__) . '/.ptest/instrumented/code/*.php') as $f) {{ unlink($f); }} assert_true(true); }}\n"
+    )
+}
+
+#[test]
+fn instrumented_code_deleted_before_it_is_loaded_outside_a_test_body_stops_the_run() {
+    let loads = "require_once dirname(__DIR__) . '/src/twice.php';\n";
+    let at_top_of_a_test_file = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", &deletes_instrumented_code("deletes"))
+        .tests(
+            "B",
+            &format!("{loads}#[Test] function b(): void {{ assert_true(true); }}\n"),
+        );
+    let in_an_isolated_process = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "{}#[Test, Isolated] function alone(): void {{ {loads} assert_true(true); }}\n",
+            deletes_instrumented_code("deletes")
+        ),
+    );
+    let in_the_bootstrap_of_a_worker_started_again = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            &format!("<?php\nif (!is_file(dirname(__DIR__) . '/var/first')) {{ @mkdir(dirname(__DIR__) . '/var'); touch(dirname(__DIR__) . '/var/first'); }} else {{ {loads} }}\n"),
+        )
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            &format!(
+                "{}#[Test] function exits(): void {{ exit(3); }}\n#[Test] function after(): void {{ assert_true(true); }}\n",
+                deletes_instrumented_code("deletes")
+            ),
+        );
+    let in_the_collection_at_the_end_of_a_worker = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            &format!(
+                "final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ {loads} }} }}\n\
+                 #[Test] function warm(): void {{ assert_true(true); }}\n\
+                 {}#[Test] function leaves(): void {{ new Loop(); assert_true(true); }}\n",
+                deletes_instrumented_code("deletes")
+            ),
+        );
+
+    for (project, reported) in [
+        (&at_top_of_a_test_file, vec!["T\\A\\deletes"]),
+        (&in_an_isolated_process, vec!["T\\A\\deletes"]),
+        (
+            &in_the_bootstrap_of_a_worker_started_again,
+            vec!["T\\A\\deletes", "T\\A\\exits"],
+        ),
+        (
+            &in_the_collection_at_the_end_of_a_worker,
+            vec!["T\\A\\deletes", "T\\A\\warm"],
+        ),
+    ] {
+        let run = project.run(
+            &["--coverage", "--workers", "1"],
+            &[("PTEST_COLLECT_LIMITS", "0:0:1")],
+        );
+
+        let error = stopped(&run);
+        assert_eq!(error["kind"], "internal", "{error}");
+        let message = error["message"].as_str().expect("文字列");
+        assert!(message.contains("src/twice.php"), "{message}");
+        let mut ids: Vec<&str> = run
+            .lines
+            .iter()
+            .filter(|l| l["type"] == "test")
+            .map(|l| l["id"].as_str().expect("ID"))
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, reported, "{}", run.stdout);
+        run.assert_no_ptest_paths();
+    }
+}
