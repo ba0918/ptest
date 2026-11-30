@@ -2158,6 +2158,25 @@ fn ticks_of_a_source_file_with_a_ticks_declaration_are_counted_the_same_with_and
 }
 
 #[test]
+fn opcache_turned_off_in_the_collection_at_the_end_of_a_worker_is_noticed() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { ini_set('opcache.enable', '0'); } }\n\
+         #[Test] function warm(): void { assert_true(true); }\n\
+         #[Test] function leaves(): void { new Loop(); assert_true(true); }\n",
+    );
+
+    let run = project.run(
+        &["--coverage", "--workers", "1"],
+        &[("PTEST_COLLECT_LIMITS", "0:0:1")],
+    );
+
+    run.assert_passed(2);
+    assert_eq!(run.summary()["collections_skipped"], true, "{}", run.stdout);
+    assert_eq!(opcache_notices(&run), 1, "{}", run.stderr);
+}
+
+#[test]
 fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
     let project = Project::new().file("src/twice.php", TWICE).tests(
         "A",
