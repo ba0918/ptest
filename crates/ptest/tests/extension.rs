@@ -292,3 +292,260 @@ var_dump((new S\\A)->where(), get_included_files());
         assert_eq!(with.stderr, "hits 5\n", "{script}");
     }
 }
+
+/// 拡張の数(`Coverage::status()`)を見せる PHP のコード。スクリプトの終わりに、`status ` に続けて JSON で
+/// 標準エラー出力に書く。クラスが無ければ何も書かない。
+const SHOW_STATUS: &str = "register_shutdown_function(function () { if (class_exists('Ptest\\Internal\\Coverage', false)) { fwrite(STDERR, 'status ' . json_encode(\\Ptest\\Internal\\Coverage::status(), JSON_UNESCAPED_SLASHES) . \"\\n\"); } });\n";
+
+const B_ORIGINAL: &str = "<?php\nfunction b() {\n    return 'original';\n}\n";
+const B_INSTRUMENTED: &str =
+    "<?php\nfunction b() {\n    \\Ptest\\Internal\\Coverage::$hits[3]=1;return 'original';\n}\n";
+
+/// `file` の stream wrapper を差し替える利用者のクラス。`Wrap::$from` を `Wrap::$to` に書き換えて返す
+/// (`$from` が null なら、そのまま返す)。開いた回数と stat の回数を `Wrap::$calls` に数える。
+const WRAP: &str = "<?php
+final class Wrap {
+    public static int $calls = 0;
+    public static ?string $from = null;
+    public static string $to = '';
+    public $context;
+    private string $data = '';
+    private int $at = 0;
+    private static function plain(callable $f) {
+        stream_wrapper_restore('file');
+        try { return $f(); } finally { self::on(); }
+    }
+    public static function on(): void { stream_wrapper_unregister('file'); stream_wrapper_register('file', self::class); }
+    public static function off(): void { stream_wrapper_restore('file'); }
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool {
+        self::$calls++;
+        $data = self::plain(fn () => @file_get_contents($path));
+        if ($data === false) { return false; }
+        $this->data = self::$from === null ? $data : str_replace(self::$from, self::$to, $data);
+        return true;
+    }
+    public function stream_read(int $n): string { $r = substr($this->data, $this->at, $n); $this->at += strlen($r); return $r; }
+    public function stream_eof(): bool { return $this->at >= strlen($this->data); }
+    public function stream_stat(): array { return ['size' => strlen($this->data)]; }
+    public function stream_set_option(int $o, int $a, ?int $b): bool { return false; }
+    public function stream_close(): void {}
+    public function url_stat(string $p, int $f): array|false { self::$calls++; return self::plain(fn () => @stat($p)); }
+}
+";
+
+/// `src/B.php` と、その計装済みコード `inst/B.php` と、対応表と、`wrap.php` を置く。
+fn fixture_with_b() -> (Fixture, PathBuf) {
+    let fixture = Fixture::new();
+    fixture.file("src/B.php", B_ORIGINAL);
+    fixture.file("inst/B.php", B_INSTRUMENTED);
+    fixture.file("wrap.php", WRAP);
+    let map = fixture.map(&[("src/B.php", "inst/B.php")]);
+    (fixture, map)
+}
+
+/// 置き場に `run.php` として `body` を書く。前に、通過記録と拡張の数を見せるコードを置く。
+fn script(fixture: &Fixture, body: &str) {
+    fixture.file("run.php", &format!("<?php\n{SHOW_HITS}{SHOW_STATUS}{body}"));
+}
+
+/// 標準エラー出力の `status ` の行の JSON。
+fn status(out: &Out) -> serde_json::Value {
+    let line = out
+        .stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("status "))
+        .unwrap_or_else(|| panic!("status の行がある: {out:?}"));
+    serde_json::from_str(line).expect("status は JSON")
+}
+
+/// 理由 `reason` で差し替えなかった回数と、最初のファイルのパス。
+fn skipped(out: &Out, reason: &str) -> (u64, Option<String>) {
+    let status = status(out);
+    let entry = &status["skipped"][reason];
+    (
+        entry["count"].as_u64().expect("count は数"),
+        entry["first"].as_str().map(str::to_owned),
+    )
+}
+
+#[test]
+fn substitution_is_counted_and_nothing_is_counted_as_skipped() {
+    let (fixture, map) = fixture_with_b();
+    script(
+        &fixture,
+        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert_eq!(out.stdout, "original\n", "{out:?}");
+    assert!(out.stderr.starts_with("hits 3\n"), "{out:?}");
+    assert_eq!(status(&out)["substituted"], 1);
+    for reason in ["wrapper", "changed", "unreadable", "mismatch"] {
+        assert_eq!(skipped(&out, reason), (0, None), "{reason}");
+    }
+}
+
+#[test]
+fn original_changed_after_instrumenting_runs_as_it_is_now_and_is_counted_even_with_the_same_size_and_time()
+ {
+    let (fixture, map) = fixture_with_b();
+    let original = fixture.path("src/B.php");
+    let modified = fs::metadata(&original)
+        .expect("ある")
+        .modified()
+        .expect("時刻がある");
+    fixture.file("src/B.php", &B_ORIGINAL.replace("original", "modified"));
+    fs::File::options()
+        .write(true)
+        .open(&original)
+        .and_then(|file| file.set_modified(modified))
+        .expect("更新時刻を戻せる");
+    script(
+        &fixture,
+        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert_eq!(out.stdout, "modified\n", "{out:?}");
+    assert!(out.stderr.starts_with("hits \n"), "{out:?}");
+    assert_eq!(
+        skipped(&out, "changed"),
+        (1, Some(original.display().to_string()))
+    );
+}
+
+#[test]
+fn instrumented_code_missing_or_not_as_written_leaves_the_original_running_and_is_counted() {
+    /// 計装済みコードの置き換え方。
+    enum Damage {
+        Remove,
+        Directory,
+        Write(String),
+    }
+    let cases = [
+        ("missing", Damage::Remove, "unreadable"),
+        ("directory", Damage::Directory, "unreadable"),
+        ("empty", Damage::Write(String::new()), "mismatch"),
+        (
+            "truncated",
+            Damage::Write(B_INSTRUMENTED[..30].to_owned()),
+            "mismatch",
+        ),
+        (
+            "different",
+            Damage::Write(B_INSTRUMENTED.replace("[3]", "[2]")),
+            "mismatch",
+        ),
+    ];
+    for (name, damage, reason) in cases {
+        let (fixture, map) = fixture_with_b();
+        let instrumented = fixture.path("inst/B.php");
+        match damage {
+            Damage::Remove => fs::remove_file(&instrumented).expect("消せる"),
+            Damage::Directory => {
+                fs::remove_file(&instrumented).expect("消せる");
+                fs::create_dir(&instrumented).expect("ディレクトリを作れる");
+            }
+            Damage::Write(text) => {
+                fs::write(&instrumented, text).expect("書ける");
+            }
+        }
+        script(
+            &fixture,
+            "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+        );
+
+        let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+        assert_eq!(out.stdout, "original\n", "{name}: {out:?}");
+        assert!(out.stderr.starts_with("hits \n"), "{name}: {out:?}");
+        assert_eq!(
+            skipped(&out, reason),
+            (1, Some(fixture.path("src/B.php").display().to_string())),
+            "{name}"
+        );
+        assert_eq!(status(&out)["substituted"], 0, "{name}");
+    }
+}
+
+#[test]
+fn source_read_through_a_stream_wrapper_or_filter_of_the_user_runs_what_it_returned_and_is_counted()
+{
+    let cases = [
+        (
+            "passing wrapper",
+            "Wrap::on();\nrequire __DIR__ . '/src/B.php';\nWrap::off();\n",
+            "original",
+        ),
+        (
+            "rewriting wrapper",
+            "Wrap::$from = 'original';\nWrap::$to = 'rewritten';\nWrap::on();\nrequire __DIR__ . '/src/B.php';\nWrap::off();\n",
+            "rewritten",
+        ),
+        (
+            "filter",
+            "require 'php://filter/read=string.toupper/resource=' . __DIR__ . '/src/B.php';\n",
+            "ORIGINAL",
+        ),
+        (
+            "filters that keep the source",
+            "include_once 'php://filter/read=string.rot13|string.rot13/resource=src/B.php';\n",
+            "original",
+        ),
+    ];
+    for (name, load, expected) in cases {
+        let (fixture, map) = fixture_with_b();
+        script(
+            &fixture,
+            &format!(
+                "require __DIR__ . '/wrap.php';\n{load}echo b(), ' ', Wrap::$calls, \"\\n\";\n"
+            ),
+        );
+
+        let without = fixture.php(Ext::Without, "run.php");
+        let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+        assert!(without.stdout.starts_with(expected), "{name}: {without:?}");
+        assert_eq!(with.stdout, without.stdout, "{name}");
+        assert!(with.stderr.starts_with("hits \n"), "{name}: {with:?}");
+        assert_eq!(
+            skipped(&with, "wrapper"),
+            (1, Some(fixture.path("src/B.php").display().to_string())),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn stream_wrapper_of_the_user_in_the_include_path_is_called_as_often_as_without_the_extension() {
+    let (fixture, map) = fixture_with_b();
+    fixture.file(
+        "count.php",
+        "<?php
+final class Count {
+    public static int $calls = 0;
+    public $context;
+    public function url_stat(string $p, int $f): array|false { self::$calls++; return false; }
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool { self::$calls++; return false; }
+}
+stream_wrapper_register('count', Count::class);
+",
+    );
+    script(
+        &fixture,
+        "require __DIR__ . '/count.php';
+set_include_path('count://somewhere' . PATH_SEPARATOR . __DIR__ . '/src');
+include 'B.php';
+echo b(), ' ', Count::$calls, \"\\n\";
+",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert!(without.stdout.starts_with("original "), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    assert!(with.stderr.starts_with("hits 3\n"), "{with:?}");
+}

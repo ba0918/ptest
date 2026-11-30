@@ -47,6 +47,22 @@ typedef struct {
 	XXH64_hash_t instrumented_hash;
 } ptest_entry;
 
+/* Why a file of the map was compiled without its instrumented code (docs/spec/extension.md, 差し替え). */
+typedef enum {
+	PTEST_WRAPPER,    /* read through a stream wrapper or filter of the user */
+	PTEST_CHANGED,    /* the original is not what ptest instrumented */
+	PTEST_UNREADABLE, /* the instrumented code cannot be read */
+	PTEST_MISMATCH,   /* the instrumented code is not what ptest wrote */
+	PTEST_REASONS
+} ptest_reason;
+
+static const char *const ptest_reason_names[PTEST_REASONS] = {"wrapper", "changed", "unreadable", "mismatch"};
+
+static zend_long ptest_substituted;
+static zend_long ptest_skipped[PTEST_REASONS];
+/* Points into the map, which lives until the module shuts down. */
+static const char *ptest_first_skipped[PTEST_REASONS];
+
 static HashTable ptest_map;
 static bool ptest_map_ready;
 static zend_long ptest_records;
@@ -255,6 +271,86 @@ static bool ptest_parse_records(const char *text)
 	return true;
 }
 
+/* The length of the "scheme://" that text starts with, as php_resolve_path() (main/fopen_wrappers.c) sees one; 0 if none. */
+static size_t ptest_scheme_length(const char *text)
+{
+	const char *p = text;
+
+	while (isalnum((unsigned char) *p) || *p == '+' || *p == '-' || *p == '.') {
+		p++;
+	}
+	if (*p != ':' || p - text <= 1 || p[1] != '/' || p[2] != '/' || (p - text == 2 && text[0] == '.' && text[1] == '.')) {
+		return 0;
+	}
+	return (size_t) (p + 3 - text);
+}
+
+/* The real path of dir/name, when dir is a plain directory (possibly written as file://); NULL otherwise. */
+static zend_string *ptest_realpath_in(const char *dir, size_t dir_length, const char *name, size_t length)
+{
+	char path[MAXPATHLEN];
+	size_t scheme = ptest_scheme_length(dir);
+	char *real;
+	zend_string *resolved;
+
+	if (scheme) {
+		if (scheme != 7 || strncasecmp(dir, "file://", 7) != 0) {
+			return NULL;
+		}
+		dir += 7;
+		dir_length -= 7;
+	}
+	if (dir_length + 1 + length + 1 > sizeof(path)) {
+		return NULL;
+	}
+	memcpy(path, dir, dir_length);
+	path[dir_length] = '/';
+	memcpy(path + dir_length + 1, name, length);
+	path[dir_length + 1 + length] = '\0';
+	real = tsrm_realpath(path, NULL);
+	if (!real) {
+		return NULL;
+	}
+	resolved = zend_string_init(real, strlen(real), 0);
+	efree(real);
+	return resolved;
+}
+
+/*
+ * php_resolve_path() for a name searched in the include_path, looking only at plain directories. php asks the
+ * stream wrappers in the include_path whether the file exists (url_stat), and it asks once more when it opens the
+ * file; for a wrapper of the user that would be a call more than without this extension. A file that php finds
+ * through such a wrapper is not a file of the map anyway, and is told apart after php has read it.
+ */
+static zend_string *ptest_resolve_plain(const char *name, size_t length)
+{
+	const char *entry = PG(include_path);
+	zend_string *executed;
+
+	while (entry && *entry) {
+		const char *end = strchr(entry + ptest_scheme_length(entry), DEFAULT_DIR_SEPARATOR);
+		size_t entry_length = end ? (size_t) (end - entry) : strlen(entry);
+		zend_string *resolved = ptest_realpath_in(entry, entry_length, name, length);
+
+		if (resolved) {
+			return resolved;
+		}
+		entry = end ? end + 1 : NULL;
+	}
+	/* php's fallback: the directory of the script being executed. */
+	if (zend_is_executing() && (executed = zend_get_executed_filename_ex()) != NULL) {
+		size_t dir_length = ZSTR_LEN(executed);
+
+		while (dir_length > 0 && !IS_SLASH(ZSTR_VAL(executed)[dir_length - 1])) {
+			dir_length--;
+		}
+		if (dir_length > 1) {
+			return ptest_realpath_in(ZSTR_VAL(executed), dir_length - 1, name, length);
+		}
+	}
+	return NULL;
+}
+
 /*
  * The real path php would give the file, decided from the name alone. Nothing is opened or read here: phar
  * replaces the reader or the whole handle of its archives in its own hook, so a file that is not in the map must
@@ -270,6 +366,10 @@ static zend_string *ptest_resolve(const char *name, size_t length)
 		const char *resource = strstr(name + 6, "/resource=");
 
 		return resource ? ptest_resolve(resource + 10, length - (size_t) (resource + 10 - name)) : NULL;
+	}
+	if (PG(include_path) && strstr(PG(include_path), "://") && !ptest_scheme_length(name) && !IS_ABSOLUTE_PATH(name, length)
+		&& !(name[0] == '.' && (IS_SLASH(name[1]) || (name[1] == '.' && IS_SLASH(name[2]))))) {
+		return ptest_resolve_plain(name, length);
 	}
 	text = zend_string_init(name, length, 0);
 	resolved = zend_resolve_path(text);
@@ -309,17 +409,26 @@ static bool ptest_read_by_php(const zend_file_handle *handle)
 	return stream->wrapper == &php_plain_files_wrapper && !stream->readfilters.head;
 }
 
-/* The instrumented code of entry, or NULL when it cannot be read or is not what ptest wrote. */
+static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
+{
+	if (ptest_skipped[reason]++ == 0) {
+		ptest_first_skipped[reason] = entry->original;
+	}
+}
+
+/* The instrumented code of entry; NULL, with the reason counted, when it cannot be read or is not what ptest wrote. */
 static char *ptest_read_instrumented(const ptest_entry *entry)
 {
 	size_t length;
 	char *code = ptest_read_file(entry->instrumented, &length);
 
 	if (!code) {
+		ptest_skip(PTEST_UNREADABLE, entry);
 		return NULL;
 	}
 	if (length != entry->instrumented_length || XXH64(code, length, 0) != entry->instrumented_hash) {
 		free(code);
+		ptest_skip(PTEST_MISMATCH, entry);
 		return NULL;
 	}
 	return code;
@@ -377,10 +486,16 @@ static zend_op_array *ptest_compile_file(zend_file_handle *handle, int type)
 	}
 	if (!ptest_read_by_php(handle)) {
 		/* A stream wrapper or filter of the user produced these bytes: they win. */
+		ptest_skip(PTEST_WRAPPER, entry);
+		return ptest_next_compile_file(handle, type);
+	}
+	if (!handle->opened_path || !zend_string_equals_cstr(handle->opened_path, entry->original, strlen(entry->original))) {
+		/* php found another file than the name pointed to before it was opened: not one of the map. */
 		return ptest_next_compile_file(handle, type);
 	}
 	if (length != entry->original_length || XXH64(buffer, length, 0) != entry->original_hash) {
 		/* The file changed after ptest instrumented it: what php read now is what runs. */
+		ptest_skip(PTEST_CHANGED, entry);
 		return ptest_next_compile_file(handle, type);
 	}
 	code = ptest_read_instrumented(entry);
@@ -388,14 +503,50 @@ static zend_op_array *ptest_compile_file(zend_file_handle *handle, int type)
 		return ptest_next_compile_file(handle, type);
 	}
 	ptest_replace_buffer(handle, code, entry->instrumented_length);
+	ptest_substituted++;
 	return ptest_next_compile_file(handle, type);
 }
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_status, 0, 0, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+/*
+ * Ptest\Internal\Coverage::status(): how many files were substituted, and for each reason how many were not and
+ * the first of them, so that ptest can tell the run about them.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, status)
+{
+	zval skipped;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	array_init(return_value);
+	add_assoc_long(return_value, "substituted", ptest_substituted);
+	array_init(&skipped);
+	for (int reason = 0; reason < PTEST_REASONS; reason++) {
+		zval detail;
+
+		array_init(&detail);
+		add_assoc_long(&detail, "count", ptest_skipped[reason]);
+		if (ptest_first_skipped[reason]) {
+			add_assoc_string(&detail, "first", ptest_first_skipped[reason]);
+		} else {
+			add_assoc_null(&detail, "first");
+		}
+		add_assoc_zval(&skipped, ptest_reason_names[reason], &detail);
+	}
+	add_assoc_zval(return_value, "skipped", &skipped);
+}
+
+static const zend_function_entry ptest_coverage_methods[] = {
+	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_FE_END
+};
 
 static void ptest_register_coverage_class(void)
 {
 	zend_class_entry ce;
 
-	INIT_NS_CLASS_ENTRY(ce, "Ptest\\Internal", "Coverage", NULL);
+	INIT_NS_CLASS_ENTRY(ce, "Ptest\\Internal", "Coverage", ptest_coverage_methods);
 	ptest_coverage_ce = zend_register_internal_class(&ce);
 	ptest_coverage_ce->ce_flags |= ZEND_ACC_FINAL;
 	zend_declare_property_string(ptest_coverage_ce, "hits", sizeof("hits") - 1, "", ZEND_ACC_PUBLIC | ZEND_ACC_STATIC);
