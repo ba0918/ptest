@@ -24,8 +24,8 @@ final class Coverage
     /**
      * ワーカーの起動時に、計装の対象のファイルが全て OPcache のファイルキャッシュにあるかを確かめる。
      * `$targets` は、本体が書いた一覧(実体のパスと、計装したときの更新時刻を `\0` で区切って並べたもの)。
-     * 計装した後に更新時刻が変わったファイルは、実行の途中で書き換えられたものなので確かめない。キャッシュに
-     * 無いファイルがあれば、その説明を返す。
+     * 計装した後に更新時刻が変わったファイルと、無くなったファイルは、実行の途中で書き換えられたか消された
+     * ものなので確かめない。キャッシュに無いファイルがあれば、その説明を返す。
      */
     public static function check(string $targets, string $probe): ?string
     {
@@ -43,7 +43,7 @@ final class Coverage
                 continue;
             }
             $mtime = @filemtime($path);
-            if ($mtime !== false && $mtime !== (int) $fields[$i * 2 + 1]) {
+            if ($mtime === false || $mtime !== (int) $fields[$i * 2 + 1]) {
                 continue;
             }
             $missing[] = $path;

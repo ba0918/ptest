@@ -934,6 +934,23 @@ fn source_file_rewritten_during_the_run_does_not_stop_a_worker_started_after_it(
 }
 
 #[test]
+fn source_file_deleted_during_the_run_does_not_stop_a_process_started_after_it() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .file("src/tmp.php", "<?php\nfunction tmp(): int\n{\n    return 1;\n}\n")
+        .tests(
+            "A",
+            "#[Test] function deletes(): void { unlink(dirname(__DIR__) . '/src/tmp.php'); assert_true(true); }\n\
+             #[Test, Isolated] function alone(): void { require dirname(__DIR__) . '/src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+        );
+
+    let run = project.coverage();
+
+    run.assert_passed(2);
+    assert_eq!(run.covered("T\\A\\alone"), vec![place("src/twice.php", 4)]);
+}
+
+#[test]
 fn source_files_that_the_auto_prepend_file_of_the_user_loads_run_instrumented() {
     let project = Project::new()
         .file("src/twice.php", TWICE)
