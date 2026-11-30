@@ -64,11 +64,35 @@ final class Channel
     public function send(array $message): void
     {
         $this->leaveIfForked();
+        if (!isset($message['hits']) || $message['hits'] === '') {
+            $body = serialize($message);
+            $frame = pack('N', strlen($body)) . $body;
+            $written = 0;
+            while ($written < strlen($frame)) {
+                $count = @fwrite($this->socket, substr($frame, $written));
+                if ($count === false || $count === 0) {
+                    // 本体が接続を閉じた。続けても結果を受け取る相手がいない
+                    exit(70);
+                }
+                $written += $count;
+            }
+            return;
+        }
+        // 通過記録は serialize() に含めず、長さの最上位のビットを立てて、内容の後ろにそのまま続ける(大きい
+        // 通過記録を写さないため)
+        $hits = $message['hits'];
+        unset($message['hits']);
         $body = serialize($message);
-        $frame = pack('N', strlen($body)) . $body;
+        $this->write(pack('NN', strlen($body) | 0x80000000, strlen($hits)) . $body);
+        $this->write($hits);
+    }
+
+    private function write(string $bytes): void
+    {
         $written = 0;
-        while ($written < strlen($frame)) {
-            $count = @fwrite($this->socket, substr($frame, $written));
+        $length = strlen($bytes);
+        while ($written < $length) {
+            $count = @fwrite($this->socket, $written === 0 ? $bytes : substr($bytes, $written));
             if ($count === false || $count === 0) {
                 // 本体が接続を閉じた。続けても結果を受け取る相手がいない
                 exit(70);
@@ -404,14 +428,24 @@ final class Hits
     /** 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて取り出し、消す。 */
     public static function take(): string
     {
-        $keys = [];
+        // 先に数えて、結果の文字列を1回だけ確保し、そこに書き込む(キーの配列を作らない)
+        $count = substr_count(Coverage::$hits, '1');
+        if ($count === 0) {
+            return '';
+        }
+        $keys = str_repeat("\0", 4 * $count);
+        $to = 0;
         $at = strpos(Coverage::$hits, '1');
         while ($at !== false) {
-            $keys[] = $at;
+            $keys[$to] = chr($at & 0xFF);
+            $keys[$to + 1] = chr(($at >> 8) & 0xFF);
+            $keys[$to + 2] = chr(($at >> 16) & 0xFF);
+            $keys[$to + 3] = chr($at >> 24);
+            $to += 4;
             Coverage::$hits[$at] = "\0";
             $at = strpos(Coverage::$hits, '1', $at + 1);
         }
-        return $keys === [] ? '' : pack('V*', ...$keys);
+        return $keys;
     }
 
     /**

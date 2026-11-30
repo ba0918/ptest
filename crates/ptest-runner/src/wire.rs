@@ -259,18 +259,62 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     }
-    let length = usize::try_from(u32::from_be_bytes(length))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "長さを扱えない"))?;
-    let mut body = vec![0; length];
+    let length = u32::from_be_bytes(length);
+    let usize_of = |n: u32| {
+        usize::try_from(n).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "長さを扱えない"))
+    };
+    // 最上位のビットが立っていれば、長さの後に通過記録の長さが続き、内容の後に通過記録がそのまま続く
+    let hits = if length & HITS_FOLLOW != 0 {
+        let mut hits = [0; 4];
+        input.read_exact(&mut hits)?;
+        Some(usize_of(u32::from_be_bytes(hits))?)
+    } else {
+        None
+    };
+    let mut body = vec![0; usize_of(length & !HITS_FOLLOW)?];
     input.read_exact(&mut body)?;
-    Value::decode(&body)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("読めない内容: {e:?}")))
+    let mut value = Value::decode(&body)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("読めない内容: {e:?}")))?;
+    if let Some(hits) = hits {
+        let mut bytes = vec![0; hits];
+        input.read_exact(&mut bytes)?;
+        let Value::Array(entries) = &mut value else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "通過記録の付いた内容が配列でない",
+            ));
+        };
+        entries.push((Key::Str(b"hits".to_vec()), Value::Str(bytes)));
+    }
+    Ok(Some(value))
 }
+
+/// 本体に送る内容の長さの、通過記録が後ろに続くことを示すビット。
+const HITS_FOLLOW: u32 = 0x8000_0000;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hits_written_after_the_content_are_read_into_it() {
+        let body = b"a:1:{s:4:\"type\";s:6:\"result\";}";
+        let mut frame = (body.len() as u32 | HITS_FOLLOW).to_be_bytes().to_vec();
+        frame.extend_from_slice(&3u32.to_be_bytes());
+        frame.extend_from_slice(body);
+        frame.extend_from_slice(b"abc");
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(body);
+        let mut input = frame.as_slice();
+
+        let first = read_message(&mut input).unwrap().unwrap();
+        let second = read_message(&mut input).unwrap().unwrap();
+
+        assert_eq!(first.get("type"), Some(&Value::str("result")));
+        assert_eq!(first.get("hits"), Some(&Value::str("abc")));
+        assert_eq!(second.get("hits"), None);
+        assert!(input.is_empty());
+    }
 
     #[test]
     fn decodes_what_php_serialize_writes() {

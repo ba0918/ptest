@@ -2333,3 +2333,44 @@ fn syntax_check_of_the_instrumented_code_that_php_cannot_carry_out_stops_the_run
         run.assert_no_ptest_paths();
     }
 }
+
+#[test]
+fn memory_that_ptest_uses_to_send_the_lines_a_test_passed_is_four_bytes_a_line() {
+    // 10 個の関数に 5000 行ずつ、通過記録を置く文を書く(1 件のテストで 5 万行を通る)
+    let mut project = Project::new();
+    for f in 0..10 {
+        let body: String = (0..5000).map(|i| format!("    $x = {i};\n")).collect();
+        project = project.file(
+            &format!("src/big{f}.php"),
+            &format!("<?php\nfunction big{f}(): int\n{{\n    $x = 0;\n{body}    return $x;\n}}\n"),
+        );
+    }
+    let calls: String = (0..10).map(|f| format!("\\big{f}(); ")).collect();
+    let loads: String = (0..10)
+        .map(|f| format!("require_once __DIR__ . '/../src/big{f}.php'; "))
+        .collect();
+    let project = project.tests(
+        "A",
+        &format!(
+            "#[Test] function a_load(): void {{ {loads}assert_true(true); }}\n\
+             #[Test] function b_many(): void {{ {calls}assert_true(true); memory_reset_peak_usage(); }}\n\
+             #[Test] function c_peak(): void {{ fail('peak: ' . (memory_get_peak_usage() - memory_get_usage())); }}\n"
+        ),
+    );
+    let peak = |run: &Run| -> i64 {
+        run.failures()["T\\A\\c_peak"]["failures"][0]["message"]
+            .as_str()
+            .and_then(|m| m.strip_prefix("peak: "))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{}", run.stdout))
+    };
+
+    let plain = project.run(&["--workers", "1"], &[]);
+    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let hits = covered.covered("T\\A\\b_many").len() as i64;
+    assert_eq!(hits, 10 * 5002);
+    let extra = peak(&covered) - peak(&plain);
+    eprintln!("ptest が通過記録を送るのに使ったメモリ: {extra} バイト({hits} 行)");
+    assert!(extra <= 4 * hits + 32 * 1024, "{extra} バイト({hits} 行)");
+}
