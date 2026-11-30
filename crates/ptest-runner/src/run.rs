@@ -101,6 +101,30 @@ pub struct Summary {
     pub workers: usize,
     /// テストの境界の循環参照の回収を、一度でも省いたか。
     pub collections_skipped: bool,
+    /// `--coverage` の実行の行カバレッジ。`--coverage` でなければ `None`。
+    pub coverage: Option<CoverageSummary>,
+}
+
+/// 行カバレッジ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSummary {
+    /// `sources` の計装の対象のファイルの、通過記録を置いた行の数。
+    pub lines_total: u64,
+    /// そのうち、テストの実行中に通った行の数。
+    pub lines_covered: u64,
+}
+
+impl CoverageSummary {
+    /// 割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、小数第1位
+    /// までを整数で表したもの)。分母が 0 なら `None`。
+    pub fn percent_tenths(&self) -> Option<u64> {
+        let total = u128::from(self.lines_total);
+        if total == 0 {
+            return None;
+        }
+        let tenths = (u128::from(self.lines_covered) * 2000 + total) / (2 * total);
+        u64::try_from(tenths).ok()
+    }
 }
 
 /// 結果の受け取り手。起きた順に呼ばれる。
@@ -194,36 +218,37 @@ pub fn run(
             tests: tests.into_iter().map(|(_, t)| t).collect(),
         });
     }
+    // 実行するテストが無くても、集計に出す分母のために準備する
+    let coverage = match options.coverage {
+        Some(plan) => {
+            let prepared = coverage::prepare(&Setup {
+                root: options.root,
+                plan,
+                php: &options.config.php,
+                load_extension: options.load_extension,
+                processes: options.workers.get(),
+            })?;
+            state.saving = Some(
+                Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
+                    Problem::new(
+                        ProblemKind::Internal,
+                        format!(
+                            "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                        ),
+                        Vec::new(),
+                    )
+                })?,
+            );
+            Some(prepared.process)
+        }
+        None => None,
+    };
     let workers = if jobs.is_empty() {
         0
     } else {
         let library = library::export(options.root).map_err(|e| e.problem())?;
         // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
         let xdebug_mode = worker_xdebug_mode(&options.php.xdebug_modes);
-        let coverage = match options.coverage {
-            Some(plan) => {
-                let prepared = coverage::prepare(&Setup {
-                    root: options.root,
-                    plan,
-                    php: &options.config.php,
-                    load_extension: options.load_extension,
-                    processes: options.workers.get(),
-                })?;
-                state.saving = Some(
-                    Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
-                        Problem::new(
-                            ProblemKind::Internal,
-                            format!(
-                                "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
-                            ),
-                            Vec::new(),
-                        )
-                    })?,
-                );
-                Some(prepared.process)
-            }
-            None => None,
-        };
         let reports = coverage.as_ref().map(|c| c.reports.clone());
         let config = PoolConfig {
             worker: WorkerConfig {
@@ -310,6 +335,7 @@ pub fn run(
         duration_ms: started.elapsed().as_secs_f64() * 1000.0,
         workers,
         collections_skipped: state.skipping_told,
+        coverage: state.saving.as_ref().map(Saving::summary),
     })
 }
 

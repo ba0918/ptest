@@ -19,6 +19,7 @@ use ptest_core::problem::Location;
 
 use crate::coverage::KeyMap;
 use crate::protocol::{CaseResult, FailureKind};
+use crate::run::CoverageSummary;
 use crate::store::{self, TestFileCoverage};
 
 /// 保存するもの。
@@ -29,6 +30,8 @@ pub struct Saving<'a> {
     known: &'a HashMap<PathBuf, Vec<KnownTest>>,
     /// まだ書いていないテストファイルの、今回の分。ワーカーに渡したファイルの位置ごと。
     pending: BTreeMap<usize, Changes>,
+    /// その実行で、テストの実行中に通った行(通過記録を置いた行のキーのビット)。全てのテストを合わせたもの。
+    covered: Vec<u64>,
 }
 
 /// テストファイル1つの、今回の分。
@@ -56,6 +59,7 @@ impl<'a> Saving<'a> {
             keys,
             known,
             pending: BTreeMap::new(),
+            covered: Vec::new(),
         })
     }
 
@@ -78,7 +82,19 @@ impl<'a> Saving<'a> {
         id: String,
         result: &CaseResult,
     ) {
-        let positions = self.keys.positions(&result.hits);
+        let mut positions = Vec::with_capacity(result.hits.len());
+        for &key in &result.hits {
+            if let Some(position) = self.keys.place(key) {
+                positions.push(position);
+                let word = (key / 64) as usize;
+                if self.covered.len() <= word {
+                    self.covered.resize(word + 1, 0);
+                }
+                self.covered[word] |= 1 << (key % 64);
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
         let lost = result.failures.iter().any(|failure| {
             matches!(
                 failure.kind,
@@ -120,6 +136,14 @@ impl<'a> Saving<'a> {
             }
         }
         first
+    }
+
+    /// 集計に出す行カバレッジ。
+    pub fn summary(&self) -> CoverageSummary {
+        CoverageSummary {
+            lines_total: self.keys.lines_total(),
+            lines_covered: self.covered.iter().map(|w| u64::from(w.count_ones())).sum(),
+        }
     }
 
     fn write(&self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {

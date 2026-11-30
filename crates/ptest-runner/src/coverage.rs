@@ -800,6 +800,11 @@ impl KeyMap {
             .then_some((index, line))
     }
 
+    /// 表の全てのファイルの、通過記録を置いた行の数。
+    pub fn lines_total(&self) -> u64 {
+        self.files.iter().map(|file| file.lines.len() as u64).sum()
+    }
+
     /// 表の位置 `index` のファイルの、出力に使う形のパス。
     pub fn path(&self, index: usize) -> &Path {
         &self.files[index].path
