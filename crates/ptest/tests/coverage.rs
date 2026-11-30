@@ -11,7 +11,6 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -29,19 +28,26 @@ struct Project {
     logs: tempfile::TempDir,
 }
 
-/// `dir` に、ptest の拡張を読み込ませて php を起動するスクリプトを書き、そのパスを返す。
-fn php_with_extension(dir: &Path) -> std::path::PathBuf {
-    let script = dir.join("php-with-ptest");
+/// 検査のためのコマンド(`tests/fixtures/`)。検査の中でスクリプトを書いてすぐ実行すると、同時に動く他の検査が
+/// 起動したプロセスに書き込みのファイルが引き継がれ、実行に失敗することがある(Text file busy)ので、実行する
+/// コマンドは置いてあるものだけにする。
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// 設定の `php` を、プロジェクトの `bin/php.sh` を sh で実行するコマンドにして、`bin/php.sh` に `body` を書く。
+/// `body` は、ptest が php を起動したカレントディレクトリ(プロジェクトのルート)で実行される。
+fn use_script(project: &Project, body: &str) {
+    let script = project.root().join("bin/php.sh");
+    fs::create_dir_all(script.parent().expect("親がある")).expect("作れる");
+    fs::write(&script, body).expect("書ける");
     fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nexec php -d extension={} \"$@\"\n",
-            support::extension().display()
-        ),
+        project.root().join("ptest.toml"),
+        format!("php = \"{}\"\n", fixture("scripted-php").display()),
     )
     .expect("書ける");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
-    script
 }
 
 /// 1回の実行の結果。
@@ -66,13 +72,9 @@ impl Project {
         .file("ptest.toml", "")
     }
 
-    /// ptest の拡張を読み込ませて php を起動するスクリプト。
+    /// ptest の拡張を読み込ませて php を起動するコマンド(拡張のパスは、実行のときに環境変数で渡す)。
     fn php(&self) -> std::path::PathBuf {
-        let script = self.logs.path().join("php-with-ptest");
-        if !script.exists() {
-            php_with_extension(self.logs.path());
-        }
-        script
+        fixture("php-with-ptest")
     }
 
     fn root(&self) -> &Path {
@@ -115,6 +117,7 @@ impl Project {
         let stderr = self.logs.path().join("stderr");
         let mut child = command
             .env("PTEST_COVERAGE_REPORT", &report)
+            .env("PTEST_TEST_EXTENSION", support::extension())
             .envs(env.iter().copied())
             .current_dir(self.root())
             .stdin(Stdio::null())
@@ -500,22 +503,7 @@ fn ptest_dir_names(root: &Path) -> Vec<String> {
 
 /// 設定の `php` を、渡された引数を1回ごとに1行ずつ `php-args.log` に書いてから php を起動するスクリプトにする。
 fn log_php_arguments(project: &Project) {
-    let script = project.root().join("bin/php.sh");
-    fs::create_dir_all(script.parent().expect("親がある")).expect("作れる");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/../php-args.log\"\nexec {} \"$@\"\n",
-            project.php().display()
-        ),
-    )
-    .expect("書ける");
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
-    fs::write(
-        project.root().join("ptest.toml"),
-        format!("php = \"{}\"\n", script.display()),
-    )
-    .expect("書ける");
+    wrap_php(project, "");
 }
 
 /// `php-args.log` の行のうち、`script` を実行した行。
@@ -1129,22 +1117,12 @@ fn the_wrapper_of_the_user_sees_the_same_accesses_with_and_without_coverage() {
 /// 設定の `php` を、`script` の後で php を起動するスクリプトにする。`script` の中では、`$*` が php に渡す引数、
 /// `$root` がプロジェクトのルート。`script` の前に、ptest が渡した引数を `php-args.log` に書く。
 fn wrap_php(project: &Project, script: &str) {
-    let path = project.root().join("bin/php.sh");
-    fs::create_dir_all(path.parent().expect("親がある")).expect("作れる");
-    fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\nroot=\"$(dirname \"$0\")/..\"\nprintf '%s\\n' \"$*\" >> \"$root/php-args.log\"\n{script}\nexec {} \"$@\"\n",
-            project.php().display()
-        ),
-    )
-    .expect("書ける");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
-    fs::write(
-        project.root().join("ptest.toml"),
-        format!("php = \"{}\"\n", path.display()),
-    )
-    .expect("書ける");
+    php_script(
+        project,
+        script,
+        &project.php().display().to_string(),
+        &project.root().join("php-args.log"),
+    );
 }
 
 /// 実行の中止(終了コード 2)の行。
@@ -1791,29 +1769,16 @@ fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
     );
 }
 
-/// `name` に、`script` の後で `php` を起動する実行できるスクリプトを書き、そのパスを返す。ptest が渡した引数を
-/// `log` に書く。
-fn php_script(dir: &Path, name: &str, script: &str, php: &str, log: &Path) -> std::path::PathBuf {
-    let path = dir.join(name);
-    fs::write(
-        &path,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\nexec {php} \"$@\"\n",
+/// 設定の `php` を、ptest が渡した引数を `log` に書き、`script` を実行してから `php` を起動するもの
+/// ([`use_script`])にする。`script` の中では、`$*` が php に渡す引数、`$root` がプロジェクトのルート。
+fn php_script(project: &Project, script: &str, php: &str, log: &Path) {
+    use_script(
+        project,
+        &format!(
+            "root=\"$(pwd)\"\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\nexec {php} \"$@\"\n",
             log.display()
         ),
-    )
-    .expect("書ける");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
-    path
-}
-
-/// 設定の `php` を `php` にする。
-fn use_php(project: &Project, php: &Path) {
-    fs::write(
-        project.root().join("ptest.toml"),
-        format!("php = \"{}\"\n", php.display()),
-    )
-    .expect("書ける");
+    );
 }
 
 const USES_TWICE: &str = "#[Test] function a(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n";
@@ -1846,14 +1811,12 @@ fn answer_probe(project: &Project, fields: [&str; 6]) {
         "printf '\\000ptest-extension-probe\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' {}",
         fields.map(|f| format!("'{f}'")).join(" ")
     );
-    let php = php_script(
-        project.logs.path(),
-        "answering-php",
+    php_script(
+        project,
         &format!("case \"$*\" in *ptest-extension-probe*) {answer}; exit 0 ;; esac"),
         &project.php().display().to_string(),
         &project.logs.path().join("answering.log"),
     );
-    use_php(project, &php);
 }
 
 /// リポジトリの `ext/php_ptest.h` に書かれた、拡張のバージョン。
@@ -1927,14 +1890,12 @@ fn extension_in_the_extension_directory_is_loaded_by_ptest_and_neither_way_shows
         return;
     }
     let log = project.logs.path().join("in-dir.log");
-    let php = php_script(
-        project.logs.path(),
-        "php-with-extension-dir",
+    php_script(
+        &project,
         "",
         &format!("php -d extension_dir='{}'", dir.display()),
         &log,
     );
-    use_php(&project, &php);
 
     let in_dir = project.coverage();
 
@@ -1995,14 +1956,7 @@ fn php_that_loads_the_extension_through_its_settings_runs_without_coverage_as_on
         );
     let runs = |php: &str, log: &str| {
         let log = project.logs.path().join(log);
-        let script = php_script(
-            project.logs.path(),
-            &format!("{log:?}.sh").replace('"', ""),
-            "",
-            php,
-            &log,
-        );
-        use_php(&project, &script);
+        php_script(&project, "", php, &log);
         let run = project.plain();
         let workers: Vec<String> = fs::read_to_string(&log)
             .expect("読める")

@@ -1,0 +1,3 @@
+#!/bin/sh
+# ptest の拡張を読み込ませて php を起動するコマンド。拡張のパスは、検査が環境変数 PTEST_TEST_EXTENSION で渡す
+exec php -d "extension=$PTEST_TEST_EXTENSION" "$@"
