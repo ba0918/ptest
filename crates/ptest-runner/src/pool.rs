@@ -358,6 +358,8 @@ enum Attempt {
         deferred: bool,
         /// 上限時間を超えたので、本体が止めたか。
         timed_out: bool,
+        /// 返事を読めなかったので、本体が止めたか。
+        unreadable: bool,
     },
     /// 結果を受け取ったが、その出力の終わりの区切りが届かなかったか、ワーカーが作り直しを求めた。この
     /// ワーカーでは続けない。
@@ -495,6 +497,11 @@ impl Driver<'_> {
                 }
                 Err(WorkerError::Exited { status, .. }) => {
                     result.failures.push(crash_failure(status, true));
+                    result.output.extend(worker.crash_output());
+                    *live = None;
+                }
+                Err(WorkerError::Unreadable { .. }) => {
+                    result.failures.push(unreadable_failure(true));
                     result.output.extend(worker.crash_output());
                     *live = None;
                 }
@@ -876,6 +883,17 @@ impl Driver<'_> {
                         deferred: current.worker.deferred(),
                     }));
                 }
+                Err(WorkerError::Unreadable { .. }) if !self.stopping() => {
+                    self.release();
+                    return Ok(Loaded::Failed(Unloaded {
+                        failure: failure(
+                            FailureKind::Load,
+                            "テストファイルの読み込み中に、php ワーカーの返事を読めなかったので、本体がワーカーを止めました"
+                                .to_owned(),
+                        ),
+                        deferred: current.worker.deferred(),
+                    }));
+                }
                 Err(WorkerError::TimedOut) if !self.stopping() => {
                     self.release();
                     return Ok(Loaded::Failed(Unloaded {
@@ -951,41 +969,51 @@ impl Driver<'_> {
             // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
             // 終わらせて、最後の区切りの後に書いた内容は捨てる
             let ended = live.take();
-            let (status, elapsed, received, mut output, last_output, deferred, timed_out) =
-                match attempt {
-                    Attempt::Done => return Ok(None),
-                    Attempt::Restart => {
-                        if let Some(ended) = ended {
-                            if ended.worker.deferred() {
-                                self.lost_skipped(config);
-                            }
-                            ended.worker.retire();
+            let (
+                status,
+                elapsed,
+                received,
+                mut output,
+                last_output,
+                deferred,
+                timed_out,
+                unreadable,
+            ) = match attempt {
+                Attempt::Done => return Ok(None),
+                Attempt::Restart => {
+                    if let Some(ended) = ended {
+                        if ended.worker.deferred() {
+                            self.lost_skipped(config);
                         }
-                        progress.restarted();
-                        // `--fail-fast` で止まったら、残りの組は始めない(未実行)
-                        if progress.finished() || self.halted() {
-                            return Ok(None);
-                        }
-                        continue;
+                        ended.worker.retire();
                     }
-                    Attempt::Ended {
-                        status,
-                        elapsed,
-                        received,
-                        output,
-                        last_output,
-                        deferred,
-                        timed_out,
-                    } => (
-                        status,
-                        elapsed,
-                        received,
-                        output,
-                        last_output,
-                        deferred,
-                        timed_out,
-                    ),
-                };
+                    progress.restarted();
+                    // `--fail-fast` で止まったら、残りの組は始めない(未実行)
+                    if progress.finished() || self.halted() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Attempt::Ended {
+                    status,
+                    elapsed,
+                    received,
+                    output,
+                    last_output,
+                    deferred,
+                    timed_out,
+                    unreadable,
+                } => (
+                    status,
+                    elapsed,
+                    received,
+                    output,
+                    last_output,
+                    deferred,
+                    timed_out,
+                    unreadable,
+                ),
+            };
             let lost = match progress.ended(received) {
                 AfterEnd::Retry => {
                     if deferred {
@@ -1023,6 +1051,8 @@ impl Driver<'_> {
                         case,
                         if timed_out {
                             self.timeout_failure(deferred)
+                        } else if unreadable {
+                            unreadable_failure(deferred)
                         } else {
                             crash_failure(status, deferred)
                         },
@@ -1304,6 +1334,17 @@ impl Driver<'_> {
                 last_output: output,
                 deferred: worker.deferred(),
                 timed_out: false,
+                unreadable: false,
+            }),
+            WorkerError::Unreadable { output } if !self.stopping() => Ok(Attempt::Ended {
+                status: None,
+                elapsed: mark.elapsed(),
+                received: worker.received(),
+                output: worker.crash_output(),
+                last_output: output,
+                deferred: worker.deferred(),
+                timed_out: false,
+                unreadable: true,
             }),
             WorkerError::TimedOut if !self.stopping() => Ok(Attempt::Ended {
                 status: None,
@@ -1314,6 +1355,7 @@ impl Driver<'_> {
                 last_output: worker.last_output(),
                 deferred: worker.deferred(),
                 timed_out: true,
+                unreadable: false,
             }),
             error => Err(self.stopped(running, StopReason::Worker(error))),
         }
@@ -1358,6 +1400,17 @@ fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
     );
     if deferred {
         // 省いた回収で動くはずだったデストラクタは、どのテストの結果にもならない
+        message.push_str(SKIPPED_LOST);
+    }
+    failure(FailureKind::Crash, message)
+}
+
+/// テストの実行中にワーカーから届いたものを、返事として読めなかったので、本体がワーカーを止めた。
+fn unreadable_failure(deferred: bool) -> Failure {
+    let mut message =
+        "php ワーカーの返事を読めなかったので、本体がワーカーを止めました(テストがワーカーの接続に書いたなど)"
+            .to_owned();
+    if deferred {
         message.push_str(SKIPPED_LOST);
     }
     failure(FailureKind::Crash, message)

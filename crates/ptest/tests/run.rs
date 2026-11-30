@@ -4104,7 +4104,7 @@ fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
 }
 
 #[test]
-fn reply_of_a_worker_that_cannot_be_decoded_stops_the_run_with_an_internal_error_at_once() {
+fn reply_of_a_worker_that_cannot_be_decoded_fails_the_running_test_at_once_and_the_run_goes_on() {
     let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
     fs::create_dir(dir.path().join("tests")).expect("作れる");
     fs::write(dir.path().join("ptest.toml"), "timeout = 30\n").expect("書ける");
@@ -4123,26 +4123,34 @@ fn reply_of_a_worker_that_cannot_be_decoded_stops_the_run_with_an_internal_error
 
     let started = std::time::Instant::now();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ptest"))
-        .args(["run", "--format", "jsonl", "--workers", "1"])
+        .args(["run", "--format", "jsonl", "--verbose", "--workers", "1"])
         .current_dir(dir.path())
         .output()
         .expect("ptest を起動できる");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(2), "{stdout}");
-    let last: serde_json::Value =
-        serde_json::from_str(stdout.lines().last().expect("行がある")).expect("JSON");
-    assert_eq!(last["type"], "error", "{stdout}");
-    assert_eq!(last["kind"], "internal", "{stdout}");
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("JSON"))
+        .collect();
+    let garbles = lines
+        .iter()
+        .find(|l| l["id"] == "T\\a_garbles")
+        .expect("a_garbles の結果がある");
+    assert_eq!(garbles["status"], "failed", "{stdout}");
+    assert_eq!(garbles["failures"][0]["kind"], "crash", "{stdout}");
     assert!(
-        last["message"]
+        garbles["failures"][0]["message"]
             .as_str()
             .expect("文字列")
-            .contains("返事を読めません"),
+            .contains("返事を読めなかった"),
         "{stdout}"
     );
+    let summary = lines.last().expect("行がある");
+    assert_eq!(summary["passed"], 1, "{stdout}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
+        started.elapsed() < std::time::Duration::from_secs(3),
         "{:?}",
         started.elapsed()
     );

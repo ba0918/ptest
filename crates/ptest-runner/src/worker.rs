@@ -81,6 +81,9 @@ pub enum WorkerError {
     Protocol(ProtocolError),
     /// 返事が、`set_deadline` で決めた時刻までに届かなかった。ワーカーは止めた。
     TimedOut,
+    /// ワーカーから届いたものを、返事として読めなかった(テストがワーカーの接続に書いたなど)。ワーカーは
+    /// すぐに止めた。`output` は、最後に出した標準出力と標準エラー出力。
+    Unreadable { output: Vec<u8> },
 }
 
 /// 終わったワーカーの出力のうち、メッセージに含める末尾の長さ(バイト)。
@@ -341,11 +344,9 @@ impl Worker {
             }
             let value = match read {
                 Ok(Some(value)) => value,
-                // 届いたものが読めないのは、やり取りの誤りである(ワーカーが終わったのではない)
+                // 届いたものを読めないワーカーとは、続けてやり取りできない。終わるのを待たずに止める
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    return Err(WorkerError::Protocol(ProtocolError {
-                        reason: error.to_string(),
-                    }));
+                    return Err(self.process.unreadable());
                 }
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
@@ -582,6 +583,14 @@ impl Process {
     }
 
     /// ワーカーが終わったときのエラー。プロセスが終わり、出力を読み終えるまで待つ。
+    fn unreadable(&mut self) -> WorkerError {
+        self.kill();
+        self.read_rest();
+        WorkerError::Unreadable {
+            output: self.tail(),
+        }
+    }
+
     fn exited(&mut self) -> WorkerError {
         // 接続が切れても、終わる途中かもしれないので少し待つ。それでも残っていれば止める
         let status = self.wait_exit(&|| false);

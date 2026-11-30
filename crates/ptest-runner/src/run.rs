@@ -600,6 +600,10 @@ impl State<'_> {
                     output.clone(),
                 )
             }
+            StopReason::Worker(WorkerError::Unreadable { output }) => (
+                format!("php ワーカー {worker} の返事を読めなかったので、止めました。{during}"),
+                output.clone(),
+            ),
             StopReason::Worker(WorkerError::Spawn(error)) => (
                 format!(
                     "php ワーカーを起動できません({error})。ptest.toml の php を確認してください。"
