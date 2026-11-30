@@ -63,6 +63,8 @@ pub fn settings(cache: &Path, kind: Kind, max_files: u32) -> Vec<OsString> {
             "opcache.preload=".to_owned(),
             "opcache.jit=disable".to_owned(),
             "opcache.jit_buffer_size=0".to_owned(),
+            // 最適化があると、使われない配列の要素の未定義の変数などに、php が warning を出さなくなる
+            "opcache.optimization_level=0".to_owned(),
             "opcache.save_comments=1".to_owned(),
             // コンパイルの warning と deprecation を、キャッシュから読み込んだときにも出す
             "opcache.record_warnings=1".to_owned(),
@@ -540,6 +542,7 @@ mod tests {
         for all in [&primer, &reader, &writer] {
             assert!(has(all, "opcache.file_cache=/p/.ptest/coverage/opcache"));
             assert!(has(all, "opcache.jit=disable"));
+            assert!(has(all, "opcache.optimization_level=0"));
             assert!(has(all, "opcache.record_warnings=1"));
             assert_eq!(all.len(), primer.len());
         }

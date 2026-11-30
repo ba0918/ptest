@@ -1278,6 +1278,51 @@ fn lines_passed_in_the_collection_at_the_end_of_a_worker_go_to_the_test_that_wai
     );
 }
 
+/// `files` の更新時刻を、`seconds` 秒前にする。
+fn age(project: &Project, files: &[&str], seconds: u64) {
+    let when = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    for file in files {
+        fs::File::options()
+            .write(true)
+            .open(project.root().join(file))
+            .expect("開ける")
+            .set_modified(when)
+            .expect("更新時刻を変えられる");
+    }
+}
+
+#[test]
+fn unused_array_element_of_an_undefined_variable_fails_with_and_without_coverage_whatever_the_age_of_the_files()
+ {
+    for aged in [false, true] {
+        let project = Project::new()
+            .file(
+                "src/calc.php",
+                "<?php\nfunction calc(int $a): int\n{\n    $debug = [$a, $typo];\n    return $a + 1;\n}\n",
+            )
+            .tests(
+                "A",
+                "#[Test] function in_source(): void { require_once __DIR__ . '/../src/calc.php'; assert_eq(2, \\calc(1)); }\n\
+                 #[Test] function in_test_file(): void { $x = [1, $typo]; assert_true(true); }\n",
+            );
+        if aged {
+            age(&project, &["src/calc.php", "tests/A.php"], 10);
+        }
+
+        let plain = project.plain();
+        let covered = project.coverage();
+
+        assert_eq!(plain.summary()["failed"], 2, "{}", plain.stdout);
+        assert_eq!(
+            plain.results(),
+            covered.results(),
+            "aged: {aged}\n{}{}",
+            covered.stdout,
+            covered.stderr
+        );
+    }
+}
+
 #[test]
 fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
     let project = Project::new().file("src/twice.php", TWICE).tests(
