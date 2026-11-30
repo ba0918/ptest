@@ -98,10 +98,6 @@ pub enum Event {
         running: Option<Running>,
         notice: Notice,
     },
-    /// `--coverage` の実行で、`worker` 番のワーカー(`#[Isolated]` のテストのプロセスを含む)で、計装の
-    /// 対象のファイルが、利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行された。
-    /// `file` は、そのプロセスで最初に見つけたファイルの実体のパス。
-    CoverageSkipped { worker: usize, file: Vec<u8> },
 }
 
 /// 実行を続けられなくなった。
@@ -540,10 +536,6 @@ impl Driver<'_> {
                     running,
                     notice,
                 }),
-                Ok(Reply::CoverageSkipped { file }) => self.event(Event::CoverageSkipped {
-                    worker: self.number,
-                    file,
-                }),
                 result => return result,
             }
         }
@@ -669,8 +661,7 @@ impl Driver<'_> {
                 | Reply::Done
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
-                | Reply::Notice(_)
-                | Reply::CoverageSkipped { .. }),
+                | Reply::Notice(_)),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -906,8 +897,7 @@ impl Driver<'_> {
                     | Reply::Done
                     | Reply::Mismatch { .. }
                     | Reply::Unrecoverable { .. }
-                    | Reply::Notice(_)
-                    | Reply::CoverageSkipped { .. }),
+                    | Reply::Notice(_)),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1286,8 +1276,7 @@ impl Driver<'_> {
                 | Reply::Ready
                 | Reply::Loaded
                 | Reply::LoadFailed { .. }
-                | Reply::Notice(_)
-                | Reply::CoverageSkipped { .. }) => {
+                | Reply::Notice(_)) => {
                     return Err(self.unexpected(Some(running(progress)), &reply));
                 }
             }

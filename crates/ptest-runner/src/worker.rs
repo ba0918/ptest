@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::coverage::{Reports, UnavailableReport};
 use crate::library::WORKER;
 use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
@@ -60,6 +61,8 @@ pub struct CoverageProcess {
     pub settings: Vec<OsString>,
     /// 通過記録の置き場の長さ(拡張に `ptest.records` で渡したもの)。
     pub records: u32,
+    /// 拡張が、差し替えなかったファイルを報告する置き場。
+    pub reports: Reports,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -144,6 +147,8 @@ pub struct Worker {
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
     /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
     check_deadline: bool,
+    /// `--coverage` の実行で、このプロセスが計装済みのコードを使えなかったときに、拡張が書く報告。
+    unavailable: Option<UnavailableReport>,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -225,6 +230,10 @@ impl Worker {
             _registration: Ticker::register(&config.ticker, &stdout),
             stdout,
         };
+        let unavailable = config
+            .coverage
+            .as_ref()
+            .map(|c| c.reports.unavailable_of(process.child.id()));
         let stream = process.accept(&expected, abandon)?;
         let reader = BufReader::new(stream.try_clone().map_err(WorkerError::Io)?);
         Ok(Worker {
@@ -239,6 +248,7 @@ impl Worker {
             spin: config.spin,
             deadline: None,
             check_deadline: false,
+            unavailable,
         })
     }
 
@@ -281,7 +291,22 @@ impl Worker {
 
     /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。テスト1件の結果には、
     /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
+    /// 次のメッセージを受け取る。`--coverage` の実行で、このプロセスが計装済みのコードを読めなかったか、内容が
+    /// 違ったと拡張が報告していたら、受け取ったもの(終わったことや、上限時間で止めたことを含む)の代わりに
+    /// `CoverageUnavailable` を返す。そのテストの結果は渡さない。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
+        let received = self.receive_message();
+        if let Some(message) = self
+            .unavailable
+            .as_ref()
+            .and_then(UnavailableReport::message)
+        {
+            return Ok(Reply::CoverageUnavailable { message });
+        }
+        received
+    }
+
+    fn receive_message(&mut self) -> Result<Reply, WorkerError> {
         if self.check_deadline && self.past_deadline() {
             return Err(self.time_out());
         }
@@ -316,7 +341,7 @@ impl Worker {
             }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
-        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::CoverageSkipped { .. });
+        self.check_deadline = matches!(reply, Reply::Notice(_));
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;

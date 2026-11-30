@@ -61,6 +61,25 @@ static const char *const ptest_reason_names[PTEST_REASONS] = {"wrapper", "change
 
 static zend_long ptest_substituted;
 static zend_long ptest_skipped[PTEST_REASONS];
+/*
+ * ptest.report made absolute at startup (NULL without it), and for each report the process that last wrote it.
+ * A process writes each report once, so that ptest learns of the skip even if the process then ends in any way.
+ */
+static char *ptest_report;
+
+/*
+ * What ptest is told, one file per process each: a file read through a wrapper or filter of the user (the run goes
+ * on), and instrumented code that cannot be used (the run stops). Both reasons of the latter share one file, so
+ * that ptest looks for one name before it accepts a reply.
+ */
+typedef enum {
+	PTEST_REPORT_WRAPPER,
+	PTEST_REPORT_UNAVAILABLE,
+	PTEST_REPORTS
+} ptest_report_kind;
+
+static const char *const ptest_report_names[PTEST_REPORTS] = {"wrapper", "unavailable"};
+static pid_t ptest_reported[PTEST_REPORTS];
 /* Points into the map, which lives until the module shuts down. */
 static const char *ptest_first_skipped[PTEST_REASONS];
 
@@ -74,6 +93,7 @@ static zend_result (*ptest_next_stream_open)(zend_file_handle *handle);
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.map", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.records", "0", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("ptest.report", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptest_entry_free(zval *zv)
@@ -278,11 +298,74 @@ static bool ptest_parse_records(const char *text)
 	return true;
 }
 
+/*
+ * Creates <ptest.report>.<pid>.<report> holding "<reason>\0<original path>", with C I/O only, so that nothing the
+ * script can see changes. Errors are ignored: the report is ptest's business, and php must run as it would without.
+ */
+static void ptest_write_report(ptest_report_kind report, ptest_reason reason, const char *original)
+{
+	pid_t pid = getpid();
+	/* Not php's memory: the script must not see memory_get_usage() or its peak change. */
+	char path[MAXPATHLEN];
+	int length;
+	int fd;
+
+	if (!ptest_report || ptest_reported[report] == pid) {
+		return;
+	}
+	ptest_reported[report] = pid;
+	length = snprintf(path, sizeof(path), "%s.%ld.%s", ptest_report, (long) pid, ptest_report_names[report]);
+	if (length < 0 || (size_t) length >= sizeof(path)) {
+		return;
+	}
+	fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		return;
+	}
+	/* Both writes are ignored on failure: ptest reads what it finds. */
+	if (write(fd, ptest_reason_names[reason], strlen(ptest_reason_names[reason]) + 1) >= 0
+		&& write(fd, original, strlen(original)) < 0) {
+		/* Nothing more to do. */
+	}
+	close(fd);
+}
+
 static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
 	if (ptest_skipped[reason]++ == 0) {
 		ptest_first_skipped[reason] = entry->original;
 	}
+	/* A changed original is what the test asked for; ptest is not told. */
+	if (reason == PTEST_WRAPPER) {
+		ptest_write_report(PTEST_REPORT_WRAPPER, reason, entry->original);
+	} else if (reason == PTEST_UNREADABLE || reason == PTEST_MISMATCH) {
+		ptest_write_report(PTEST_REPORT_UNAVAILABLE, reason, entry->original);
+	}
+}
+
+/* Makes ptest.report absolute against the working directory php started in, before any script can change it. */
+static bool ptest_set_report(const char *report)
+{
+	char cwd[MAXPATHLEN];
+	size_t length;
+
+	if (!report || !*report) {
+		return true;
+	}
+	if (report[0] == '/') {
+		ptest_report = strdup(report);
+		return ptest_report != NULL;
+	}
+	if (!getcwd(cwd, sizeof(cwd))) {
+		return false;
+	}
+	length = strlen(cwd) + 1 + strlen(report) + 1;
+	ptest_report = malloc(length);
+	if (!ptest_report) {
+		return false;
+	}
+	snprintf(ptest_report, length, "%s/%s", cwd, report);
+	return true;
 }
 
 /* The length of the "scheme://" that text starts with, as php_resolve_path() (main/fopen_wrappers.c) sees one; 0 if none. */
@@ -715,12 +798,18 @@ static PHP_MINIT_FUNCTION(ptest)
 		zend_error(E_CORE_WARNING, "ptest: ptest.records must be an integer from 0 to %zu", PTEST_MAX_RECORDS);
 		return FAILURE;
 	}
+	if (!ptest_set_report(INI_STR("ptest.report"))) {
+		zend_error(E_CORE_WARNING, "ptest: cannot resolve ptest.report %s: %s", INI_STR("ptest.report"), strerror(errno));
+		return FAILURE;
+	}
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
 	ptest_map_ready = true;
 	if (!ptest_load_map(map)) {
 		/* php does not promise MSHUTDOWN after a failed MINIT. */
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
+		free(ptest_report);
+		ptest_report = NULL;
 		return FAILURE;
 	}
 	ptest_register_coverage_class();
@@ -749,6 +838,8 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
 	}
+	free(ptest_report);
+	ptest_report = NULL;
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }

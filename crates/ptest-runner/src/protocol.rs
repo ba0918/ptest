@@ -189,10 +189,6 @@ pub enum Reply {
     /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
     /// 通過記録の置き場が無い)。ワーカーは、この後にテストの結果を返さない。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
-    /// `--coverage` の実行で、計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれた
-    /// ので、計装されないまま実行された。`file` は、そのプロセスで最初に見つけたファイルの実体のパス。
-    /// 返事ではない(`notice` と同じく扱う)。ワーカーは、プロセスごとに1回だけ送る。
-    CoverageSkipped { file: Vec<u8> },
 }
 
 /// テスト1件の結果。
@@ -488,9 +484,6 @@ impl Reply {
             }),
             b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {
                 message: bytes(value, "message")?,
-            }),
-            b"coverage_skipped" => Ok(Reply::CoverageSkipped {
-                file: bytes(value, "file")?,
             }),
             b"notice" => {
                 let kind = match bytes(value, "kind")?.as_slice() {

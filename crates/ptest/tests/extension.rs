@@ -1382,3 +1382,99 @@ fn file_of_the_map_set_as_the_auto_append_file_is_substituted() {
     assert_eq!(with.stdout, without.stdout);
     assert!(with.stderr.starts_with("hits 5\n"), "{with:?}");
 }
+
+/// `dir` の中のファイルの名前と内容。名前の順。
+fn reports_in(dir: &Path) -> Vec<(String, String)> {
+    let mut reports: Vec<(String, String)> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| {
+                    let e = e.expect("読める");
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        fs::read_to_string(e.path()).expect("読める"),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    reports.sort();
+    reports
+}
+
+#[test]
+fn skips_are_reported_once_per_process_into_files_named_by_the_report_setting() {
+    let fixture = Fixture::new();
+    for name in ["R", "W", "C"] {
+        let text = format!("<?php\nreturn '{name}';\n");
+        fixture.file(&format!("src/{name}.php"), &text);
+        fixture.file(&format!("inst/{name}.php"), &text);
+    }
+    let map = fixture.map(&[
+        ("src/R.php", "inst/R.php"),
+        ("src/W.php", "inst/W.php"),
+        ("src/C.php", "inst/C.php"),
+    ]);
+    fs::remove_file(fixture.path("inst/R.php")).expect("消せる");
+    fs::create_dir(fixture.path("reports")).expect("作れる");
+    // 読めない計装済みコードを2回、フィルタを通して1回、内容の変わった元のファイルを1回読み込む。報告の置き場は
+    // 起動したときのカレントディレクトリからの相対パスで、読み込む前にカレントディレクトリを変える
+    fixture.file(
+        "run.php",
+        &format!(
+            "<?php\n$root = '{}';\nchdir(sys_get_temp_dir());\n\
+             echo include \"$root/src/R.php\", include \"$root/src/R.php\";\n\
+             echo include \"php://filter/read=string.tolower/resource=$root/src/W.php\";\n\
+             file_put_contents(\"$root/src/C.php\", \"<?php\\nreturn 'changed';\\n\");\n\
+             echo include \"$root/src/C.php\", \"\\n\", getmypid(), \"\\n\";\n",
+            fixture.root().display()
+        ),
+    );
+
+    let out = fixture.php_with(
+        Ext::Map(&map, 4),
+        &["-d", "ptest.report=reports/skip"],
+        &[XDEBUG_OFF],
+        "run.php",
+    );
+
+    let mut lines = out.stdout.lines();
+    assert_eq!(lines.next(), Some("RRwchanged"), "{out:?}");
+    let pid = lines.next().expect("pid がある");
+    assert_eq!(
+        reports_in(&fixture.path("reports")),
+        vec![
+            (
+                format!("skip.{pid}.unavailable"),
+                format!("unreadable\0{}", fixture.path("src/R.php").display())
+            ),
+            (
+                format!("skip.{pid}.wrapper"),
+                format!("wrapper\0{}", fixture.path("src/W.php").display())
+            ),
+        ],
+        "{out:?}"
+    );
+}
+
+#[test]
+fn without_the_report_setting_or_with_a_report_place_that_cannot_be_written_php_runs_as_before() {
+    let (fixture, map) = fixture_with_b();
+    fs::remove_file(fixture.path("inst/B.php")).expect("消せる");
+    script(
+        &fixture,
+        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let without = fixture.php(Ext::Map(&map, 4), "run.php");
+    let unwritable = fixture.php_with(
+        Ext::Map(&map, 4),
+        &["-d", "ptest.report=no/such/dir/skip"],
+        &[XDEBUG_OFF],
+        "run.php",
+    );
+
+    assert_eq!(without.stdout, "original\n", "{without:?}");
+    assert_eq!(unwritable, without);
+    assert!(!fixture.path("no").exists());
+}

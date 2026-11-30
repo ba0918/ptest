@@ -19,6 +19,105 @@ use crate::worker::{CoverageProcess, php_command};
 /// `.ptest/` の下の、計装済みコードと対応表を置くディレクトリ。実行のたびに消して作り直す。
 const DIR: &str = "instrumented";
 
+/// `DIR` の下の、ptest の拡張が差し替えなかったファイルを報告する置き場。
+const REPORTS: &str = "reports";
+
+/// 報告のファイルの名前の始まり。拡張は `<始まり>.<プロセス ID>.<理由>` のファイルを作る。
+const REPORT_NAME: &str = "skip";
+
+/// ptest の拡張が、差し替えなかったファイルを報告する置き場。拡張は、プロセスごとに、利用者の stream wrapper か
+/// フィルタを通して読まれたファイル(`<始まり>.<プロセス ID>.wrapper`)と、計装済みのコードを読めなかったか内容が
+/// 違ったファイル(`<始まり>.<プロセス ID>.unavailable`)を、最初の1つだけ書く。内容は、理由と元のファイルの実体の
+/// パスを NUL で区切ったもの。拡張は差し替えなかったときに C の入出力で書くので、プロセスがその後にどう終わっても
+/// (`exit()`、異常終了、上限時間で止められた)残る。「元のファイルの内容が変わっていた」は書かれない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reports {
+    dir: PathBuf,
+}
+
+impl Reports {
+    /// プロセス `pid` が計装済みのコードを読めなかったか内容が違ったときに、拡張が書くファイル。
+    pub fn unavailable_of(&self, pid: u32) -> UnavailableReport {
+        UnavailableReport {
+            path: self.dir.join(format!("{REPORT_NAME}.{pid}.unavailable")),
+        }
+    }
+
+    /// どれかのプロセスが、計装済みのコードを読めなかったか、内容が違ったなら、その説明。
+    pub fn any_unavailable(&self) -> Option<Vec<u8>> {
+        self.list()
+            .into_iter()
+            .find(|(name, _)| name.ends_with(".unavailable"))
+            .map(|(_, report)| unavailable_message(&report))
+    }
+
+    /// 利用者の stream wrapper かフィルタを通して読まれたファイルがあれば、最初に報告されたもの(元の実体の
+    /// パス)。
+    pub fn wrapper(&self) -> Option<Vec<u8>> {
+        self.list()
+            .into_iter()
+            .find(|(name, _)| name.ends_with(".wrapper"))
+            .map(|(_, report)| path_of(&report).to_vec())
+    }
+
+    /// 報告のファイルの名前と内容。書かれた順。
+    fn list(&self) -> Vec<(String, Vec<u8>)> {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut reports: Vec<(std::time::SystemTime, String, Vec<u8>)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let time = entry.metadata().and_then(|m| m.modified()).ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let report = fs::read(entry.path()).ok()?;
+                Some((time, name, report))
+            })
+            .collect();
+        reports.sort();
+        reports
+            .into_iter()
+            .map(|(_, name, report)| (name, report))
+            .collect()
+    }
+}
+
+/// 1つのプロセスの、計装済みのコードを読めなかったか内容が違ったという報告。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableReport {
+    path: PathBuf,
+}
+
+impl UnavailableReport {
+    /// 報告があれば、その説明。ワーカーの返事ごとに呼ぶので、ふつうはファイルの有無を1回問い合わせるだけにする。
+    pub fn message(&self) -> Option<Vec<u8>> {
+        fs::symlink_metadata(&self.path).ok()?;
+        let report = fs::read(&self.path).ok()?;
+        Some(unavailable_message(&report))
+    }
+}
+
+/// 報告の内容(理由と、NUL の後に元のファイルのパス)のうち、パス。
+fn path_of(report: &[u8]) -> &[u8] {
+    report
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(report, |at| &report[at + 1..])
+}
+
+/// 計装済みのコードを読めなかった(理由が `unreadable`)か、内容が違った(`mismatch`)という報告の説明。
+fn unavailable_message(report: &[u8]) -> Vec<u8> {
+    let what = if report.starts_with(b"mismatch\0") {
+        "が、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)"
+    } else {
+        "を読めません(ptest が書いた計装済みのコードが、実行の途中で消されたか壊れました)"
+    };
+    let mut message = "計装の対象のファイル ".as_bytes().to_vec();
+    message.extend_from_slice(path_of(report));
+    message.extend_from_slice(format!(" の計装済みのコード{what}").as_bytes());
+    message
+}
+
 /// `php -l` の1回の起動で確かめるファイルの数の上限(コマンドラインの長さに収めるため)。
 const LINT_BATCH: usize = 500;
 
@@ -66,7 +165,10 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(unwritable(&dir, error)),
     }
-    fs::create_dir_all(&code).map_err(|e| unwritable(&code, e))?;
+    let reports = dir.join(REPORTS);
+    for created in [&code, &reports] {
+        fs::create_dir_all(created).map_err(|e| unwritable(created, e))?;
+    }
     // 検査用: 計装の誤りでコンパイルできなくなった場合を作るため、このファイルの計装済みのコードを壊す
     let broken = std::env::var_os("PTEST_BREAK_INSTRUMENTED").map(PathBuf::from);
     let mut written = Vec::new();
@@ -111,8 +213,15 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     // 値に入れない。ワーカーはプロジェクトのルートで起動するので、ルートからの相対パスで渡す
     settings.push(OsString::from(format!("ptest.map={PTEST_DIR}/{DIR}/map")));
     settings.push(OsString::from(format!("ptest.records={records}")));
+    settings.push(OsString::from(format!(
+        "ptest.report={PTEST_DIR}/{DIR}/{REPORTS}/{REPORT_NAME}"
+    )));
     Ok(Prepared {
-        process: CoverageProcess { settings, records },
+        process: CoverageProcess {
+            settings,
+            records,
+            reports: Reports { dir: reports },
+        },
         keys: KeyMap::new(setup.plan, &left_out),
         left_out: left_out
             .iter()

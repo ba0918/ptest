@@ -382,7 +382,8 @@ final class Errors
 }
 
 /**
- * `--coverage` の実行の、通過記録の取り出しと、ptest の拡張が計装済みのコードに差し替えなかったファイルの確認。
+ * `--coverage` の実行の、通過記録の取り出し。ptest の拡張が計装済みのコードに差し替えなかったファイルは、拡張が
+ * 本体の決めた場所に書き、本体が読む(このプロセスがどう終わっても届くように)。
  *
  * 通過記録の置き場は、ptest の拡張が用意するクラス `Ptest\Internal\Coverage` の静的プロパティ `$hits` で、
  * 0 のバイトを並べた文字列である。計装済みのコードは、通った行のキーの位置に `"1"` を書く
@@ -395,9 +396,6 @@ final class Errors
  */
 final class Hits
 {
-    /** 前回の確認で見た、拡張の差し替えなかった回数(理由ごと)。 */
-    private static array $seen = ['wrapper' => 0, 'unreadable' => 0, 'mismatch' => 0];
-
     /** 利用者の wrapper かフィルタを通して読まれたファイルを、このプロセスで本体に知らせたか。 */
     private static bool $told = false;
 
@@ -446,35 +444,6 @@ final class Hits
             $at = strpos(Coverage::$hits, '1', $at + 1);
         }
         return $keys;
-    }
-
-    /**
-     * 前回の確認の後に、拡張が計装済みのコードに差し替えなかったファイルを調べる。計装済みのコードを読め
-     * なかったか、内容が違ったなら、その説明を `unavailable` に入れる。利用者の stream wrapper かフィルタを
-     * 通して読まれたファイルがあれば、このプロセスで初めてのときだけ、最初のファイルを `wrapper` に入れる。
-     * 元のファイルの内容が変わっていた場合は、何もしない。
-     *
-     * @return array{unavailable: ?string, wrapper: ?string}
-     */
-    public static function skipped(): array
-    {
-        $skipped = Coverage::status()['skipped'];
-        $found = ['unavailable' => null, 'wrapper' => null];
-        foreach (['unreadable' => '読めません', 'mismatch' => 'が、本体が書いたものと違います'] as $reason => $what) {
-            if ($skipped[$reason]['count'] > self::$seen[$reason]) {
-                $found['unavailable'] ??= $reason === 'unreadable'
-                    ? "計装の対象のファイル {$skipped[$reason]['first']} の計装済みのコードを{$what}(ptest が書いた計装済みのコードが、実行の途中で消されたか壊れました)"
-                    : "計装の対象のファイル {$skipped[$reason]['first']} の計装済みのコード{$what}(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)";
-            }
-        }
-        if (!self::$told && $skipped['wrapper']['count'] > self::$seen['wrapper']) {
-            self::$told = true;
-            $found['wrapper'] = (string) $skipped['wrapper']['first'];
-        }
-        foreach (self::$seen as $reason => $_) {
-            self::$seen[$reason] = $skipped[$reason]['count'];
-        }
-        return $found;
     }
 }
 
@@ -583,7 +552,6 @@ final class Worker
                         if ($missing !== null) {
                             self::coverageAbort($missing);
                         }
-                        self::checkCoverage();
                     }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
@@ -621,9 +589,6 @@ final class Worker
     public static function fileLoaded(): void
     {
         self::$loading = false;
-        if (self::$coverage) {
-            self::checkCoverage();
-        }
         if (!self::$loadingBootstrap) {
             Cycles::outsideEnd();
         }
@@ -633,23 +598,6 @@ final class Worker
             return;
         }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
-    }
-
-    /**
-     * `--coverage` の実行で、前回の確認の後に、ptest の拡張が計装済みのコードに差し替えなかったファイルを
-     * 調べる。利用者の stream wrapper かフィルタを通して読まれたファイルがあれば、本体に知らせる(プロセス
-     * ごとに1回)。計装済みのコードを読めなかったか、内容が違ったなら、本体に知らせて、結果を返さずに
-     * 終了の指示を待つ。テストの結果と、テストの外の処理の終わりの返事の前に呼ぶ。
-     */
-    public static function checkCoverage(): void
-    {
-        $skipped = Hits::skipped();
-        if ($skipped['unavailable'] !== null) {
-            self::coverageAbort($skipped['unavailable']);
-        }
-        if ($skipped['wrapper'] !== null) {
-            self::$channel->send(['type' => 'coverage_skipped', 'file' => $skipped['wrapper']]);
-        }
     }
 
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
@@ -664,9 +612,6 @@ final class Worker
     public static function fileFailed(\Throwable $error): void
     {
         self::$loading = false;
-        if (self::$coverage) {
-            self::checkCoverage();
-        }
         $note = '';
         if (!self::$loadingBootstrap) {
             Cycles::forget($error);
@@ -1524,9 +1469,6 @@ final class TestFunction
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
         Output::none();
-        if (Worker::$coverage) {
-            Worker::checkCoverage();
-        }
         $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
     }
 
@@ -1556,7 +1498,6 @@ final class TestFunction
         $hits = '';
         if (Worker::$coverage) {
             $hits = Hits::take();
-            Worker::checkCoverage();
         }
         $channel->send([
             'type' => 'result',
@@ -1708,7 +1649,6 @@ final class TestFunction
         $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
         if (Worker::$coverage) {
             $outcome['hits'] = Hits::take();
-            Worker::checkCoverage();
         }
         return $outcome;
     }

@@ -577,10 +577,10 @@ fn every_kind_of_php_process_gets_only_the_settings_of_the_extension() {
     for worker in &workers {
         let mut settings = settings_of(worker);
         settings.sort_unstable();
-        assert_eq!(settings.len(), 2, "{worker}");
-        assert!(settings[0].starts_with("ptest.map="), "{worker}");
-        assert!(settings[0].contains(".ptest/"), "{worker}");
+        assert_eq!(settings.len(), 3, "{worker}");
+        assert!(settings[0].starts_with("ptest.map=.ptest/"), "{worker}");
         assert_eq!(settings[1], records, "{worker}");
+        assert!(settings[2].starts_with("ptest.report=.ptest/"), "{worker}");
     }
 }
 
@@ -2187,21 +2187,36 @@ fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_wi
         )
         .tests(
             "A",
-            "#[Test] function looks(): void { require __DIR__ . '/../src/look.php'; fail(json_encode(\\look())); }\n",
+            "#[Test] function looks(): void { require __DIR__ . '/../src/look.php'; fail(json_encode(\\look())); }\n\
+             #[Test] function roots_1(): void { \\look(); fail('roots: ' . gc_status()['roots']); }\n\
+             #[Test] function roots_2(): void { \\look(); fail('roots: ' . gc_status()['roots']); }\n\
+             #[Test] function roots_3(): void { \\look(); fail('roots: ' . gc_status()['roots']); }\n",
         );
 
-    let plain = project.plain();
-    let covered = project.coverage();
+    let plain = project.run(&["--workers", "1"], &[]);
+    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
 
-    let message = |run: &Run| run.failures()["T\\A\\looks"]["failures"][0]["message"].clone();
+    let message = |run: &Run, id: &str| run.failures()[id]["failures"][0]["message"].clone();
     assert!(
-        message(&plain)
+        message(&plain, "T\\A\\looks")
             .as_str()
             .is_some_and(|m| m.contains("look.php")),
         "{}",
         plain.stdout
     );
-    assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
+    for id in [
+        "T\\A\\looks",
+        "T\\A\\roots_1",
+        "T\\A\\roots_2",
+        "T\\A\\roots_3",
+    ] {
+        assert_eq!(
+            message(&plain, id),
+            message(&covered, id),
+            "{id}: {}",
+            covered.stderr
+        );
+    }
 }
 
 /// 計装済みのコードを全て消すテストの関数 `name`。
@@ -2423,4 +2438,119 @@ fn project_whose_directory_name_has_characters_special_to_php_settings_gets_the_
             "{name}"
         );
     }
+}
+
+/// 計装済みのコードを消してから `src/twice.php` を読み込み、`then` を実行するテストの本体。
+fn deletes_and_loads_then(then: &str) -> String {
+    format!(
+        "foreach (glob(dirname(__DIR__) . '/.ptest/instrumented/code/*.php') as $f) {{ unlink($f); }} require_once dirname(__DIR__) . '/src/twice.php'; {then}"
+    )
+}
+
+#[test]
+fn instrumented_code_read_by_a_process_that_then_ends_without_a_reply_stops_the_run() {
+    let after = "#[Test] function z_after(): void { assert_true(true); }\n";
+    let exits = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function exits(): void {{ {} }}\n{after}",
+            deletes_and_loads_then("exit(0);")
+        ),
+    );
+    let exits_in_isolated = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test, Isolated] function exits(): void {{ {} }}\n{after}",
+            deletes_and_loads_then("exit(0);")
+        ),
+    );
+    let times_out = Project::new()
+        .file("ptest.toml", "timeout = 1\n")
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            &format!(
+                "#[Test] function sleeps(): void {{ {} }}\n{after}",
+                deletes_and_loads_then("sleep(5);")
+            ),
+        );
+
+    for (name, project) in [
+        ("exit", &exits),
+        ("exit in #[Isolated]", &exits_in_isolated),
+        ("timeout", &times_out),
+    ] {
+        let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+        let error = stopped(&run);
+        assert_eq!(error["kind"], "internal", "{name}: {error}");
+        let message = error["message"].as_str().expect("文字列");
+        assert!(message.contains("src/twice.php"), "{name}: {message}");
+        assert_eq!(
+            run.lines.iter().filter(|l| l["type"] == "test").count(),
+            0,
+            "{name}: {}",
+            run.stdout
+        );
+        run.assert_no_ptest_paths();
+    }
+}
+
+#[test]
+fn source_file_read_through_a_filter_by_a_process_that_then_ends_or_in_a_shutdown_function_is_told_once()
+ {
+    let filtered = "include 'php://filter/read=string.tolower/resource=' . dirname(__DIR__) . '/src/twice.php';";
+    let exits_in_isolated = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test, Isolated] function exits(): void {{ {filtered} exit(0); }}\n{USES_TWICE}"
+        ),
+    );
+    let in_a_shutdown_function = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!("#[Test] function registers(): void {{ register_shutdown_function(function () {{ {filtered} }}); assert_true(true); }}\n"),
+    );
+
+    for project in [&exits_in_isolated, &in_a_shutdown_function] {
+        let plain = project.plain();
+        let covered = project.coverage();
+
+        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+        assert_eq!(plain.code, covered.code);
+        assert_one_wrapper_notice(&covered, "src/twice.php");
+    }
+}
+
+#[test]
+fn reports_of_the_extension_are_kept_under_the_ptest_directory_only_for_the_run_and_only_when_a_file_was_skipped()
+ {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+    let reports = project.root().join(".ptest/instrumented/reports");
+
+    project.coverage().assert_passed(1);
+    assert_eq!(fs::read_dir(&reports).expect("置き場がある").count(), 0);
+
+    let project = project.tests(
+        "A",
+        "#[Test] function a(): void { include 'php://filter/read=string.tolower/resource=' . dirname(__DIR__) . '/src/twice.php'; assert_true(true); }\n",
+    );
+    let skipped = project.coverage();
+    skipped.assert_passed(1);
+    let names: Vec<String> = fs::read_dir(&reports)
+        .expect("置き場がある")
+        .map(|e| {
+            e.expect("読める")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with(".wrapper"), "{names:?}");
+
+    let project = project.tests("A", USES_TWICE);
+    project.coverage().assert_passed(1);
+    assert_eq!(fs::read_dir(&reports).expect("置き場がある").count(), 0);
 }

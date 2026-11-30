@@ -16,7 +16,7 @@ use ptest_core::coverage::CoveragePlan;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
-use crate::coverage::{self, KeyMap, Setup};
+use crate::coverage::{self, KeyMap, Reports, Setup};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
@@ -157,7 +157,6 @@ pub fn run(
         output: Arc::clone(&options.output),
         keys: None,
         report: None,
-        skipped_told: false,
         bootstrap: options
             .config
             .bootstrap
@@ -234,6 +233,7 @@ pub fn run(
             }
             None => None,
         };
+        let reports = coverage.as_ref().map(|c| c.reports.clone());
         let config = PoolConfig {
             worker: WorkerConfig {
                 php: options.config.php.clone(),
@@ -257,10 +257,27 @@ pub fn run(
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
         };
-        pool::run(&config, jobs, &mut |event| {
+        let ran = pool::run(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
         })
-        .map_err(|stopped| state.stopped_problem(&job_files, &stopped))?
+        .map_err(|stopped| state.stopped_problem(&job_files, &stopped));
+        if let Some(reports) = &reports {
+            tell_skipped(reports, &paths, options.output.as_ref());
+            // 結果を返した後のプロセスの終わり(shutdown 関数など)で、計装済みのコードを読めなかった場合
+            if ran.is_ok()
+                && let Some(message) = reports.any_unavailable()
+            {
+                return Err(Problem::new(
+                    ProblemKind::Internal,
+                    format!(
+                        "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。",
+                        bytes_text(&paths.relative_in(&message))
+                    ),
+                    Vec::new(),
+                ));
+            }
+        }
+        ran?
     };
     // `--fail-fast` では、失敗を受け取ったら止まる
     if state.failed == 0 {
@@ -289,6 +306,21 @@ pub fn run(
         workers,
         collections_skipped: state.skipping_told,
     })
+}
+
+/// 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれて、計装されないまま実行されていたら、
+/// そのことを標準エラー出力に1行出す(実行ごとに1回)。
+fn tell_skipped(reports: &Reports, paths: &Paths, output: &dyn OutputSink) {
+    let Some(file) = reports.wrapper() else {
+        return;
+    };
+    let line = format!(
+        "ptest: 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読み込まれたので、\
+         計装されないまま実行されました(最初に見つけたファイル: {})。そのファイルで通った行は、\
+         カバレッジに入りません\n",
+        path_text(&paths.display(&file))
+    );
+    output.write(0, line.as_bytes());
 }
 
 fn absolute(root: &Path, path: &Path) -> PathBuf {
@@ -344,9 +376,6 @@ struct State<'a> {
     keys: Option<KeyMap>,
     /// `RunOptions::coverage_report` に書き出すもの。
     report: Option<BufWriter<File>>,
-    /// 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれて、計装されないまま実行された
-    /// ことを、標準エラー出力に出したか。実行ごとに1回だけ出す。
-    skipped_told: bool,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -469,18 +498,6 @@ impl State<'_> {
                     Status::Skipped => self.skipped += 1,
                 }
                 self.reporter.test(&outcome);
-            }
-            Event::CoverageSkipped { worker, file } => {
-                if !self.skipped_told {
-                    self.skipped_told = true;
-                    let line = format!(
-                        "ptest: 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読み込まれたので、\
-                         計装されないまま実行されました(最初に見つけたファイル: {})。そのファイルで通った行は、\
-                         カバレッジに入りません\n",
-                        path_text(&self.paths.display(&file))
-                    );
-                    self.output.write(worker, line.as_bytes());
-                }
             }
             Event::Notice {
                 running, notice, ..
