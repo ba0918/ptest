@@ -1856,13 +1856,27 @@ fn answer_probe(project: &Project, fields: [&str; 6]) {
     use_php(project, &php);
 }
 
+/// リポジトリの `ext/php_ptest.h` に書かれた、拡張のバージョン。
+fn extension_version() -> String {
+    let header =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ext/php_ptest.h"))
+            .expect("拡張のヘッダを読める");
+    header
+        .lines()
+        .find_map(|line| line.strip_prefix("#define PHP_PTEST_VERSION \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("バージョンが書かれている")
+        .to_owned()
+}
+
 #[test]
 fn php_with_another_version_of_the_extension_or_not_the_cli_or_thread_safe_stops_coverage_before_the_run()
  {
     let project = Project::new()
         .file("src/twice.php", TWICE)
         .tests("A", USES_TWICE);
-    let version = "0.1.0";
+    let version = extension_version();
+    let version = version.as_str();
     for (fields, condition) in [
         (["1", "9.9.9", "0", "cli", "0", "/x"], "9.9.9"),
         (["1", version, "0", "cgi-fcgi", "0", "/x"], "cgi-fcgi"),
@@ -2307,4 +2321,38 @@ fn instrumented_code_deleted_before_it_is_loaded_outside_a_test_body_stops_the_r
         assert_eq!(ids, reported, "{}", run.stdout);
         run.assert_no_ptest_paths();
     }
+}
+
+#[test]
+fn source_file_read_through_the_wrapper_of_the_user_at_the_top_of_a_test_file_is_told_once() {
+    let project = rewriting_project(false).tests(
+        "A",
+        &format!(
+            "\\replace_file_wrapper();\nrequire __DIR__ . '/../src/Locked.php';\n{EXTENDS_LOCKED}"
+        ),
+    );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    plain.assert_passed(1);
+    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+    assert_one_wrapper_notice(&covered, "src/Locked.php");
+}
+
+#[test]
+fn worker_started_without_the_record_store_stops_the_run_instead_of_running_uninstrumented() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+    // ワーカーにだけ、ptest が足した拡張の設定(-d ptest.map=… -d ptest.records=…)を渡さない
+    wrap_php(&project, "case \"$*\" in *worker.php*) shift 4 ;; esac");
+
+    let run = project.coverage();
+
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("置き場"), "{message}");
+    assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
+    assert!(run.covered.is_empty());
 }
