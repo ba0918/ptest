@@ -885,3 +885,107 @@ echo $sum, \"\\n\";
     assert_eq!(out.stdout, "2000\n");
     assert_eq!(status(&out)["substituted"], 1000);
 }
+
+#[test]
+fn with_xdebug_loaded_the_substituted_run_prints_what_xdebug_alone_prints() {
+    let loaded = Command::new("php")
+        .env("XDEBUG_MODE", "develop")
+        .args(["-r", "echo extension_loaded('xdebug') ? 'yes' : 'no';"])
+        .output()
+        .expect("php を起動できる");
+    if loaded.stdout != b"yes" {
+        eprintln!("php に Xdebug が入っていないので、この検査を飛ばした");
+        return;
+    }
+    let (fixture, map) = fixture_with_a();
+    fixture.file(
+        "run.php",
+        &format!(
+            "<?php\n{SHOW_HITS}require __DIR__ . '/src/A.php';
+$a = new S\\A;
+var_dump($a->where(), xdebug_info('mode'));
+try {{ $a->fail(); }} catch (RuntimeException $e) {{ echo $e->getFile(), ':', $e->getLine(), \"\\n\", $e->getTraceAsString(), \"\\n\"; }}
+include __DIR__ . '/src/missing.php';
+$a->fail();
+"
+        ),
+    );
+    let output_dir = format!("xdebug.output_dir={}", fixture.root().display());
+
+    for mode in ["off", "develop", "coverage", "debug", "trace", "profile"] {
+        let env = [("XDEBUG_MODE", mode)];
+        let alone = fixture.php_with(Ext::Without, &["-d", &output_dir], &env, "run.php");
+        let with = fixture.php_with(Ext::Map(&map, 10), &["-d", &output_dir], &env, "run.php");
+
+        assert!(
+            alone.stdout.contains("Uncaught RuntimeException"),
+            "{mode}: {alone:?}"
+        );
+        assert_eq!(
+            without_times(&with.stdout),
+            without_times(&alone.stdout),
+            "{mode}"
+        );
+        assert_eq!(with.code, alone.code, "{mode}");
+        assert!(with.stderr.starts_with("hits 5,8,9\n"), "{mode}: {with:?}");
+    }
+}
+
+/// Xdebug の呼び出しの履歴(`Call Stack:`)の行から、時刻とメモリの使用量の欄を除く。時刻は実行ごとに
+/// 変わり、メモリの使用量は、通過記録の置き場とクラスの分だけ拡張の有無で違う(仕様のテストから見える違い)。
+fn without_times(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let is_frame = fields.len() > 3
+                && fields[0].contains('.')
+                && fields[0].parse::<f64>().is_ok()
+                && fields[1].parse::<u64>().is_ok();
+            if is_frame {
+                fields[2..].join(" ")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn extension_reports_the_version_written_in_its_header() {
+    let header =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ext/php_ptest.h"))
+            .expect("ヘッダを読める");
+    let version = header
+        .lines()
+        .find_map(|line| line.strip_prefix("#define PHP_PTEST_VERSION "))
+        .expect("バージョンの行がある")
+        .trim_matches('"');
+    let fixture = Fixture::new();
+    fixture.file("run.php", "<?php\necho phpversion('ptest');\n");
+
+    let out = fixture.php(Ext::Loaded, "run.php");
+
+    assert_eq!(out.stdout, version);
+}
+
+#[test]
+fn calls_into_instrumented_code_do_not_grow_memory() {
+    let (fixture, map) = fixture_with_a();
+    script(
+        &fixture,
+        "require __DIR__ . '/src/A.php';
+$a = new S\\A;
+$before = memory_get_usage();
+$a->where();
+$a->where();
+echo memory_get_usage() - $before, \"\\n\";
+",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 10), "run.php");
+
+    assert_eq!(with.stdout, without.stdout);
+    assert!(with.stderr.starts_with("hits 5\n"), "{with:?}");
+}
