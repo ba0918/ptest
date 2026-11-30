@@ -2746,3 +2746,35 @@ fn roots_of_the_garbage_collector_in_the_first_tests_of_a_file_are_the_same_with
         assert_eq!(message(&plain, id), message(&covered, id), "{id}");
     }
 }
+
+#[test]
+fn source_file_read_through_a_filter_by_a_process_that_then_ends_or_in_a_shutdown_function_is_told_once()
+ {
+    let filtered = "include 'php://filter/read=string.tolower/resource=' . dirname(__DIR__) . '/src/twice.php';";
+    let exits_in_isolated = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test, Isolated] function exits(): void {{ {filtered} exit(0); }}\n{USES_TWICE}"
+        ),
+    );
+    let in_a_shutdown_function = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function registers(): void {{ register_shutdown_function(function () {{ {filtered} }}); assert_true(true); }}\n"
+        ),
+    );
+
+    for project in [&exits_in_isolated, &in_a_shutdown_function] {
+        let plain = project.plain();
+        let covered = project.coverage();
+
+        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+        assert_eq!(plain.code, covered.code);
+        assert_one_wrapper_notice(&covered, "src/twice.php");
+        assert!(
+            !covered.stderr.contains("ptest-extension:"),
+            "{}",
+            covered.stderr
+        );
+    }
+}

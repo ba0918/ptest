@@ -22,12 +22,12 @@ const DIR: &str = "instrumented";
 
 /// ptest の拡張が計装済みのコードに差し替えなかったことの、実行全体の知らせ。全てのワーカーで共有する。
 ///
-/// - 利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行されたファイル。ワーカーは、そのプロセス
-///   で初めてのときに、拡張に問い合わせた最初のファイルを返事に添える(`note`)。返事をせずに終わったプロセスの分は
-///   届かない。カバレッジが足りないことの知らせで、テストの結果には関わらない。
-/// - 計装済みのコードを使えなかったこと。拡張はその場で php を止め、その前に標準エラー出力に1行書く。ワーカーの
-///   標準エラー出力を読むスレッドが、その行を取り除いて覚える(`unavailable_found`)。テストが fork した子の行も、
-///   同じ標準エラー出力に届く。
+/// どちらも、拡張が標準エラー出力に書く行で届く。ワーカーの標準エラー出力を読むスレッドが、その行を取り除いて
+/// 覚える。テストが fork した子の行も、同じ標準エラー出力に届く。
+///
+/// - 利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行されたファイル(`wrapper_found`)。
+///   拡張は、プロセスごとに最初のファイルを書く。カバレッジが足りないことの知らせで、テストの結果には関わらない。
+/// - 計装済みのコードを使えなかったこと(`unavailable_found`)。拡張は、行を書いてから、その場で php を止める。
 #[derive(Debug, Clone)]
 pub struct Reports {
     /// 返事で届いた最初のファイル(元の実体のパス)。
@@ -54,16 +54,11 @@ impl Default for Reports {
 }
 
 impl Reports {
-    /// ワーカーの返事(デコードした値)に添えられた、wrapper かフィルタを通して読まれたファイルを覚える。
-    pub fn note(&self, value: &crate::wire::Value) {
-        if let Some(report) = value
-            .get("skipped_wrapper")
-            .and_then(crate::wire::Value::as_bytes)
-        {
-            let mut first = self.wrapper.lock().unwrap_or_else(PoisonError::into_inner);
-            if first.is_none() {
-                *first = Some(path_of(report).to_vec());
-            }
+    /// wrapper かフィルタを通して読まれたファイル(元の実体のパス)を覚える(最初のものだけ)。
+    pub fn wrapper_found(&self, path: Vec<u8>) {
+        let mut first = self.wrapper.lock().unwrap_or_else(PoisonError::into_inner);
+        if first.is_none() {
+            *first = Some(path);
         }
     }
 
@@ -97,7 +92,16 @@ impl Reports {
 
 /// 計装済みのコードを使えなかったときに、拡張が php を止める前に標準エラー出力に書く行の始まり。行は
 /// `<始まり><理由> <パスのバイト数>:<パス>\n` である。
-const MARK: &[u8] = b"ptest-extension: unavailable ";
+const MARK: &[u8] = b"ptest-extension: ";
+
+/// 拡張が標準エラー出力に書いた行の知らせ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// 計装済みのコードを使えなかったので、拡張が php を止めた。説明。
+    Unavailable(Vec<u8>),
+    /// 利用者の stream wrapper かフィルタを通して読まれた(そのプロセスで初めての)ファイルの元の実体のパス。
+    Wrapper(Vec<u8>),
+}
 
 /// 拡張が php を止めたときの fatal error の説明の始まり(`<始まり><パス> cannot be used (<理由>)...`)。
 const FATAL: &[u8] = b"ptest: the instrumented code of ";
@@ -123,7 +127,7 @@ impl Default for MarkFilter {
 
 impl MarkFilter {
     /// `bytes` を足し、渡してよい部分と、見つけた行の説明を返す。
-    pub fn feed(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    pub fn feed(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<Found>) {
         let mut data = std::mem::take(&mut self.pending);
         data.extend_from_slice(bytes);
         let mut out = Vec::new();
@@ -158,8 +162,8 @@ impl MarkFilter {
             };
             out.extend_from_slice(&data[at..start]);
             match parse_mark(&data[start + MARK.len()..]) {
-                Mark::Complete { report, length } => {
-                    found.push(unavailable_message(&report));
+                Mark::Complete { found: one, length } => {
+                    found.push(one);
                     at = start + MARK.len() + length;
                 }
                 Mark::Incomplete if data.len() - start <= MAX_MARK => {
@@ -194,29 +198,48 @@ impl MarkFilter {
 const MAX_MARK: usize = 4096 + 128;
 
 enum Mark {
-    /// 行が全て届いた。`report` は理由と NUL の後に元のパス、`length` は始まりの後の行の長さ。
+    /// 行が全て届いた。`length` は始まりの後の行の長さ。
     Complete {
-        report: Vec<u8>,
+        found: Found,
         length: usize,
     },
     Incomplete,
     Invalid,
 }
 
-/// 拡張が書いた行の、始まりの後の `<理由> <パスのバイト数>:<パス>\n` を読む。
+/// 拡張が書いた行の、始まりの後(`unavailable <理由> <長さ>:<パス>\n` か `wrapper <長さ>:<パス>\n`)を読む。
 fn parse_mark(rest: &[u8]) -> Mark {
-    let Some(space) = rest.iter().take(16).position(|&b| b == b' ') else {
-        return if rest.len() < 16 {
-            Mark::Incomplete
-        } else {
-            Mark::Invalid
+    let mut at = 0;
+    let mut word = || -> Option<Option<Vec<u8>>> {
+        let Some(space) = rest[at..].iter().take(16).position(|&b| b == b' ') else {
+            return if rest.len() - at < 16 {
+                Some(None)
+            } else {
+                None
+            };
         };
+        let word = rest[at..at + space].to_vec();
+        if word.is_empty() || !word.iter().all(u8::is_ascii_lowercase) {
+            return None;
+        }
+        at += space + 1;
+        Some(Some(word))
     };
-    let reason = &rest[..space];
-    if !reason.iter().all(u8::is_ascii_lowercase) {
-        return Mark::Invalid;
-    }
-    let after = &rest[space + 1..];
+    let kind = match word() {
+        None => return Mark::Invalid,
+        Some(None) => return Mark::Incomplete,
+        Some(Some(kind)) => kind,
+    };
+    let reason = match kind.as_slice() {
+        b"wrapper" => None,
+        b"unavailable" => match word() {
+            None => return Mark::Invalid,
+            Some(None) => return Mark::Incomplete,
+            Some(Some(reason)) => Some(reason),
+        },
+        _ => return Mark::Invalid,
+    };
+    let after = &rest[at..];
     let Some(colon) = after.iter().take(12).position(|&b| b == b':') else {
         return if after.iter().all(u8::is_ascii_digit) && after.len() < 12 {
             Mark::Incomplete
@@ -230,18 +253,24 @@ fn parse_mark(rest: &[u8]) -> Mark {
     else {
         return Mark::Invalid;
     };
-    let path_start = space + 1 + colon + 1;
+    let path_start = at + colon + 1;
     let Some(path) = rest.get(path_start..path_start + length) else {
         return Mark::Incomplete;
     };
     match rest.get(path_start + length) {
         None => Mark::Incomplete,
         Some(b'\n') => {
-            let mut report = reason.to_vec();
-            report.push(0);
-            report.extend_from_slice(path);
+            let found = match reason {
+                None => Found::Wrapper(path.to_vec()),
+                Some(reason) => {
+                    let mut report = reason;
+                    report.push(0);
+                    report.extend_from_slice(path);
+                    Found::Unavailable(unavailable_message(&report))
+                }
+            };
             Mark::Complete {
-                report,
+                found,
                 length: path_start + length + 1,
             }
         }
@@ -894,10 +923,20 @@ mod tests {
             );
             assert_eq!(found.len(), 1, "{split}");
             assert_eq!(
-                String::from_utf8(found[0].clone()).unwrap(),
-                expected_message
+                found[0],
+                Found::Unavailable(expected_message.as_bytes().to_vec())
             );
         }
+    }
+
+    #[test]
+    fn line_of_the_extension_for_a_read_through_a_wrapper_gives_the_file() {
+        let mut filter = MarkFilter::default();
+
+        let (out, found) = filter.feed(b"a\nptest-extension: wrapper 6:/x.php\nb");
+
+        assert_eq!(out, b"a\nb");
+        assert_eq!(found, vec![Found::Wrapper(b"/x.php".to_vec())]);
     }
 
     #[test]

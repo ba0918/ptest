@@ -281,10 +281,42 @@ static bool ptest_parse_records(const char *text)
 	return true;
 }
 
+/*
+ * Writes one line for ptest on the standard error, with write() and only while that is still the pipe ptest started
+ * the process with (a file a test opened in its place is not touched). The path is preceded by its length, so that
+ * the line can be read whatever the path contains. Nothing php or the script can see changes; a failed write is
+ * ignored.
+ */
+static void ptest_tell(const char *what, const char *original)
+{
+	struct stat stderr_stat;
+	char line[MAXPATHLEN + 128];
+	int length;
+
+	if (fstat(STDERR_FILENO, &stderr_stat) != 0 || !S_ISFIFO(stderr_stat.st_mode)) {
+		return;
+	}
+	length = snprintf(line, sizeof(line), "ptest-extension: %s %zu:%s\n", what, strlen(original), original);
+	if (length > 0 && (size_t) length < sizeof(line) && write(STDERR_FILENO, line, (size_t) length) < 0) {
+		/* Nothing more can be done. */
+	}
+}
+
+/* The process that last told ptest of a read through a wrapper or filter: each process tells it once. */
+static pid_t ptest_told_wrapper;
+
 static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
 	if (ptest_skipped[reason]++ == 0) {
 		ptest_first_skipped[reason] = entry->original;
+	}
+	/*
+	 * A read through a wrapper or filter of the user runs the file uninstrumented; ptest tells the run once. Told
+	 * on the standard error rather than in a reply, so that it arrives even if the process then ends without one.
+	 */
+	if (reason == PTEST_WRAPPER && ptest_told_wrapper != getpid()) {
+		ptest_told_wrapper = getpid();
+		ptest_tell("wrapper", entry->original);
 	}
 }
 
@@ -293,10 +325,8 @@ static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
  * instrumented (docs/spec/extension.md, 差し替え, condition 4). Running the original would leave its lines out of the
  * coverage without anyone knowing, so php is stopped here, before any of the file runs.
  *
- * First one line on the standard error, written with write() and only while that is still the pipe ptest started
- * the process with (a file a test opened in its place is not touched): ptest reads it even from a forked child or
- * when the script swallows output. The path is preceded by its length, so that the line can be read whatever the
- * path contains. Then a fatal error: E_ERROR cannot be handled by set_error_handler() nor turned into an exception,
+ * First one line on the standard error (ptest_tell): ptest reads it even from a forked child or when the script
+ * swallows output. Then a fatal error: E_ERROR cannot be handled by set_error_handler() nor turned into an exception,
  * and php ends with status 255 whatever display_errors and log_errors say.
  *
  * Bailing out from the reader or the sizer during compilation is what php does itself when memory_limit is reached
@@ -305,18 +335,11 @@ static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
  */
 ZEND_COLD ZEND_NORETURN static void ptest_stop(ptest_reason reason, const ptest_entry *entry)
 {
-	struct stat stderr_stat;
-	char line[MAXPATHLEN + 128];
-	int length;
+	char what[32];
 
 	ptest_skip(reason, entry);
-	if (fstat(STDERR_FILENO, &stderr_stat) == 0 && S_ISFIFO(stderr_stat.st_mode)) {
-		length = snprintf(line, sizeof(line), "ptest-extension: unavailable %s %zu:%s\n", ptest_reason_names[reason],
-			strlen(entry->original), entry->original);
-		if (length > 0 && (size_t) length < sizeof(line) && write(STDERR_FILENO, line, (size_t) length) < 0) {
-			/* Nothing more can be done; the fatal error below still stops php. */
-		}
-	}
+	snprintf(what, sizeof(what), "unavailable %s", ptest_reason_names[reason]);
+	ptest_tell(what, entry->original);
 	zend_error_noreturn(E_ERROR,
 		"ptest: the instrumented code of %s cannot be used (%s); php is stopped so that the file does not run uninstrumented",
 		entry->original, ptest_reason_names[reason]);
@@ -670,56 +693,6 @@ static zend_result ptest_stream_open(zend_file_handle *handle)
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_status, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_skipped, 0, 0, IS_LONG, 0)
-ZEND_END_ARG_INFO()
-
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_first, 0, 1, IS_STRING, 1)
-	ZEND_ARG_TYPE_INFO(0, what, IS_LONG, 0)
-ZEND_END_ARG_INFO()
-
-/* Bits of Ptest\Internal\Coverage::skipped(). */
-#define PTEST_SKIPPED_WRAPPER 1
-
-/*
- * Ptest\Internal\Coverage::skipped(): which kinds of skip this process has had, as bits. A plain integer, so that
- * the worker can ask before every reply without building anything the script could see.
- */
-static ZEND_METHOD(Ptest_Internal_Coverage, skipped)
-{
-	zend_long bits = 0;
-
-	ZEND_PARSE_PARAMETERS_NONE();
-	if (ptest_skipped[PTEST_WRAPPER] > 0) {
-		bits |= PTEST_SKIPPED_WRAPPER;
-	}
-	RETURN_LONG(bits);
-}
-
-/*
- * Ptest\Internal\Coverage::first($what): "<reason>\0<original path>" of the first skip of the kind $what (one bit of
- * skipped()) in this process, or null.
- */
-static ZEND_METHOD(Ptest_Internal_Coverage, first)
-{
-	zend_long what;
-	ptest_reason reason;
-	const char *original;
-
-	ZEND_PARSE_PARAMETERS_START(1, 1)
-		Z_PARAM_LONG(what)
-	ZEND_PARSE_PARAMETERS_END();
-	if (what != PTEST_SKIPPED_WRAPPER) {
-		RETURN_NULL();
-	}
-	reason = PTEST_WRAPPER;
-	original = ptest_first_skipped[PTEST_WRAPPER];
-	if (!original) {
-		RETURN_NULL();
-	}
-	RETURN_STR(zend_string_concat3(ptest_reason_names[reason], strlen(ptest_reason_names[reason]), "", 1, original,
-		strlen(original)));
-}
-
 /*
  * Ptest\Internal\Coverage::status(): how many files were substituted, and for each reason how many were not and
  * the first of them, so that ptest can tell the run about them.
@@ -749,8 +722,6 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
 
 static const zend_function_entry ptest_coverage_methods[] = {
 	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
-	ZEND_ME(Ptest_Internal_Coverage, skipped, arginfo_ptest_skipped, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
-	ZEND_ME(Ptest_Internal_Coverage, first, arginfo_ptest_first, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_FE_END
 };
 

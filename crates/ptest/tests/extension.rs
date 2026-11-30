@@ -510,7 +510,15 @@ fn source_read_through_a_stream_wrapper_or_filter_of_the_user_runs_what_it_retur
 
         assert!(without.stdout.starts_with(expected), "{name}: {without:?}");
         assert_eq!(with.stdout, without.stdout, "{name}");
-        assert!(with.stderr.starts_with("hits \n"), "{name}: {with:?}");
+        let told = format!(
+            "ptest-extension: wrapper {}:{}\n",
+            fixture.path("src/B.php").display().to_string().len(),
+            fixture.path("src/B.php").display()
+        );
+        assert!(
+            with.stderr.starts_with(&format!("{told}hits \n")),
+            "{name}: {with:?}"
+        );
         assert_eq!(
             skipped(&with, "wrapper"),
             (1, Some(fixture.path("src/B.php").display().to_string())),
@@ -678,7 +686,7 @@ fn files_that_cannot_be_opened_give_the_same_warnings_and_last_error_as_without_
         );
 
         let without = fixture.php(Ext::Without, "run.php");
-        let with = fixture.php(Ext::Map(&map, 4), "run.php");
+        let with = without_wrapper_lines(fixture.php(Ext::Map(&map, 4), "run.php"));
 
         assert_eq!(with, without, "{number}: {case}");
     }
@@ -1491,30 +1499,47 @@ fn stop_for_unusable_instrumented_code_ends_php_cleanly_with_the_system_allocato
 }
 
 #[test]
-fn reads_through_a_wrapper_are_told_by_a_bit_and_the_first_file_without_building_anything() {
+fn first_read_through_a_wrapper_or_filter_in_a_process_is_told_on_stderr_once() {
     let fixture = Fixture::new();
     let text = "<?php\nreturn 'W';\n";
-    fixture.file("src/W.php", text);
-    fixture.file("inst/W.php", text);
-    let map = fixture.map(&[("src/W.php", "inst/W.php")]);
-    let show = "echo Ptest\\Internal\\Coverage::skipped(), ' ', json_encode(Ptest\\Internal\\Coverage::first(1)), \"\\n\";\n";
+    for name in ["W", "V"] {
+        fixture.file(&format!("src/{name}.php"), text);
+        fixture.file(&format!("inst/{name}.php"), text);
+    }
+    let map = fixture.map(&[("src/W.php", "inst/W.php"), ("src/V.php", "inst/V.php")]);
     fixture.file(
         "run.php",
-        &format!(
-            "<?php\n{show}include __DIR__ . '/src/W.php';\n{show}include 'php://filter/read=string.tolower/resource=' . __DIR__ . '/src/W.php';\n{show}"
-        ),
+        "<?php\n\
+         echo include __DIR__ . '/src/W.php';\n\
+         echo include 'php://filter/read=string.tolower/resource=' . __DIR__ . '/src/W.php';\n\
+         echo include 'php://filter/read=string.tolower/resource=' . __DIR__ . '/src/V.php', \"\\n\";\n",
     );
+    let quiet = fixture.php(Ext::Map(&map, 4), "run.php");
+    let w = fixture.path("src/W.php").display().to_string();
 
     let out = fixture.php(Ext::Map(&map, 4), "run.php");
+    let redirected = fixture.php_in_shell("exec 2>stderr.txt;", Ext::Map(&map, 4), "run.php");
 
-    let w = fixture
-        .path("src/W.php")
-        .display()
-        .to_string()
-        .replace('/', "\\/");
+    assert_eq!(out.stdout, "Www\n", "{out:?}");
     assert_eq!(
-        out.stdout,
-        format!("0 null\n0 null\n1 \"wrapper\\u0000{w}\"\n"),
-        "{out:?}"
+        out.stderr,
+        format!("ptest-extension: wrapper {}:{w}\n", w.len()),
+        "{quiet:?}"
     );
+    assert_eq!(redirected.stdout, out.stdout);
+    let written = fs::read_to_string(fixture.path("stderr.txt")).expect("読める");
+    assert!(!written.contains("ptest-extension:"), "{written}");
+}
+
+/// 拡張が標準エラー出力に書いた、wrapper かフィルタを通した読み込みの行を除いたもの(ptest は、その行を取り除いて
+/// 読む)。
+fn without_wrapper_lines(out: Out) -> Out {
+    Out {
+        stderr: out
+            .stderr
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("ptest-extension: wrapper "))
+            .collect(),
+        ..out
+    }
 }

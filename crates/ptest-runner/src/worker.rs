@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::coverage::{MarkFilter, Reports, unavailable_in_fatal};
+use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
 use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
@@ -350,10 +350,6 @@ impl Worker {
                 }
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
-            // wrapper かフィルタを通して読まれたファイルは、返事に添えて届く
-            if let Some(reports) = &self.reports {
-                reports.note(&value);
-            }
             self.process.stdout.active();
             if !asks_to_read_stdout(&value) {
                 break value;
@@ -1338,9 +1334,15 @@ fn forward(
                     None => pass_outside(number, &output, &tail, &buffer[..count]),
                     Some(filter) => {
                         let (bytes, found) = filter.feed(&buffer[..count]);
-                        if let (Some(message), Some(reports)) = (found.into_iter().next(), &reports)
-                        {
-                            reports.unavailable_found(message);
+                        if let Some(reports) = &reports {
+                            for found in found {
+                                match found {
+                                    Found::Unavailable(message) => {
+                                        reports.unavailable_found(message)
+                                    }
+                                    Found::Wrapper(path) => reports.wrapper_found(path),
+                                }
+                            }
                         }
                         if !bytes.is_empty() {
                             pass_outside(number, &output, &tail, &bytes);
