@@ -123,6 +123,16 @@ impl Config {
 
 /// プロジェクトのルート `root` の設定を読む。`cpu_count` は `workers` の既定値。
 pub fn load(root: &Path, cpu_count: NonZeroUsize) -> Result<Config, Vec<Problem>> {
+    load_for(root, cpu_count, false)
+}
+
+/// `load` と同じく読む。`coverage`(`--coverage` の実行)なら、`sources` のディレクトリが無いことも
+/// 設定の誤りにする。
+pub fn load_for(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    coverage: bool,
+) -> Result<Config, Vec<Problem>> {
     let config = Config::defaults(cpu_count);
     let path = root.join(CONFIG_FILE);
     let (mut config, written, mut problems) = match fs::read_to_string(&path) {
@@ -141,6 +151,9 @@ pub fn load(root: &Path, cpu_count: NonZeroUsize) -> Result<Config, Vec<Problem>
         }
     };
     problems.extend(check_tests_dirs(root, &config, &written));
+    if coverage {
+        problems.extend(check_sources_dirs(root, &config, &written));
+    }
     match &config.bootstrap {
         Some(bootstrap) => problems.extend(check_bootstrap(root, bootstrap, &written)),
         None => {
@@ -169,6 +182,21 @@ fn check_tests_dirs(root: &Path, config: &Config, written: &Written) -> Vec<Prob
                 dir.display()
             );
             Problem::new(ProblemKind::Config, message, written.location(Key::Tests))
+        })
+        .collect()
+}
+
+fn check_sources_dirs(root: &Path, config: &Config, written: &Written) -> Vec<Problem> {
+    config
+        .sources
+        .iter()
+        .filter(|dir| !root.join(dir).is_dir())
+        .map(|dir| {
+            let message = format!(
+                "計装の対象のディレクトリ {} がありません。ディレクトリを作るか、{CONFIG_FILE} の sources を直してください。",
+                dir.display()
+            );
+            Problem::new(ProblemKind::Config, message, written.location(Key::Sources))
         })
         .collect()
 }

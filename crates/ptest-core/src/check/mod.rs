@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::discovery::collect::{Facts, Placement, TestInfo};
+use crate::discovery::files::WalkError;
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::problem::{Location, Problem, ProblemKind, path_text};
 
@@ -226,54 +227,57 @@ fn parsed(discovery: &Discovery) -> impl Iterator<Item = (&DiscoveredFile, &Fact
 }
 
 fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
-    let mut problems: Vec<Problem> = discovery
-        .walk_errors
-        .iter()
-        .map(|error| {
-            let message = format!(
-                "ディレクトリ {} を読めません({})。読み取りの権限を確認してください。",
-                path_text(&error.path),
-                error.message
-            );
-            Problem::new(ProblemKind::Syntax, message, Vec::new())
-        })
-        .collect();
-    for file in &discovery.files {
-        let path = path_text(&file.file.path);
-        match &file.content {
-            FileContent::Parsed(_) => {}
-            FileContent::Syntax(error) => problems.push(Problem::new(
-                ProblemKind::Syntax,
-                format!(
-                    "{path} を解析できません({})。PHP の構文を直してください。",
-                    error.message
-                ),
-                vec![location(file, error.line)],
-            )),
-            FileContent::NotUtf8 { line } => problems.push(Problem::new(
-                ProblemKind::Syntax,
-                format!(
-                    "{path} は UTF-8 として正しくないバイトを含んでいます。ファイルを UTF-8 で保存してください。UTF-8 でないバイトが必要な文字列は、\\xE9 のようなエスケープで書いてください。"
-                ),
-                vec![location(file, *line)],
-            )),
-            FileContent::PathNotUtf8 => problems.push(Problem::new(
-                ProblemKind::Syntax,
-                format!(
-                    "{path} のパスは UTF-8 として正しくありません。ファイル名とディレクトリ名を UTF-8 にしてください。"
-                ),
-                vec![location(file, 1)],
-            )),
-            FileContent::Unreadable(error) => problems.push(Problem::new(
-                ProblemKind::Syntax,
-                format!(
-                    "{path} を読めません({error})。読み取りの権限と、リンクならその先を確認してください。"
-                ),
-                vec![location(file, 1)],
-            )),
-        }
-    }
+    let mut problems: Vec<Problem> = discovery.walk_errors.iter().map(walk_problem).collect();
+    problems.extend(discovery.files.iter().filter_map(content_problem));
     problems
+}
+
+/// 読めなかったディレクトリの構文エラー。
+pub(crate) fn walk_problem(error: &WalkError) -> Problem {
+    let message = format!(
+        "ディレクトリ {} を読めません({})。読み取りの権限を確認してください。",
+        path_text(&error.path),
+        error.message
+    );
+    Problem::new(ProblemKind::Syntax, message, Vec::new())
+}
+
+/// 解析できなかったファイルの構文エラー。解析できたファイルでは `None`。
+pub(crate) fn content_problem(file: &DiscoveredFile) -> Option<Problem> {
+    let path = path_text(&file.file.path);
+    let problem = match &file.content {
+        FileContent::Parsed(_) => return None,
+        FileContent::Syntax(error) => Problem::new(
+            ProblemKind::Syntax,
+            format!(
+                "{path} を解析できません({})。PHP の構文を直してください。",
+                error.message
+            ),
+            vec![location(file, error.line)],
+        ),
+        FileContent::NotUtf8 { line } => Problem::new(
+            ProblemKind::Syntax,
+            format!(
+                "{path} は UTF-8 として正しくないバイトを含んでいます。ファイルを UTF-8 で保存してください。UTF-8 でないバイトが必要な文字列は、\\xE9 のようなエスケープで書いてください。"
+            ),
+            vec![location(file, *line)],
+        ),
+        FileContent::PathNotUtf8 => Problem::new(
+            ProblemKind::Syntax,
+            format!(
+                "{path} のパスは UTF-8 として正しくありません。ファイル名とディレクトリ名を UTF-8 にしてください。"
+            ),
+            vec![location(file, 1)],
+        ),
+        FileContent::Unreadable(error) => Problem::new(
+            ProblemKind::Syntax,
+            format!(
+                "{path} を読めません({error})。読み取りの権限と、リンクならその先を確認してください。"
+            ),
+            vec![location(file, 1)],
+        ),
+    };
+    Some(problem)
 }
 
 /// 読み込み時に宣言されうる関数どうし、クラスなどどうしの名前の重複。
@@ -319,7 +323,7 @@ fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
 }
 
 /// 種類の順、最初の場所の順に並べる。
-fn sort_problems(problems: &mut [Problem]) {
+pub(crate) fn sort_problems(problems: &mut [Problem]) {
     problems.sort_by(|a, b| {
         let key = |p: &Problem| {
             (

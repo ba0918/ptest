@@ -77,7 +77,13 @@ fn run_run(args: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
-    let plan = match ptest_core::plan_run(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
+    let plan = match ptest_core::plan_run(
+        &root,
+        cpu_count(),
+        &args.paths,
+        args.filter.as_deref(),
+        false,
+    ) {
         Ok(plan) => plan,
         Err(problems) => {
             report_problems(&problems, args.format);
