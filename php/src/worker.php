@@ -86,7 +86,7 @@ final class Channel
                 }
             }
         }
-        if (!isset($message['hits']) || $message['hits'] === '') {
+        if (($message['hits'] ?? null) !== true) {
             $body = serialize($message);
             $frame = pack('N', strlen($body)) . $body;
             $written = 0;
@@ -100,16 +100,16 @@ final class Channel
             }
             return;
         }
-        // 通過記録は serialize() に含めず、長さの最上位のビットを立てて、内容の後ろにそのまま続ける(大きい
-        // 通過記録を写さないため)
-        $hits = $message['hits'];
+        // `hits` が true なら、通過記録を serialize() に含めず、長さの最上位のビットを立てて、内容の後ろに
+        // 少しずつ続ける(通った行の数に比例する php のメモリを使わないため)
         unset($message['hits']);
+        $count = Hits::count();
         $body = serialize($message);
-        $this->write(pack('NN', strlen($body) | 0x80000000, strlen($hits)) . $body);
-        $this->write($hits);
+        $this->write(pack('NN', strlen($body) | 0x80000000, 4 * $count) . $body);
+        Hits::send($this);
     }
 
-    private function write(string $bytes): void
+    public function write(string $bytes): void
     {
         $written = 0;
         $length = strlen($bytes);
@@ -442,27 +442,43 @@ final class Hits
         }
     }
 
-    /** 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて取り出し、消す。 */
-    public static function take(): string
+    /** 1回に送る通過記録の大きさ(バイト)。取り出しに使う php のメモリは、通った行の数に関わらず、これで決まる。 */
+    private const PIECE = 65536;
+
+    /** 通った行の数。 */
+    public static function count(): int
     {
-        // 先に数えて、結果の文字列を1回だけ確保し、そこに書き込む(キーの配列を作らない)
-        $count = substr_count(Coverage::$hits, '1');
-        if ($count === 0) {
-            return '';
-        }
-        $keys = str_repeat("\0", 4 * $count);
-        $to = 0;
+        return substr_count(Coverage::$hits, '1');
+    }
+
+    /**
+     * 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて `PIECE` バイトずつ `$channel` に書き、消す。
+     * 書くのは `count()` の数だけである(間でコードは動かない)。キーの配列や、全体の大きさの文字列は作らない。
+     */
+    public static function send(Channel $channel): void
+    {
         $at = strpos(Coverage::$hits, '1');
+        if ($at === false) {
+            return;
+        }
+        $piece = str_repeat("\0", self::PIECE);
+        $to = 0;
         while ($at !== false) {
-            $keys[$to] = chr($at & 0xFF);
-            $keys[$to + 1] = chr(($at >> 8) & 0xFF);
-            $keys[$to + 2] = chr(($at >> 16) & 0xFF);
-            $keys[$to + 3] = chr($at >> 24);
+            $piece[$to] = chr($at & 0xFF);
+            $piece[$to + 1] = chr(($at >> 8) & 0xFF);
+            $piece[$to + 2] = chr(($at >> 16) & 0xFF);
+            $piece[$to + 3] = chr($at >> 24);
             $to += 4;
             Coverage::$hits[$at] = "\0";
+            if ($to === self::PIECE) {
+                $channel->write($piece);
+                $to = 0;
+            }
             $at = strpos(Coverage::$hits, '1', $at + 1);
         }
-        return $keys;
+        if ($to > 0) {
+            $channel->write(substr($piece, 0, $to));
+        }
     }
 }
 
@@ -1456,7 +1472,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: string} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -1514,10 +1530,6 @@ final class TestFunction
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
         }
         Output::finish();
-        $hits = '';
-        if (Worker::$coverage) {
-            $hits = Hits::take();
-        }
         $channel->send([
             'type' => 'result',
             'case' => null,
@@ -1525,7 +1537,8 @@ final class TestFunction
             'duration_ns' => 0,
             'restart' => !$done,
             'handler' => null,
-            'hits' => $hits,
+            // `--coverage` なら、送るときに通過記録を取り出す
+            'hits' => Worker::$coverage ? true : '',
         ]);
     }
 
@@ -1569,7 +1582,7 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: string}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true}
      */
     private function execute(array &$arguments, ?int $case): array
     {
@@ -1667,7 +1680,8 @@ final class TestFunction
         Output::finish();
         $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
         if (Worker::$coverage) {
-            $outcome['hits'] = Hits::take();
+            // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
+            $outcome['hits'] = true;
         }
         return $outcome;
     }

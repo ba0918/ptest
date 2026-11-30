@@ -2380,18 +2380,18 @@ fn syntax_check_of_the_instrumented_code_that_php_cannot_carry_out_stops_the_run
 }
 
 #[test]
-fn memory_that_ptest_uses_to_send_the_lines_a_test_passed_is_four_bytes_a_line() {
-    // 10 個の関数に 5000 行ずつ、通過記録を置く文を書く(1 件のテストで 5 万行を通る)
+fn memory_that_ptest_uses_to_send_the_lines_a_test_passed_does_not_grow_with_the_number_of_lines() {
+    // 40 個の関数に 5000 行ずつ、通過記録を置く文を書く(1 件のテストで 20 万行を通る)
     let mut project = Project::new();
-    for f in 0..10 {
+    for f in 0..40 {
         let body: String = (0..5000).map(|i| format!("    $x = {i};\n")).collect();
         project = project.file(
             &format!("src/big{f}.php"),
             &format!("<?php\nfunction big{f}(): int\n{{\n    $x = 0;\n{body}    return $x;\n}}\n"),
         );
     }
-    let calls: String = (0..10).map(|f| format!("\\big{f}(); ")).collect();
-    let loads: String = (0..10)
+    let calls: String = (0..40).map(|f| format!("\\big{f}(); ")).collect();
+    let loads: String = (0..40)
         .map(|f| format!("require_once __DIR__ . '/../src/big{f}.php'; "))
         .collect();
     let project = project.tests(
@@ -2414,10 +2414,11 @@ fn memory_that_ptest_uses_to_send_the_lines_a_test_passed_is_four_bytes_a_line()
     let covered = project.run(&["--coverage", "--workers", "1"], &[]);
 
     let hits = covered.covered("T\\A\\b_many").len() as i64;
-    assert_eq!(hits, 10 * 5002);
+    assert_eq!(hits, 40 * 5002);
     let extra = peak(&covered) - peak(&plain);
     eprintln!("ptest が通過記録を送るのに使ったメモリ: {extra} バイト({hits} 行)");
-    assert!(extra <= 4 * hits + 32 * 1024, "{extra} バイト({hits} 行)");
+    // 通過記録は 64 KiB ずつ送るので、その2つ分(送り切れなかった残りの写し)と、内容の serialize() の分まで
+    assert!(extra <= 160 * 1024, "{extra} バイト({hits} 行)");
 }
 
 #[test]
