@@ -24,13 +24,86 @@ use crate::php_version::SyntaxVersion;
 /// 通過記録を受けるクラス(名前空間込み、先頭の `\` なし)。
 pub const RECORD_CLASS: &str = "Ptest\\Internal\\Coverage";
 
-/// 通過記録を受ける、[`RECORD_CLASS`] の静的プロパティ。配列で、キーは `ファイルのパス:行`。ファイルの
-/// パスは計装済みのコードの `__FILE__` の値である。
+/// 通過記録を受ける、[`RECORD_CLASS`] の静的プロパティ。配列で、キーは整数の [記録のキー](KeySpace)。
 pub const RECORD_PROPERTY: &str = "hits";
 
-/// `line` 行の通過記録の文。改行を含まない。キーの連結はコンパイル時に1つの文字列になる。
-pub fn record_statement(line: u32) -> String {
-    format!("\\{RECORD_CLASS}::${RECORD_PROPERTY}[__FILE__.':{line}']=1;")
+/// キーが `key` の通過記録の文。改行を含まない。キーは整数のリテラルで、ファイルのパスを含まない。
+pub fn record_statement(key: u32) -> String {
+    format!("\\{RECORD_CLASS}::${RECORD_PROPERTY}[{key}]=1;")
+}
+
+/// 通過記録のキーの割り当て。
+///
+/// キーは、ファイルの基準の番号に行を足した整数である。ファイルごとに、そのファイルの行数ぶんの範囲
+/// (基準の番号 + 1 から、基準の番号 + 行数まで)を、前のファイルの範囲のすぐ後ろに予約する。そのため、
+/// 1つの `KeySpace` から予約したファイルどうしのキーは重ならず、キーから基準の番号を引くと行になる。
+/// キーは 32 ビットの符号なし整数に収める(ワーカーが本体に、1つ 4 バイトで送れるように)。予約できるのは、
+/// 全てのファイルの行数の合計が `u32::MAX`(4,294,967,295)行までで、超える予約はエラーになる。ファイルの
+/// 数には、これとは別の上限は無い。キー 0 は使わない。
+#[derive(Debug, Clone, Default)]
+pub struct KeySpace {
+    /// 次に予約するファイルの基準の番号(これまでに予約した行数の合計)。
+    next: u32,
+}
+
+/// 1つのファイルに予約したキーの範囲。[`KeySpace::reserve`] でだけ作る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileKeys {
+    base: u32,
+    lines: u32,
+}
+
+impl FileKeys {
+    /// 基準の番号。このファイルの `line` 行のキーは `base + line`。
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    /// 予約した行数。
+    pub fn lines(&self) -> u32 {
+        self.lines
+    }
+
+    /// `line` 行のキー。予約した範囲の外の行なら `None`。
+    pub fn key(&self, line: u32) -> Option<u32> {
+        (1..=self.lines).contains(&line).then(|| self.base + line)
+    }
+}
+
+/// キーの範囲が 32 ビットに収まらない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySpaceExhausted {
+    /// 予約しようとした行数。
+    pub lines: u64,
+    /// それまでに予約した行数の合計。
+    pub reserved: u32,
+}
+
+impl KeySpace {
+    pub fn new() -> KeySpace {
+        KeySpace::default()
+    }
+
+    /// 行数が `lines` のファイルに、キーの範囲を予約する([`line_count`] で数える)。
+    pub fn reserve(&mut self, lines: u64) -> Result<FileKeys, KeySpaceExhausted> {
+        let exhausted = || KeySpaceExhausted {
+            lines,
+            reserved: self.next,
+        };
+        let count = u32::try_from(lines).map_err(|_| exhausted())?;
+        let next = self.next.checked_add(count).ok_or_else(exhausted)?;
+        let keys = FileKeys {
+            base: self.next,
+            lines: count,
+        };
+        self.next = next;
+        Ok(keys)
+    }
+}
+
+/// `source` の行数。最後の改行の後ろも1行と数える(空のソースは1行)。
+pub fn line_count(source: &[u8]) -> u64 {
+    source.iter().filter(|&&b| b == b'\n').count() as u64 + 1
 }
 
 /// 計装の結果。
@@ -49,6 +122,8 @@ pub enum InstrumentError {
     Syntax(SyntaxError),
     /// 解析に使うスレッドを作れなかった。
     Thread(String),
+    /// ソースの行数 `lines` が、予約したキーの範囲の行数 `reserved` より多い。
+    KeyRange { lines: u64, reserved: u32 },
 }
 
 /// 解析器に渡すために、UTF-8 として正しくないバイトを1つずつ置き換える文字。PHP は 0x80 以上のバイトを
@@ -57,12 +132,16 @@ pub enum InstrumentError {
 const STAND_IN: char = 'z';
 
 /// `source` を `syntax` の構文として解析し、関数、メソッド、クロージャ、プロパティフックの本体にある
-/// 実行可能な文の前に通過記録を埋め込む。解析は、深い入れ子でもスタックが尽きないように、専用の
-/// スレッドで行う。いくつものソースを計装するなら、スレッドを1回だけ作る [`with_instrumenter`] を使う。
-pub fn instrument(source: &[u8], syntax: SyntaxVersion) -> Result<Instrumented, InstrumentError> {
-    with_instrumenter(|instrumenter| instrumenter.instrument(source, syntax))
+/// 実行可能な文の前に通過記録を埋め込む。記録のキーは `keys` の範囲から取る。解析は、深い入れ子でも
+/// スタックが尽きないように、専用のスレッドで行う。いくつものソースを計装するなら、スレッドを1回だけ
+/// 作る [`with_instrumenter`] を使う。
+pub fn instrument(
+    source: &[u8],
+    syntax: SyntaxVersion,
+    keys: &FileKeys,
+) -> Result<Instrumented, InstrumentError> {
+    with_instrumenter(|instrumenter| instrumenter.instrument(source, syntax, keys))
         .map_err(|error| InstrumentError::Thread(error.to_string()))?
-        .map_err(InstrumentError::Syntax)
 }
 
 /// 解析に十分なスタックを持つスレッドを1つ作り、その上で `work` を実行する。
@@ -93,12 +172,25 @@ impl Instrumenter {
         &self,
         source: &[u8],
         syntax: SyntaxVersion,
-    ) -> Result<Instrumented, SyntaxError> {
-        instrument_here(source, syntax)
+        keys: &FileKeys,
+    ) -> Result<Instrumented, InstrumentError> {
+        // 範囲より長いソースのキーは、後ろのファイルのキーと重なる
+        let lines = line_count(source);
+        if lines > u64::from(keys.lines) {
+            return Err(InstrumentError::KeyRange {
+                lines,
+                reserved: keys.lines,
+            });
+        }
+        instrument_here(source, syntax, keys).map_err(InstrumentError::Syntax)
     }
 }
 
-fn instrument_here(source: &[u8], syntax: SyntaxVersion) -> Result<Instrumented, SyntaxError> {
+fn instrument_here(
+    source: &[u8],
+    syntax: SyntaxVersion,
+    keys: &FileKeys,
+) -> Result<Instrumented, SyntaxError> {
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
     let result = parse(&arena, &text, syntax)?;
@@ -140,7 +232,7 @@ fn instrument_here(source: &[u8], syntax: SyntaxVersion) -> Result<Instrumented,
     recorded.sort_unstable();
     recorded.dedup();
     Ok(Instrumented {
-        source: apply(source, &mut insertions),
+        source: apply(source, &mut insertions, keys),
         lines: recorded,
     })
 }
@@ -171,7 +263,8 @@ enum Insertion {
 }
 
 /// `insertions` を位置の順(同じ位置なら足した順)に `source` に埋め込む。
-fn apply(source: &[u8], insertions: &mut [(u32, Insertion)]) -> Vec<u8> {
+/// 記録のキーは `keys` から取る(行が範囲の中にあることは、呼び出し側が確かめてある)。
+fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) -> Vec<u8> {
     insertions.sort_by_key(|&(offset, _)| offset);
     let mut out = Vec::with_capacity(source.len() + insertions.len() * 48);
     let mut copied = 0;
@@ -181,7 +274,10 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)]) -> Vec<u8> {
         copied = offset;
         match insertion {
             Insertion::Open => out.push(b'{'),
-            Insertion::Record(line) => out.extend_from_slice(record_statement(line).as_bytes()),
+            Insertion::Record(line) => {
+                let key = keys.base + line;
+                out.extend_from_slice(record_statement(key).as_bytes());
+            }
             Insertion::Close { terminate } => {
                 if terminate {
                     out.push(b';');

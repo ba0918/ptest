@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p ptest-core --release --example instrument -- <入力のディレクトリ> <出力のディレクトリ>`
 //!
-//! ファイルごとに通過記録を置いた行の数を、最後に合計を標準出力に出す。読めないファイルと解析できない
+//! ファイルごとに、記録のキーの基準の番号(キーは基準の番号に行を足した整数)と、通過記録を置いた行の
+//! 数を、最後に合計を標準出力に出す。基準の番号は、読めたファイルに、見つけた順に割り当てる。読めないファイルと解析できない
 //! ファイルは、パスと理由を標準エラー出力に出して続け、1つでもあれば終了コード 1 で終わる。構文
 //! バージョンは、テストの発見と同じく、`php` のコマンドのバージョンで決める。
 
@@ -13,7 +14,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ptest_core::discovery::files::php_files;
-use ptest_core::instrument::{Instrumenter, with_instrumenter};
+use ptest_core::instrument::{
+    InstrumentError, Instrumenter, KeySpace, line_count, with_instrumenter,
+};
 use ptest_core::php_version::{SyntaxVersion, syntax_version_of};
 
 fn main() -> ExitCode {
@@ -39,7 +42,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// `input` 以下の `.php` を計装して `output` の下に書き出し、ファイルごとの記録の数と合計を `out` に、
+/// `input` 以下の `.php` を計装して `output` の下に書き出し、ファイルごとの基準の番号と記録の数、合計を `out` に、
 /// 失敗したファイルを `err` に書く。失敗が無ければ真。計装は、解析用のスレッド1つで全てのファイルを行う。
 fn run(
     input: &Path,
@@ -68,6 +71,7 @@ fn instrument_tree(
         writeln!(err, "{}: {}", walk_error.path.display(), walk_error.message)?;
     }
     let (mut written, mut lines) = (0, 0);
+    let mut space = KeySpace::new();
     for file in &files {
         let path = file.path.display();
         // 失敗の理由は、パスの後ろに続ける形(`:行: 説明` か `: 説明`)にする
@@ -76,21 +80,31 @@ fn instrument_tree(
             None => fs::read(&file.absolute).map_err(|error| format!(": {error}")),
         }
         .and_then(|bytes| {
-            instrumenter
-                .instrument(&bytes, syntax)
-                .map_err(|error| format!(":{}: {}", error.line, error.message))
+            let keys = space.reserve(line_count(&bytes)).map_err(|error| {
+                format!(
+                    ": 記録のキーが 32 ビットに収まりません(それまでの行数 {}、このファイルの行数 {})",
+                    error.reserved, error.lines
+                )
+            })?;
+            let instrumented = instrumenter
+                .instrument(&bytes, syntax, &keys)
+                .map_err(|error| match error {
+                    InstrumentError::Syntax(error) => format!(":{}: {}", error.line, error.message),
+                    other => format!(": {other:?}"),
+                })?;
+            Ok((keys.base(), instrumented))
         })
-        .and_then(|instrumented| {
+        .and_then(|(base, instrumented)| {
             let target = output.join(&file.path);
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| format!(": {error}"))?;
             }
             fs::write(&target, &instrumented.source).map_err(|error| format!(": {error}"))?;
-            Ok(instrumented.lines.len())
+            Ok((base, instrumented.lines.len()))
         });
         match result {
-            Ok(count) => {
-                writeln!(out, "{path}\t{count}")?;
+            Ok((base, count)) => {
+                writeln!(out, "{path}\t{base}\t{count}")?;
                 written += 1;
                 lines += count;
             }
@@ -154,14 +168,15 @@ mod tests {
         assert!(ok, "{err}");
         assert_eq!(err, "");
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[..2], ["a.php\t1", "sub/b.php\t2"]);
+        // a.php は 5 行なので、b.php の基準の番号は 5
+        assert_eq!(lines[..2], ["a.php\t0\t1", "sub/b.php\t5\t2"]);
         assert!(
             lines[2].starts_with("合計: 2 ファイル、通過記録 3 行、失敗 0 ファイル"),
             "{out}"
         );
         let written = fs::read_to_string(output.path().join("sub/b.php")).expect("書き出してある");
         assert!(
-            written.contains("Coverage::$hits[__FILE__.':4']"),
+            written.contains("Coverage::$hits[9]=1;") && !written.contains("__FILE__"),
             "{written}"
         );
         assert!(!output.path().join("notes.txt").exists());
@@ -194,7 +209,8 @@ mod tests {
         assert_eq!(errors.len(), 2, "{err}");
         assert!(errors[0].starts_with("broken.php:3: "), "{err}");
         assert!(errors[1].starts_with("dangling.php: "), "{err}");
-        assert!(out.starts_with("good.php\t1\n"), "{out}");
+        // 解析できない broken.php(5 行)にも範囲を予約した後なので、基準の番号は 5
+        assert!(out.starts_with("good.php\t5\t1\n"), "{out}");
         assert!(
             out.contains("合計: 1 ファイル、通過記録 1 行、失敗 2 ファイル"),
             "{out}"

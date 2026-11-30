@@ -7,14 +7,22 @@ use std::process::Command;
 
 use ptest_core::discovery::collect::SyntaxCause;
 use ptest_core::instrument::{
-    InstrumentError, Instrumented, RECORD_CLASS, RECORD_PROPERTY, instrument, with_instrumenter,
+    FileKeys, InstrumentError, Instrumented, KeySpace, RECORD_CLASS, RECORD_PROPERTY, instrument,
+    line_count, with_instrumenter,
 };
 use ptest_core::php_version::{SyntaxVersion, syntax_version_of};
 
 const PHP: &str = "php";
 
+/// `source` だけのために、キーの範囲を予約する。
+fn keys(source: &[u8]) -> FileKeys {
+    KeySpace::new()
+        .reserve(line_count(source))
+        .expect("キーの範囲を予約できる")
+}
+
 fn instrumented(source: &[u8]) -> Instrumented {
-    match instrument(source, SyntaxVersion::Php85) {
+    match instrument(source, SyntaxVersion::Php85, &keys(source)) {
         Ok(result) => result,
         Err(error) => panic!("計装できる: {error:?}"),
     }
@@ -576,11 +584,8 @@ fn source_with_bytes_that_are_not_utf8_is_instrumented_and_keeps_those_bytes() {
 
 #[test]
 fn source_that_cannot_be_parsed_is_an_error_with_its_line() {
-    let error = instrument(
-        b"<?php\nfunction f() {\n    $a = ;\n}\n",
-        SyntaxVersion::Php85,
-    )
-    .expect_err("解析できない");
+    let source = b"<?php\nfunction f() {\n    $a = ;\n}\n";
+    let error = instrument(source, SyntaxVersion::Php85, &keys(source)).expect_err("解析できない");
 
     let InstrumentError::Syntax(error) = error else {
         panic!("{error:?}");
@@ -590,11 +595,8 @@ fn source_that_cannot_be_parsed_is_an_error_with_its_line() {
 
 #[test]
 fn short_open_tag_outside_php_code_is_an_error() {
-    let error = instrument(
-        b"<?php\nfunction f() {}\n?>\n<? echo 1; ?>\n",
-        SyntaxVersion::Php85,
-    )
-    .expect_err("短い開始タグ");
+    let source = b"<?php\nfunction f() {}\n?>\n<? echo 1; ?>\n";
+    let error = instrument(source, SyntaxVersion::Php85, &keys(source)).expect_err("短い開始タグ");
 
     let InstrumentError::Syntax(error) = error else {
         panic!("{error:?}");
@@ -621,7 +623,12 @@ fn nesting_too_deep_is_an_error_and_does_not_overflow_the_stack() {
         ")".repeat(depth)
     );
 
-    let error = instrument(source.as_bytes(), SyntaxVersion::Php85).expect_err("深すぎる");
+    let error = instrument(
+        source.as_bytes(),
+        SyntaxVersion::Php85,
+        &keys(source.as_bytes()),
+    )
+    .expect_err("深すぎる");
 
     let InstrumentError::Syntax(error) = error else {
         panic!("{error:?}");
@@ -636,7 +643,12 @@ fn chain_of_calls_too_long_to_walk_is_an_error_and_does_not_overflow_the_stack()
         "->m()".repeat(100_000)
     );
 
-    let error = instrument(source.as_bytes(), SyntaxVersion::Php85).expect_err("深すぎる");
+    let error = instrument(
+        source.as_bytes(),
+        SyntaxVersion::Php85,
+        &keys(source.as_bytes()),
+    )
+    .expect_err("深すぎる");
 
     let InstrumentError::Syntax(error) = error else {
         panic!("{error:?}");
@@ -651,7 +663,11 @@ fn long_chain_of_operations_is_instrumented_without_overflowing_the_stack() {
         " . $a".repeat(100_000)
     );
 
-    let result = instrument(source.as_bytes(), SyntaxVersion::Php85);
+    let result = instrument(
+        source.as_bytes(),
+        SyntaxVersion::Php85,
+        &keys(source.as_bytes()),
+    );
 
     assert_eq!(result.map(|r| r.lines).ok(), Some(vec![3]));
 }
@@ -660,8 +676,9 @@ fn long_chain_of_operations_is_instrumented_without_overflowing_the_stack() {
 fn syntax_version_decides_which_syntax_is_accepted() {
     let source = b"<?php\nfunction f() {\n    return strlen(?);\n}\n";
 
-    assert!(instrument(source, SyntaxVersion::Php85).is_err());
-    let result = instrument(source, SyntaxVersion::Php86).expect("8.6 の構文として解析できる");
+    assert!(instrument(source, SyntaxVersion::Php85, &keys(source)).is_err());
+    let result = instrument(source, SyntaxVersion::Php86, &keys(source))
+        .expect("8.6 の構文として解析できる");
     assert_eq!(result.lines, [3]);
 }
 
@@ -670,7 +687,8 @@ fn syntax_version_of_the_php_of_this_environment_instruments_its_syntax() {
     let syntax = syntax_version_of(PHP, Path::new(env!("CARGO_MANIFEST_DIR")))
         .expect("php のバージョンを読める");
 
-    let result = instrument(b"<?php\nfunction f() {\n    return 1;\n}\n", syntax);
+    let source = b"<?php\nfunction f() {\n    return 1;\n}\n";
+    let result = instrument(source, syntax, &keys(source));
 
     assert_eq!(result.map(|r| r.lines).ok(), Some(vec![3]));
 }
@@ -686,18 +704,14 @@ fn several_sources_are_instrumented_on_one_thread_with_the_same_results() {
     let results = with_instrumenter(|instrumenter| {
         sources
             .iter()
-            .map(|source| instrumenter.instrument(source, SyntaxVersion::Php85))
+            .map(|source| instrumenter.instrument(source, SyntaxVersion::Php85, &keys(source)))
             .collect::<Vec<_>>()
     })
     .expect("スレッドを作れる");
 
     let one_by_one: Vec<_> = sources
         .iter()
-        .map(|source| match instrument(source, SyntaxVersion::Php85) {
-            Ok(result) => Ok(result),
-            Err(InstrumentError::Syntax(error)) => Err(error),
-            Err(error) => panic!("{error:?}"),
-        })
+        .map(|source| instrument(source, SyntaxVersion::Php85, &keys(source)))
         .collect();
     assert_eq!(results, one_by_one);
     assert!(results[1].is_err());
@@ -706,15 +720,24 @@ fn several_sources_are_instrumented_on_one_thread_with_the_same_results() {
 // ---- 計装済みのコードを実行する ----
 
 /// `source` を計装して、`call` を実行するドライバから読み込む。元と計装後の標準出力が同じであることを
-/// 確かめ、記録された行を返す。記録を受けるクラスは、ドライバの中の代わりのもの。
+/// 確かめ、記録された行を返す。記録を受けるクラスは、ドライバの中の代わりのもの。キーと行が同じ数に
+/// ならないよう、先に別のファイルの範囲を予約してから、`source` の範囲を予約する。ドライバは、全ての
+/// キーが `source` の範囲の中にあることを確かめ、キーから基準の番号を引いて行にする。
 fn run_and_record(source: &str, call: &str) -> Vec<u32> {
-    let result = instrumented(source.as_bytes());
+    let mut space = KeySpace::new();
+    space.reserve(1000).expect("キーの範囲を予約できる");
+    let keys = space
+        .reserve(line_count(source.as_bytes()))
+        .expect("キーの範囲を予約できる");
+    let result = instrument(source.as_bytes(), SyntaxVersion::Php85, &keys)
+        .unwrap_or_else(|error| panic!("計装できる: {error:?}"));
     let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
     let original = dir.path().join("original.php");
     let target = dir.path().join("instrumented.php");
     fs::write(&original, source).expect("ファイルを書ける");
     fs::write(&target, &result.source).expect("ファイルを書ける");
     let (namespace, class) = RECORD_CLASS.rsplit_once('\\').expect("名前空間がある");
+    let (base, lines) = (keys.base(), keys.lines());
     let driver = dir.path().join("driver.php");
     fs::write(
         &driver,
@@ -726,9 +749,8 @@ fn run_and_record(source: &str, call: &str) -> Vec<u32> {
              {call}\n\
              $lines = [];\n\
              foreach (array_keys(\\{RECORD_CLASS}::${RECORD_PROPERTY}) as $key) {{\n\
-                 [$file, $line] = [substr($key, 0, strrpos($key, ':')), substr($key, strrpos($key, ':') + 1)];\n\
-                 if ($file !== realpath($argv[1])) {{ throw new \\Exception(\"別のファイルの記録: $key\"); }}\n\
-                 $lines[] = (int) $line;\n\
+                 if (!is_int($key) || $key <= {base} || $key > {base} + {lines}) {{ throw new \\Exception(\"範囲の外のキー: $key\"); }}\n\
+                 $lines[] = $key - {base};\n\
              }}\n\
              sort($lines);\n\
              file_put_contents($argv[2], implode(',', $lines));\n\
@@ -844,4 +866,95 @@ fn running_records_a_statement_reached_by_goto_on_a_line_whose_earlier_statement
     let lines = run_and_record(source, "g(true);");
 
     assert_eq!(lines, [4, 5, 6, 7]);
+}
+
+// ---- 通過記録のキー ----
+
+/// 計装後のソースにある、通過記録のキー。
+fn record_keys(result: &Instrumented) -> Vec<u64> {
+    let text = String::from_utf8_lossy(&result.source);
+    let marker = format!("\\{RECORD_CLASS}::${RECORD_PROPERTY}[");
+    text.match_indices(&marker)
+        .map(|(at, _)| {
+            let rest = &text[at + marker.len()..];
+            let end = rest.find(']').expect("キーの終わりがある");
+            rest[..end].parse().expect("キーは整数のリテラル")
+        })
+        .collect()
+}
+
+#[test]
+fn record_keys_are_the_base_of_the_file_plus_the_line_and_carry_no_path() {
+    let source = b"<?php\nfunction f() {\n    echo 1;\n    return 2;\n}\n";
+    let mut space = KeySpace::new();
+    space.reserve(10).expect("予約できる");
+    let keys = space.reserve(line_count(source)).expect("予約できる");
+
+    let result = instrument(source, SyntaxVersion::Php85, &keys).expect("計装できる");
+
+    assert_eq!(keys.base(), 10);
+    assert_eq!(record_keys(&result), [13, 14]);
+    let text = String::from_utf8_lossy(&result.source);
+    assert!(!text.contains("__FILE__"), "{text}");
+    assert!(!text.contains('\''), "{text}");
+    lints(&result.source).expect("計装後も php -l を通る");
+}
+
+#[test]
+fn two_files_get_keys_that_do_not_overlap() {
+    let first = b"<?php\nfunction f() {\n    echo 1;\n}\n";
+    let second = b"<?php\nfunction g() {\n    echo 1;\n    echo 2;\n    echo 3;\n}\n";
+    let mut space = KeySpace::new();
+    let first_keys = space.reserve(line_count(first)).expect("予約できる");
+    let second_keys = space.reserve(line_count(second)).expect("予約できる");
+
+    let a = record_keys(&instrument(first, SyntaxVersion::Php85, &first_keys).expect("計装できる"));
+    let b =
+        record_keys(&instrument(second, SyntaxVersion::Php85, &second_keys).expect("計装できる"));
+
+    assert_eq!(a, [3]);
+    assert_eq!(b, [5 + 3, 5 + 4, 5 + 5]);
+    // 範囲そのものが重ならない(行の無い所も含めて)
+    assert!(first_keys.base() + first_keys.lines() <= second_keys.base());
+}
+
+#[test]
+fn key_space_beyond_32_bits_is_an_error_and_not_a_wrong_key() {
+    let mut space = KeySpace::new();
+    let last = space.reserve(u64::from(u32::MAX) - 5).expect("予約できる");
+
+    assert!(space.reserve(6).is_err());
+    let fitting = space.reserve(5).expect("ちょうど収まる分は予約できる");
+    assert_eq!(
+        u64::from(fitting.base()) + u64::from(fitting.lines()),
+        u64::from(u32::MAX)
+    );
+    assert!(space.reserve(1).is_err());
+    assert_eq!(last.base(), 0);
+}
+
+#[test]
+fn source_longer_than_its_reserved_range_is_an_error() {
+    let source = b"<?php\nfunction f() {\n    echo 1;\n}\n";
+    let short = KeySpace::new().reserve(2).expect("予約できる");
+
+    let error = instrument(source, SyntaxVersion::Php85, &short).expect_err("範囲が足りない");
+
+    assert!(
+        matches!(
+            error,
+            InstrumentError::KeyRange {
+                lines: 5,
+                reserved: 2
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn line_count_counts_the_last_line_without_a_newline() {
+    assert_eq!(line_count(b""), 1);
+    assert_eq!(line_count(b"<?php\n"), 2);
+    assert_eq!(line_count(b"<?php\necho 1;"), 2);
 }
