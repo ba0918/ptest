@@ -3,6 +3,11 @@
 //!
 //! 本体に届いた通過記録は、保存ができるまでの検査用の出力(環境変数 `PTEST_COVERAGE_REPORT` に指定した
 //! ファイル)で見る。
+//!
+//! php には、検査の初めにビルドした ptest の拡張を読み込ませる。設定の `php` を、`-d extension=<ビルドした
+//! もの>` を足して php を起動するスクリプトにする(利用者の設定で拡張を読み込んでいる場合に当たる)。
+
+mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,6 +29,21 @@ struct Project {
     logs: tempfile::TempDir,
 }
 
+/// `dir` に、ptest の拡張を読み込ませて php を起動するスクリプトを書き、そのパスを返す。
+fn php_with_extension(dir: &Path) -> std::path::PathBuf {
+    let script = dir.join("php-with-ptest");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec php -d extension={} \"$@\"\n",
+            support::extension().display()
+        ),
+    )
+    .expect("書ける");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    script
+}
+
 /// 1回の実行の結果。
 struct Run {
     lines: Vec<Value>,
@@ -43,13 +63,30 @@ impl Project {
             dir,
             logs: tempfile::tempdir().expect("一時ディレクトリを作れる"),
         }
+        .file("ptest.toml", "")
+    }
+
+    /// ptest の拡張を読み込ませて php を起動するスクリプト。
+    fn php(&self) -> std::path::PathBuf {
+        let script = self.logs.path().join("php-with-ptest");
+        if !script.exists() {
+            php_with_extension(self.logs.path());
+        }
+        script
     }
 
     fn root(&self) -> &Path {
         self.dir.path()
     }
 
+    /// `relative` に `text` を書く。`ptest.toml` に `php` の設定が無ければ、[`Project::php`] を足す。
     fn file(self, relative: &str, text: &str) -> Self {
+        let text = if relative == "ptest.toml" && !text.contains("php = ") {
+            format!("php = \"{}\"\n{text}", self.php().display())
+        } else {
+            text.to_owned()
+        };
+        let text = text.as_str();
         let path = self.root().join(relative);
         fs::create_dir_all(path.parent().expect("親がある")).expect("ディレクトリを作れる");
         fs::write(path, text).expect("ファイルを書ける");
@@ -69,18 +106,6 @@ impl Project {
             .args(["run", "--format", "jsonl", "--verbose"])
             .args(args);
         self.run_command(command, env)
-    }
-
-    /// `run` と同じく実行する。ただし、開けるファイルの数の上限を `files` にする。
-    fn run_with_file_limit(&self, files: u32, args: &[&str]) -> Run {
-        let mut command = Command::new("sh");
-        command
-            .arg("-c")
-            .arg(format!("ulimit -n {files} && exec \"$0\" \"$@\""))
-            .arg(env!("CARGO_BIN_EXE_ptest"))
-            .args(["run", "--format", "jsonl", "--verbose"])
-            .args(args);
-        self.run_command(command, &[])
     }
 
     fn run_command(&self, mut command: Command, env: &[(&str, &str)]) -> Run {
@@ -479,7 +504,10 @@ fn log_php_arguments(project: &Project) {
     fs::create_dir_all(script.parent().expect("親がある")).expect("作れる");
     fs::write(
         &script,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/../php-args.log\"\nexec php \"$@\"\n",
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/../php-args.log\"\nexec {} \"$@\"\n",
+            project.php().display()
+        ),
     )
     .expect("書ける");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
@@ -501,7 +529,7 @@ fn php_runs(project: &Project, script: &str) -> Vec<String> {
 }
 
 #[test]
-fn run_without_coverage_creates_no_instrumented_code_nor_cache_and_passes_no_opcache_setting() {
+fn run_without_coverage_creates_no_instrumented_code_nor_map_and_adds_nothing_to_php() {
     let project = Project::new()
         .file("src/twice.php", TWICE)
         .tests("A", "#[Test] function a(): void { assert_eq(4, 2 * 2); }\n");
@@ -511,57 +539,50 @@ fn run_without_coverage_creates_no_instrumented_code_nor_cache_and_passes_no_opc
 
     run.assert_passed(1);
     assert_eq!(ptest_dir_names(project.root()), vec!["lib"]);
-    let log = fs::read_to_string(project.root().join("php-args.log")).expect("読める");
-    assert!(!log.contains("opcache"), "{log}");
+    let workers = php_runs(&project, "worker.php");
+    assert_eq!(workers.len(), 1, "{workers:?}");
+    for worker in &workers {
+        assert!(!worker.contains("-d "), "{worker}");
+    }
     assert!(run.covered.is_empty());
 }
 
-#[test]
-fn every_kind_of_php_process_gets_the_opcache_settings_and_workers_never_write_the_cache() {
-    let project = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-    log_php_arguments(&project);
-    let run = project.coverage();
-    run.assert_passed(1);
-    let primers = php_runs(&project, "prime.php");
-    let workers = php_runs(&project, "worker.php");
-    assert!(!primers.is_empty());
-    for primer in &primers {
-        assert!(primer.contains("-d opcache.file_cache_only=1"), "{primer}");
-        assert!(
-            primer.contains("-d opcache.file_update_protection=0"),
-            "{primer}"
-        );
-    }
-    for worker in &workers {
-        assert!(worker.contains("-d opcache.enable_cli=1"), "{worker}");
-        assert!(worker.contains("-d opcache.file_cache_only=0"), "{worker}");
-        assert!(
-            worker.contains("-d opcache.file_cache_read_only=1"),
-            "{worker}"
-        );
-        assert!(
-            worker.contains("-d opcache.file_update_protection=2"),
-            "{worker}"
-        );
-        assert!(worker.contains("-d opcache.jit=disable"), "{worker}");
-    }
+/// ワーカーを起動した引数のうち、`-d` で渡した設定。
+fn settings_of(worker: &str) -> Vec<&str> {
+    let words: Vec<&str> = worker.split(' ').collect();
+    words
+        .windows(2)
+        .filter(|pair| pair[0] == "-d")
+        .map(|pair| pair[1])
+        .collect()
+}
 
-    let isolated = Project::new().file("src/twice.php", TWICE).tests(
+#[test]
+fn every_kind_of_php_process_gets_only_the_settings_of_the_extension() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
         "A",
         "#[Test] function a(): void { assert_true(true); }\n\
-         #[Test, Isolated] function b(): void { assert_true(true); }\n",
+         #[Test] function b_crashes(): void { exit(3); }\n\
+         #[Test] function c_after(): void { assert_true(true); }\n\
+         #[Test, Isolated] function d_alone(): void { assert_true(true); }\n",
     );
-    log_php_arguments(&isolated);
-    isolated.coverage().assert_passed(2);
-    let workers = php_runs(&isolated, "worker.php");
-    assert_eq!(workers.len(), 2, "{workers:?}");
+    log_php_arguments(&project);
+
+    let run = project.coverage();
+
+    assert_eq!(run.summary()["passed"], 3, "{}{}", run.stdout, run.stderr);
+    // 最初のワーカー、作り直したワーカー、#[Isolated] のプロセス
+    let workers = php_runs(&project, "worker.php");
+    assert_eq!(workers.len(), 3, "{workers:?}");
+    // 置き場の長さは、キーの最大値(src/twice.php の行数。最後の改行の後ろも1行と数える)に 1 を足したもの
+    let records = format!("ptest.records={}", TWICE.matches('\n').count() + 1 + 1);
     for worker in &workers {
-        assert!(
-            worker.contains("-d opcache.file_cache_read_only=1"),
-            "{worker}"
-        );
+        let mut settings = settings_of(worker);
+        settings.sort_unstable();
+        assert_eq!(settings.len(), 2, "{worker}");
+        assert!(settings[0].starts_with("ptest.map="), "{worker}");
+        assert!(settings[0].contains(".ptest/"), "{worker}");
+        assert_eq!(settings[1], records, "{worker}");
     }
 }
 
@@ -806,8 +827,8 @@ fn doc_comments_of_the_test_file_are_kept_with_coverage_when_the_user_drops_them
 }
 
 #[test]
-fn is_readable_of_an_included_file_made_unreadable_is_false_with_coverage_when_the_user_enables_the_file_override()
- {
+fn php_whose_user_settings_enable_opcache_and_its_file_override_for_the_cli_is_an_extension_error()
+{
     let project = Project::new()
         .file("var/locked.php", "<?php\nreturn 1;\n")
         .tests(
@@ -824,13 +845,32 @@ fn is_readable_of_an_included_file_made_unreadable_is_false_with_coverage_when_t
              }\n",
         );
     age(&project, &["var/locked.php"], 3600);
+    log_php_arguments(&project);
 
     let ini = "opcache.enable_cli=1\nopcache.enable_file_override=1\n";
     let plain = run_with_user_ini(&project, &[], "opcache.enable_file_override=1\n");
     let covered = run_with_user_ini(&project, &["--coverage"], ini);
 
     plain.assert_passed(1);
-    covered.assert_passed(1);
+    assert_extension_error(&covered, "opcache.enable_cli");
+    assert_no_opcache_setting_added(&project);
+}
+
+/// 実行前の拡張のエラー(終了コード 2、テストは1件も実行されない)で、説明に `condition` があること。
+fn assert_extension_error(run: &Run, condition: &str) {
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.lines.len(), 1, "{}", run.stdout);
+    let error = &run.lines[0];
+    assert_eq!(error["type"], "error", "{}", run.stdout);
+    assert_eq!(error["kind"], "extension", "{}", run.stdout);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains(condition), "{message}");
+}
+
+/// 本体が php に、OPcache の設定を足していないこと(`php-args.log` に書かれた引数で見る)。
+fn assert_no_opcache_setting_added(project: &Project) {
+    let log = fs::read_to_string(project.root().join("php-args.log")).expect("php が起動された");
+    assert!(!log.contains("-d opcache"), "{log}");
 }
 
 #[test]
@@ -935,16 +975,24 @@ const EXTENDS_LOCKED: &str = "#[Test] function rewritten(): void {\n\
      assert_eq(1, (new \\App\\Locked())->value());\n\
      }\n";
 
-/// 標準エラー出力の、wrapper を差し替えたことを知らせる行の数。
-fn wrapper_notices(run: &Run) -> usize {
+/// 標準エラー出力の、計装の対象のファイルが利用者の stream wrapper かフィルタを通して読まれたことを知らせる
+/// 行。
+fn wrapper_notices(run: &Run) -> Vec<&str> {
     run.stderr
-        .matches("stream wrapper を差し替えました")
-        .count()
+        .lines()
+        .filter(|line| line.contains("stream wrapper かフィルタを通して読み込まれた"))
+        .collect()
 }
 
-/// 標準エラー出力の、OPcache が止められたことを知らせる行の数。
-fn opcache_notices(run: &Run) -> usize {
-    run.stderr.matches("OPcache を止めました").count()
+/// 知らせる行が1つだけで、`file` を最初のファイルとして示していること。
+fn assert_one_wrapper_notice(run: &Run, file: &str) {
+    let notices = wrapper_notices(run);
+    assert_eq!(notices.len(), 1, "{}", run.stderr);
+    assert!(
+        notices[0].contains(&format!("最初に見つけたファイル: {file})")),
+        "{}",
+        notices[0]
+    );
 }
 
 fn rewriting_project(bootstrap_replaces: bool) -> Project {
@@ -980,79 +1028,33 @@ fn bootstrap_that_replaces_the_file_wrapper_gets_the_same_results_with_coverage_
 
         plain.assert_passed(3);
         assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
-        assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
-        assert_eq!(wrapper_notices(&plain), 0, "{}", plain.stderr);
-        assert_eq!(opcache_notices(&covered), 0, "{}", covered.stderr);
+        assert_one_wrapper_notice(&covered, "src/Locked.php");
+        assert_eq!(wrapper_notices(&plain).len(), 0, "{}", plain.stderr);
         covered.assert_no_ptest_paths();
     }
-}
-
-#[test]
-fn bootstrap_or_setup_that_turns_opcache_off_gets_the_same_results_with_coverage_and_one_line_on_stderr()
- {
-    let uses_twice = "#[Test] function a(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n";
-    let project = Project::new()
-        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
-        .file(
-            "tests/bootstrap.php",
-            "<?php\nini_set('opcache.enable', false);\n",
-        )
-        .file("src/twice.php", TWICE)
-        .tests("A", uses_twice)
-        .tests("B", uses_twice)
-        .tests("C", &uses_twice.replace("#[Test]", "#[Test, Isolated]"));
-
-    for workers in ["1", "3"] {
-        let plain = project.run(&["--workers", workers], &[]);
-        let covered = project.run(&["--coverage", "--workers", workers], &[]);
-
-        plain.assert_passed(3);
-        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
-        assert_eq!(opcache_notices(&covered), 1, "{}", covered.stderr);
-        assert_eq!(wrapper_notices(&covered), 0, "{}", covered.stderr);
-        assert_eq!(opcache_notices(&plain), 0, "{}", plain.stderr);
-        covered.assert_no_ptest_paths();
-    }
-
-    let setup = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests(
-            "A",
-            &format!("#[BeforeEach] function off(): void {{ ini_set('opcache.enable', 'off'); }}\n{uses_twice}"),
-        );
-
-    let plain = setup.plain();
-    let covered = setup.coverage();
-
-    plain.assert_passed(1);
-    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
-    assert_eq!(opcache_notices(&covered), 1, "{}", covered.stderr);
 }
 
 #[test]
 fn setup_of_a_test_that_replaces_the_file_wrapper_gets_the_same_results_with_coverage() {
-    let project = rewriting_project(false).tests(
+    let replaces = format!(
+        "#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); }}\n{EXTENDS_LOCKED}"
+    );
+    let in_workers = rewriting_project(false)
+        .tests("A", &replaces)
+        .tests("B", &replaces.replace("rewritten", "rewritten_too"));
+    let in_isolated = rewriting_project(false).tests(
         "A",
-        &format!(
-            "#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); }}\n{EXTENDS_LOCKED}"
-        ),
+        &replaces.replace("#[Test] function", "#[Test, Isolated] function"),
     );
 
-    let plain = project.plain();
-    let covered = project.coverage();
+    for (project, workers, passed) in [(&in_workers, "2", 2), (&in_isolated, "1", 1)] {
+        let plain = project.run(&["--workers", workers], &[]);
+        let covered = project.run(&["--coverage", "--workers", workers], &[]);
 
-    plain.assert_passed(1);
-    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
-    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
-    assert_eq!(opcache_notices(&covered), 0, "{}", covered.stderr);
-}
-
-/// 標準エラー出力の、wrapper の差し替えを見つける前に `file` が読み込まれたことを知らせる行の数。
-fn loaded_before_notices(run: &Run, file: &str) -> usize {
-    run.stderr
-        .lines()
-        .filter(|line| line.contains(file) && line.contains("差し替えを ptest が見つける前に"))
-        .count()
+        plain.assert_passed(passed);
+        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+        assert_one_wrapper_notice(&covered, "src/Locked.php");
+    }
 }
 
 /// 前準備で `file` の stream wrapper を `class` に差し替えるテストファイル。`class` は、開かれたパスを
@@ -1075,7 +1077,7 @@ fn wrapper_test_file(class: &str, open: &str, tests: &str) -> String {
 }
 
 #[test]
-fn exception_that_the_wrapper_of_the_user_throws_at_the_check_of_ptest_does_not_reach_the_test() {
+fn wrapper_of_the_user_that_throws_on_unexpected_files_gets_the_same_results_with_coverage() {
     let project = Project::new().file("src/twice.php", TWICE).tests(
         "A",
         &wrapper_test_file(
@@ -1097,12 +1099,11 @@ fn exception_that_the_wrapper_of_the_user_throws_at_the_check_of_ptest_does_not_
         covered.stdout,
         covered.stderr
     );
-    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
     covered.assert_no_ptest_paths();
 }
 
 #[test]
-fn the_wrapper_of_the_user_sees_one_access_from_ptest_and_it_is_the_check() {
+fn the_wrapper_of_the_user_sees_the_same_accesses_with_and_without_coverage() {
     let project = Project::new().file("src/twice.php", TWICE).tests(
         "A",
         &wrapper_test_file(
@@ -1122,202 +1123,20 @@ fn the_wrapper_of_the_user_sees_one_access_from_ptest_and_it_is_the_check() {
     let covered = project.coverage();
 
     assert_eq!(message(&plain), "[\"A.php\"]");
-    assert_eq!(
-        message(&covered),
-        "[\"ptest.php\",\"A.php\"]",
-        "{}",
-        covered.stderr
-    );
-}
-
-#[test]
-fn test_with_open_basedir_set_sees_no_warning_nor_last_error_from_the_check_of_ptest() {
-    let project = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests(
-            "A",
-            "final class S { public static array $errs = []; }\n\
-             #[BeforeEach] function narrow(): void { S::$errs = []; set_error_handler(function ($n, $m) { S::$errs[] = $m; return true; }); ini_set('open_basedir', __DIR__ . PATH_SEPARATOR . dirname(__DIR__) . '/src'); error_clear_last(); }\n\
-             #[Test, Isolated] function nothing_reported(): void { $last = error_get_last(); restore_error_handler(); assert_eq([[], null], [S::$errs, $last]); }\n\
-             #[Test] function same_in_a_worker(): void { $last = error_get_last(); restore_error_handler(); assert_eq([[], null], [S::$errs, $last]); }\n",
-        );
-
-    let plain = project.plain();
-    let covered = project.coverage();
-
-    plain.assert_passed(2);
-    assert_eq!(
-        plain.results(),
-        covered.results(),
-        "{}{}",
-        covered.stdout,
-        covered.stderr
-    );
-    assert_eq!(wrapper_notices(&covered), 0, "{}", covered.stderr);
-}
-
-#[test]
-fn check_that_cannot_open_its_file_because_descriptors_ran_out_keeps_the_instrumented_code_on() {
-    let project = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        "final class Fd { public static array $h = []; }\n\
-         #[Test] function a_runs_out(): void { while (($h = @fopen('/dev/null', 'r')) !== false) { Fd::$h[] = $h; } error_clear_last(); assert_true(count(Fd::$h) > 10); }\n\
-         #[Test] function b_later(): void { $last = error_get_last(); Fd::$h = []; require dirname(__DIR__) . '/src/twice.php'; assert_eq([null, 4], [$last, \\twice(2)]); }\n",
-    );
-
-    let plain = project.run_with_file_limit(256, &["--workers", "1"]);
-    let covered = project.run_with_file_limit(256, &["--coverage", "--workers", "1"]);
-
-    plain.assert_passed(2);
-    assert_eq!(
-        plain.results(),
-        covered.results(),
-        "{}{}",
-        covered.stdout,
-        covered.stderr
-    );
-    assert_eq!(covered.stderr, "");
-    assert_eq!(
-        covered.covered("T\\A\\b_later"),
-        vec![place("src/twice.php", 4)]
-    );
-}
-
-#[test]
-fn wrapper_replaced_or_opcache_turned_off_in_the_body_of_the_last_test_is_noticed() {
-    let replaces_in_body = |isolated: bool| {
-        let attribute = if isolated {
-            "#[Test, Isolated]"
-        } else {
-            "#[Test]"
-        };
-        format!(
-            "{attribute} function rewritten(): void {{\n\
-             \\replace_file_wrapper();\n\
-             require_once __DIR__ . '/../src/Locked.php';\n\
-             assert_false((new \\ReflectionClass(\\App\\Locked::class))->isFinal());\n\
-             }}\n"
-        )
-    };
-    for isolated in [false, true] {
-        let project = rewriting_project(false).tests("A", &replaces_in_body(isolated));
-
-        let covered = project.coverage();
-
-        assert_eq!(
-            wrapper_notices(&covered),
-            1,
-            "isolated: {isolated}\n{}",
-            covered.stderr
-        );
-        assert_eq!(
-            loaded_before_notices(&covered, "src/Locked.php"),
-            1,
-            "{}",
-            covered.stderr
-        );
-    }
-
-    let turns_off = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        "#[Test] function off(): void { ini_set('opcache.enable', '0'); assert_true(true); }\n",
-    );
-
-    let covered = turns_off.coverage();
-
-    covered.assert_passed(1);
-    assert_eq!(opcache_notices(&covered), 1, "{}", covered.stderr);
-}
-
-#[test]
-fn source_file_loaded_after_the_wrapper_is_replaced_and_before_the_next_check_is_named_once_on_stderr()
- {
-    let locked = "require __DIR__ . '/../src/Locked.php';\n";
-    let in_bootstrap = Project::new()
-        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
-        .file(
-            "tests/bootstrap.php",
-            &format!("<?php\nrequire __DIR__ . '/wrapper.php';\nreplace_file_wrapper();\n{locked}"),
-        )
-        .file("tests/wrapper.php", REWRITING_WRAPPER)
-        .file("src/Locked.php", LOCKED)
-        .tests("A", EXTENDS_LOCKED)
-        .tests("B", EXTENDS_LOCKED)
-        .tests(
-            "C",
-            &EXTENDS_LOCKED.replace(
-                "#[Test] function rewritten",
-                "#[Test, Isolated] function rewritten",
-            ),
-        );
-    let in_test_file = rewriting_project(false).tests(
-        "A",
-        &format!("\\replace_file_wrapper();\n{locked}{EXTENDS_LOCKED}"),
-    );
-    let in_setup = rewriting_project(false).tests(
-        "A",
-        &format!(
-            "#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); require_once __DIR__ . '/../src/Locked.php'; }}\n{EXTENDS_LOCKED}"
-        ),
-    );
-
-    for (project, workers) in [
-        (&in_bootstrap, "1"),
-        (&in_bootstrap, "3"),
-        (&in_test_file, "1"),
-        (&in_setup, "1"),
-    ] {
-        let plain = project.run(&["--workers", workers], &[]);
-        let covered = project.run(&["--coverage", "--workers", workers], &[]);
-
-        assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
-        assert_eq!(
-            loaded_before_notices(&covered, "src/Locked.php"),
-            1,
-            "{}",
-            covered.stderr
-        );
-        assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
-        assert_eq!(plain.stderr, "");
-        covered.assert_no_ptest_paths();
-    }
-}
-
-#[test]
-fn source_file_loaded_before_the_wrapper_is_replaced_in_an_earlier_step_is_not_named() {
-    let project = with_autoload(Project::new())
-        .file(
-            "tests/bootstrap.php",
-            &format!("{AUTOLOAD}\nrequire __DIR__ . '/wrapper.php';\nrequire __DIR__ . '/../src/twice.php';\n"),
-        )
-        .file("tests/wrapper.php", REWRITING_WRAPPER)
-        .file("src/twice.php", TWICE)
-        .file("src/Locked.php", LOCKED)
-        .tests(
-            "A",
-            &format!("#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); }}\n{EXTENDS_LOCKED}"),
-        );
-
-    let covered = project.coverage();
-
-    covered.assert_passed(1);
-    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
-    assert_eq!(
-        loaded_before_notices(&covered, "src/"),
-        0,
-        "{}",
-        covered.stderr
-    );
+    assert_eq!(message(&covered), message(&plain), "{}", covered.stderr);
 }
 
 /// 設定の `php` を、`script` の後で php を起動するスクリプトにする。`script` の中では、`$*` が php に渡す引数、
-/// `$root` がプロジェクトのルート。
+/// `$root` がプロジェクトのルート。`script` の前に、ptest が渡した引数を `php-args.log` に書く。
 fn wrap_php(project: &Project, script: &str) {
     let path = project.root().join("bin/php.sh");
     fs::create_dir_all(path.parent().expect("親がある")).expect("作れる");
     fs::write(
         &path,
-        format!("#!/bin/sh\nroot=\"$(dirname \"$0\")/..\"\n{script}\nexec php \"$@\"\n"),
+        format!(
+            "#!/bin/sh\nroot=\"$(dirname \"$0\")/..\"\nprintf '%s\\n' \"$*\" >> \"$root/php-args.log\"\n{script}\nexec {} \"$@\"\n",
+            project.php().display()
+        ),
     )
     .expect("書ける");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
@@ -1334,83 +1153,6 @@ fn stopped(run: &Run) -> &Value {
     let error = run.lines.last().expect("行がある");
     assert_eq!(error["type"], "error", "{}", run.stdout);
     error
-}
-
-#[test]
-fn worker_that_finds_a_target_missing_from_the_cache_stops_the_run() {
-    let project = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
-    );
-    wrap_php(
-        &project,
-        "case \"$*\" in *worker.php*) find \"$root/.ptest\" -name '*.bin' -delete ;; esac",
-    );
-
-    let run = project.coverage();
-
-    let error = stopped(&run);
-    let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains("src/twice.php"), "{message}");
-    assert!(message.contains("中止"), "{message}");
-    assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
-    run.assert_no_ptest_paths();
-}
-
-#[test]
-fn shared_memory_of_opcache_that_fills_up_stops_the_run() {
-    let mut project = Project::new();
-    for i in 0..240 {
-        project = project.file(
-            &format!("src/f{i}.php"),
-            &format!("<?php\nfunction f{i}(): int\n{{\n    return {i};\n}}\n"),
-        );
-    }
-    let project = project.tests(
-        "A",
-        "#[Test] function loads(): void {\n\
-         foreach (glob(__DIR__ . '/../src/*.php') as $file) { require_once $file; }\n\
-         assert_eq(1, \\f1());\n\
-         }\n\
-         #[Test] function next(): void { assert_true(true); }\n",
-    );
-
-    let plain = project.plain();
-    let run = project.run(&["--coverage"], &[("PTEST_OPCACHE_MAX_FILES", "200")]);
-
-    plain.assert_passed(2);
-    let error = stopped(&run);
-    let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains("満杯"), "{message}");
-    assert_eq!(
-        run.lines.iter().filter(|l| l["type"] == "test").count(),
-        0,
-        "{}",
-        run.stdout
-    );
-}
-
-#[test]
-fn php_with_opcache_that_cannot_start_stops_the_run_with_what_php_wrote() {
-    let project = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-    wrap_php(
-        &project,
-        "case \"$*\" in *opcache.enable=1*worker.php*) echo 'Fatal Error Unable to allocate shared memory segment' >&2; exit 254 ;; esac",
-    );
-
-    let plain = project.plain();
-    let run = project.coverage();
-
-    plain.assert_passed(1);
-    let error = stopped(&run);
-    let message = error["message"].as_str().expect("文字列");
-    assert!(
-        message.contains("Unable to allocate shared memory segment"),
-        "{message}"
-    );
-    assert!(message.contains("254"), "{message}");
 }
 
 #[test]
@@ -1470,6 +1212,7 @@ fn source_files_that_the_auto_prepend_file_of_the_user_loads_run_instrumented() 
              #[Test] function returned(): void { assert_eq(1, ($GLOBALS['conf'])()); }\n",
         );
     let prepend = project.root().join("prepend.php");
+    let project = project.tests("S", &prepend_setting_test(&prepend.display().to_string()));
     wrap_php(
         &project,
         &format!("set -- -d auto_prepend_file='{}' \"$@\"", prepend.display()),
@@ -1478,8 +1221,9 @@ fn source_files_that_the_auto_prepend_file_of_the_user_loads_run_instrumented() 
     let plain = project.plain();
     let run = project.coverage();
 
-    plain.assert_passed(2);
-    run.assert_passed(2);
+    plain.assert_passed(3);
+    run.assert_passed(3);
+    assert_no_prepend_setting_added(&project);
     assert_eq!(
         run.covered("T\\A\\declared"),
         vec![place("src/twice.php", 4)]
@@ -1491,12 +1235,13 @@ fn source_files_that_the_auto_prepend_file_of_the_user_loads_run_instrumented() 
 }
 
 #[test]
-fn coverage_with_the_opcache_of_the_user_enabled_with_another_file_cache_reaches_and_leaves_that_cache_alone()
+fn php_whose_user_settings_enable_opcache_for_the_cli_is_an_extension_error_and_gets_no_opcache_setting()
  {
     let project = Project::new().file("src/twice.php", TWICE).tests(
         "A",
         "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
     );
+    log_php_arguments(&project);
     let ini = project.logs.path().join("ini");
     let user_cache = project.logs.path().join("user-cache");
     fs::create_dir_all(&ini).expect("作れる");
@@ -1513,8 +1258,8 @@ fn coverage_with_the_opcache_of_the_user_enabled_with_another_file_cache_reaches
 
     let run = project.run(&["--coverage"], &[("PHP_INI_SCAN_DIR", &scan)]);
 
-    run.assert_passed(1);
-    assert_eq!(run.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+    assert_extension_error(&run, "opcache.enable_cli");
+    assert_no_opcache_setting_added(&project);
     assert_eq!(
         fs::read_dir(&user_cache).expect("読める").count(),
         0,
@@ -1525,6 +1270,24 @@ fn coverage_with_the_opcache_of_the_user_enabled_with_another_file_cache_reaches
         .run(&[], &[("PHP_INI_SCAN_DIR", &scan)])
         .assert_passed(1);
     assert!(fs::read_dir(&user_cache).expect("読める").count() > 0);
+}
+
+/// テストの中の `ini_get('auto_prepend_file')` が `expected` であることを確かめるテスト(`--coverage` の有無で
+/// 同じ結果になれば、値が同じである)。
+fn prepend_setting_test(expected: &str) -> String {
+    format!(
+        "#[Test] function prepend_setting(): void {{ assert_eq('{expected}', ini_get('auto_prepend_file')); }}\n"
+    )
+}
+
+/// 本体が php に、`auto_prepend_file` の設定を足していないこと(`php-args.log` に書かれた、ptest が渡した
+/// 引数で見る)。
+fn assert_no_prepend_setting_added(project: &Project) {
+    let workers = php_runs(project, "worker.php");
+    assert!(!workers.is_empty());
+    for worker in &workers {
+        assert!(!worker.contains("auto_prepend_file"), "{worker}");
+    }
 }
 
 /// 設定の `php` を、`-d auto_prepend_file=<prepend>` を付けて php を起動するスクリプトにする。`extra` は php に
@@ -1551,13 +1314,15 @@ fn auto_prepend_file_of_the_user_that_runs_source_code_gets_the_same_result_with
             "#[Test] function a(): void { $f = require __DIR__ . '/../src/conf.php'; assert_eq(1, $f()); assert_eq(1, $GLOBALS['value']); }\n",
         );
     let prepend = project.root().join("prepend.php");
+    let project = project.tests("S", &prepend_setting_test(&prepend.display().to_string()));
     use_auto_prepend(&project, &prepend.display().to_string(), "");
 
     let plain = project.plain();
     let run = project.coverage();
 
-    plain.assert_passed(1);
-    run.assert_passed(1);
+    plain.assert_passed(2);
+    run.assert_passed(2);
+    assert_no_prepend_setting_added(&project);
     assert_eq!(run.covered("T\\A\\a"), vec![place("src/conf.php", 3)]);
 }
 
@@ -1566,16 +1331,30 @@ fn auto_prepend_file_of_the_user_runs_once_in_every_process_before_the_bootstrap
     let log = "file_put_contents(dirname(__DIR__) . '/order.log', '%s ' . getmypid() . \"\\n\", FILE_APPEND);";
     let project = Project::new()
         .file("src/twice.php", TWICE)
-        .file("prepend.php", &format!("<?php\n{}\n", log.replace("dirname(__DIR__)", "__DIR__").replace("%s", "prepend")))
+        .file(
+            "prepend.php",
+            &format!(
+                "<?php\n{}\n",
+                log.replace("dirname(__DIR__)", "__DIR__")
+                    .replace("%s", "prepend")
+            ),
+        )
         .file("ptest.toml", "")
-        .file("tests/bootstrap.php", &format!("<?php\n{}\n", log.replace("%s", "bootstrap")))
-        .tests(
-            "A",
-            "#[Test] function crashes(): void { exit(3); }\n\
-             #[Test] function after(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n\
-             #[Test, Isolated] function alone(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+        .file(
+            "tests/bootstrap.php",
+            &format!("<?php\n{}\n", log.replace("%s", "bootstrap")),
         );
     let prepend = project.root().join("prepend.php");
+    // テストファイルを1つにする(ワーカーが1つだけ起動して作り直され、#[Isolated] のプロセスが1つ起動する)
+    let project = project.tests(
+        "A",
+        &format!(
+            "#[Test] function crashes(): void {{ exit(3); }}\n\
+             #[Test] function after(): void {{ require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }}\n\
+             #[Test, Isolated] function alone(): void {{ require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }}\n{}",
+            prepend_setting_test(&prepend.display().to_string())
+        ),
+    );
     use_auto_prepend(&project, &prepend.display().to_string(), "");
     let toml = fs::read_to_string(project.root().join("ptest.toml")).expect("読める");
     fs::write(
@@ -1586,7 +1365,8 @@ fn auto_prepend_file_of_the_user_runs_once_in_every_process_before_the_bootstrap
 
     let run = project.coverage();
 
-    assert_eq!(run.summary()["passed"], 2, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["passed"], 3, "{}{}", run.stdout, run.stderr);
+    assert_no_prepend_setting_added(&project);
     let text = fs::read_to_string(project.root().join("order.log")).expect("読める");
     let mut by_process: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in text.lines() {
@@ -1620,7 +1400,8 @@ fn relative_auto_prepend_file_is_found_through_the_include_path_with_coverage() 
         .tests(
             "A",
             "#[Test] function a(): void { assert_eq(1, ($GLOBALS['conf'])()); assert_eq(realpath(__DIR__ . '/../lib/prepend.php'), $GLOBALS['where']); }\n",
-        );
+        )
+        .tests("S", &prepend_setting_test("prepend.php"));
     let lib = project.root().join("lib");
     use_auto_prepend(
         &project,
@@ -1631,8 +1412,9 @@ fn relative_auto_prepend_file_is_found_through_the_include_path_with_coverage() 
     let plain = project.plain();
     let run = project.coverage();
 
-    plain.assert_passed(1);
-    run.assert_passed(1);
+    plain.assert_passed(2);
+    run.assert_passed(2);
+    assert_no_prepend_setting_added(&project);
     assert_eq!(run.covered("T\\A\\a"), vec![place("src/conf.php", 3)]);
 }
 
@@ -1655,20 +1437,7 @@ fn missing_auto_prepend_file_stops_the_run_with_and_without_coverage_with_the_me
         );
     }
     run.assert_no_ptest_paths();
-}
-
-#[test]
-fn project_without_an_auto_prepend_file_gets_no_prepend_setting_with_coverage() {
-    let project = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-    log_php_arguments(&project);
-
-    project.coverage().assert_passed(1);
-
-    for worker in php_runs(&project, "worker.php") {
-        assert!(!worker.contains("auto_prepend_file"), "{worker}");
-    }
+    assert_no_prepend_setting_added(&project);
 }
 
 #[test]
@@ -1766,48 +1535,6 @@ fn child_class_whose_parent_has_two_variants_in_the_sources_runs_with_coverage()
 }
 
 #[test]
-fn source_file_whose_modification_time_is_zero_stops_the_run_with_the_cause_and_the_remedy() {
-    let project = Project::new()
-        .file("src/old.php", TWICE)
-        .file("src/twice.php", TWICE)
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-    fs::File::options()
-        .write(true)
-        .open(project.root().join("src/old.php"))
-        .expect("開ける")
-        .set_modified(std::time::UNIX_EPOCH)
-        .expect("更新時刻を変えられる");
-
-    let run = project.coverage();
-
-    let error = stopped(&run);
-    let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains("src/old.php"), "{message}");
-    assert!(message.contains("更新時刻が 0"), "{message}");
-    assert!(message.contains("touch"), "{message}");
-    run.assert_no_ptest_paths();
-}
-
-#[test]
-fn source_file_whose_name_is_too_long_for_the_cache_stops_the_run_with_the_cause() {
-    let long = format!("src/{}.php", "a".repeat(248));
-    let fits = format!("src/{}.php", "b".repeat(247));
-    let project = Project::new()
-        .file(&long, TWICE)
-        .file(&fits, TWICE)
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-
-    let run = project.coverage();
-
-    let error = stopped(&run);
-    let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains(&long), "{message}");
-    assert!(!message.contains(&fits), "{message}");
-    assert!(message.contains("名前が長すぎ"), "{message}");
-    run.assert_no_ptest_paths();
-}
-
-#[test]
 fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_run() {
     let project = Project::new()
         .file("src/twice.php", TWICE)
@@ -1859,61 +1586,12 @@ fn bootstrap_or_test_file_that_only_unregisters_the_file_wrapper_gets_the_same_r
             covered.stderr
         );
         assert_eq!(plain.code, covered.code);
-        assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
     }
-    // 外されたのを見つけた後は、wrapper が戻されても、そのプロセスでは計装済みのコードを使わない
+    // wrapper が戻された後に読み込んだファイルは、計装済みのコードで実行される
     assert_eq!(
         in_test_file.coverage().covered("T\\A\\restores_and_loads"),
-        Vec::new()
+        vec![place("src/twice.php", 4)]
     );
-}
-
-#[test]
-fn test_that_narrows_open_basedir_is_not_taken_for_one_that_replaced_the_file_wrapper() {
-    let project = Project::new()
-        .file("src/late.php", "<?php\nfunction late_value(): int\n{\n    return 3;\n}\n")
-        .tests(
-            "A",
-            "#[Test] function a_narrows(): void {\n\
-             $root = realpath(__DIR__ . '/..');\n\
-             ini_set('open_basedir', $root . '/src' . PATH_SEPARATOR . $root . '/tests');\n\
-             assert_true(true);\n\
-             }\n\
-             #[Test] function b_loads_after(): void { require __DIR__ . '/../src/late.php'; assert_eq(3, \\late_value()); }\n",
-        );
-
-    let plain = project.run(&["--workers", "1"], &[]);
-    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
-
-    plain.assert_passed(2);
-    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
-    assert_eq!(wrapper_notices(&covered), 0, "{}", covered.stderr);
-    assert_eq!(
-        covered.covered("T\\A\\b_loads_after"),
-        vec![place("src/late.php", 4)]
-    );
-}
-
-#[test]
-fn php_that_makes_the_cache_and_cannot_start_stops_the_run_with_what_php_wrote() {
-    let project = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-    wrap_php(
-        &project,
-        "case \"$*\" in *prime.php*) echo 'Fatal Error Unable to allocate shared memory segment' >&2; exit 254 ;; esac",
-    );
-
-    let run = project.coverage();
-
-    let error = stopped(&run);
-    let message = error["message"].as_str().expect("文字列");
-    assert!(
-        message.contains("Unable to allocate shared memory segment"),
-        "{message}"
-    );
-    assert!(message.contains("254"), "{message}");
-    assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
 }
 
 #[test]
@@ -2028,74 +1706,6 @@ fn source_file_saved_in_the_second_the_run_starts_and_rewritten_by_a_test_runs_i
 }
 
 #[test]
-fn source_file_dated_in_the_future_does_not_stop_the_wait_for_one_saved_in_the_second_the_run_starts()
- {
-    for round in 0..2 {
-        let project = Project::new()
-            .file(
-                "src/other.php",
-                "<?php\nfunction other(): int\n{\n    return 1;\n}\n",
-            )
-            .tests("A", REWRITES_CONF);
-        fs::File::options()
-            .write(true)
-            .open(project.root().join("src/other.php"))
-            .expect("開ける")
-            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_893_456_000))
-            .expect("更新時刻を変えられる");
-        just_after_a_second_begins();
-        let project = project.file("src/conf.php", SWAPPED_CONF);
-
-        let run = project.coverage();
-
-        assert_eq!(
-            run.code,
-            Some(0),
-            "round {round}: {}{}",
-            run.stdout,
-            run.stderr
-        );
-    }
-}
-
-#[test]
-fn run_whose_source_files_are_old_does_not_wait_for_the_second_to_end() {
-    let project = Project::new()
-        .file("src/conf.php", SWAPPED_CONF)
-        .tests("A", REWRITES_CONF);
-    age(&project, &["src/conf.php"], 10);
-    let fresh = Project::new()
-        .file("src/conf.php", SWAPPED_CONF)
-        .tests("A", REWRITES_CONF);
-
-    project.coverage().assert_passed(1);
-    fresh.coverage().assert_passed(1);
-
-    let names = |project: &Project| -> Vec<String> {
-        fs::read_dir(project.root().join(".ptest/coverage"))
-            .expect("読める")
-            .map(|e| {
-                e.expect("読める")
-                    .file_name()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect()
-    };
-    // 待つかどうかは、ファイルシステムの時計を読むために書くファイルがあるかで分かる
-    assert!(
-        !names(&project).contains(&"clock".to_owned()),
-        "{:?}",
-        names(&project)
-    );
-    assert!(
-        names(&fresh).contains(&"clock".to_owned()),
-        "{:?}",
-        names(&fresh)
-    );
-}
-
-#[test]
 fn message_of_a_failed_assert_with_a_closure_in_its_arguments_is_the_same_with_and_without_coverage()
  {
     let project = Project::new()
@@ -2155,25 +1765,6 @@ fn ticks_of_a_source_file_with_a_ticks_declaration_are_counted_the_same_with_and
     );
     assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
     assert_eq!(covered.covered("T\\A\\counts"), Vec::new());
-}
-
-#[test]
-fn opcache_turned_off_in_the_collection_at_the_end_of_a_worker_is_noticed() {
-    let project = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { ini_set('opcache.enable', '0'); } }\n\
-         #[Test] function warm(): void { assert_true(true); }\n\
-         #[Test] function leaves(): void { new Loop(); assert_true(true); }\n",
-    );
-
-    let run = project.run(
-        &["--coverage", "--workers", "1"],
-        &[("PTEST_COLLECT_LIMITS", "0:0:1")],
-    );
-
-    run.assert_passed(2);
-    assert_eq!(run.summary()["collections_skipped"], true, "{}", run.stdout);
-    assert_eq!(opcache_notices(&run), 1, "{}", run.stderr);
 }
 
 #[test]

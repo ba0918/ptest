@@ -24,7 +24,8 @@ use crate::php_version::SyntaxVersion;
 /// 通過記録を受けるクラス(名前空間込み、先頭の `\` なし)。
 pub const RECORD_CLASS: &str = "Ptest\\Internal\\Coverage";
 
-/// 通過記録を受ける、[`RECORD_CLASS`] の静的プロパティ。配列で、キーは整数の [記録のキー](KeySpace)。
+/// 通過記録を受ける、[`RECORD_CLASS`] の静的プロパティ。ptest の拡張が用意する、0 のバイトを並べた文字列で、
+/// 通過記録の文は、整数の [記録のキー](KeySpace) の位置の1バイトを書き換える。
 pub const RECORD_PROPERTY: &str = "hits";
 
 /// キーが `key` の通過記録の文。改行を含まない。キーは整数のリテラルで、ファイルのパスを含まない。

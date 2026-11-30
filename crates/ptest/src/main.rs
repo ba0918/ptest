@@ -100,6 +100,7 @@ fn run_run(args: &RunArgs) -> ExitCode {
         fail_fast: args.fail_fast,
         output: Arc::new(StderrSink),
         coverage: plan.coverage.as_ref(),
+        load_extension: plan.extension.is_some_and(|e| e.load),
         coverage_report: report.as_deref(),
     };
     let mut jsonl = JsonlReporter {

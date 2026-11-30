@@ -19,14 +19,6 @@ pub const ENTRY: &str = "ptest.php";
 /// php ワーカーとして起動するファイル。書き出したディレクトリからの相対パス。
 pub const WORKER: &str = "worker.php";
 
-/// `--coverage` の実行で、計装済みのコードを OPcache のファイルキャッシュに入れるプロセスとして起動する
-/// ファイル。書き出したディレクトリからの相対パス。
-pub const PRIMER: &str = "src/prime.php";
-
-/// `--coverage` の実行で、利用者の php に auto_prepend_file があるときに、ワーカーの auto_prepend_file に
-/// するファイル。書き出したディレクトリからの相対パス。
-pub const PREPEND: &str = "src/prepend.php";
-
 /// 埋め込んだファイル。`php/` からの相対パスと内容。
 const FILES: &[(&str, &str)] = &[
     ("ptest.php", include_str!("../../../php/ptest.php")),
@@ -57,11 +49,6 @@ const FILES: &[(&str, &str)] = &[
     (
         "src/coverage.php",
         include_str!("../../../php/src/coverage.php"),
-    ),
-    ("src/prime.php", include_str!("../../../php/src/prime.php")),
-    (
-        "src/prepend.php",
-        include_str!("../../../php/src/prepend.php"),
     ),
     ("worker.php", include_str!("../../../php/worker.php")),
 ];

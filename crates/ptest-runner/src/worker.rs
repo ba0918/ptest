@@ -49,21 +49,17 @@ pub struct WorkerConfig {
     /// 返事を待つとき、眠る前に `SPIN_LIMIT` の間スピン待ちするか。本体とワーカーの両方で
     /// スピン待ちする(ワーカーには `PTEST_SPIN` で伝える)。
     pub spin: bool,
-    /// `--coverage` の実行で、php に渡す設定と、計装の対象のファイルの一覧(ワーカーには
-    /// `PTEST_COVERAGE` で伝える)。`--coverage` でなければ `None`。
+    /// `--coverage` の実行で、php に足すもの。`--coverage` でなければ `None`。
     pub coverage: Option<CoverageProcess>,
 }
 
 /// `--coverage` の実行で、ワーカーを起動するときに足すもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageProcess {
-    /// php の設定(`-d` に続ける `名前=値`)。
+    /// ptest の拡張の読み込みの指定と、拡張の設定(`-d` に続ける `名前=値`)。php の他の設定は足さない。
     pub settings: Vec<OsString>,
-    /// 計装の対象のファイルの一覧。
-    pub targets: PathBuf,
-    /// 利用者の php の `auto_prepend_file`。ptest のファイルが、通過記録を受けるクラスを定義してから読み込む
-    /// (ワーカーには `PTEST_PREPEND` で伝える)。
-    pub prepend: Option<OsString>,
+    /// 通過記録の置き場の長さ(拡張に `ptest.records` で渡したもの)。
+    pub records: u32,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -187,15 +183,6 @@ impl Worker {
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
         let expected = listener.expect(token.clone().into_bytes());
         let mut command = Process::command(config);
-        // 利用者の環境に同じ名前の変数があっても、`--coverage` の実行でなければ渡さない
-        match &config.coverage {
-            Some(coverage) => command.env("PTEST_COVERAGE", &coverage.targets),
-            None => command.env_remove("PTEST_COVERAGE"),
-        };
-        match config.coverage.as_ref().and_then(|c| c.prepend.as_ref()) {
-            Some(prepend) => command.env("PTEST_PREPEND", prepend),
-            None => command.env_remove("PTEST_PREPEND"),
-        };
         let mut child = command
             .env("PTEST_WORKER", number.to_string())
             .env("PTEST_CONNECT", listener.address().to_string())
@@ -329,7 +316,7 @@ impl Worker {
             }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
-        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::CoverageOff(_));
+        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::CoverageSkipped { .. });
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;
@@ -488,9 +475,7 @@ impl Stopper {
 }
 
 /// php のプロセスを起動するコマンド。ワーカー、`#[Isolated]` のテストのプロセス、`--coverage` の実行の前に
-/// キャッシュを作るプロセスで共通にする(OPcache のファイルキャッシュは、php の構成ごとに分かれるので、
-/// キャッシュを作るプロセスとワーカーで、`XDEBUG_MODE` とカレントディレクトリを揃える)。`settings` は
-/// `-d` で渡す php の設定。
+/// 計装済みコードを確かめるプロセスで共通にする。`settings` は `-d` で渡す php の設定。
 pub(crate) fn php_command(
     php: &str,
     root: &Path,

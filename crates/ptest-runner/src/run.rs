@@ -3,7 +3,6 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
-use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
@@ -21,7 +20,7 @@ use crate::coverage::{self, KeyMap, Setup};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{CaseResult, CasesRequest, CoverageOff, Failure, NoticeKind, TestRequest};
+use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -129,6 +128,8 @@ pub struct RunOptions<'a> {
     pub output: Arc<dyn OutputSink>,
     /// `--coverage` の実行で計装するもの。`--coverage` でなければ `None`。
     pub coverage: Option<&'a CoveragePlan>,
+    /// `--coverage` の実行で、ワーカーに ptest の拡張の読み込みの指定(`-d extension=ptest`)を足すか。
+    pub load_extension: bool,
     /// 検査用: テストごとの通過記録を書き出すファイル。1行がテスト1件で、テストの ID の後に、タブで
     /// 区切って `ファイル:行` を並べる。カバレッジの保存ができるまで、本体に届いた内容を確かめるのに使う。
     pub coverage_report: Option<&'a Path>,
@@ -156,10 +157,7 @@ pub fn run(
         output: Arc::clone(&options.output),
         keys: None,
         report: None,
-        opcache_told: false,
-        wrapper_told: false,
-        loaded_told: HashSet::new(),
-        targets: HashMap::new(),
+        skipped_told: false,
         bootstrap: options
             .config
             .bootstrap
@@ -216,12 +214,10 @@ pub fn run(
                     root: options.root,
                     plan,
                     php: &options.config.php,
-                    xdebug_mode: xdebug_mode.as_deref(),
-                    library: &library,
-                    processes: options.workers.get().min(jobs.len()),
+                    load_extension: options.load_extension,
+                    processes: options.workers.get(),
                 })?;
                 state.keys = Some(prepared.keys);
-                state.targets = prepared.targets;
                 if let Some(path) = options.coverage_report {
                     state.report = Some(BufWriter::new(File::create(path).map_err(|error| {
                         Problem::new(
@@ -348,15 +344,9 @@ struct State<'a> {
     keys: Option<KeyMap>,
     /// `RunOptions::coverage_report` に書き出すもの。
     report: Option<BufWriter<File>>,
-    /// テストか準備ファイルが、OPcache を止めたことと、`file` の stream wrapper を差し替えたことを、標準
-    /// エラー出力に出したか。それぞれ実行ごとに1回だけ出す。
-    opcache_told: bool,
-    wrapper_told: bool,
-    /// wrapper の差し替えを見つける前に読み込まれたことを、標準エラー出力に出したファイル。ファイルごとに
-    /// 実行1回につき1回だけ出す。
-    loaded_told: HashSet<PathBuf>,
-    /// `--coverage` の実行で、計装の対象のファイルの実体のパスから、出力に使う形のパスを引く表。
-    targets: HashMap<PathBuf, PathBuf>,
+    /// 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれて、計装されないまま実行された
+    /// ことを、標準エラー出力に出したか。実行ごとに1回だけ出す。
+    skipped_told: bool,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -480,42 +470,16 @@ impl State<'_> {
                 }
                 self.reporter.test(&outcome);
             }
-            Event::CoverageOff { worker, cause } => {
-                let (told, line) = match &cause {
-                    CoverageOff::OpcacheDisabled => (
-                        &mut self.opcache_told,
-                        "ptest: テストか準備ファイルが、OPcache を止めました(opcache.enable)。止めた後に\
-                         読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n",
-                    ),
-                    CoverageOff::WrapperReplaced { .. } => (
-                        &mut self.wrapper_told,
-                        "ptest: テストか準備ファイルが、file の stream wrapper を差し替えました。差し替えた後に\
-                         読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n",
-                    ),
-                };
-                if !*told {
-                    *told = true;
+            Event::CoverageSkipped { worker, file } => {
+                if !self.skipped_told {
+                    self.skipped_told = true;
+                    let line = format!(
+                        "ptest: 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読み込まれたので、\
+                         計装されないまま実行されました(最初に見つけたファイル: {})。そのファイルで通った行は、\
+                         カバレッジに入りません\n",
+                        path_text(&self.paths.display(&file))
+                    );
                     self.output.write(worker, line.as_bytes());
-                }
-                if let CoverageOff::WrapperReplaced { loaded } = cause {
-                    // ワーカーは、読み込まれたファイルを全て送る。計装の対象のものだけを出す
-                    for file in loaded {
-                        use std::os::unix::ffi::OsStrExt;
-                        let real = Path::new(std::ffi::OsStr::from_bytes(&file));
-                        let Some(path) = self.targets.get(real).cloned() else {
-                            continue;
-                        };
-                        if !self.loaded_told.insert(path.clone()) {
-                            continue;
-                        }
-                        let line = format!(
-                            "ptest: {} は、file の stream wrapper の差し替えを ptest が見つける前に初めて読み込まれた\
-                             ので、差し替えた wrapper を通らずに、計装済みのコードで実行されました(差し替えより\
-                             前に読み込まれた場合も含みます)\n",
-                            path_text(&path)
-                        );
-                        self.output.write(worker, line.as_bytes());
-                    }
                 }
             }
             Event::Notice {
@@ -670,7 +634,7 @@ impl State<'_> {
             ),
             StopReason::Coverage(message) => (
                 format!(
-                    "{}。計装されないコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",
+                    "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",
                     bytes_text(&self.paths.relative_in(message))
                 ),
                 stopped.output.clone().unwrap_or_default(),

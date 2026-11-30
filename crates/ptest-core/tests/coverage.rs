@@ -16,6 +16,23 @@ fn write(root: &Path, relative: &str, text: impl AsRef<[u8]>) {
     fs::write(path, text).expect("ファイルを書ける");
 }
 
+/// ptest の拡張が読み込まれている php のふりをするコマンド(拡張の確認の問い合わせにだけ答える)。
+fn php_with_ptest() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/php/with_ptest")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// `ptest.toml` を、設定の `php` を [`php_with_ptest`] にして、`extra` を足して書く。
+fn config(root: &Path, extra: &str) {
+    write(
+        root,
+        "ptest.toml",
+        format!("php = \"{}\"\n{extra}", php_with_ptest()),
+    );
+}
+
 /// テストが1件あるプロジェクト。
 fn project() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
@@ -24,6 +41,7 @@ fn project() -> tempfile::TempDir {
         "tests/a.php",
         "<?php\nuse Ptest\\Test;\n#[Test] function a(): void {}\n",
     );
+    config(dir.path(), "");
     dir
 }
 
@@ -102,29 +120,53 @@ fn files_of_the_sources_are_instrumented_with_the_lines_and_keys_that_do_not_ove
 }
 
 #[test]
-fn modification_time_of_a_target_is_the_one_of_its_file() {
+fn length_and_hash_of_a_target_are_those_of_the_content_that_was_instrumented() {
     let dir = project();
     write(dir.path(), "src/a.php", FUNCTION);
-    let file = fs::File::options()
-        .write(true)
-        .open(dir.path().join("src/a.php"))
-        .unwrap();
-    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-    file.set_modified(past).unwrap();
 
     let targets = targets(dir.path());
 
-    assert_eq!(targets[0].mtime, 1_600_000_000);
+    assert_eq!(targets[0].original.length, FUNCTION.len() as u64);
+    assert_eq!(
+        targets[0].original.hash,
+        ptest_core::xxh64::xxh64(FUNCTION.as_bytes())
+    );
+}
+
+#[test]
+fn extension_that_php_cannot_use_is_reported_with_the_syntax_errors_of_the_sources_and_only_with_coverage()
+ {
+    let dir = project();
+    let php = dir.path().join("no-ptest");
+    fs::write(
+        &php,
+        "#!/bin/sh\ncase \"$*\" in *ptest-extension-probe*) exit 0 ;; esac\nexec php \"$@\"\n",
+    )
+    .expect("書ける");
+    fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    write(
+        dir.path(),
+        "ptest.toml",
+        format!("php = \"{}\"\n", php.display()),
+    );
+    write(dir.path(), "src/broken.php", "<?php\n$a = ;\n");
+
+    let without = plan_run(dir.path(), cpus(), &[], None, false);
+    let found = problems(dir.path());
+
+    assert!(without.is_ok(), "{:?}", without.err());
+    let kinds: Vec<ProblemKind> = found.iter().map(|p| p.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![ProblemKind::Extension, ProblemKind::Syntax],
+        "{found:?}"
+    );
 }
 
 #[test]
 fn test_files_the_bootstrap_vendor_and_the_ptest_directory_in_the_sources_are_not_instrumented() {
     let dir = project();
-    write(
-        dir.path(),
-        "ptest.toml",
-        "sources = [\".\"]\nbootstrap = \"boot.php\"\n",
-    );
+    config(dir.path(), "sources = [\".\"]\nbootstrap = \"boot.php\"\n");
     write(dir.path(), "boot.php", FUNCTION);
     write(dir.path(), "lib.php", FUNCTION);
     write(dir.path(), "tests/helper.php", FUNCTION);
@@ -306,7 +348,7 @@ fn syntax_errors_of_the_sources_are_reported_with_the_other_errors_of_the_tests(
 #[test]
 fn file_both_in_the_tests_and_the_sources_with_a_syntax_error_is_reported_once() {
     let dir = project();
-    write(dir.path(), "ptest.toml", "sources = [\"tests\"]\n");
+    config(dir.path(), "sources = [\"tests\"]\n");
     write(dir.path(), "tests/broken.php", "<?php\n$a = ;\n");
 
     let found = problems(dir.path());

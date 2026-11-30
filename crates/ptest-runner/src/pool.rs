@@ -22,8 +22,7 @@ use ptest_core::problem::path_text;
 
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, CasesRequest, Command, CoverageOff, Failure, FailureKind, Notice, Place, Reply,
-    TestRequest,
+    CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
 };
 use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
 
@@ -99,10 +98,10 @@ pub enum Event {
         running: Option<Running>,
         notice: Notice,
     },
-    /// `--coverage` の実行で、`worker` 番のワーカー(`#[Isolated]` のテストのプロセスを含む)が、テストか
-    /// 準備ファイルが OPcache を止めたか `file` の stream wrapper を差し替えたのを見つけ、その後に読み込む
-    /// ファイルに計装済みのコードを使わなくなった。
-    CoverageOff { worker: usize, cause: CoverageOff },
+    /// `--coverage` の実行で、`worker` 番のワーカー(`#[Isolated]` のテストのプロセスを含む)で、計装の
+    /// 対象のファイルが、利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行された。
+    /// `file` は、そのプロセスで最初に見つけたファイルの実体のパス。
+    CoverageSkipped { worker: usize, file: Vec<u8> },
 }
 
 /// 実行を続けられなくなった。
@@ -135,7 +134,8 @@ pub enum StopReason {
     Unrecoverable(Vec<u8>),
     /// ワーカーが、その場面で来るはずのない返事をした。
     Unexpected(String),
-    /// `--coverage` の実行で、ワーカーが計装済みのコードを実行できなくなった。
+    /// `--coverage` の実行で、ワーカーが計装済みのコードを実行できなくなった(計装済みのコードを読めない、
+    /// 内容が違う)。
     Coverage(Vec<u8>),
 }
 
@@ -535,9 +535,9 @@ impl Driver<'_> {
                     running,
                     notice,
                 }),
-                Ok(Reply::CoverageOff(cause)) => self.event(Event::CoverageOff {
+                Ok(Reply::CoverageSkipped { file }) => self.event(Event::CoverageSkipped {
                     worker: self.number,
-                    cause,
+                    file,
                 }),
                 result => return result,
             }
@@ -620,6 +620,7 @@ impl Driver<'_> {
             fail_on_warning: config.fail_on_warning,
             fail_fast: config.fail_fast,
             isolated,
+            coverage: config.worker.coverage.as_ref().map(|c| c.records),
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = Some(worker.last_output());
@@ -663,7 +664,7 @@ impl Driver<'_> {
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)
-                | Reply::CoverageOff(_)),
+                | Reply::CoverageSkipped { .. }),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -842,6 +843,11 @@ impl Driver<'_> {
                     current.loaded = Some(file);
                     return Ok(Loaded::Worker(&mut live.insert(current).worker));
                 }
+                Ok(Reply::CoverageUnavailable { message }) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.stopped(None, StopReason::Coverage(message)));
+                }
                 Ok(Reply::LoadFailed { failures, .. }) if !failures.is_empty() && !reloaded => {
                     // 前のテストのデストラクタが読み込みを止めたのかもしれない。その失敗を前の結果に足し、
                     // そのデストラクタの無い新しいワーカーで読み込み直す
@@ -895,8 +901,7 @@ impl Driver<'_> {
                     | Reply::Mismatch { .. }
                     | Reply::Unrecoverable { .. }
                     | Reply::Notice(_)
-                    | Reply::CoverageUnavailable { .. }
-                    | Reply::CoverageOff(_)),
+                    | Reply::CoverageSkipped { .. }),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1276,7 +1281,7 @@ impl Driver<'_> {
                 | Reply::Loaded
                 | Reply::LoadFailed { .. }
                 | Reply::Notice(_)
-                | Reply::CoverageOff(_)) => {
+                | Reply::CoverageSkipped { .. }) => {
                     return Err(self.unexpected(Some(running(progress)), &reply));
                 }
             }

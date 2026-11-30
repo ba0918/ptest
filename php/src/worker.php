@@ -377,9 +377,6 @@ final class Worker
     /** `--coverage` の実行か。そうなら、テストごとに通過記録を本体に送る。 */
     public static bool $coverage = false;
 
-    /** `--coverage` の実行で、本体が書いた計装の対象のファイルの一覧。 */
-    private static string $targets = '';
-
     /** 読み込みを止める PHP のエラーの種類。 */
     private const FATAL = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
 
@@ -390,13 +387,8 @@ final class Worker
         $separator = (string) getenv('PTEST_SEPARATOR');
         $spin = getenv('PTEST_SPIN') === '1';
         Cycles::configure((string) getenv('PTEST_COLLECT_LIMITS'));
-        self::$targets = (string) getenv('PTEST_COVERAGE');
-        if (self::$targets !== '') {
-            require_once __DIR__ . '/coverage.php';
-            self::$coverage = true;
-        }
         // テストから見える環境に、やり取りの情報を残さない
-        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN', 'PTEST_COLLECT_LIMITS', 'PTEST_COVERAGE'] as $name) {
+        foreach (['PTEST_CONNECT', 'PTEST_TOKEN', 'PTEST_SEPARATOR', 'PTEST_SPIN', 'PTEST_COLLECT_LIMITS'] as $name) {
             putenv($name);
             unset($_ENV[$name], $_SERVER[$name]);
         }
@@ -464,12 +456,14 @@ final class Worker
                     if ($message['isolated']) {
                         Cycles::neverSkip();
                     }
-                    if (self::$coverage) {
-                        $missing = Coverage::check(self::$targets, Runtime::$libraryDir . 'ptest.php');
+                    if ($message['coverage'] !== null) {
+                        require_once __DIR__ . '/coverage.php';
+                        self::$coverage = true;
+                        $missing = Hits::check((int) $message['coverage']);
                         if ($missing !== null) {
-                            self::$channel->send(['type' => 'coverage_unavailable', 'message' => $missing]);
-                            break;
+                            self::coverageAbort($missing);
                         }
+                        self::checkCoverage();
                     }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
@@ -508,7 +502,7 @@ final class Worker
     {
         self::$loading = false;
         if (self::$coverage) {
-            self::checkCoverageOff(true);
+            self::checkCoverage();
         }
         if (!self::$loadingBootstrap) {
             Cycles::outsideEnd();
@@ -522,34 +516,37 @@ final class Worker
     }
 
     /**
-     * `--coverage` の実行で、テストか準備ファイルが OPcache を止めたか、`file` の stream wrapper を差し替えて
-     * いたら、計装済みのコードを使わなくして、本体に知らせる(プロセスごとに1回)。`$afterLoad` は、準備
-     * ファイルかテストファイルを読み込んだ直後の確認か。
+     * `--coverage` の実行で、前回の確認の後に、ptest の拡張が計装済みのコードに差し替えなかったファイルを
+     * 調べる。利用者の stream wrapper かフィルタを通して読まれたファイルがあれば、本体に知らせる(プロセス
+     * ごとに1回)。計装済みのコードを読めなかったか、内容が違ったなら、本体に知らせて、結果を返さずに
+     * 終了の指示を待つ。テストの結果と、テストの外の処理の終わりの返事の前に呼ぶ。
      */
-    public static function checkCoverageOff(bool $afterLoad = false): void
+    public static function checkCoverage(): void
     {
-        $off = Coverage::turnedOff($afterLoad);
-        if ($off !== null) {
-            self::$channel->send(['type' => 'coverage_off'] + $off);
+        $skipped = Hits::skipped();
+        if ($skipped['unavailable'] !== null) {
+            self::coverageAbort($skipped['unavailable']);
+        }
+        if ($skipped['wrapper'] !== null) {
+            self::$channel->send(['type' => 'coverage_skipped', 'file' => $skipped['wrapper']]);
         }
     }
 
-    /** `--coverage` の実行で、OPcache の共有メモリが満杯になっていたら、本体に知らせて true を返す。 */
-    public static function coverageFull(Channel $channel): bool
+    /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
+    private static function coverageAbort(string $message): never
     {
-        if (!Coverage::full()) {
-            return false;
+        self::$channel->send(['type' => 'coverage_unavailable', 'message' => $message]);
+        while (self::$channel->receive()['type'] !== 'quit') {
         }
-        $channel->send([
-            'type' => 'coverage_unavailable',
-            'message' => 'OPcache の共有メモリが満杯になり、計装済みのコードを読めなくなりました',
-        ]);
-        return true;
+        exit(0);
     }
 
     public static function fileFailed(\Throwable $error): void
     {
         self::$loading = false;
+        if (self::$coverage) {
+            self::checkCoverage();
+        }
         $note = '';
         if (!self::$loadingBootstrap) {
             Cycles::forget($error);
@@ -1062,9 +1059,6 @@ final class TestFunction
         $outcome = $this->execute($arguments, $case);
         $result = $this->result($case, $outcome);
         $this->failed = $result['failures'] !== [];
-        if (isset($outcome['hits']) && Worker::coverageFull($channel)) {
-            return false;
-        }
         $channel->send($result);
         return !$outcome['restart'];
     }
@@ -1410,6 +1404,9 @@ final class TestFunction
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
         Output::none();
+        if (Worker::$coverage) {
+            Worker::checkCoverage();
+        }
         $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
     }
 
@@ -1421,7 +1418,7 @@ final class TestFunction
     public static function collectPending(Channel $channel): void
     {
         if (Worker::$coverage) {
-            Coverage::$hits = [];
+            Hits::clear();
         }
         Output::begin();
         $test = Runtime::begin();
@@ -1436,8 +1433,10 @@ final class TestFunction
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
         }
         Output::finish();
+        $hits = '';
         if (Worker::$coverage) {
-            Worker::checkCoverageOff();
+            $hits = Hits::take();
+            Worker::checkCoverage();
         }
         $channel->send([
             'type' => 'result',
@@ -1446,7 +1445,7 @@ final class TestFunction
             'duration_ns' => 0,
             'restart' => !$done,
             'handler' => null,
-            'hits' => Worker::$coverage ? Coverage::take() : '',
+            'hits' => $hits,
         ]);
     }
 
@@ -1496,7 +1495,7 @@ final class TestFunction
     {
         if (Worker::$coverage) {
             // テストの外(テストファイルの読み込み、組の値を作る処理など)で通った行は、どのテストにも入れない
-            Coverage::$hits = [];
+            Hits::clear();
         }
         Output::begin();
         $start = hrtime(true);
@@ -1522,9 +1521,6 @@ final class TestFunction
             }
             Worker::leaveIfForked();
             Errors::ensure();
-        }
-        if (Worker::$coverage) {
-            Worker::checkCoverageOff();
         }
 
         if ($setupPassed) {
@@ -1591,9 +1587,8 @@ final class TestFunction
         Output::finish();
         $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
         if (Worker::$coverage) {
-            // テストの本体や片付けの中での差し替えも、後に確認する時点が無いことがあるので、ここで確かめる
-            Worker::checkCoverageOff();
-            $outcome['hits'] = Coverage::take();
+            $outcome['hits'] = Hits::take();
+            Worker::checkCoverage();
         }
         return $outcome;
     }

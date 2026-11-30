@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use check::{RunFile, SelectedTest, Selection};
 use config::Config;
 use coverage::CoveragePlan;
+use extension::ExtensionUse;
 use php_version::PhpFacts;
 use problem::Problem;
 
@@ -47,11 +48,13 @@ pub struct RunPlan {
     pub php: PhpFacts,
     /// `--coverage` の実行で計装するもの。`--coverage` でなければ `None`。
     pub coverage: Option<CoveragePlan>,
+    /// `--coverage` の実行で、ptest の拡張をワーカーにどう読み込ませるか。`--coverage` でなければ `None`。
+    pub extension: Option<ExtensionUse>,
 }
 
 /// `ptest run` の対象のファイルを求める。実行前のエラーは `ptest list` と同じ判定に、`ptest run`
 /// だけの判定を加える。`coverage`(`--coverage`)なら、`sources` のディレクトリが無いことと、計装の
-/// 対象のファイルが解析できないことも、実行前のエラーにする。
+/// 対象のファイルが解析できないことと、設定の `php` で ptest の拡張を使えないことも、実行前のエラーにする。
 pub fn plan_run(
     root: &Path,
     cpu_count: NonZeroUsize,
@@ -69,22 +72,26 @@ pub fn plan_run(
         &Selection { paths, filter },
     );
     let planned = coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax));
-    match (checked, planned) {
-        (Ok(files), None) => Ok(RunPlan {
+    let extension = coverage.then(|| extension::check(&config.php, root));
+    match (checked, planned, extension) {
+        (Ok(files), None, None) => Ok(RunPlan {
             config,
             files,
             php,
             coverage: None,
+            extension: None,
         }),
-        (Ok(files), Some(Ok(plan))) => Ok(RunPlan {
+        (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => Ok(RunPlan {
             config,
             files,
             php,
             coverage: Some(plan),
+            extension: Some(extension),
         }),
-        (checked, planned) => {
+        (checked, planned, extension) => {
             let mut problems = checked.err().unwrap_or_default();
             problems.extend(planned.and_then(Result::err).unwrap_or_default());
+            problems.extend(extension.and_then(Result::err).unwrap_or_default());
             check::sort_problems(&mut problems);
             // テストのディレクトリと sources の両方にあるファイルは、同じ誤りを1回だけ報告する
             problems.dedup();

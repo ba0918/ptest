@@ -2,146 +2,88 @@
 
 declare(strict_types=1);
 
-// `--coverage` のときだけ php ワーカーが読み込む: 通過記録を受けるクラスと、計装済みのコードを実行できるかの確認。
+// `--coverage` のときだけ php ワーカーが読み込む: 通過記録の取り出しと、ptest の拡張が計装済みのコードに差し替え
+// なかったファイルの確認。
+//
+// 通過記録の置き場は、ptest の拡張が用意するクラス `Ptest\Internal\Coverage` の静的プロパティ `$hits` で、
+// 0 のバイトを並べた文字列である。計装済みのコードは、通った行のキーの位置に `"1"` を書く
+// (`\Ptest\Internal\Coverage::$hits[キー]=1;`)。置き場はプロセスの初めに1回だけ確保されるので、ここでは
+// 作り直さず、書かれた位置だけを 0 に戻す。置き場の文字列を変数に写してから書き戻すと、php が文字列全体を
+// 複製するので、ここでは常にプロパティを直接読み書きする。
 
 namespace Ptest\Internal;
 
-/**
- * 計装済みのコードが通過記録を書くクラス(計装が埋め込む文は `\Ptest\Internal\Coverage::$hits[キー]=1;`)。
- * キーは本体がファイルと行に割り当てた整数で、テスト1件ごとに取り出して捨てる。
- */
-final class Coverage
+final class Hits
 {
-    /** @var array<int, int> 通った行のキー。 */
-    public static array $hits = [];
+    /** 前回の確認で見た、拡張の差し替えなかった回数(理由ごと)。 */
+    private static array $seen = ['wrapper' => 0, 'unreadable' => 0, 'mismatch' => 0];
 
-    /** 計装済みのコードを使えなくなったのを見つけたか(OPcache が止められた、`file` の stream wrapper が差し替えられた)。 */
-    private static bool $off = false;
-
-    /** stream wrapper の確認に開く、ptest 自身のファイル。 */
-    private static string $probe = '';
-
-
-    /** 準備ファイルかテストファイルを最後に読み込んだ時点で、読み込まれていたファイルの数。 */
-    private static int $seen = 0;
+    /** 利用者の wrapper かフィルタを通して読まれたファイルを、このプロセスで本体に知らせたか。 */
+    private static bool $told = false;
 
     /**
-     * ワーカーの起動時に、計装の対象のファイルが OPcache のファイルキャッシュにあるかを、1つだけ確かめる
-     * (全てが入ったことは、キャッシュを作るプロセスが確かめている。キャッシュは php の構成ごとの置き場に
-     * 入るので、構成が違えば1つ目で分かる)。`$targets` は、本体が書いた一覧(実体のパスと、計装したときの
-     * 更新時刻を `\0` で区切って並べたもの)。計装した後に更新時刻が変わったファイルと、無くなったファイルは、
-     * 実行の途中で書き換えられたか消されたものなので、次のファイルを確かめる。キャッシュに無ければ、その
-     * 説明を返す。
+     * 拡張が置き場を用意していて、その長さが `$records` か。違えば、その説明を返す。
      */
-    public static function check(string $targets, string $probe): ?string
+    public static function check(int $records): ?string
     {
-        self::$probe = $probe;
-        $list = @file_get_contents($targets);
-        if ($list === false) {
-            return '計装の対象のファイルの一覧を読めません';
+        if (!class_exists(Coverage::class, false)) {
+            return 'php ワーカーに、ptest の拡張が通過記録の置き場を用意していません(拡張が読み込まれていないか、対応表を受け取っていません)';
         }
-        $fields = explode("\0", $list);
-        $count = intdiv(count($fields), 2);
-        for ($i = 0; $i < $count; $i++) {
-            $path = $fields[$i * 2];
-            if (\opcache_is_script_cached_in_file_cache($path)) {
-                break;
-            }
-            $mtime = @filemtime($path);
-            if ($mtime === false || $mtime !== (int) $fields[$i * 2 + 1]) {
-                continue;
-            }
-            return "php ワーカーが、計装済みのコードを OPcache のファイルキャッシュから読めません({$path})";
+        if (strlen(Coverage::$hits) !== $records) {
+            return 'php ワーカーの通過記録の置き場の長さが、本体が渡したものと違います';
         }
-        self::$seen = count(get_included_files());
         return null;
     }
 
-    /** テスト1件の通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて取り出し、捨てる。 */
+    /** 通過記録を全て消す。 */
+    public static function clear(): void
+    {
+        $at = strpos(Coverage::$hits, '1');
+        while ($at !== false) {
+            Coverage::$hits[$at] = "\0";
+            $at = strpos(Coverage::$hits, '1', $at + 1);
+        }
+    }
+
+    /** 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて取り出し、消す。 */
     public static function take(): string
     {
-        $keys = array_keys(self::$hits);
-        self::$hits = [];
+        $keys = [];
+        $at = strpos(Coverage::$hits, '1');
+        while ($at !== false) {
+            $keys[] = $at;
+            Coverage::$hits[$at] = "\0";
+            $at = strpos(Coverage::$hits, '1', $at + 1);
+        }
         return $keys === [] ? '' : pack('V*', ...$keys);
     }
 
-    /** OPcache の共有メモリが満杯になったか。満杯だと、計装済みのコードを読めないことがある。 */
-    public static function full(): bool
-    {
-        $status = \opcache_get_status(false);
-        return is_array($status) && ($status['cache_full'] ?? false) === true;
-    }
-
     /**
-     * テストか準備ファイルが、OPcache を止めたか、`file` の stream wrapper を差し替えた(外しただけの場合を
-     * 含む)かを確かめる。wrapper が差し替えられていたら、このプロセスでは、この後に読み込むファイルに
-     * OPcache を使わない(利用者の wrapper を通して読み込ませる)。初めて見つけたときだけ、その理由
-     * (`opcache` か `wrapper`)を返す。wrapper のときは、準備ファイルかテストファイルを最後に読み込んだ後に
-     * 初めて読み込まれたファイルも返す(その中の計装の対象のファイルは、差し替えの後に読み込まれたなら、
-     * 利用者の wrapper を通らずに計装済みのコードで実行されている)。`$afterLoad` は、準備ファイルかテストファイルを読み込んだ
-     * 直後の確認か(そこを次の起点にする。テストごとには `get_included_files()` を呼ばない)。
+     * 前回の確認の後に、拡張が計装済みのコードに差し替えなかったファイルを調べる。計装済みのコードを読め
+     * なかったか、内容が違ったなら、その説明を `unavailable` に入れる。利用者の stream wrapper かフィルタを
+     * 通して読まれたファイルがあれば、このプロセスで初めてのときだけ、最初のファイルを `wrapper` に入れる。
+     * 元のファイルの内容が変わっていた場合は、何もしない。
      *
-     * @return array{cause: string, loaded: list<string>}|null
+     * @return array{unavailable: ?string, wrapper: ?string}
      */
-    public static function turnedOff(bool $afterLoad): ?array
+    public static function skipped(): array
     {
-        if (self::$off) {
-            return null;
-        }
-        // ptest は opcache.enable=1 で起動するので、値が変わっていなければ止められていない
-        if (ini_get('opcache.enable') !== '1') {
-            $status = \opcache_get_status(false);
-            if (!is_array($status) || ($status['opcache_enabled'] ?? false) !== true) {
-                self::$off = true;
-                return ['cause' => 'opcache', 'loaded' => []];
+        $skipped = Coverage::status()['skipped'];
+        $found = ['unavailable' => null, 'wrapper' => null];
+        foreach (['unreadable' => '読めません', 'mismatch' => 'が、本体が書いたものと違います'] as $reason => $what) {
+            if ($skipped[$reason]['count'] > self::$seen[$reason]) {
+                $found['unavailable'] ??= $reason === 'unreadable'
+                    ? "計装の対象のファイル {$skipped[$reason]['first']} の計装済みのコードを{$what}(.ptest/ の下が、実行の途中で消されたか壊れました)"
+                    : "計装の対象のファイル {$skipped[$reason]['first']} の計装済みのコード{$what}(.ptest/ の下が、実行の途中で書き換えられたか壊れました)";
             }
         }
-        if (!self::wrapperReplaced()) {
-            return self::rebase($afterLoad);
+        if (!self::$told && $skipped['wrapper']['count'] > self::$seen['wrapper']) {
+            self::$told = true;
+            $found['wrapper'] = (string) $skipped['wrapper']['first'];
         }
-        self::$off = true;
-        ini_set('opcache.enable', '0');
-        // どれが計装の対象かは本体が選ぶ(ここでファイルを読むと、利用者の wrapper を通る)
-        return ['cause' => 'wrapper', 'loaded' => array_slice(get_included_files(), self::$seen)];
-    }
-
-    /**
-     * `file` の stream wrapper が差し替えられているか。ptest のファイルを1つ開いて、どの wrapper が開いたかを
-     * 見る。確かめられないとき(`open_basedir` が設定されている、開けなかった)は、差し替えられていないものと
-     * する。`open_basedir` があるときに開かないのは、開けないと利用者のエラーハンドラに warning が届くため。
-     * 確かめる間は ptest のエラーハンドラを置くので、失敗しても利用者のエラーハンドラにも
-     * `error_get_last()` にも残らない。利用者の wrapper が投げた例外は、テストに伝えない。
-     */
-    private static function wrapperReplaced(): bool
-    {
-        if (!in_array('file', stream_get_wrappers(), true)) {
-            return true;
+        foreach (self::$seen as $reason => $_) {
+            self::$seen[$reason] = $skipped[$reason]['count'];
         }
-        if ((string) ini_get('open_basedir') !== '') {
-            return false;
-        }
-        set_error_handler(static fn (): bool => true);
-        try {
-            $handle = fopen(self::$probe, 'rb');
-            if ($handle === false) {
-                return false;
-            }
-            $type = stream_get_meta_data($handle)['wrapper_type'] ?? '';
-            fclose($handle);
-            return $type !== 'plainfile';
-        } catch (\Throwable) {
-            return true;
-        } finally {
-            restore_error_handler();
-        }
-    }
-
-    /** `$afterLoad` なら、今読み込まれているファイルの数を、差し替えを見つけたときの起点にする。 */
-    private static function rebase(bool $afterLoad): null
-    {
-        if ($afterLoad) {
-            self::$seen = count(get_included_files());
-        }
-        return null;
+        return $found;
     }
 }

@@ -16,6 +16,9 @@ pub enum Command {
         /// `#[Isolated]` のテスト用のプロセスか。テストの境界の循環参照の回収を省かない(テスト関数1つで
         /// 終わるので、省いた回収を持ち越す先が無い)。
         isolated: bool,
+        /// `--coverage` の実行で、ptest の拡張が用意した通過記録の置き場の長さ。ワーカーは、置き場が無いか
+        /// 長さが違えば `CoverageUnavailable` を返す。`--coverage` でなければ `None`。
+        coverage: Option<u32>,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -74,6 +77,7 @@ impl Command {
                 fail_on_warning,
                 fail_fast,
                 isolated,
+                coverage,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -83,6 +87,10 @@ impl Command {
                 ("fail_on_warning", Value::Bool(*fail_on_warning)),
                 ("fail_fast", Value::Bool(*fail_fast)),
                 ("isolated", Value::Bool(*isolated)),
+                (
+                    "coverage",
+                    coverage.map_or(Value::Null, |records| Value::Int(i64::from(records))),
+                ),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),
@@ -178,23 +186,13 @@ pub enum Reply {
     Unrecoverable { message: Vec<u8> },
     /// deprecation か、失敗にしなかった warning と notice。
     Notice(Notice),
-    /// `--coverage` の実行で、計装済みのコードを実行できなくなった(計装の対象のファイルがキャッシュに無い、
-    /// OPcache の共有メモリが満杯になった)。`message` はその説明。
+    /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
+    /// 通過記録の置き場が無い)。ワーカーは、この後にテストの結果を返さない。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
-    /// `--coverage` の実行で、テストか準備ファイルが OPcache を止めたか `file` の stream wrapper を差し替えた
-    /// ので、ワーカーはその後に読み込むファイルに計装済みのコードを使わなくなった。返事ではない(`notice` と
-    /// 同じく扱う)。
-    CoverageOff(CoverageOff),
-}
-
-/// `--coverage` の実行で、ワーカーが計装済みのコードを使わなくなった理由。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CoverageOff {
-    /// テストか準備ファイルが OPcache を止めた(`ini_set('opcache.enable', '0')`)。
-    OpcacheDisabled,
-    /// テストか準備ファイルが `file` の stream wrapper を差し替えた。`loaded` は、前回の確認の後に初めて
-    /// 読み込まれた計装の対象のファイル(差し替えの後なら、利用者の wrapper を通らずに実行された)。
-    WrapperReplaced { loaded: Vec<Vec<u8>> },
+    /// `--coverage` の実行で、計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれた
+    /// ので、計装されないまま実行された。`file` は、そのプロセスで最初に見つけたファイルの実体のパス。
+    /// 返事ではない(`notice` と同じく扱う)。ワーカーは、プロセスごとに1回だけ送る。
+    CoverageSkipped { file: Vec<u8> },
 }
 
 /// テスト1件の結果。
@@ -491,21 +489,9 @@ impl Reply {
             b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {
                 message: bytes(value, "message")?,
             }),
-            b"coverage_off" => Ok(Reply::CoverageOff(
-                match bytes(value, "cause")?.as_slice() {
-                    b"opcache" => CoverageOff::OpcacheDisabled,
-                    b"wrapper" => CoverageOff::WrapperReplaced {
-                        loaded: value
-                            .get("loaded")
-                            .and_then(Value::items)
-                            .ok_or_else(|| invalid("loaded"))?
-                            .map(|file| file.as_bytes().map(<[u8]>::to_vec))
-                            .collect::<Option<Vec<_>>>()
-                            .ok_or_else(|| invalid("loaded"))?,
-                    },
-                    _ => return Err(invalid("cause")),
-                },
-            )),
+            b"coverage_skipped" => Ok(Reply::CoverageSkipped {
+                file: bytes(value, "file")?,
+            }),
             b"notice" => {
                 let kind = match bytes(value, "kind")?.as_slice() {
                     b"deprecation" => NoticeKind::Deprecation,
