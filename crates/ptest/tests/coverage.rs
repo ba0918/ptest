@@ -3603,3 +3603,255 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
         );
     }
 }
+
+// ---- 他の仕組みとの組み合わせ ----
+
+#[test]
+fn lines_that_each_case_of_an_isolated_test_passed_are_saved_under_its_key() {
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        "require __DIR__ . '/../src/lines.php';\n\
+         #[Test, Isolated, Cases(['x' => [1], 'y' => [2]])] function each(int $n): void { assert_true($n === 1 ? \\one() === 1 : \\two() === 2); }\n",
+    );
+
+    project.coverage().assert_passed(2);
+
+    assert_eq!(
+        project.saved(),
+        saved_of(&[
+            ("T\\A\\each[x]", &[("src/lines.php", 4)]),
+            ("T\\A\\each[y]", &[("src/lines.php", 8)]),
+        ])
+    );
+}
+
+#[test]
+fn coverage_of_an_isolated_test_whose_process_calls_exit_is_deleted() {
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        &format!(
+            "require __DIR__ . '/../src/lines.php';\n\
+             #[Test, Isolated] function exits(): void {{ \\two(); if ({FLAG}) {{ exit(1); }} assert_true(true); }}\n\
+             #[Test] function stays(): void {{ assert_eq(1, \\one()); }}\n"
+        ),
+    );
+    project.coverage().assert_passed(2);
+    project.raise_flag();
+
+    let run = project.coverage();
+
+    assert_eq!(
+        run.failures()["T\\A\\exits"]["failures"][0]["kind"],
+        "crash",
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        project.saved(),
+        saved_of(&[("T\\A\\stays", &[("src/lines.php", 4)])])
+    );
+}
+
+/// `destructed()` は 4 行目を通る。
+const DESTRUCTED: &str = "<?php\nfunction destructed(): void\n{\n    $x = 1;\n}\n";
+
+/// 自分自身を指し、デストラクタで `destructed()` を呼んでから `$then` を実行するクラス `Loop`。
+fn destructed_loop(then: &str) -> String {
+    format!(
+        "require_once __DIR__ . '/../src/destructed.php';\n\
+         final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ \\destructed(); {then} }} }}\n"
+    )
+}
+
+#[test]
+fn lines_of_a_destructor_that_php_collects_inside_a_later_test_go_to_that_test() {
+    // `next` は PHP の自動の回収が動く数の循環参照を作る。回収を省いた `leaves` のデストラクタは、その中で動く
+    let project = Project::new()
+        .file("src/destructed.php", DESTRUCTED)
+        .tests(
+            "A",
+            &format!(
+                "{}\
+                 #[Test] function warm(): void {{ assert_true(true); }}\n\
+                 #[Test] function leaves(): void {{ new Loop(); assert_true(true); }}\n\
+                 #[Test] function next(): void {{ for ($i = 0; $i < 30000; $i++) {{ $o = new \\stdClass(); $o->self = $o; }} assert_true(true); }}\n\
+                 #[Test] function last(): void {{ assert_true(true); }}\n",
+                destructed_loop("")
+            ),
+        );
+
+    let run = project.run(
+        &["--coverage", "--workers", "1"],
+        &[("PTEST_COLLECT_LIMITS", "0:0:1")],
+    );
+
+    run.assert_passed(4);
+    assert_eq!(run.summary()["collections_skipped"], true, "{}", run.stdout);
+    assert_eq!(
+        project.saved(),
+        saved_of(&[
+            ("T\\A\\last", &[]),
+            ("T\\A\\leaves", &[]),
+            ("T\\A\\next", &[("src/destructed.php", 4)]),
+            ("T\\A\\warm", &[]),
+        ])
+    );
+}
+
+#[test]
+fn lines_of_a_destructor_collected_in_a_cases_from_function_are_in_no_test() {
+    let project = Project::new()
+        .file("src/destructed.php", DESTRUCTED)
+        .file("src/lines.php", LINES)
+        .tests(
+            "A",
+            &format!(
+                "{}require __DIR__ . '/../src/lines.php';\n\
+                 #[Test] function warm(): void {{ assert_true(true); }}\n\
+                 #[Test] function leaves(): void {{ new Loop(); assert_true(true); }}\n\
+                 function rows(): array {{ gc_collect_cycles(); return ['x' => [1]]; }}\n\
+                 #[Test, CasesFrom('rows')] function each(int $n): void {{ assert_eq($n, \\one()); }}\n",
+                destructed_loop("")
+            ),
+        );
+
+    let run = project.run(
+        &["--coverage", "--workers", "1"],
+        &[("PTEST_COLLECT_LIMITS", "0:0:1")],
+    );
+
+    run.assert_passed(3);
+    assert_eq!(run.summary()["collections_skipped"], true, "{}", run.stdout);
+    assert_eq!(
+        project.saved(),
+        saved_of(&[
+            ("T\\A\\each[x]", &[("src/lines.php", 4)]),
+            ("T\\A\\leaves", &[]),
+            ("T\\A\\warm", &[]),
+        ])
+    );
+    assert_eq!(coverage_of(&run)["lines_covered"], 1, "{}", run.stdout);
+}
+
+#[test]
+fn coverage_of_a_test_whose_carried_over_collection_exceeds_the_time_limit_is_deleted() {
+    let project = Project::new()
+        .file("ptest.toml", "timeout = 1\n")
+        .file("src/destructed.php", DESTRUCTED)
+        .file("src/lines.php", LINES)
+        .tests(
+            "A",
+            &format!(
+                "{}require __DIR__ . '/../src/lines.php';\n\
+                 #[Test] function warm(): void {{ assert_true(true); }}\n\
+                 #[Test] function leaves(): void {{ new Loop(); assert_true(true); }}\n\
+                 #[Test] function last(): void {{ assert_eq(1, \\one()); }}\n",
+                destructed_loop(&format!("while ({FLAG}) {{}}"))
+            ),
+        );
+    let skip = [("PTEST_COLLECT_LIMITS", "0:0:1")];
+    project
+        .run(&["--coverage", "--workers", "1"], &skip)
+        .assert_passed(3);
+    assert_eq!(
+        project.saved()["T\\A\\last"],
+        vec![place("src/destructed.php", 4), place("src/lines.php", 4)]
+    );
+    project.raise_flag();
+
+    let run = project.run(&["--coverage", "--workers", "1"], &skip);
+
+    assert_eq!(
+        run.failures()["T\\A\\last"]["failures"][0]["kind"],
+        "timeout",
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        project.saved(),
+        saved_of(&[("T\\A\\leaves", &[]), ("T\\A\\warm", &[])])
+    );
+}
+
+#[test]
+fn covered_lines_of_a_run_without_destructors_are_the_same_for_one_worker_and_several() {
+    // テストファイルごとに通る行が重なる。どのファイルも、他のワーカーが起動するまで1つのワーカーを占める
+    let mut project = Project::new().file(
+        "src/calc.php",
+        &format!(
+            "<?php\n{}{}{}{}{}",
+            statements("f0", 2),
+            statements("f1", 2),
+            statements("f2", 2),
+            statements("f3", 2),
+            statements("unused", 2)
+        ),
+    );
+    for file in 0..4 {
+        project = project.tests(
+            &format!("F{file}"),
+            &format!(
+                "require_once __DIR__ . '/../src/calc.php';\n\
+                 #[Test] function first(): void {{ \\f{file}(); usleep(200000); assert_true(true); }}\n\
+                 #[Test] function second(): void {{ \\f{}(); assert_true(true); }}\n",
+                (file + 1) % 4
+            ),
+        );
+    }
+
+    let one = project.run(&["--coverage", "--workers", "1"], &[]);
+    let one_saved = project.saved();
+    let several = project.run(&["--coverage", "--workers", "4"], &[]);
+
+    one.assert_passed(8);
+    several.assert_passed(8);
+    let workers: std::collections::BTreeSet<String> = several
+        .lines
+        .iter()
+        .filter(|l| l["type"] == "test")
+        .map(|l| l["worker"].to_string())
+        .collect();
+    assert!(workers.len() > 1, "{}", several.stdout);
+    assert_eq!(
+        coverage_of(&one),
+        &serde_json::json!({"lines_total": 10, "lines_covered": 8, "percent": 80.0})
+    );
+    assert_eq!(coverage_of(&several), coverage_of(&one));
+    assert_eq!(several.covered, one_saved);
+}
+
+/// 4 行目の文の途中で止まり、再開すると 5 行目を通る、ジェネレータの関数とファイバーの関数。
+const SUSPENDS: &str = "<?php\nfunction paused(): \\Generator\n{\n    $x = yield 1;\n    return $x;\n}\nfunction fibered(): int\n{\n    $x = \\Fiber::suspend(1);\n    return $x;\n}\n";
+
+#[test]
+fn statement_suspended_in_one_test_and_resumed_in_the_next_is_recorded_only_for_the_test_that_started_it()
+ {
+    let project = Project::new()
+        .file("src/suspends.php", SUSPENDS)
+        .tests(
+            "Generator",
+            "require_once __DIR__ . '/../src/suspends.php';\n\
+             final class Held { public static ?\\Generator $g = null; }\n\
+             #[Test] function a_starts(): void { Held::$g = \\paused(); assert_eq(1, Held::$g->current()); }\n\
+             #[Test] function b_resumes(): void { Held::$g->send(2); assert_eq(2, Held::$g->getReturn()); }\n",
+        )
+        .tests(
+            "Fiber",
+            "require_once __DIR__ . '/../src/suspends.php';\n\
+             final class Held { public static ?\\Fiber $f = null; }\n\
+             #[Test] function a_starts(): void { Held::$f = new \\Fiber('fibered'); assert_eq(1, Held::$f->start()); }\n\
+             #[Test] function b_resumes(): void { Held::$f->resume(2); assert_eq(2, Held::$f->getReturn()); }\n",
+        );
+
+    project.coverage().assert_passed(4);
+
+    assert_eq!(
+        project.saved(),
+        saved_of(&[
+            ("T\\Fiber\\a_starts", &[("src/suspends.php", 9)]),
+            ("T\\Fiber\\b_resumes", &[("src/suspends.php", 10)]),
+            ("T\\Generator\\a_starts", &[("src/suspends.php", 4)]),
+            ("T\\Generator\\b_resumes", &[("src/suspends.php", 5)]),
+        ])
+    );
+}
