@@ -116,13 +116,18 @@ pub struct CoverageSummary {
 
 impl CoverageSummary {
     /// 割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、小数第1位
-    /// までを整数で表したもの)。分母が 0 なら `None`。
+    /// までを整数で表したもの)。全ての行か、1行も通っていないときだけ 100.0 と 0.0 にし、そうでなければ
+    /// 99.9 と 0.1 に留める。分母が 0 なら `None`。
     pub fn percent_tenths(&self) -> Option<u64> {
         let total = u128::from(self.lines_total);
         if total == 0 {
             return None;
         }
-        let tenths = (u128::from(self.lines_covered) * 2000 + total) / (2 * total);
+        let covered = u128::from(self.lines_covered);
+        let tenths = ((covered * 2000 + total) / (2 * total)).clamp(
+            u128::from(covered > 0),
+            if covered < total { 999 } else { 1000 },
+        );
         u64::try_from(tenths).ok()
     }
 }
@@ -728,4 +733,25 @@ impl State<'_> {
 fn nanos_to_ms(nanos: u64) -> f64 {
     // f64 の仮数(53 ビット)を超えるのは約 104 日より長い実行時間だけで、表示の精度は足りる
     nanos as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenths(lines_covered: u64, lines_total: u64) -> Option<u64> {
+        CoverageSummary {
+            lines_total,
+            lines_covered,
+        }
+        .percent_tenths()
+    }
+
+    #[test]
+    fn percent_shows_all_or_none_only_when_it_is_exactly_so() {
+        assert_eq!(tenths(1999, 2000), Some(999));
+        assert_eq!(tenths(1, 2001), Some(1));
+        assert_eq!(tenths(2000, 2000), Some(1000));
+        assert_eq!(tenths(0, 5), Some(0));
+    }
 }
