@@ -1986,6 +1986,37 @@ fn source_file_saved_in_the_second_the_run_starts_and_rewritten_by_a_test_runs_i
 }
 
 #[test]
+fn source_file_dated_in_the_future_does_not_stop_the_wait_for_one_saved_in_the_second_the_run_starts()
+ {
+    for round in 0..2 {
+        let project = Project::new()
+            .file(
+                "src/other.php",
+                "<?php\nfunction other(): int\n{\n    return 1;\n}\n",
+            )
+            .tests("A", REWRITES_CONF);
+        fs::File::options()
+            .write(true)
+            .open(project.root().join("src/other.php"))
+            .expect("開ける")
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_893_456_000))
+            .expect("更新時刻を変えられる");
+        just_after_a_second_begins();
+        let project = project.file("src/conf.php", SWAPPED_CONF);
+
+        let run = project.coverage();
+
+        assert_eq!(
+            run.code,
+            Some(0),
+            "round {round}: {}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
+#[test]
 fn run_whose_source_files_are_old_does_not_wait_for_the_second_to_end() {
     let project = Project::new()
         .file("src/conf.php", SWAPPED_CONF)

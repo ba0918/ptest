@@ -227,14 +227,18 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
 /// ファイルが変わったかを秒の単位の更新時刻で見るので、同じ秒の中でテストがそのファイルを書き換えると、
 /// 古いコードが実行される。今の秒は、ファイルシステムの時計で決める(壁時計より遅れることがある)。
 fn wait_for_the_second(dir: &Path, plan: &CoveragePlan) -> io::Result<()> {
-    let Some(latest) = plan.targets.iter().map(|t| t.mtime).max() else {
-        return Ok(());
-    };
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    // 壁時計で前の秒より古ければ、ファイルシステムの時計を見るまでもない
-    if latest < wall - 1 {
+    // 壁時計で前の秒より古いファイルは、ファイルシステムの時計を見るまでもない。未来の時刻のファイルは、
+    // 今の秒と同じになることが無いので、待つかどうかに関わらない
+    let recent: Vec<i64> = plan
+        .targets
+        .iter()
+        .map(|t| t.mtime)
+        .filter(|&mtime| mtime >= wall - 1)
+        .collect();
+    if recent.is_empty() {
         return Ok(());
     }
     let clock = dir.join("clock");
@@ -247,7 +251,7 @@ fn wait_for_the_second(dir: &Path, plan: &CoveragePlan) -> io::Result<()> {
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-        if now != latest || std::time::Instant::now() > give_up {
+        if !recent.contains(&now) || std::time::Instant::now() > give_up {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
