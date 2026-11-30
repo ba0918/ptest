@@ -1262,3 +1262,83 @@ echo $sum, ' ', rss() - $rss, \"\\n\";
     assert_eq!(numbers[0], 10_000, "{out:?}");
     assert!(numbers[1] < 1024, "RSS の増分(KB): {out:?}");
 }
+
+/// `src/B.php`(対応表にある)と同じ名前の、対応表に無い `other/B.php` を置き、include_path を `other`、
+/// 作業ディレクトリを `src` にして `B.php` を読み込む。php が開くのは `other/B.php` である。
+fn other_b_found_through_the_include_path(load: &str) -> (Out, Out) {
+    let (fixture, map) = fixture_with_b();
+    fixture.file(
+        "other/B.php",
+        "<?php\nfunction b() {\n    return 'other';\n}\n",
+    );
+    script(
+        &fixture,
+        &format!(
+            "require __DIR__ . '/wrap.php';\nset_include_path(__DIR__ . '/other');\nchdir(__DIR__ . '/src');\n{load}\necho b(), ' ', Wrap::$calls, \"\\n\";\n"
+        ),
+    );
+    (
+        fixture.php(Ext::Without, "run.php"),
+        fixture.php(Ext::Map(&map, 4), "run.php"),
+    )
+}
+
+#[test]
+fn file_outside_the_map_read_through_a_wrapper_of_the_user_is_not_counted_against_a_file_of_the_map_with_the_same_relative_name()
+ {
+    let (without, with) =
+        other_b_found_through_the_include_path("Wrap::on();\ninclude 'B.php';\nWrap::off();");
+
+    assert!(without.stdout.starts_with("other "), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    for reason in ["wrapper", "changed", "unreadable", "mismatch"] {
+        assert_eq!(skipped(&with, reason), (0, None), "{reason}: {with:?}");
+    }
+}
+
+#[test]
+fn file_outside_the_map_read_through_a_filter_with_a_relative_resource_is_not_counted_against_a_file_of_the_map()
+ {
+    let (without, with) = other_b_found_through_the_include_path(
+        "include 'php://filter/read=string.tolower/resource=B.php';",
+    );
+
+    assert!(without.stdout.starts_with("other "), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    for reason in ["wrapper", "changed", "unreadable", "mismatch"] {
+        assert_eq!(skipped(&with, reason), (0, None), "{reason}: {with:?}");
+    }
+}
+
+#[test]
+fn file_of_the_map_read_through_a_wrapper_of_the_user_is_counted_however_it_is_named() {
+    let cases = [
+        (
+            "include path",
+            "set_include_path(__DIR__ . '/src');\nchdir('/');\nWrap::on();\ninclude 'B.php';",
+        ),
+        ("symlink", "Wrap::on();\ninclude __DIR__ . '/link/B.php';"),
+        (
+            "working directory",
+            "chdir(__DIR__);\nset_include_path('/nonexistent');\nWrap::on();\ninclude 'src/B.php';",
+        ),
+    ];
+    for (name, load) in cases {
+        let (fixture, map) = fixture_with_b();
+        std::os::unix::fs::symlink(fixture.path("src"), fixture.path("link"))
+            .expect("リンクを作れる");
+        script(
+            &fixture,
+            &format!("require __DIR__ . '/wrap.php';\n{load}\nWrap::off();\necho b(), \"\\n\";\n"),
+        );
+
+        let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+        assert_eq!(out.stdout, "original\n", "{name}: {out:?}");
+        assert_eq!(
+            skipped(&out, "wrapper"),
+            (1, Some(fixture.path("src/B.php").display().to_string())),
+            "{name}"
+        );
+    }
+}

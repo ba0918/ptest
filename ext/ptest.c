@@ -300,10 +300,12 @@ static size_t ptest_scheme_length(const char *text)
 }
 
 /*
- * The file of the map that a name points to, by its text alone: made absolute against the working directory and
- * normalised without resolving symbolic links (CWD_EXPAND), so that neither the file system nor a stream wrapper of
- * the user is asked. Used only to count a read through a wrapper when php did not report the path it opened; a
- * name that matches only once symbolic links are resolved goes uncounted.
+ * The file of the map that an absolute name points to, by its text alone: normalised without resolving symbolic
+ * links (CWD_EXPAND), so that neither the file system nor a stream wrapper of the user is asked. Used only to count
+ * a read through a wrapper when php did not report the path it opened. A relative name is not looked up: php may
+ * have found it in the include_path or the script's directory, not where the working directory points, and a
+ * notice naming a file that was never read through a wrapper would be wrong. Such names, and names that match only
+ * once symbolic links are resolved, go uncounted.
  */
 static ptest_entry *ptest_find_by_name(const char *name)
 {
@@ -325,8 +327,12 @@ static ptest_entry *ptest_find_by_name(const char *name)
 			return NULL;
 		}
 		name += 7;
+		/* php's plain wrapper takes file://localhost/... as the local path (main/streams/streams.c). */
+		if (strncasecmp(name, "localhost/", 10) == 0) {
+			name += 9;
+		}
 	}
-	if (!expand_filepath_with_mode(name, path, NULL, 0, CWD_EXPAND)) {
+	if (!IS_ABSOLUTE_PATH(name, strlen(name)) || !expand_filepath_with_mode(name, path, NULL, 0, CWD_EXPAND)) {
 		return NULL;
 	}
 	return zend_hash_str_find_ptr(&ptest_map, path, strlen(path));
@@ -527,7 +533,7 @@ static void ptest_adopt(zend_file_handle *handle)
 		}
 	}
 	/* A stream wrapper or filter of the user produces these bytes: they win. */
-	if (!entry && handle->filename) {
+	if (!handle->opened_path && handle->filename) {
 		entry = ptest_find_by_name(ZSTR_VAL(handle->filename));
 	}
 	if (entry) {
