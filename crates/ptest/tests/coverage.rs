@@ -712,6 +712,7 @@ final class RewritingWrapper
     public $context;
     /** @var resource|false */
     private $handle = false;
+    private string $path = '';
 
     public static function register(): void
     {
@@ -731,6 +732,7 @@ final class RewritingWrapper
 
     public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool
     {
+        $this->path = $path;
         $handle = self::native(static fn () => @fopen($path, $mode));
         if ($handle !== false && ($options & 128) !== 0) {
             $source = stream_get_contents($handle);
@@ -750,7 +752,9 @@ final class RewritingWrapper
     public function stream_flush(): bool { return fflush($this->handle); }
     public function stream_tell(): int|false { return ftell($this->handle); }
     public function stream_seek(int $offset, int $whence): bool { return fseek($this->handle, $offset, $whence) === 0; }
-    public function stream_stat(): array|false { return fstat($this->handle); }
+    // 書き換えた内容ではなく、元のファイルの情報を返す(ソースを書き換える道具はそうする。OPcache は、これで
+    // キャッシュにあるコードを使ってよいかを判断する)
+    public function stream_stat(): array|false { $path = $this->path; return self::native(static fn () => @stat($path)); }
     public function stream_set_option(int $option, int $arg1, ?int $arg2): bool { return false; }
     public function stream_lock(int $operation): bool { return true; }
     public function url_stat(string $path, int $flags): array|false
