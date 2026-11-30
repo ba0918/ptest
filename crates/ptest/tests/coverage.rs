@@ -2310,3 +2310,26 @@ fn worker_started_without_the_record_store_stops_the_run_instead_of_running_unin
     assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
     assert!(run.covered.is_empty());
 }
+
+#[test]
+fn syntax_check_of_the_instrumented_code_that_php_cannot_carry_out_stops_the_run_before_any_test() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+    for (lint, what) in [("exit 1", "exit status: 1"), ("kill -9 $$", "signal: 9")] {
+        wrap_php(
+            &project,
+            &format!("case \"$*\" in *\"-n -l\"*) {lint} ;; esac"),
+        );
+
+        let run = project.coverage();
+
+        let error = stopped(&run);
+        assert_eq!(error["kind"], "internal", "{error}");
+        let message = error["message"].as_str().expect("文字列");
+        assert!(message.contains("構文の確認"), "{message}");
+        assert!(message.contains(what), "{message}");
+        assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
+        run.assert_no_ptest_paths();
+    }
+}

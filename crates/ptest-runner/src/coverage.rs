@@ -157,11 +157,16 @@ fn display(root: &Path, path: &Path) -> PathBuf {
 /// 計装済みコード `files`(計装の対象と同じ順)を、`php -n -l` で確かめる。複数のファイルを1回で渡し、
 /// `processes` 個まで同時に動かす。元のファイルも php がコンパイルできないファイルの位置を返す(そのファイルは
 /// 1行も実行されないので、対象から外す)。元のファイルはコンパイルできるのに計装済みコードができなければ、
-/// 計装の誤りなので、実行を中止する問題を返す。
+/// 計装の誤りなので、実行を中止する問題を返す。php が確認をやり終えなかったとき(シグナルで終わった、ファイル
+/// ごとの判定を出さなかったなど)も、実行を中止する問題を返す。
 ///
 /// 失敗したファイルは、計装済みコードと元のファイルを、1つずつ別の php で確かめ直す。どのファイルが対象に
 /// なるかが、他のファイルやワーカーの数で変わらないようにするためである。
 fn lint(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, Problem> {
+    lint_files(setup, files).map_err(|failure| failure.problem(setup, files))
+}
+
+fn lint_files(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, LintFailure> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -174,9 +179,14 @@ fn lint(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, Problem> {
         let mut failed = Vec::new();
         for batch in group.chunks(LINT_BATCH) {
             let paths: Vec<&Path> = batch.iter().map(|&i| files[i]).collect();
-            for at in lint_failures(setup, &paths)? {
-                failed.push(batch[at]);
-            }
+            let (compiles, _) = run_lint(setup, &paths)?;
+            failed.extend(
+                batch
+                    .iter()
+                    .zip(compiles)
+                    .filter(|(_, compiles)| !compiles)
+                    .map(|(&index, _)| index),
+            );
         }
         Ok(failed)
     }) {
@@ -193,14 +203,16 @@ fn lint(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, Problem> {
         let mut left_out = Vec::new();
         let mut broken = Vec::new();
         for &index in *group {
-            let Some(output) = lint_alone(setup, files[index])? else {
+            let (compiles, output) = run_lint(setup, &[files[index]])?;
+            if compiles.iter().all(|c| *c) {
                 continue;
-            };
-            let original = &setup.plan.targets[index].real;
-            if lint_alone(setup, original)?.is_some() {
-                left_out.push(index);
-            } else {
+            }
+            let original = setup.plan.targets[index].real.as_path();
+            let (original_compiles, _) = run_lint(setup, &[original])?;
+            if original_compiles.iter().all(|c| *c) {
                 broken.push((index, output));
+            } else {
+                left_out.push(index);
             }
         }
         Ok((left_out, broken))
@@ -210,76 +222,117 @@ fn lint(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, Problem> {
         broken.extend(bad);
     }
     if let Some((index, output)) = broken.iter().min_by_key(|(index, _)| *index) {
-        return Err(broken_problem(
+        return Err(LintFailure::Broken(broken_problem(
             setup,
             *index,
             files[*index],
             output,
             broken.len() - 1,
-        ));
+        )));
     }
     left_out.sort_unstable();
     Ok(left_out)
 }
 
-/// `paths` を1回の `php -n -l` で確かめ、失敗したファイルの `paths` の中の位置を返す。どれが失敗したか
-/// 分からなければ、全ての位置を返す(1つずつ確かめ直される)。
-fn lint_failures(setup: &Setup<'_>, paths: &[&Path]) -> Result<Vec<usize>, Problem> {
+/// 計装済みコードの確認を続けられなかった。
+enum LintFailure {
+    /// 計装の誤りで、計装済みコードを php がコンパイルできない。
+    Broken(Problem),
+    /// php を起動できなかった。
+    Spawn(io::Error),
+    /// php が、渡したファイルの全てについて判定を出して終わらなかった。`status` は終わり方、`output` は php が
+    /// 出した内容。
+    Unfinished { status: String, output: Vec<u8> },
+}
+
+impl LintFailure {
+    /// 実行を中止する問題。php が出した内容の中の計装済みコードのパスは、元のファイルのパスに置き換える。
+    fn problem(self, setup: &Setup<'_>, files: &[&Path]) -> Problem {
+        match self {
+            LintFailure::Broken(problem) => problem,
+            LintFailure::Spawn(error) => Problem::new(
+                ProblemKind::Internal,
+                format!(
+                    "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。ptest.toml の php を確認してください。"
+                ),
+                Vec::new(),
+            ),
+            LintFailure::Unfinished { status, output } => {
+                let mut text = output;
+                for (file, target) in files.iter().zip(&setup.plan.targets) {
+                    text = replace(
+                        &text,
+                        file.as_os_str().as_encoded_bytes(),
+                        target.path.as_os_str().as_encoded_bytes(),
+                    );
+                }
+                let text = crate::paths::Paths::new(setup.root).relative_in(&text);
+                let mut message = format!(
+                    "計装済みのコードの構文の確認(php -n -l)を行えませんでした(php が {status} で終わり、全てのファイルの判定を出しませんでした)。ptest.toml の php を確認してください。"
+                );
+                let shown = bytes_text(text.trim_ascii());
+                if !shown.is_empty() {
+                    message.push_str(&format!(" php の出力: {shown}"));
+                }
+                Problem::new(ProblemKind::Internal, message, Vec::new())
+            }
+        }
+    }
+}
+
+/// `paths` を1回の `php -n -l` で確かめ、ファイルごとに、php がコンパイルできると判定したかと、php が出した
+/// 内容を返す。
+fn run_lint(setup: &Setup<'_>, paths: &[&Path]) -> Result<(Vec<bool>, Vec<u8>), LintFailure> {
     let output = php_command(setup.php, setup.root, None, &[])
         .arg("-n")
         .arg("-l")
         .args(paths)
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|error| lint_unavailable(&error))?;
-    if output.status.success() {
-        return Ok(Vec::new());
-    }
+        .map_err(LintFailure::Spawn)?;
     let mut text = output.stdout;
     text.extend_from_slice(&output.stderr);
-    let failed: Vec<usize> = paths
-        .iter()
-        .enumerate()
-        .filter(|(_, path)| {
-            let mut line = b"Errors parsing ".to_vec();
-            line.extend_from_slice(path.as_os_str().as_encoded_bytes());
-            text.split(|&b| b == b'\n')
-                .any(|l| l.trim_ascii_end() == line)
-        })
-        .map(|(at, _)| at)
+    match verdicts(output.status.code(), &text, paths) {
+        Some(compiles) => Ok((compiles, text)),
+        None => Err(LintFailure::Unfinished {
+            status: output.status.to_string(),
+            output: text,
+        }),
+    }
+}
+
+/// `php -n -l` の終了コード `code` と出力 `text` から、`paths` のファイルごとに、コンパイルできるかを読む。
+/// php は、ファイルごとに「No syntax errors detected in <パス>」か「Errors parsing <パス>」の行を出し、
+/// 全てコンパイルできれば 0、どれかができなければ 255 で終わる。そうなっていなければ `None`。
+fn verdicts(code: Option<i32>, text: &[u8], paths: &[&Path]) -> Option<Vec<bool>> {
+    let lines: Vec<&[u8]> = text
+        .split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii_end)
         .collect();
-    Ok(if failed.is_empty() {
-        (0..paths.len()).collect()
-    } else {
-        failed
-    })
-}
-
-/// `path` だけを `php -n -l` で確かめる。コンパイルできなければ、php が出した内容を返す。
-fn lint_alone(setup: &Setup<'_>, path: &Path) -> Result<Option<Vec<u8>>, Problem> {
-    let output = php_command(setup.php, setup.root, None, &[])
-        .arg("-n")
-        .arg("-l")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| lint_unavailable(&error))?;
-    if output.status.success() {
-        return Ok(None);
+    let says = |prefix: &[u8], path: &Path| {
+        let mut wanted = prefix.to_vec();
+        wanted.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        lines.contains(&wanted.as_slice())
+    };
+    let compiles = paths
+        .iter()
+        .map(|path| {
+            match (
+                says(b"No syntax errors detected in ", path),
+                says(b"Errors parsing ", path),
+            ) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                _ => None,
+            }
+        })
+        .collect::<Option<Vec<bool>>>()?;
+    let all = compiles.iter().all(|c| *c);
+    match code {
+        Some(0) if all => Some(compiles),
+        Some(255) if !all => Some(compiles),
+        _ => None,
     }
-    let mut text = output.stdout;
-    text.extend_from_slice(&output.stderr);
-    Ok(Some(text))
-}
-
-fn lint_unavailable(error: &io::Error) -> Problem {
-    Problem::new(
-        ProblemKind::Internal,
-        format!(
-            "計装済みのコードを確かめる php を起動できません({error})。ptest.toml の php を確認してください。"
-        ),
-        Vec::new(),
-    )
 }
 
 /// 計装の誤りで、計装済みコード `file` を php がコンパイルできない問題。php が出した内容 `output` の中の
@@ -458,6 +511,69 @@ mod tests {
             })
             .collect();
         assert_eq!(places, expected);
+    }
+
+    /// `files`(名前と内容)を一時ディレクトリに書いて、`php -n -l` で一度に確かめた終了コードと出力を返す。
+    fn lint_by_php(
+        files: &[(&str, &str)],
+    ) -> (tempfile::TempDir, Vec<PathBuf>, Option<i32>, Vec<u8>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|(name, text)| {
+                let path = dir.path().join(name);
+                fs::write(&path, text).unwrap();
+                path
+            })
+            .collect();
+        let output = std::process::Command::new("php")
+            .arg("-n")
+            .arg("-l")
+            .args(&paths)
+            .output()
+            .unwrap();
+        let mut text = output.stdout;
+        text.extend_from_slice(&output.stderr);
+        (dir, paths, output.status.code(), text)
+    }
+
+    #[test]
+    fn verdicts_of_php_are_read_for_each_file_from_what_php_prints() {
+        let (_dir, paths, code, text) = lint_by_php(&[
+            ("ok.php", "<?php\nfunction a() {}\n"),
+            ("parse.php", "<?php\n$a = ;\n"),
+            (
+                "compile.php",
+                "<?php\nnamespace N;\nuse Other\\X;\nclass X {}\n",
+            ),
+            ("ok2.php", "<?php\nfunction b() {}\n"),
+        ]);
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        assert_eq!(code, Some(255), "{}", String::from_utf8_lossy(&text));
+        assert_eq!(
+            verdicts(code, &text, &paths),
+            Some(vec![true, false, false, true])
+        );
+        let (_dir, ok, code, text) = lint_by_php(&[("ok.php", "<?php\n")]);
+        let ok: Vec<&Path> = ok.iter().map(PathBuf::as_path).collect();
+        assert_eq!(verdicts(code, &text, &ok), Some(vec![true]));
+    }
+
+    #[test]
+    fn lint_that_did_not_judge_every_file_or_ended_otherwise_has_no_verdicts() {
+        let (_dir, paths, code, text) =
+            lint_by_php(&[("ok.php", "<?php\n"), ("parse.php", "<?php\n$a = ;\n")]);
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+
+        assert_eq!(verdicts(None, &text, &paths), None);
+        assert_eq!(verdicts(Some(1), &text, &paths), None);
+        assert_eq!(verdicts(Some(0), &text, &paths), None);
+        assert_eq!(verdicts(code, b"", &paths), None);
+        assert_eq!(verdicts(code, &text, &paths[..1]), None);
+        let mut other = paths[0].as_os_str().to_os_string();
+        other.push("x");
+        assert_eq!(verdicts(code, &text, &[Path::new(&other), paths[1]]), None);
     }
 
     #[test]
