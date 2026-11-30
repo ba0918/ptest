@@ -8,5 +8,6 @@ pub mod pool;
 pub mod protocol;
 pub mod run;
 pub mod stdout;
+pub mod store;
 pub mod wire;
 pub mod worker;

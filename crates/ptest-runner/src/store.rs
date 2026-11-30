@@ -1,0 +1,290 @@
+//! `--coverage` で取ったテスト単位のカバレッジの保存。
+//!
+//! テストファイル1つにつき1つのファイルを、`.ptest/coverage/` の下に置く。名前は、テストファイルのパス
+//! (出力に使う形)の XXH64 で、中にもテストファイルのパスを持つ。中身は、テストの ID ごとの「通ったファイル
+//! と行」である。形式は内部のもので、後で読むのは ptest 自身だけである。
+//!
+//! 書くときは、同じディレクトリの一時ファイルに書いてから名前を替える。最後に内容全体の XXH64 を置き、読む
+//! ときに確かめる。途中で切れたものや形の違うものは、無いものとして扱う。
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+
+use ptest_core::problem::Location;
+use ptest_core::xxh64::{hex, xxh64};
+
+use crate::library::PTEST_DIR;
+
+/// `.ptest/` の下の、カバレッジを置くディレクトリ。計装済みコードと違い、実行のたびには消さない。
+const DIR: &str = "coverage";
+
+/// ファイルの初めに置く印。
+const MAGIC: &[u8; 8] = b"ptestcov";
+
+/// 形式の版。
+const VERSION: u8 = 1;
+
+/// 保存したファイルの拡張子。
+const EXTENSION: &str = "cov";
+
+/// テストファイル1つの、テスト単位のカバレッジ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TestFileCoverage {
+    /// テストファイル(出力に使う形のパス)。
+    pub test_file: PathBuf,
+    /// テストの ID(組ごとのテストは `[キー]` 付き)ごとの、通ったファイルと行。ファイルの順、行の順。
+    pub tests: BTreeMap<String, Vec<Location>>,
+}
+
+/// プロジェクトのルート `root` の、カバレッジを置くディレクトリ。
+pub fn dir(root: &Path) -> PathBuf {
+    root.join(PTEST_DIR).join(DIR)
+}
+
+/// テストファイル `test_file` のカバレッジを置くファイルの名前。
+fn file_name(test_file: &Path) -> String {
+    format!(
+        "{}.{EXTENSION}",
+        hex(xxh64(test_file.as_os_str().as_encoded_bytes()))
+    )
+}
+
+/// `dir` にある、テストファイル `test_file` のカバレッジ。無いか、読めないか、形が違えば空。
+pub fn load(dir: &Path, test_file: &Path) -> TestFileCoverage {
+    fs::read(dir.join(file_name(test_file)))
+        .ok()
+        .and_then(|bytes| decode(&bytes))
+        .filter(|saved| saved.test_file == test_file)
+        .unwrap_or_else(|| TestFileCoverage {
+            test_file: test_file.to_path_buf(),
+            tests: BTreeMap::new(),
+        })
+}
+
+/// `coverage` を `dir` に書く。一時ファイルに書いてから名前を替えるので、途中で止まっても、前の内容か新しい
+/// 内容のどちらかが残る。
+pub fn save(dir: &Path, coverage: &TestFileCoverage) -> io::Result<()> {
+    let name = file_name(&coverage.test_file);
+    let temporary = dir.join(format!("{name}.tmp"));
+    fs::write(&temporary, encode(coverage))?;
+    fs::rename(&temporary, dir.join(name))
+}
+
+/// `root` のプロジェクトに保存してある全てのカバレッジ。読めないものと形の違うものは除く。テストファイルの
+/// パスの順。
+pub fn read_all(root: &Path) -> Vec<TestFileCoverage> {
+    let Ok(entries) = fs::read_dir(dir(root)) else {
+        return Vec::new();
+    };
+    let mut all: Vec<TestFileCoverage> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == EXTENSION))
+        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|bytes| decode(&bytes))
+        .collect();
+    all.sort_by(|a, b| a.test_file.cmp(&b.test_file));
+    all
+}
+
+/// 保存する形にする。
+///
+/// 印、版、テストファイルのパス、通ったファイルのパスの表、テストの数と、テストごとに ID、ファイルの数、
+/// ファイルごとに表の位置、行の数、行(前の行との差)を並べ、最後に、それまでの全体の XXH64 を置く。数は
+/// LEB128 の可変長、バイト列はその長さを前に置く。
+pub fn encode(coverage: &TestFileCoverage) -> Vec<u8> {
+    let mut paths: Vec<&Path> = coverage
+        .tests
+        .values()
+        .flatten()
+        .map(|place| place.file.as_path())
+        .collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut out = MAGIC.to_vec();
+    out.push(VERSION);
+    put_bytes(&mut out, coverage.test_file.as_os_str().as_encoded_bytes());
+    put_number(&mut out, paths.len() as u64);
+    for path in &paths {
+        put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
+    }
+    put_number(&mut out, coverage.tests.len() as u64);
+    for (id, places) in &coverage.tests {
+        put_bytes(&mut out, id.as_bytes());
+        let files: Vec<&[Location]> = places.chunk_by(|a, b| a.file == b.file).collect();
+        put_number(&mut out, files.len() as u64);
+        for lines in files {
+            let index = paths.binary_search(&lines[0].file.as_path()).unwrap_or(0);
+            put_number(&mut out, index as u64);
+            put_number(&mut out, lines.len() as u64);
+            let mut previous = 0;
+            for place in lines {
+                put_number(&mut out, u64::from(place.line.saturating_sub(previous)));
+                previous = place.line;
+            }
+        }
+    }
+    let sum = xxh64(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// 保存した形を読む。途中で切れているか、形が違えば `None`。
+pub fn decode(bytes: &[u8]) -> Option<TestFileCoverage> {
+    let body_length = bytes.len().checked_sub(8)?;
+    let (body, sum) = bytes.split_at(body_length);
+    if xxh64(body).to_le_bytes() != sum {
+        return None;
+    }
+    let mut reader = Reader { bytes: body, at: 0 };
+    if reader.take(MAGIC.len())? != MAGIC || reader.take(1)? != [VERSION] {
+        return None;
+    }
+    let test_file = PathBuf::from(OsString::from_vec(reader.bytes()?.to_vec()));
+    let mut paths = Vec::new();
+    for _ in 0..reader.number()? {
+        paths.push(PathBuf::from(OsString::from_vec(reader.bytes()?.to_vec())));
+    }
+    let mut tests = BTreeMap::new();
+    for _ in 0..reader.number()? {
+        let id = String::from_utf8(reader.bytes()?.to_vec()).ok()?;
+        let mut places = Vec::new();
+        for _ in 0..reader.number()? {
+            let file = paths.get(usize::try_from(reader.number()?).ok()?)?;
+            let mut line: u32 = 0;
+            for _ in 0..reader.number()? {
+                let step = u32::try_from(reader.number()?).ok().filter(|s| *s > 0)?;
+                line = line.checked_add(step)?;
+                places.push(Location {
+                    file: file.clone(),
+                    line,
+                });
+            }
+        }
+        tests.insert(id, places);
+    }
+    (reader.at == body.len()).then_some(TestFileCoverage { test_file, tests })
+}
+
+fn put_number(out: &mut Vec<u8>, mut number: u64) {
+    loop {
+        let low = (number & 0x7f) as u8;
+        number >>= 7;
+        if number == 0 {
+            out.push(low);
+            return;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_number(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// 保存した形を前から読むもの。
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+        let taken = self.bytes.get(self.at..self.at.checked_add(length)?)?;
+        self.at += length;
+        Some(taken)
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        let mut number: u64 = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.take(1)?.first()?;
+            number |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            if byte & 0x80 == 0 {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let length = usize::try_from(self.number()?).ok()?;
+        self.take(length)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(file: &str, line: u32) -> Location {
+        Location {
+            file: PathBuf::from(file),
+            line,
+        }
+    }
+
+    fn sample() -> TestFileCoverage {
+        let mut tests = BTreeMap::new();
+        tests.insert(
+            "T\\a".to_owned(),
+            vec![
+                at("src/a.php", 3),
+                at("src/a.php", 70000),
+                at("src/b c.php", 1),
+            ],
+        );
+        tests.insert("T\\b[x\n]y]".to_owned(), Vec::new());
+        tests.insert("T\\c".to_owned(), vec![at("src/b c.php", 2)]);
+        TestFileCoverage {
+            test_file: PathBuf::from(OsString::from_vec(b"tests/a\n\xff.php".to_vec())),
+            tests,
+        }
+    }
+
+    #[test]
+    fn saved_coverage_is_read_back_as_it_was() {
+        let coverage = sample();
+
+        assert_eq!(decode(&encode(&coverage)), Some(coverage));
+    }
+
+    #[test]
+    fn saved_coverage_cut_short_or_changed_anywhere_is_not_read() {
+        let bytes = encode(&sample());
+
+        for end in 0..bytes.len() {
+            assert_eq!(decode(&bytes[..end]), None, "{end}");
+        }
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x10;
+            assert_eq!(decode(&changed), None, "{at}");
+        }
+    }
+
+    #[test]
+    fn coverage_of_another_test_file_or_one_that_cannot_be_read_is_taken_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let coverage = sample();
+        save(dir.path(), &coverage).unwrap();
+        let other = Path::new("tests/other.php");
+        fs::copy(
+            dir.path().join(file_name(&coverage.test_file)),
+            dir.path().join(file_name(other)),
+        )
+        .unwrap();
+        fs::write(dir.path().join(file_name(Path::new("tests/bad.php"))), b"x").unwrap();
+
+        assert_eq!(load(dir.path(), &coverage.test_file), coverage);
+        assert_eq!(load(dir.path(), other).tests, BTreeMap::new());
+        assert_eq!(
+            load(dir.path(), Path::new("tests/bad.php")).tests,
+            BTreeMap::new()
+        );
+    }
+}
