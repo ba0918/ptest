@@ -1791,6 +1791,415 @@ fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
     );
 }
 
+/// `name` に、`script` の後で `php` を起動する実行できるスクリプトを書き、そのパスを返す。ptest が渡した引数を
+/// `log` に書く。
+fn php_script(dir: &Path, name: &str, script: &str, php: &str, log: &Path) -> std::path::PathBuf {
+    let path = dir.join(name);
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{script}\nexec {php} \"$@\"\n",
+            log.display()
+        ),
+    )
+    .expect("書ける");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    path
+}
+
+/// 設定の `php` を `php` にする。
+fn use_php(project: &Project, php: &Path) {
+    fs::write(
+        project.root().join("ptest.toml"),
+        format!("php = \"{}\"\n", php.display()),
+    )
+    .expect("書ける");
+}
+
+const USES_TWICE: &str = "#[Test] function a(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n";
+
+#[test]
+fn php_without_the_extension_stops_coverage_before_the_run_and_tells_how_to_install_it() {
+    let project = Project::new()
+        .file("ptest.toml", "php = \"php\"\n")
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+
+    let covered = project.coverage();
+    let plain = project.plain();
+
+    assert_extension_error(&covered, "ext/");
+    assert!(
+        covered.lines[0]["message"]
+            .as_str()
+            .expect("文字列")
+            .contains("extension=")
+    );
+    assert!(!project.root().join(".ptest/instrumented").exists());
+    plain.assert_passed(1);
+}
+
+/// 拡張の確認の問い合わせに、`fields`(読み込まれているか、バージョン、ZTS か、SAPI、CLI で OPcache が有効か、
+/// 拡張のディレクトリ)を答え、それ以外は拡張を読み込んだ php を起動するスクリプトにする。
+fn answer_probe(project: &Project, fields: [&str; 6]) {
+    let answer = format!(
+        "printf '\\000ptest-extension-probe\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' {}",
+        fields.map(|f| format!("'{f}'")).join(" ")
+    );
+    let php = php_script(
+        project.logs.path(),
+        "answering-php",
+        &format!("case \"$*\" in *ptest-extension-probe*) {answer}; exit 0 ;; esac"),
+        &project.php().display().to_string(),
+        &project.logs.path().join("answering.log"),
+    );
+    use_php(project, &php);
+}
+
+#[test]
+fn php_with_another_version_of_the_extension_or_not_the_cli_or_thread_safe_stops_coverage_before_the_run()
+ {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+    let version = "0.1.0";
+    for (fields, condition) in [
+        (["1", "9.9.9", "0", "cli", "0", "/x"], "9.9.9"),
+        (["1", version, "0", "cgi-fcgi", "0", "/x"], "cgi-fcgi"),
+        (["1", version, "1", "cli", "0", "/x"], "ZTS"),
+        (["1", version, "0", "cli", "1", "/x"], "opcache.enable_cli"),
+    ] {
+        answer_probe(&project, fields);
+
+        let run = project.coverage();
+
+        assert_extension_error(&run, condition);
+        assert!(run.covered.is_empty());
+    }
+    // 同じスクリプトで、正しい答えなら実行される(上の答えのバージョンが、この ptest の求めるものである確かめ)
+    answer_probe(&project, ["1", version, "0", "cli", "0", "/x"]);
+    project.coverage().assert_passed(1);
+}
+
+#[test]
+fn extension_in_the_extension_directory_is_loaded_by_ptest_and_neither_way_shows_a_warning() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE)
+        .tests("B", "#[Test, Isolated] function alone(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n");
+
+    // 利用者の設定で読み込まれている php
+    let loaded = project.coverage();
+
+    loaded.assert_passed(2);
+    assert_eq!(loaded.stderr, "");
+    assert_eq!(loaded.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+
+    let dir = project.logs.path().join("ext");
+    fs::create_dir_all(&dir).expect("作れる");
+    fs::copy(support::extension(), dir.join("ptest.so")).expect("写せる");
+    let check = Command::new("php")
+        .arg("-d")
+        .arg(format!("extension_dir={}", dir.display()))
+        .arg("-m")
+        .output()
+        .expect("php を起動できる");
+    let text = String::from_utf8_lossy(&check.stdout).into_owned()
+        + &String::from_utf8_lossy(&check.stderr);
+    if !check.status.success() || text.contains("Warning") {
+        eprintln!(
+            "この php は extension_dir を差し替えると他の拡張を読み込めないので、拡張のディレクトリにあるだけの場合を飛ばす: {text}"
+        );
+        return;
+    }
+    let log = project.logs.path().join("in-dir.log");
+    let php = php_script(
+        project.logs.path(),
+        "php-with-extension-dir",
+        "",
+        &format!("php -d extension_dir='{}'", dir.display()),
+        &log,
+    );
+    use_php(&project, &php);
+
+    let in_dir = project.coverage();
+
+    in_dir.assert_passed(2);
+    assert_eq!(in_dir.stderr, "");
+    assert_eq!(
+        in_dir.covered("T\\B\\alone"),
+        vec![place("src/twice.php", 4)]
+    );
+    let workers: Vec<String> = fs::read_to_string(&log)
+        .expect("読める")
+        .lines()
+        .filter(|l| l.contains("worker.php"))
+        .map(str::to_owned)
+        .collect();
+    assert!(workers.len() >= 2, "{workers:?}");
+    for worker in &workers {
+        assert!(
+            worker.starts_with("-d extension=ptest -d ptest.map="),
+            "{worker}"
+        );
+    }
+}
+
+#[test]
+fn php_that_a_test_starts_during_a_coverage_run_gets_the_same_result_as_without_coverage() {
+    let project = Project::new().file("src/twice.php", TWICE);
+    let child = format!(
+        "#[Test] function starts_php(): void {{\n\
+         $code = 'require \"src/twice.php\"; echo json_encode([extension_loaded(\"ptest\"), class_exists(\"Ptest\\\\Internal\\\\Coverage\"), ini_get(\"ptest.map\"), ini_get(\"ptest.records\"), twice(2)]);';\n\
+         $out = shell_exec(escapeshellarg('{}') . ' -r ' . escapeshellarg($code));\n\
+         fail((string) $out);\n\
+         }}\n",
+        project.php().display()
+    );
+    let project = project.tests("A", &child);
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    let message = |run: &Run| run.failures()["T\\A\\starts_php"]["failures"][0]["message"].clone();
+    assert_eq!(
+        message(&plain),
+        "[true,false,\"\",\"0\",4]",
+        "{}",
+        plain.stdout
+    );
+    assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
+}
+
+#[test]
+fn php_that_loads_the_extension_through_its_settings_runs_without_coverage_as_one_that_does_not() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            &format!("{USES_TWICE}#[Test] function fails(): void {{ assert_eq(5, 2 + 2); }}\n#[Test, Isolated] function alone(): void {{ assert_true(true); }}\n"),
+        );
+    let runs = |php: &str, log: &str| {
+        let log = project.logs.path().join(log);
+        let script = php_script(
+            project.logs.path(),
+            &format!("{log:?}.sh").replace('"', ""),
+            "",
+            php,
+            &log,
+        );
+        use_php(&project, &script);
+        let run = project.plain();
+        let workers: Vec<String> = fs::read_to_string(&log)
+            .expect("読める")
+            .lines()
+            .filter(|l| l.contains("worker.php"))
+            .map(str::to_owned)
+            .collect();
+        (run, workers)
+    };
+
+    let (without, without_args) = runs("php", "without");
+    let (with, with_args) = runs(&project.php().display().to_string(), "with");
+
+    assert_eq!(without.results(), with.results());
+    assert_eq!(without.code, with.code);
+    assert_eq!(without.stderr, with.stderr);
+    assert_eq!(without_args, with_args);
+    assert_eq!(with_args.len(), 2, "{with_args:?}");
+}
+
+#[test]
+fn phar_files_that_are_not_in_the_map_give_the_same_results_with_and_without_coverage() {
+    let project = Project::new().file("src/twice.php", TWICE);
+    let var = project.root().join("var");
+    fs::create_dir_all(&var).expect("作れる");
+    let made = Command::new("php")
+        .args(["-d", "phar.readonly=0", "-r"])
+        .env("XDEBUG_MODE", "off")
+        .arg(
+            "foreach ([['plain.phar', null], ['gz.phar', Phar::GZ]] as [$name, $compression]) {\n\
+                 $phar = new Phar($name);\n\
+                 $phar->addFromString('lib.php', \"<?php\\nfunction from_{$compression}(): string\\n{\\n    return __FILE__;\\n}\\nreturn 7;\\n\");\n\
+                 if ($compression !== null) { $phar->compressFiles($compression); }\n\
+             }\n\
+             $zip = new Phar('zip.phar');\n\
+             $zip->addFromString('lib.php', \"<?php\\nreturn 8;\\n\");\n\
+             $zip->convertToExecutable(Phar::ZIP);\n",
+        )
+        .current_dir(&var)
+        .output()
+        .expect("php を起動できる");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stdout)
+    );
+    let project = project.tests(
+        "A",
+        "#[Test] function plain(): void { $v = include 'phar://' . dirname(__DIR__) . '/var/plain.phar/lib.php'; fail(json_encode([$v, basename(\\from_())])); }\n\
+         #[Test] function gz(): void { $v = include 'phar://' . dirname(__DIR__) . '/var/gz.phar/lib.php'; fail(json_encode([$v, basename(\\from_4096())])); }\n\
+         #[Test] function zip(): void { $a = include 'phar://' . dirname(__DIR__) . '/var/zip.phar.zip/lib.php'; $b = include 'phar://' . dirname(__DIR__) . '/var/zip.phar.zip/lib.php'; fail(json_encode([$a, $b])); }\n\
+         #[Test] function twice_after(): void { require_once dirname(__DIR__) . '/src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+    );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    let message = |run: &Run, id: &str| run.failures()[id]["failures"][0]["message"].clone();
+    assert_eq!(
+        message(&plain, "T\\A\\plain"),
+        "[7,\"lib.php\"]",
+        "{}",
+        plain.stdout
+    );
+    assert_eq!(
+        message(&plain, "T\\A\\gz"),
+        "[7,\"lib.php\"]",
+        "{}",
+        plain.stdout
+    );
+    assert_eq!(message(&plain, "T\\A\\zip"), "[8,8]", "{}", plain.stdout);
+    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+    assert_eq!(
+        covered.covered("T\\A\\twice_after"),
+        vec![place("src/twice.php", 4)]
+    );
+}
+
+#[test]
+fn xdebug_loaded_php_gets_the_same_results_with_and_without_coverage_and_coverage_is_taken() {
+    let modules = Command::new("php")
+        .arg("-m")
+        .output()
+        .expect("php を起動できる");
+    if !String::from_utf8_lossy(&modules.stdout).contains("Xdebug") {
+        eprintln!("この php は Xdebug を読み込まないので、Xdebug を読み込んだ場合を飛ばす");
+        return;
+    }
+    let project = with_autoload(Project::new())
+        .file("src/Probe.php", PROBE)
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            &format!("{USES_TWICE}#[Test] function throws(): void {{ \\App\\Probe::boom(); }}\n"),
+        );
+    for mode in ["coverage", "develop,debug", "off"] {
+        let env = [("XDEBUG_MODE", mode)];
+        let plain = project.run(&[], &env);
+        let covered = project.run(&["--coverage"], &env);
+
+        assert_eq!(plain.summary()["passed"], 1, "{mode}: {}", plain.stdout);
+        assert_eq!(
+            plain.results(),
+            covered.results(),
+            "{mode}: {}",
+            covered.stderr
+        );
+        assert_eq!(
+            covered.covered("T\\A\\a"),
+            vec![place("src/twice.php", 4)],
+            "{mode}"
+        );
+        assert_eq!(
+            covered.covered("T\\A\\throws"),
+            vec![place("src/Probe.php", 13)],
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn source_file_that_a_test_rewrites_keeping_its_size_and_time_runs_its_new_content() {
+    let project = Project::new()
+        .file("src/conf.php", SWAPPED_CONF)
+        .tests(
+            "A",
+            "#[Test] function rewrites(): void {\n\
+             $file = dirname(__DIR__) . '/src/conf.php';\n\
+             $before = stat($file);\n\
+             $first = include $file;\n\
+             file_put_contents($file, str_replace('return 1;', 'return 2;', file_get_contents($file)));\n\
+             touch($file, $before['mtime']);\n\
+             clearstatcache();\n\
+             $after = stat($file);\n\
+             assert_eq([$before['size'], $before['mtime']], [$after['size'], $after['mtime']]);\n\
+             assert_eq([1, 2], [$first, include $file]);\n\
+             }\n",
+        );
+
+    let run = project.coverage();
+
+    run.assert_passed(1);
+    // 書き換える前の内容は計装済みのコードで、書き換えた後の内容は計装されないまま実行された
+    assert_eq!(
+        run.covered("T\\A\\rewrites"),
+        vec![place("src/conf.php", 3)]
+    );
+    assert_eq!(run.stderr, "");
+}
+
+#[test]
+fn instrumented_code_deleted_during_the_run_stops_the_run_when_its_file_is_loaded() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function a_deletes(): void { foreach (glob(dirname(__DIR__) . '/.ptest/instrumented/code/*.php') as $f) { unlink($f); } assert_true(true); }\n\
+         #[Test] function b_loads(): void { require dirname(__DIR__) . '/src/twice.php'; assert_eq(4, \\twice(2)); }\n\
+         #[Test] function c_after(): void { assert_true(true); }\n",
+    );
+
+    let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let error = stopped(&run);
+    assert_eq!(error["kind"], "internal", "{error}");
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("src/twice.php"), "{message}");
+    assert!(message.contains("中止"), "{message}");
+    let reported: Vec<&str> = run
+        .lines
+        .iter()
+        .filter(|l| l["type"] == "test")
+        .map(|l| l["id"].as_str().expect("ID"))
+        .collect();
+    assert_eq!(reported, vec!["T\\A\\a_deletes"], "{}", run.stdout);
+    run.assert_no_ptest_paths();
+}
+
+#[test]
+fn memory_measured_around_a_call_of_a_target_function_is_the_same_with_and_without_coverage() {
+    let project = Project::new()
+        .file(
+            "src/work.php",
+            "<?php\nfunction work(int $n): int\n{\n    $sum = 0;\n    for ($i = 0; $i < $n; $i++) {\n        $sum += $i;\n    }\n    return $sum;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/work.php';\n\
+             #[Test] function measures(): void {\n\
+             \\work(1);\n\
+             $before = memory_get_usage();\n\
+             \\work(10);\n\
+             fail('grew: ' . (memory_get_usage() - $before));\n\
+             }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    let message = |run: &Run| run.failures()["T\\A\\measures"]["failures"][0]["message"].clone();
+    assert_eq!(message(&plain), "grew: 0", "{}", plain.stdout);
+    assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
+    assert_eq!(
+        covered.covered("T\\A\\measures"),
+        vec![
+            place("src/work.php", 4),
+            place("src/work.php", 5),
+            place("src/work.php", 6),
+            place("src/work.php", 8)
+        ]
+    );
+}
+
 #[test]
 fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_without_coverage() {
     let project = Project::new()
