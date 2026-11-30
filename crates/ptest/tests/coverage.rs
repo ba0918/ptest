@@ -955,6 +955,52 @@ fn loaded_before_notices(run: &Run, file: &str) -> usize {
 }
 
 #[test]
+fn wrapper_replaced_or_opcache_turned_off_in_the_body_of_the_last_test_is_noticed() {
+    let replaces_in_body = |isolated: bool| {
+        let attribute = if isolated {
+            "#[Test, Isolated]"
+        } else {
+            "#[Test]"
+        };
+        format!(
+            "{attribute} function rewritten(): void {{\n\
+             \\replace_file_wrapper();\n\
+             require_once __DIR__ . '/../src/Locked.php';\n\
+             assert_false((new \\ReflectionClass(\\App\\Locked::class))->isFinal());\n\
+             }}\n"
+        )
+    };
+    for isolated in [false, true] {
+        let project = rewriting_project(false).tests("A", &replaces_in_body(isolated));
+
+        let covered = project.coverage();
+
+        assert_eq!(
+            wrapper_notices(&covered),
+            1,
+            "isolated: {isolated}\n{}",
+            covered.stderr
+        );
+        assert_eq!(
+            loaded_before_notices(&covered, "src/Locked.php"),
+            1,
+            "{}",
+            covered.stderr
+        );
+    }
+
+    let turns_off = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function off(): void { ini_set('opcache.enable', '0'); assert_true(true); }\n",
+    );
+
+    let covered = turns_off.coverage();
+
+    covered.assert_passed(1);
+    assert_eq!(opcache_notices(&covered), 1, "{}", covered.stderr);
+}
+
+#[test]
 fn source_file_loaded_after_the_wrapper_is_replaced_and_before_the_next_check_is_named_once_on_stderr()
  {
     let locked = "require __DIR__ . '/../src/Locked.php';\n";

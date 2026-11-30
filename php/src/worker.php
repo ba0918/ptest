@@ -1435,6 +1435,9 @@ final class TestFunction
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
         }
         Output::finish();
+        if (Worker::$coverage) {
+            Worker::checkCoverageOff();
+        }
         $channel->send([
             'type' => 'result',
             'case' => null,
@@ -1587,6 +1590,8 @@ final class TestFunction
         Output::finish();
         $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
         if (Worker::$coverage) {
+            // テストの本体や片付けの中での差し替えも、後に確認する時点が無いことがあるので、ここで確かめる
+            Worker::checkCoverageOff();
             $outcome['hits'] = Coverage::take();
         }
         return $outcome;
