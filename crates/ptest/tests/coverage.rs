@@ -1035,3 +1035,147 @@ fn coverage_with_the_opcache_of_the_user_enabled_with_another_file_cache_reaches
         .assert_passed(1);
     assert!(fs::read_dir(&user_cache).expect("読める").count() > 0);
 }
+
+/// 設定の `php` を、`-d auto_prepend_file=<prepend>` を付けて php を起動するスクリプトにする。`extra` は php に
+/// 渡す引数を足す。
+fn use_auto_prepend(project: &Project, prepend: &str, extra: &str) {
+    wrap_php(
+        project,
+        &format!("set -- {extra} -d auto_prepend_file='{prepend}' \"$@\""),
+    );
+}
+
+const CONF: &str = "<?php\nreturn function (): int {\n    return 1;\n};\n";
+
+#[test]
+fn auto_prepend_file_of_the_user_that_runs_source_code_gets_the_same_result_with_coverage() {
+    let project = Project::new()
+        .file("src/conf.php", CONF)
+        .file(
+            "prepend.php",
+            "<?php\n$GLOBALS['conf'] = require __DIR__ . '/src/conf.php';\n$GLOBALS['value'] = ($GLOBALS['conf'])();\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function a(): void { $f = require __DIR__ . '/../src/conf.php'; assert_eq(1, $f()); assert_eq(1, $GLOBALS['value']); }\n",
+        );
+    let prepend = project.root().join("prepend.php");
+    use_auto_prepend(&project, &prepend.display().to_string(), "");
+
+    let plain = project.plain();
+    let run = project.coverage();
+
+    plain.assert_passed(1);
+    run.assert_passed(1);
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/conf.php", 3)]);
+}
+
+#[test]
+fn auto_prepend_file_of_the_user_runs_once_in_every_process_before_the_bootstrap_with_coverage() {
+    let log = "file_put_contents(dirname(__DIR__) . '/order.log', '%s ' . getmypid() . \"\\n\", FILE_APPEND);";
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .file("prepend.php", &format!("<?php\n{}\n", log.replace("dirname(__DIR__)", "__DIR__").replace("%s", "prepend")))
+        .file("ptest.toml", "")
+        .file("tests/bootstrap.php", &format!("<?php\n{}\n", log.replace("%s", "bootstrap")))
+        .tests(
+            "A",
+            "#[Test] function crashes(): void { exit(3); }\n\
+             #[Test] function after(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n\
+             #[Test, Isolated] function alone(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+        );
+    let prepend = project.root().join("prepend.php");
+    use_auto_prepend(&project, &prepend.display().to_string(), "");
+    let toml = fs::read_to_string(project.root().join("ptest.toml")).expect("読める");
+    fs::write(
+        project.root().join("ptest.toml"),
+        format!("{toml}bootstrap = \"tests/bootstrap.php\"\n"),
+    )
+    .expect("書ける");
+
+    let run = project.coverage();
+
+    assert_eq!(run.summary()["passed"], 2, "{}{}", run.stdout, run.stderr);
+    let text = fs::read_to_string(project.root().join("order.log")).expect("読める");
+    let mut by_process: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in text.lines() {
+        let (what, pid) = line.split_once(' ').expect("2つの欄");
+        by_process
+            .entry(pid.to_owned())
+            .or_default()
+            .push(what.to_owned());
+    }
+    // 最初のワーカー、作り直したワーカー、#[Isolated] のプロセス
+    assert_eq!(by_process.len(), 3, "{text}");
+    for (pid, order) in &by_process {
+        assert_eq!(
+            order,
+            &vec!["prepend".to_owned(), "bootstrap".to_owned()],
+            "{pid}: {text}"
+        );
+    }
+    assert_eq!(run.covered("T\\A\\after"), vec![place("src/twice.php", 4)]);
+    assert_eq!(run.covered("T\\A\\alone"), vec![place("src/twice.php", 4)]);
+}
+
+#[test]
+fn relative_auto_prepend_file_is_found_through_the_include_path_with_coverage() {
+    let project = Project::new()
+        .file("src/conf.php", CONF)
+        .file(
+            "lib/prepend.php",
+            "<?php\n$GLOBALS['conf'] = require dirname(__DIR__) . '/src/conf.php';\n$GLOBALS['where'] = __FILE__;\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function a(): void { assert_eq(1, ($GLOBALS['conf'])()); assert_eq(realpath(__DIR__ . '/../lib/prepend.php'), $GLOBALS['where']); }\n",
+        );
+    let lib = project.root().join("lib");
+    use_auto_prepend(
+        &project,
+        "prepend.php",
+        &format!("-d include_path='.:{}'", lib.display()),
+    );
+
+    let plain = project.plain();
+    let run = project.coverage();
+
+    plain.assert_passed(1);
+    run.assert_passed(1);
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/conf.php", 3)]);
+}
+
+#[test]
+fn missing_auto_prepend_file_stops_the_run_with_and_without_coverage_with_the_message_of_php() {
+    let project = Project::new()
+        .file("src/conf.php", CONF)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    use_auto_prepend(&project, "no-such-prepend.php", "");
+
+    let plain = project.plain();
+    let run = project.coverage();
+
+    for run in [&plain, &run] {
+        let error = stopped(run);
+        let message = error["message"].as_str().expect("文字列");
+        assert!(
+            message.contains("Failed opening required 'no-such-prepend.php'"),
+            "{message}"
+        );
+    }
+    run.assert_no_ptest_paths();
+}
+
+#[test]
+fn project_without_an_auto_prepend_file_gets_no_prepend_setting_with_coverage() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    log_php_arguments(&project);
+
+    project.coverage().assert_passed(1);
+
+    for worker in php_runs(&project, "worker.php") {
+        assert!(!worker.contains("auto_prepend_file"), "{worker}");
+    }
+}

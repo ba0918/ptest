@@ -13,7 +13,7 @@ use std::process::Output;
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
-use crate::library::{PRIMER, PTEST_DIR};
+use crate::library::{PREPEND, PRIMER, PTEST_DIR};
 use crate::paths::Paths;
 use crate::wire::Value;
 use crate::worker::{CoverageProcess, php_command};
@@ -146,18 +146,48 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
         .and_then(|n| n.parse().ok())
         .unwrap_or(MAX_FILES);
     prime(setup, &dir, &cache, &map_file, max_files)?;
+    let mut settings = settings(
+        &cache,
+        Kind::Worker {
+            writable: setup.writable,
+        },
+        max_files,
+    );
+    let prepend = user_prepend(setup);
+    if prepend.is_some() {
+        // 利用者の auto_prepend_file が計装済みのコードを実行しても通過記録を受けられるよう、通過記録を受ける
+        // クラスを定義してから、利用者のファイルを読み込む
+        let mut ours = OsString::from("auto_prepend_file=");
+        ours.push(setup.library.join(PREPEND));
+        settings.push(ours);
+    }
     Ok(Prepared {
         process: CoverageProcess {
-            settings: settings(
-                &cache,
-                Kind::Worker {
-                    writable: setup.writable,
-                },
-                max_files,
-            ),
+            settings,
             targets: targets_file,
+            prepend,
         },
         keys: KeyMap::new(setup.plan),
+    })
+}
+
+/// 利用者の php の `auto_prepend_file`。設定されていないか、問い合わせられなければ `None`。`php -r` は
+/// auto_prepend_file を読み込まないので、問い合わせで利用者のファイルは実行されない。
+fn user_prepend(setup: &Setup<'_>) -> Option<OsString> {
+    let output = php_command(setup.php, setup.root, setup.xdebug_mode, &[])
+        .arg("-r")
+        .arg("echo \"\\0\", ini_get('auto_prepend_file');")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let at = output.stdout.iter().rposition(|&b| b == 0)?;
+    let value = &output.stdout[at + 1..];
+    (!value.is_empty()).then(|| {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(value).to_os_string()
     })
 }
 

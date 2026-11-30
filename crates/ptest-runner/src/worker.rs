@@ -61,6 +61,9 @@ pub struct CoverageProcess {
     pub settings: Vec<OsString>,
     /// 計装の対象のファイルの一覧。
     pub targets: PathBuf,
+    /// 利用者の php の `auto_prepend_file`。ptest のファイルが、通過記録を受けるクラスを定義してから読み込む
+    /// (ワーカーには `PTEST_PREPEND` で伝える)。
+    pub prepend: Option<OsString>,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -188,6 +191,10 @@ impl Worker {
         match &config.coverage {
             Some(coverage) => command.env("PTEST_COVERAGE", &coverage.targets),
             None => command.env_remove("PTEST_COVERAGE"),
+        };
+        match config.coverage.as_ref().and_then(|c| c.prepend.as_ref()) {
+            Some(prepend) => command.env("PTEST_PREPEND", prepend),
+            None => command.env_remove("PTEST_PREPEND"),
         };
         let mut child = command
             .env("PTEST_WORKER", number.to_string())
