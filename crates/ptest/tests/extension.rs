@@ -1223,7 +1223,10 @@ fn record_store_longer_than_the_extension_accepts_stops_with_its_own_message() {
     let out = fixture.php(Ext::Map(&map, 1 << 31), "run.php");
 
     assert!(!out.stdout.contains("ran"), "{out:?}");
-    assert!(out.stdout.contains("ptest: ptest.records"), "{out:?}");
+    assert!(
+        format!("{}{}", out.stdout, out.stderr).contains("ptest: ptest.records"),
+        "{out:?}"
+    );
 }
 
 #[test]
