@@ -1598,6 +1598,32 @@ fn bootstrap_or_test_file_that_only_unregisters_the_file_wrapper_gets_the_same_r
 }
 
 #[test]
+fn test_that_narrows_open_basedir_is_not_taken_for_one_that_replaced_the_file_wrapper() {
+    let project = Project::new()
+        .file("src/late.php", "<?php\nfunction late_value(): int\n{\n    return 3;\n}\n")
+        .tests(
+            "A",
+            "#[Test] function a_narrows(): void {\n\
+             $root = realpath(__DIR__ . '/..');\n\
+             ini_set('open_basedir', $root . '/src' . PATH_SEPARATOR . $root . '/tests');\n\
+             assert_true(true);\n\
+             }\n\
+             #[Test] function b_loads_after(): void { require __DIR__ . '/../src/late.php'; assert_eq(3, \\late_value()); }\n",
+        );
+
+    let plain = project.run(&["--workers", "1"], &[]);
+    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    plain.assert_passed(2);
+    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+    assert_eq!(wrapper_notices(&covered), 0, "{}", covered.stderr);
+    assert_eq!(
+        covered.covered("T\\A\\b_loads_after"),
+        vec![place("src/late.php", 4)]
+    );
+}
+
+#[test]
 fn php_that_makes_the_cache_and_cannot_start_stops_the_run_with_what_php_wrote() {
     let project = Project::new()
         .file("src/twice.php", TWICE)

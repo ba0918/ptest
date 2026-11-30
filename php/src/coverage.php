@@ -110,6 +110,10 @@ final class Coverage
             if ($type === 'plainfile') {
                 return null;
             }
+        } elseif (in_array('file', stream_get_wrappers(), true) && (string) ini_get('open_basedir') !== '') {
+            // テストが open_basedir を狭めて開けないときは確かめられないので、差し替えられていないものと
+            // して扱う(外されただけなら、`file` が一覧に無い)
+            return null;
         }
         self::$off = true;
         ini_set('opcache.enable', '0');
