@@ -511,6 +511,9 @@ impl Driver<'_> {
 
     /// 待たせていた `Event::FileDone` を渡す。
     fn tell_done(&self) {
+        if !self.files_done {
+            return;
+        }
         let done = std::mem::take(&mut *self.done.borrow_mut());
         for file in done {
             self.event(Event::FileDone { file });
