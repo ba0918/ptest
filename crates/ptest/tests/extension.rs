@@ -1543,3 +1543,87 @@ fn without_wrapper_lines(out: Out) -> Out {
         ..out
     }
 }
+
+/// 内容をそのまま渡す、利用者の `file` の stream wrapper(`Pass::on()` で差し替える)。開いたパスを返さない。
+const PASS: &str = "final class Pass {
+    public $context; private $h;
+    public static function on(): void { stream_wrapper_unregister('file'); stream_wrapper_register('file', self::class); }
+    public static function off(): void { stream_wrapper_restore('file'); }
+    public function stream_open($p, $m, $o, &$op): bool { self::off(); $this->h = @fopen($p, $m); self::on(); return (bool) $this->h; }
+    public function stream_read(int $n) { return fread($this->h, $n); }
+    public function stream_eof(): bool { return feof($this->h); }
+    public function stream_stat() { return fstat($this->h); }
+    public function stream_set_option($o, $a, $b): bool { return false; }
+    public function stream_close(): void { fclose($this->h); }
+    public function url_stat($p, $f) { self::off(); $r = @stat($p); self::on(); return $r; }
+}
+";
+
+#[test]
+fn relative_names_are_told_as_wrapper_reads_only_when_php_left_them_to_the_working_directory() {
+    let fixture = Fixture::new();
+    fixture.file("src/B.php", "<?php\nreturn 'mapped';\n");
+    fixture.file("inst/B.php", "<?php\nreturn 'mapped';\n");
+    fixture.file("other/B.php", "<?php\nreturn 'other';\n");
+    let map = fixture.map(&[("src/B.php", "inst/B.php")]);
+    let root = fixture.root().display().to_string();
+    let original = fixture.path("src/B.php");
+    let told = format!(
+        "ptest-extension: wrapper {}:{}\n",
+        original.display().to_string().len(),
+        original.display()
+    );
+    let cases = [
+        // php は名前を解決できず、wrapper は作業ディレクトリからの相対パスで対応表のファイルを開く
+        (
+            "working directory",
+            format!(
+                "chdir('{root}'); set_include_path('/nonexistent'); Pass::on(); $v = include 'src/B.php'; Pass::off();"
+            ),
+            "mapped",
+            1,
+        ),
+        // include_path の別のファイルが開かれる(作業ディレクトリの同じ名前は対応表にある)
+        (
+            "include_path elsewhere",
+            format!(
+                "set_include_path('{root}/other'); chdir('{root}/src'); Pass::on(); $v = include 'B.php'; Pass::off();"
+            ),
+            "other",
+            0,
+        ),
+        (
+            "relative resource of a filter",
+            format!(
+                "set_include_path('{root}/other'); chdir('{root}/src'); $v = include 'php://filter/read=string.tolower/resource=B.php';"
+            ),
+            "other",
+            0,
+        ),
+        (
+            "absolute resource of a filter",
+            format!("$v = include 'php://filter/read=string.tolower/resource={root}/src/B.php';"),
+            "mapped",
+            1,
+        ),
+    ];
+    for (name, load, value, count) in cases {
+        // スクリプトは別のディレクトリに置く(php は、スクリプトのディレクトリからの相対パスとしても探すため)
+        fixture.file(
+            "probe/run.php",
+            &format!(
+                "<?php\n{PASS}{load}\necho $v, ' ', \\Ptest\\Internal\\Coverage::status()['skipped']['wrapper']['count'], \"\\n\";\n"
+            ),
+        );
+
+        let out = fixture.php(Ext::Map(&map, 4), "probe/run.php");
+
+        assert_eq!(out.stdout, format!("{value} {count}\n"), "{name}: {out:?}");
+        let expected = if count == 1 {
+            told.clone()
+        } else {
+            String::new()
+        };
+        assert_eq!(out.stderr, expected, "{name}: {out:?}");
+    }
+}

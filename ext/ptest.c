@@ -360,17 +360,22 @@ static size_t ptest_scheme_length(const char *text)
 }
 
 /*
- * The file of the map that an absolute name points to, by its text alone: normalised without resolving symbolic
- * links (CWD_EXPAND), so that neither the file system nor a stream wrapper of the user is asked. Used only to count
- * a read through a wrapper when php did not report the path it opened. A relative name is not looked up: php may
- * have found it in the include_path or the script's directory, not where the working directory points, and a
- * notice naming a file that was never read through a wrapper would be wrong. Such names, and names that match only
- * once symbolic links are resolved, go uncounted.
+ * The file of the map that a name points to, by its text alone: normalised without resolving symbolic links
+ * (CWD_EXPAND), so that neither the file system nor a stream wrapper of the user is asked. Used only to count a read
+ * through a wrapper when php did not report the path it opened.
+ *
+ * A relative name without a scheme is taken against the working directory: php resolves the name of an include
+ * through the include_path and the script's directory before it opens it, so a name still relative here is one php
+ * could not resolve, and the wrapper opens it from the working directory. The relative part after "/resource=" of a
+ * php://filter/ name is not looked up: php does not resolve it before the filter opens it, which may find it through
+ * the include_path, and a notice naming a file that was never read through a wrapper would be wrong. Names that match
+ * only once symbolic links are resolved go uncounted.
  */
 static ptest_entry *ptest_find_by_name(const char *name)
 {
 	char path[MAXPATHLEN];
 	size_t scheme;
+	bool relative_allowed = true;
 
 	/* php://filter opens the path after "/resource=" (ext/standard/php_fopen_wrapper.c). */
 	while (strncasecmp(name, "php://filter/", 13) == 0) {
@@ -380,9 +385,11 @@ static ptest_entry *ptest_find_by_name(const char *name)
 			return NULL;
 		}
 		name = resource + 10;
+		relative_allowed = false;
 	}
 	scheme = ptest_scheme_length(name);
 	if (scheme) {
+		relative_allowed = false;
 		if (scheme != 7 || strncasecmp(name, "file://", 7) != 0) {
 			return NULL;
 		}
@@ -392,7 +399,8 @@ static ptest_entry *ptest_find_by_name(const char *name)
 			name += 9;
 		}
 	}
-	if (!IS_ABSOLUTE_PATH(name, strlen(name)) || !expand_filepath_with_mode(name, path, NULL, 0, CWD_EXPAND)) {
+	if ((!relative_allowed && !IS_ABSOLUTE_PATH(name, strlen(name)))
+		|| !expand_filepath_with_mode(name, path, NULL, 0, CWD_EXPAND)) {
 		return NULL;
 	}
 	return zend_hash_str_find_ptr(&ptest_map, path, strlen(path));
