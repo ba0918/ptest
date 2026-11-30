@@ -107,9 +107,9 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     if setup.load_extension {
         settings.push(OsString::from("extension=ptest"));
     }
-    let mut map_setting = OsString::from("ptest.map=");
-    map_setting.push(&map_file);
-    settings.push(map_setting);
+    // php は `-d` の値を ini として読むので、利用者が決めたディレクトリの名前(`"` や `${...}` を含み得る)を
+    // 値に入れない。ワーカーはプロジェクトのルートで起動するので、ルートからの相対パスで渡す
+    settings.push(OsString::from(format!("ptest.map={PTEST_DIR}/{DIR}/map")));
     settings.push(OsString::from(format!("ptest.records={records}")));
     Ok(Prepared {
         process: CoverageProcess { settings, records },

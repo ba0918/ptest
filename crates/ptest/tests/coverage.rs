@@ -23,7 +23,10 @@ const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesF
 const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 struct Project {
-    dir: tempfile::TempDir,
+    /// 一時ディレクトリ。消えないように持つ。
+    _dir: tempfile::TempDir,
+    /// プロジェクトのルート(一時ディレクトリか、その下のディレクトリ)。
+    root: std::path::PathBuf,
     /// 検査用の出力と、ptest の出力を受けるファイルの置き場。プロジェクトの外に置く。
     logs: tempfile::TempDir,
 }
@@ -62,11 +65,18 @@ struct Run {
 
 impl Project {
     fn new() -> Self {
+        Project::named("")
+    }
+
+    /// 一時ディレクトリの下の `name` をルートにしたプロジェクト(`name` が空なら、一時ディレクトリがルート)。
+    fn named(name: &str) -> Self {
         let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
-        fs::create_dir(dir.path().join("tests")).expect("tests を作れる");
-        fs::create_dir(dir.path().join("src")).expect("src を作れる");
+        let root = dir.path().join(name);
+        fs::create_dir_all(root.join("tests")).expect("tests を作れる");
+        fs::create_dir(root.join("src")).expect("src を作れる");
         Project {
-            dir,
+            _dir: dir,
+            root,
             logs: tempfile::tempdir().expect("一時ディレクトリを作れる"),
         }
         .file("ptest.toml", "")
@@ -78,7 +88,7 @@ impl Project {
     }
 
     fn root(&self) -> &Path {
-        self.dir.path()
+        &self.root
     }
 
     /// `relative` に `text` を書く。`ptest.toml` に `php` の設定が無ければ、[`Project::php`] を足す。
@@ -2373,4 +2383,44 @@ fn memory_that_ptest_uses_to_send_the_lines_a_test_passed_is_four_bytes_a_line()
     let extra = peak(&covered) - peak(&plain);
     eprintln!("ptest が通過記録を送るのに使ったメモリ: {extra} バイト({hits} 行)");
     assert!(extra <= 4 * hits + 32 * 1024, "{extra} バイト({hits} 行)");
+}
+
+#[test]
+fn project_whose_directory_name_has_characters_special_to_php_settings_gets_the_same_results_with_coverage()
+ {
+    for name in [
+        "q\"quote",
+        "q${HOME}x",
+        "with space",
+        "semi;colon",
+        "single'quote",
+        "back\\slash",
+        "名前",
+    ] {
+        let project = Project::named(name)
+            .file("src/twice.php", TWICE)
+            .tests("A", &format!("{USES_TWICE}#[Test, Isolated] function alone(): void {{ require_once __DIR__ . '/../src/twice.php'; assert_eq(6, \\twice(3)); }}\n"));
+
+        let plain = project.plain();
+        let covered = project.coverage();
+
+        plain.assert_passed(2);
+        assert_eq!(
+            plain.results(),
+            covered.results(),
+            "{name}: {}{}",
+            covered.stdout,
+            covered.stderr
+        );
+        assert_eq!(
+            covered.covered("T\\A\\a"),
+            vec![place("src/twice.php", 4)],
+            "{name}"
+        );
+        assert_eq!(
+            covered.covered("T\\A\\alone"),
+            vec![place("src/twice.php", 4)],
+            "{name}"
+        );
+    }
 }
