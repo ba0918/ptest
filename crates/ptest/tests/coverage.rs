@@ -244,6 +244,15 @@ impl Run {
             assert!(!text.contains(".ptest"), "{text}");
         }
     }
+
+    /// 計装済みのコードのパスが出ていないこと(php の fatal error の呼び出しの履歴には、`--coverage` の有無に
+    /// 関わらず、ptest のライブラリの `.ptest/lib` が出る)。
+    fn assert_no_instrumented_paths(&self) {
+        for text in [&self.stdout, &self.stderr] {
+            assert!(!text.contains(".ptest/instrumented"), "{text}");
+            assert!(!text.contains("ptest-extension:"), "{text}");
+        }
+    }
 }
 
 fn place(file: &str, line: u32) -> (String, u32) {
@@ -577,10 +586,9 @@ fn every_kind_of_php_process_gets_only_the_settings_of_the_extension() {
     for worker in &workers {
         let mut settings = settings_of(worker);
         settings.sort_unstable();
-        assert_eq!(settings.len(), 3, "{worker}");
+        assert_eq!(settings.len(), 2, "{worker}");
         assert!(settings[0].starts_with("ptest.map=.ptest/"), "{worker}");
         assert_eq!(settings[1], records, "{worker}");
-        assert!(settings[2].starts_with("ptest.report=.ptest/"), "{worker}");
     }
 }
 
@@ -2318,7 +2326,7 @@ fn instrumented_code_deleted_before_it_is_loaded_outside_a_test_body_stops_the_r
             .collect();
         ids.sort_unstable();
         assert_eq!(ids, reported, "{}", run.stdout);
-        run.assert_no_ptest_paths();
+        run.assert_no_instrumented_paths();
     }
 }
 
@@ -2470,114 +2478,6 @@ fn deletes_and_loads_then(then: &str) -> String {
 }
 
 #[test]
-fn instrumented_code_read_by_a_process_that_then_ends_without_a_reply_stops_the_run() {
-    let after = "#[Test] function z_after(): void { assert_true(true); }\n";
-    let exits = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        &format!(
-            "#[Test] function exits(): void {{ {} }}\n{after}",
-            deletes_and_loads_then("exit(0);")
-        ),
-    );
-    let exits_in_isolated = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        &format!(
-            "#[Test, Isolated] function exits(): void {{ {} }}\n{after}",
-            deletes_and_loads_then("exit(0);")
-        ),
-    );
-    let times_out = Project::new()
-        .file("ptest.toml", "timeout = 1\n")
-        .file("src/twice.php", TWICE)
-        .tests(
-            "A",
-            &format!(
-                "#[Test] function sleeps(): void {{ {} }}\n{after}",
-                deletes_and_loads_then("sleep(5);")
-            ),
-        );
-
-    for (name, project) in [
-        ("exit", &exits),
-        ("exit in #[Isolated]", &exits_in_isolated),
-        ("timeout", &times_out),
-    ] {
-        let run = project.run(&["--coverage", "--workers", "1"], &[]);
-
-        let error = stopped(&run);
-        assert_eq!(error["kind"], "internal", "{name}: {error}");
-        let message = error["message"].as_str().expect("文字列");
-        assert!(message.contains("src/twice.php"), "{name}: {message}");
-        assert_eq!(
-            run.lines.iter().filter(|l| l["type"] == "test").count(),
-            0,
-            "{name}: {}",
-            run.stdout
-        );
-        run.assert_no_ptest_paths();
-    }
-}
-
-#[test]
-fn source_file_read_through_a_filter_by_a_process_that_then_ends_or_in_a_shutdown_function_is_told_once()
- {
-    let filtered = "include 'php://filter/read=string.tolower/resource=' . dirname(__DIR__) . '/src/twice.php';";
-    let exits_in_isolated = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        &format!(
-            "#[Test, Isolated] function exits(): void {{ {filtered} exit(0); }}\n{USES_TWICE}"
-        ),
-    );
-    let in_a_shutdown_function = Project::new().file("src/twice.php", TWICE).tests(
-        "A",
-        &format!("#[Test] function registers(): void {{ register_shutdown_function(function () {{ {filtered} }}); assert_true(true); }}\n"),
-    );
-
-    for project in [&exits_in_isolated, &in_a_shutdown_function] {
-        let plain = project.plain();
-        let covered = project.coverage();
-
-        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
-        assert_eq!(plain.code, covered.code);
-        assert_one_wrapper_notice(&covered, "src/twice.php");
-    }
-}
-
-#[test]
-fn reports_of_the_extension_are_kept_under_the_ptest_directory_only_for_the_run_and_only_when_a_file_was_skipped()
- {
-    let project = Project::new()
-        .file("src/twice.php", TWICE)
-        .tests("A", USES_TWICE);
-    let reports = project.root().join(".ptest/instrumented/reports");
-
-    project.coverage().assert_passed(1);
-    assert_eq!(fs::read_dir(&reports).expect("置き場がある").count(), 0);
-
-    let project = project.tests(
-        "A",
-        "#[Test] function a(): void { include 'php://filter/read=string.tolower/resource=' . dirname(__DIR__) . '/src/twice.php'; assert_true(true); }\n",
-    );
-    let skipped = project.coverage();
-    skipped.assert_passed(1);
-    let names: Vec<String> = fs::read_dir(&reports)
-        .expect("置き場がある")
-        .map(|e| {
-            e.expect("読める")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    assert_eq!(names.len(), 1, "{names:?}");
-    assert!(names[0].ends_with(".wrapper"), "{names:?}");
-
-    let project = project.tests("A", USES_TWICE);
-    project.coverage().assert_passed(1);
-    assert_eq!(fs::read_dir(&reports).expect("置き場がある").count(), 0);
-}
-
-#[test]
 fn source_file_that_php_compiles_only_with_the_memory_limit_of_the_user_is_instrumented() {
     let numbers: Vec<String> = (0..2_500_000).map(|n| n.to_string()).collect();
     let project = Project::new()
@@ -2605,19 +2505,26 @@ fn source_file_that_php_compiles_only_with_the_memory_limit_of_the_user_is_instr
 const REMOVES_INSTRUMENTED: &str = "$rm = function (string $d) use (&$rm): void { foreach (scandir($d) as $e) { if ($e === '.' || $e === '..') { continue; } $p = \"$d/$e\"; is_dir($p) ? $rm($p) : unlink($p); } rmdir($d); }; $rm(dirname(__DIR__) . '/.ptest/instrumented');";
 
 #[test]
-fn instrumented_code_that_cannot_be_used_where_the_extension_cannot_write_its_report_stops_the_run()
-{
+fn instrumented_code_that_cannot_be_used_stops_the_php_that_loads_it_and_the_run() {
     let after = "#[Test] function z_after(): void { assert_true(true); }\n";
-    let removes_and_returns = Project::new().file("src/twice.php", TWICE).tests(
+    let deletes_the_copy = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function removes(): void {{ {} }}\n{after}",
+            deletes_and_loads_then("assert_true(true);")
+        ),
+    );
+    let removes_the_directory = Project::new().file("src/twice.php", TWICE).tests(
         "A",
         &format!(
             "#[Test] function removes(): void {{ {REMOVES_INSTRUMENTED} require_once dirname(__DIR__) . '/src/twice.php'; assert_eq(4, \\twice(2)); }}\n{after}"
         ),
     );
-    let removes_and_exits = Project::new().file("src/twice.php", TWICE).tests(
+    let in_an_isolated_process = Project::new().file("src/twice.php", TWICE).tests(
         "A",
         &format!(
-            "#[Test] function removes(): void {{ {REMOVES_INSTRUMENTED} require_once dirname(__DIR__) . '/src/twice.php'; exit(0); }}\n{after}"
+            "#[Test, Isolated] function removes(): void {{ {} }}\n{after}",
+            deletes_and_loads_then("assert_true(true);")
         ),
     );
     let without_descriptors = Project::new().file("src/twice.php", TWICE).tests(
@@ -2636,8 +2543,9 @@ fn instrumented_code_that_cannot_be_used_where_the_extension_cannot_write_its_re
     );
 
     for (name, project) in [
-        ("returns", &removes_and_returns),
-        ("exits", &removes_and_exits),
+        ("deleted copy", &deletes_the_copy),
+        ("removed directory", &removes_the_directory),
+        ("#[Isolated]", &in_an_isolated_process),
         ("descriptors", &without_descriptors),
     ] {
         let run = project.run(&["--coverage", "--workers", "1"], &[]);
@@ -2652,7 +2560,38 @@ fn instrumented_code_that_cannot_be_used_where_the_extension_cannot_write_its_re
             "{name}: {}",
             run.stdout
         );
+        run.assert_no_instrumented_paths();
     }
+}
+
+#[test]
+fn child_that_a_test_forks_and_that_cannot_use_the_instrumented_code_stops_the_run() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function a_forks(): void {{\n\
+             {REMOVES_INSTRUMENTED}\n\
+             $pid = pcntl_fork();\n\
+             if ($pid === 0) {{ require_once dirname(__DIR__) . '/src/twice.php'; \\twice(1); posix_kill(getmypid(), SIGKILL); }}\n\
+             pcntl_waitpid($pid, $status);\n\
+             assert_true(true);\n\
+             }}\n\
+             #[Test] function b_after(): void {{ assert_true(true); }}\n"
+        ),
+    );
+
+    let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let error = stopped(&run);
+    assert_eq!(error["kind"], "internal", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("文字列")
+            .contains("src/twice.php"),
+        "{error}"
+    );
+    run.assert_no_instrumented_paths();
 }
 
 #[test]

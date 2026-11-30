@@ -48,7 +48,10 @@ typedef struct {
 	XXH64_hash_t instrumented_hash;
 } ptest_entry;
 
-/* Why a file of the map was compiled without its instrumented code (docs/spec/extension.md, 差し替え). */
+/*
+ * Why a file of the map was not compiled from its instrumented code (docs/spec/extension.md, 差し替え). The last two
+ * stop php (ptest_stop); their counts are seen only by the dying process.
+ */
 typedef enum {
 	PTEST_WRAPPER,    /* read through a stream wrapper or filter of the user */
 	PTEST_CHANGED,    /* the original is not what ptest instrumented */
@@ -61,30 +64,8 @@ static const char *const ptest_reason_names[PTEST_REASONS] = {"wrapper", "change
 
 static zend_long ptest_substituted;
 static zend_long ptest_skipped[PTEST_REASONS];
-/*
- * ptest.report made absolute at startup (NULL without it), and for each report the process that last wrote it.
- * A process writes each report once, so that ptest learns of the skip even if the process then ends in any way.
- */
-static char *ptest_report;
-
-/*
- * What ptest is told, one file per process each: a file read through a wrapper or filter of the user (the run goes
- * on), and instrumented code that cannot be used (the run stops). Both reasons of the latter share one file, so
- * that ptest looks for one name before it accepts a reply.
- */
-typedef enum {
-	PTEST_REPORT_WRAPPER,
-	PTEST_REPORT_UNAVAILABLE,
-	PTEST_REPORTS
-} ptest_report_kind;
-
-static const char *const ptest_report_names[PTEST_REPORTS] = {"wrapper", "unavailable"};
-static pid_t ptest_reported[PTEST_REPORTS];
 /* Points into the map, which lives until the module shuts down. */
 static const char *ptest_first_skipped[PTEST_REASONS];
-/* The first file whose instrumented code could not be used (unreadable or mismatch), and why. */
-static const char *ptest_first_unavailable;
-static ptest_reason ptest_first_unavailable_reason;
 
 static HashTable ptest_map;
 static bool ptest_map_ready;
@@ -96,7 +77,6 @@ static zend_result (*ptest_next_stream_open)(zend_file_handle *handle);
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.map", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.records", "0", PHP_INI_SYSTEM, NULL)
-	PHP_INI_ENTRY("ptest.report", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptest_entry_free(zval *zv)
@@ -301,106 +281,45 @@ static bool ptest_parse_records(const char *text)
 	return true;
 }
 
-/*
- * The last resort when the report cannot be created (the directory was removed, no descriptor is left): one line on
- * the standard error of the process, which ptest reads when the process ends without replying. Written only when
- * that is still the pipe ptest started the worker with, so that a file a test opened in its place is not touched.
- * The path is preceded by its length, so that the line can be read whatever the path contains.
- */
-static void ptest_tell_stderr(ptest_reason reason, const char *original)
-{
-	struct stat stderr_stat;
-	char line[MAXPATHLEN + 128];
-	int length;
-
-	if (fstat(STDERR_FILENO, &stderr_stat) != 0 || !S_ISFIFO(stderr_stat.st_mode)) {
-		return;
-	}
-	length = snprintf(line, sizeof(line), "\nptest-extension: unavailable %s %zu:%s\n", ptest_reason_names[reason],
-		strlen(original), original);
-	if (length < 0 || (size_t) length >= sizeof(line)) {
-		return;
-	}
-	if (write(STDERR_FILENO, line, (size_t) length) < 0) {
-		/* Nothing more can be done. */
-	}
-}
-
-/*
- * Creates <ptest.report>.<pid>.<report> holding "<reason>\0<original path>", with C I/O only, so that nothing the
- * script can see changes. Errors are ignored: the report is ptest's business, and php must run as it would without.
- */
-static void ptest_write_report(ptest_report_kind report, ptest_reason reason, const char *original)
-{
-	pid_t pid = getpid();
-	/* Not php's memory: the script must not see memory_get_usage() or its peak change. */
-	char path[MAXPATHLEN];
-	int length;
-	int fd;
-
-	if (!ptest_report || ptest_reported[report] == pid) {
-		return;
-	}
-	ptest_reported[report] = pid;
-	length = snprintf(path, sizeof(path), "%s.%ld.%s", ptest_report, (long) pid, ptest_report_names[report]);
-	if (length < 0 || (size_t) length >= sizeof(path)) {
-		return;
-	}
-	fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
-	if (fd < 0) {
-		if (report == PTEST_REPORT_UNAVAILABLE) {
-			ptest_tell_stderr(reason, original);
-		}
-		return;
-	}
-	/* Both writes are ignored on failure: ptest reads what it finds. */
-	if (write(fd, ptest_reason_names[reason], strlen(ptest_reason_names[reason]) + 1) >= 0
-		&& write(fd, original, strlen(original)) < 0) {
-		/* Nothing more to do. */
-	}
-	close(fd);
-}
-
 static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
 	if (ptest_skipped[reason]++ == 0) {
 		ptest_first_skipped[reason] = entry->original;
 	}
-	if ((reason == PTEST_UNREADABLE || reason == PTEST_MISMATCH) && !ptest_first_unavailable) {
-		ptest_first_unavailable = entry->original;
-		ptest_first_unavailable_reason = reason;
-	}
-	/* A changed original is what the test asked for; ptest is not told. */
-	if (reason == PTEST_WRAPPER) {
-		ptest_write_report(PTEST_REPORT_WRAPPER, reason, entry->original);
-	} else if (reason == PTEST_UNREADABLE || reason == PTEST_MISMATCH) {
-		ptest_write_report(PTEST_REPORT_UNAVAILABLE, reason, entry->original);
-	}
 }
 
-/* Makes ptest.report absolute against the working directory php started in, before any script can change it. */
-static bool ptest_set_report(const char *report)
+/*
+ * The instrumented code of entry cannot be used although php read the original itself and it is what ptest
+ * instrumented (docs/spec/extension.md, 差し替え, condition 4). Running the original would leave its lines out of the
+ * coverage without anyone knowing, so php is stopped here, before any of the file runs.
+ *
+ * First one line on the standard error, written with write() and only while that is still the pipe ptest started
+ * the process with (a file a test opened in its place is not touched): ptest reads it even from a forked child or
+ * when the script swallows output. The path is preceded by its length, so that the line can be read whatever the
+ * path contains. Then a fatal error: E_ERROR cannot be handled by set_error_handler() nor turned into an exception,
+ * and php ends with status 255 whatever display_errors and log_errors say.
+ *
+ * Bailing out from the reader or the sizer during compilation is what php does itself when memory_limit is reached
+ * there (zend_stream_fixup() allocates through emalloc() between the two calls); the handle being compiled is
+ * restored by ptest_compile_file()'s zend_try.
+ */
+ZEND_COLD ZEND_NORETURN static void ptest_stop(ptest_reason reason, const ptest_entry *entry)
 {
-	char cwd[MAXPATHLEN];
-	size_t length;
+	struct stat stderr_stat;
+	char line[MAXPATHLEN + 128];
+	int length;
 
-	if (!report || !*report) {
-		return true;
+	ptest_skip(reason, entry);
+	if (fstat(STDERR_FILENO, &stderr_stat) == 0 && S_ISFIFO(stderr_stat.st_mode)) {
+		length = snprintf(line, sizeof(line), "ptest-extension: unavailable %s %zu:%s\n", ptest_reason_names[reason],
+			strlen(entry->original), entry->original);
+		if (length > 0 && (size_t) length < sizeof(line) && write(STDERR_FILENO, line, (size_t) length) < 0) {
+			/* Nothing more can be done; the fatal error below still stops php. */
+		}
 	}
-	if (report[0] == '/') {
-		ptest_report = strdup(report);
-		return ptest_report != NULL;
-	}
-	if (!getcwd(cwd, sizeof(cwd))) {
-		return false;
-	}
-	length = strlen(cwd) + 1 + strlen(report) + 1;
-	ptest_report = malloc(length);
-	if (!ptest_report) {
-		return false;
-	}
-	snprintf(ptest_report, length, "%s/%s", cwd, report);
-	return true;
+	zend_error_noreturn(E_ERROR,
+		"ptest: the instrumented code of %s cannot be used (%s); php is stopped so that the file does not run uninstrumented",
+		entry->original, ptest_reason_names[reason]);
 }
 
 /* The length of the "scheme://" that text starts with, as php_resolve_path() (main/fopen_wrappers.c) sees one; 0 if none. */
@@ -456,19 +375,19 @@ static ptest_entry *ptest_find_by_name(const char *name)
 	return zend_hash_str_find_ptr(&ptest_map, path, strlen(path));
 }
 
-/* The instrumented code of entry; NULL, with the reason counted, when it cannot be read or is not what ptest wrote. */
-static char *ptest_read_instrumented(const ptest_entry *entry)
+/* The instrumented code of entry; NULL, with the reason set, when it cannot be read or is not what ptest wrote. */
+static char *ptest_read_instrumented(const ptest_entry *entry, ptest_reason *reason)
 {
 	size_t length;
 	char *code = ptest_read_file(entry->instrumented, &length);
 
 	if (!code) {
-		ptest_skip(PTEST_UNREADABLE, entry);
+		*reason = PTEST_UNREADABLE;
 		return NULL;
 	}
 	if (length != entry->instrumented_length || XXH64(code, length, 0) != entry->instrumented_hash) {
 		free(code);
-		ptest_skip(PTEST_MISMATCH, entry);
+		*reason = PTEST_MISMATCH;
 		return NULL;
 	}
 	return code;
@@ -534,12 +453,14 @@ static bool ptest_read_original(ptest_source *source, size_t hint)
 
 /*
  * Decides once what php reads: the instrumented code when the original is what ptest instrumented and the
- * instrumented code is what ptest wrote, the original otherwise. While the instrumented code is checked, both
- * versions are in malloc() memory.
+ * instrumented code is what ptest wrote, the original when it changed after ptest instrumented it. When the
+ * instrumented code cannot be used, php is stopped. While the instrumented code is checked, both versions are in
+ * malloc() memory.
  */
 static void ptest_decide(ptest_source *source, size_t hint)
 {
 	const ptest_entry *entry = source->entry;
+	ptest_reason reason;
 	char *code;
 
 	source->decided = true;
@@ -552,9 +473,12 @@ static void ptest_decide(ptest_source *source, size_t hint)
 		ptest_skip(PTEST_CHANGED, entry);
 		return;
 	}
-	code = ptest_read_instrumented(entry);
+	code = ptest_read_instrumented(entry, &reason);
 	if (!code) {
-		return;
+		free(source->bytes);
+		source->bytes = NULL;
+		source->length = 0;
+		ptest_stop(reason, entry);
 	}
 	free(source->bytes);
 	source->bytes = code;
@@ -614,9 +538,8 @@ static void ptest_take_over(zend_file_handle *handle, const ptest_entry *entry)
 	ptest_source *source = calloc(1, sizeof(*source));
 
 	if (!source) {
-		/* Not enough memory for a few words: the original runs, as when the instrumented code cannot be read. */
-		ptest_skip(PTEST_UNREADABLE, entry);
-		return;
+		/* Not enough memory for a few words: the instrumented code cannot be read either. */
+		ptest_stop(PTEST_UNREADABLE, entry);
 	}
 	source->stream = handle->handle.stream.handle;
 	source->reader = handle->handle.stream.reader;
@@ -756,7 +679,6 @@ ZEND_END_ARG_INFO()
 
 /* Bits of Ptest\Internal\Coverage::skipped(). */
 #define PTEST_SKIPPED_WRAPPER 1
-#define PTEST_SKIPPED_UNAVAILABLE 2
 
 /*
  * Ptest\Internal\Coverage::skipped(): which kinds of skip this process has had, as bits. A plain integer, so that
@@ -769,9 +691,6 @@ static ZEND_METHOD(Ptest_Internal_Coverage, skipped)
 	ZEND_PARSE_PARAMETERS_NONE();
 	if (ptest_skipped[PTEST_WRAPPER] > 0) {
 		bits |= PTEST_SKIPPED_WRAPPER;
-	}
-	if (ptest_skipped[PTEST_UNREADABLE] > 0 || ptest_skipped[PTEST_MISMATCH] > 0) {
-		bits |= PTEST_SKIPPED_UNAVAILABLE;
 	}
 	RETURN_LONG(bits);
 }
@@ -789,15 +708,11 @@ static ZEND_METHOD(Ptest_Internal_Coverage, first)
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_LONG(what)
 	ZEND_PARSE_PARAMETERS_END();
-	if (what == PTEST_SKIPPED_WRAPPER) {
-		reason = PTEST_WRAPPER;
-		original = ptest_first_skipped[PTEST_WRAPPER];
-	} else if (what == PTEST_SKIPPED_UNAVAILABLE) {
-		reason = ptest_first_unavailable_reason;
-		original = ptest_first_unavailable;
-	} else {
+	if (what != PTEST_SKIPPED_WRAPPER) {
 		RETURN_NULL();
 	}
+	reason = PTEST_WRAPPER;
+	original = ptest_first_skipped[PTEST_WRAPPER];
 	if (!original) {
 		RETURN_NULL();
 	}
@@ -893,18 +808,12 @@ static PHP_MINIT_FUNCTION(ptest)
 		zend_error(E_CORE_WARNING, "ptest: ptest.records must be an integer from 0 to %zu", PTEST_MAX_RECORDS);
 		return FAILURE;
 	}
-	if (!ptest_set_report(INI_STR("ptest.report"))) {
-		zend_error(E_CORE_WARNING, "ptest: cannot resolve ptest.report %s: %s", INI_STR("ptest.report"), strerror(errno));
-		return FAILURE;
-	}
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
 	ptest_map_ready = true;
 	if (!ptest_load_map(map)) {
 		/* php does not promise MSHUTDOWN after a failed MINIT. */
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
-		free(ptest_report);
-		ptest_report = NULL;
 		return FAILURE;
 	}
 	ptest_register_coverage_class();
@@ -933,8 +842,6 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
 	}
-	free(ptest_report);
-	ptest_report = NULL;
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }

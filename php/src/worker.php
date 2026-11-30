@@ -12,8 +12,8 @@ final class Channel
     /** 指示を待つとき、眠る前にスピン待ちする上限(ナノ秒)。本体の `SPIN_LIMIT` と同じにする。 */
     private const SPIN_NANOS = 100_000;
 
-    /** `--coverage` の実行で、ptest の拡張が差し替えなかった種類のうち、本体に知らせたもの(`Coverage::skipped()` のビット)。 */
-    private static int $toldSkipped = 0;
+    /** `--coverage` の実行で、wrapper かフィルタを通して読まれたファイルを、本体に知らせたか。 */
+    private static bool $toldWrapper = false;
 
     /**
      * @param resource $socket
@@ -67,24 +67,11 @@ final class Channel
     public function send(array $message): void
     {
         $this->leaveIfForked();
-        if (Worker::$coverage) {
-            // ptest の拡張が、このプロセスで初めて差し替えなかった種類があれば、最初のファイルを添える(拡張の
-            // 報告のファイルを書けなかった場合も、返事で本体に届くように)。整数を1つ読むだけで、何も作らない
-            if ($message['type'] === 'ready') {
-                // 拡張の報告のファイルの名前に入るプロセス ID(設定の php が exec しないスクリプトなら、本体が
-                // 起動したプロセスとは違う)
-                $message['pid'] = getmypid();
-            }
-            $new = Coverage::skipped() & ~self::$toldSkipped;
-            if ($new !== 0) {
-                self::$toldSkipped |= $new;
-                if (($new & 2) !== 0) {
-                    $message['skipped_unavailable'] = Coverage::first(2);
-                }
-                if (($new & 1) !== 0) {
-                    $message['skipped_wrapper'] = Coverage::first(1);
-                }
-            }
+        // `--coverage` の実行で、利用者の stream wrapper かフィルタを通して読まれたファイルがこのプロセスで初めて
+        // あれば、最初のファイルを添える。整数を1つ読むだけで、何も作らない
+        if (Worker::$coverage && self::$toldWrapper === false && (Coverage::skipped() & 1) !== 0) {
+            self::$toldWrapper = true;
+            $message['skipped_wrapper'] = Coverage::first(1);
         }
         if (($message['hits'] ?? null) !== true) {
             $body = serialize($message);
@@ -405,8 +392,8 @@ final class Errors
 }
 
 /**
- * `--coverage` の実行の、通過記録の取り出し。ptest の拡張が計装済みのコードに差し替えなかったファイルは、拡張が
- * 本体の決めた場所に書き、本体が読む(このプロセスがどう終わっても届くように)。
+ * `--coverage` の実行の、通過記録の取り出し。計装済みのコードを使えないときは、ptest の拡張がその場で php を
+ * 止めるので、ここでは扱わない。
  *
  * 通過記録の置き場は、ptest の拡張が用意するクラス `Ptest\Internal\Coverage` の静的プロパティ `$hits` で、
  * 0 のバイトを並べた文字列である。計装済みのコードは、通った行のキーの位置に `"1"` を書く

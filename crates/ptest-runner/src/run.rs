@@ -263,9 +263,9 @@ pub fn run(
         .map_err(|stopped| state.stopped_problem(&job_files, &stopped));
         if let Some(reports) = &reports {
             tell_skipped(reports, &paths, options.output.as_ref());
-            // 結果を返した後のプロセスの終わり(shutdown 関数など)で、計装済みのコードを読めなかった場合
+            // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
             if ran.is_ok()
-                && let Some(message) = reports.any_unavailable()
+                && let Some(message) = reports.unavailable()
             {
                 return Err(Problem::new(
                     ProblemKind::Internal,
@@ -654,7 +654,9 @@ impl State<'_> {
                     "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",
                     bytes_text(&self.paths.relative_in(message))
                 ),
-                stopped.output.clone().unwrap_or_default(),
+                // 拡張が php を止めたときの fatal error の内容は、説明に書いたこと(元のファイル)と同じで、出力に
+                // 使う形にしていないパスを含むので添えない(標準エラー出力には出ている)
+                Vec::new(),
             ),
         };
         let mut problem = Problem::new(kind, reason, locations);

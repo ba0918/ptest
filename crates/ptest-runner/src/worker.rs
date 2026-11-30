@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::coverage::{Reports, UnavailableReport, unavailable_in_output};
+use crate::coverage::{MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
 use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
@@ -61,7 +61,7 @@ pub struct CoverageProcess {
     pub settings: Vec<OsString>,
     /// 通過記録の置き場の長さ(拡張に `ptest.records` で渡したもの)。
     pub records: u32,
-    /// 拡張が、差し替えなかったファイルを報告する置き場。
+    /// 拡張が差し替えなかったことの、実行全体の知らせ。
     pub reports: Reports,
 }
 
@@ -147,10 +147,7 @@ pub struct Worker {
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
     /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
     check_deadline: bool,
-    /// `--coverage` の実行で、このプロセスが計装済みのコードを使えなかったときに、拡張が書く報告。php ワーカーが
-    /// 自分のプロセス ID を知らせるまでは `None`。
-    unavailable: Option<UnavailableReport>,
-    /// `--coverage` の実行で、拡張が差し替えなかったファイルの報告の置き場。
+    /// `--coverage` の実行で、wrapper かフィルタを通して読まれたファイルの知らせを受けるもの。
     reports: Option<Reports>,
 }
 
@@ -247,7 +244,6 @@ impl Worker {
             spin: config.spin,
             deadline: None,
             check_deadline: false,
-            unavailable: None,
             reports: config.coverage.as_ref().map(|c| c.reports.clone()),
         })
     }
@@ -295,18 +291,32 @@ impl Worker {
     /// 上限時間で止めたことを含む)の代わりに `CoverageUnavailable` を返す。そのテストの結果は渡さない。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
         let received = self.receive_message();
-        // 返事をせずに終わったプロセスは、拡張が書いた報告のファイルか、標準エラー出力の行で見る
-        if received.is_err()
-            && self.reports.is_some()
-            && let Some(message) = self
-                .unavailable
-                .as_ref()
-                .and_then(UnavailableReport::message)
-                .or_else(|| unavailable_in_output(&self.process.tail()))
+        if self.reports.is_none() {
+            return received;
+        }
+        // 読み込みの途中で拡張が php を止めたなら、ワーカーの shutdown 関数が、その fatal error を読み込みの
+        // 失敗として送ってくる
+        if let Ok(Reply::LoadFailed {
+            failure,
+            fatal: true,
+            ..
+        }) = &received
+            && let Some(message) = unavailable_in_fatal(&failure.message)
         {
             return Ok(Reply::CoverageUnavailable { message });
         }
-        received
+        // 拡張が php を止める前に標準エラー出力に書いた行(このプロセスか、テストが fork した子のもの)
+        match self.coverage_unavailable() {
+            Some(message) => Ok(Reply::CoverageUnavailable { message }),
+            None => received,
+        }
+    }
+
+    /// `--coverage` の実行で、どれかのワーカー(か、テストが fork した子)の php を、計装済みのコードを使えなかった
+    /// ので拡張が止めていたら、その説明。標準エラー出力を読むスレッドが見つけたものなので、終わったワーカーの
+    /// 分は、全て読み終えてから見る。
+    pub fn coverage_unavailable(&self) -> Option<Vec<u8>> {
+        self.reports.as_ref().and_then(Reports::unavailable)
     }
 
     fn receive_message(&mut self) -> Result<Reply, WorkerError> {
@@ -339,20 +349,9 @@ impl Worker {
                 }
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
-            // 拡張が差し替えなかったファイルは、返事に添えて届く。使えなかったなら、受け取ったものを渡さない
+            // wrapper かフィルタを通して読まれたファイルは、返事に添えて届く
             if let Some(reports) = &self.reports {
-                if let Some(message) = reports.note(&value) {
-                    return Ok(Reply::CoverageUnavailable { message });
-                }
-                // ワーカーが知らせた自分のプロセス ID。返事をせずに終わったときに、その報告のファイルを見る。
-                // 知らせる前に終わったプロセスは、実行の終わりに全ての報告を見る
-                if let Some(pid) = value
-                    .get("pid")
-                    .and_then(crate::wire::Value::as_int)
-                    .and_then(|pid| u32::try_from(pid).ok())
-                {
-                    self.unavailable = Some(reports.unavailable_of(pid));
-                }
+                reports.note(&value);
             }
             self.process.stdout.active();
             if !asks_to_read_stdout(&value) {
@@ -1318,12 +1317,33 @@ fn forward(
 ) -> JoinHandle<()> {
     let output = Arc::clone(&config.output);
     let tail = Arc::clone(tail);
+    let reports = config.coverage.as_ref().map(|c| c.reports.clone());
+    // `--coverage` の実行でだけ、拡張が書く行を取り除いて読む(そのままでは利用者に見せない)
+    let mut filter = reports.as_ref().map(|_| MarkFilter::default());
     std::thread::spawn(move || {
         let mut buffer = [0; 8192];
         loop {
             match stderr.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => pass_outside(number, &output, &tail, &buffer[..count]),
+                Ok(count) => match filter.as_mut() {
+                    None => pass_outside(number, &output, &tail, &buffer[..count]),
+                    Some(filter) => {
+                        let (bytes, found) = filter.feed(&buffer[..count]);
+                        if let (Some(message), Some(reports)) = (found.into_iter().next(), &reports)
+                        {
+                            reports.unavailable_found(message);
+                        }
+                        if !bytes.is_empty() {
+                            pass_outside(number, &output, &tail, &bytes);
+                        }
+                    }
+                },
+            }
+        }
+        if let Some(filter) = filter.as_mut() {
+            let rest = filter.finish();
+            if !rest.is_empty() {
+                pass_outside(number, &output, &tail, &rest);
             }
         }
     })

@@ -467,60 +467,6 @@ fn original_changed_after_instrumenting_runs_as_it_is_now_and_is_counted_even_wi
 }
 
 #[test]
-fn instrumented_code_missing_or_not_as_written_leaves_the_original_running_and_is_counted() {
-    /// 計装済みコードの置き換え方。
-    enum Damage {
-        Remove,
-        Directory,
-        Write(String),
-    }
-    let cases = [
-        ("missing", Damage::Remove, "unreadable"),
-        ("directory", Damage::Directory, "unreadable"),
-        ("empty", Damage::Write(String::new()), "mismatch"),
-        (
-            "truncated",
-            Damage::Write(B_INSTRUMENTED[..30].to_owned()),
-            "mismatch",
-        ),
-        (
-            "different",
-            Damage::Write(B_INSTRUMENTED.replace("[3]", "[2]")),
-            "mismatch",
-        ),
-    ];
-    for (name, damage, reason) in cases {
-        let (fixture, map) = fixture_with_b();
-        let instrumented = fixture.path("inst/B.php");
-        match damage {
-            Damage::Remove => fs::remove_file(&instrumented).expect("消せる"),
-            Damage::Directory => {
-                fs::remove_file(&instrumented).expect("消せる");
-                fs::create_dir(&instrumented).expect("ディレクトリを作れる");
-            }
-            Damage::Write(text) => {
-                fs::write(&instrumented, text).expect("書ける");
-            }
-        }
-        script(
-            &fixture,
-            "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
-        );
-
-        let out = fixture.php(Ext::Map(&map, 4), "run.php");
-
-        assert_eq!(out.stdout, "original\n", "{name}: {out:?}");
-        assert!(out.stderr.starts_with("hits \n"), "{name}: {out:?}");
-        assert_eq!(
-            skipped(&out, reason),
-            (1, Some(fixture.path("src/B.php").display().to_string())),
-            "{name}"
-        );
-        assert_eq!(status(&out)["substituted"], 0, "{name}");
-    }
-}
-
-#[test]
 fn source_read_through_a_stream_wrapper_or_filter_of_the_user_runs_what_it_returned_and_is_counted()
 {
     let cases = [
@@ -1149,32 +1095,6 @@ echo b(), ' ', Mem::$calls, ' ', json_encode($cache, JSON_UNESCAPED_SLASHES), \"
 }
 
 #[test]
-fn instrumented_code_that_cannot_be_opened_for_lack_of_descriptors_leaves_the_original_running_and_is_counted()
- {
-    let (fixture, map) = fixture_with_b();
-    script(
-        &fixture,
-        "$handles = [];
-while (($handle = @fopen('/dev/null', 'r')) !== false) { $handles[] = $handle; }
-array_pop($handles);
-$loaded = include __DIR__ . '/src/B.php';
-echo var_export($loaded, true), ' ', b(), \"\\n\";
-array_map('fclose', $handles);
-echo count(scandir('/proc/self/fd')), \"\\n\";
-",
-    );
-    let without = fixture.php_in_shell("ulimit -n 40 &&", Ext::Without, "run.php");
-    let with = fixture.php_in_shell("ulimit -n 40 &&", Ext::Map(&map, 4), "run.php");
-
-    assert!(without.stdout.starts_with("1 original\n"), "{without:?}");
-    assert_eq!((&with.stdout, with.code), (&without.stdout, without.code));
-    assert_eq!(
-        skipped(&with, "unreadable"),
-        (1, Some(fixture.path("src/B.php").display().to_string()))
-    );
-}
-
-#[test]
 fn file_of_the_map_run_as_the_script_itself_is_substituted() {
     let fixture = Fixture::new();
     fixture.file(
@@ -1192,27 +1112,6 @@ fn file_of_the_map_run_as_the_script_itself_is_substituted() {
     assert_eq!(out.stdout, "original\n", "{out:?}");
     assert!(out.stderr.starts_with("hits 5\n"), "{out:?}");
     assert_eq!(status(&out)["substituted"], 1);
-}
-
-#[test]
-fn instrumented_path_that_is_a_fifo_is_counted_as_unreadable_without_waiting() {
-    let (fixture, map) = fixture_with_b();
-    let instrumented = fixture.path("inst/B.php");
-    fs::remove_file(&instrumented).expect("消せる");
-    let made = Command::new("mkfifo")
-        .arg(&instrumented)
-        .status()
-        .expect("mkfifo を起動できる");
-    assert!(made.success());
-    script(
-        &fixture,
-        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
-    );
-
-    let out = fixture.php_in_shell("timeout 20", Ext::Map(&map, 4), "run.php");
-
-    assert_eq!(out.stdout, "original\n", "{out:?}");
-    assert_eq!(skipped(&out, "unreadable").0, 1, "{out:?}");
 }
 
 #[test]
@@ -1383,128 +1282,226 @@ fn file_of_the_map_set_as_the_auto_append_file_is_substituted() {
     assert!(with.stderr.starts_with("hits 5\n"), "{with:?}");
 }
 
-/// `dir` の中のファイルの名前と内容。名前の順。
-fn reports_in(dir: &Path) -> Vec<(String, String)> {
-    let mut reports: Vec<(String, String)> = fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .map(|e| {
-                    let e = e.expect("読める");
-                    (
-                        e.file_name().to_string_lossy().into_owned(),
-                        fs::read_to_string(e.path()).expect("読める"),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    reports.sort();
-    reports
+/// 計装済みのコードを使えなかったときに、拡張が標準エラー出力に書く行。
+fn unavailable_line(reason: &str, original: &Path) -> String {
+    let original = original.display().to_string();
+    format!(
+        "ptest-extension: unavailable {reason} {}:{original}\n",
+        original.len()
+    )
+}
+
+/// 拡張が php を止めたこと: 終了コード 255、fatal error の説明に元のファイル、標準エラー出力に1行。
+fn assert_stopped_by_the_extension(out: &Out, reason: &str, original: &Path, name: &str) {
+    assert_eq!(out.code, Some(255), "{name}: {out:?}");
+    let all = format!("{}{}", out.stdout, out.stderr);
+    assert!(
+        all.contains(&format!(
+            "ptest: the instrumented code of {} cannot be used",
+            original.display()
+        )),
+        "{name}: {out:?}"
+    );
+    assert!(
+        out.stderr.contains(&unavailable_line(reason, original)),
+        "{name}: {out:?}"
+    );
 }
 
 #[test]
-fn skips_are_reported_once_per_process_into_files_named_by_the_report_setting() {
-    let fixture = Fixture::new();
-    for name in ["R", "W", "C"] {
-        let text = format!("<?php\nreturn '{name}';\n");
-        fixture.file(&format!("src/{name}.php"), &text);
-        fixture.file(&format!("inst/{name}.php"), &text);
+fn instrumented_code_missing_or_not_as_written_stops_php_before_any_of_the_file_runs() {
+    /// 計装済みコードの置き換え方。
+    enum Damage {
+        Remove,
+        Directory,
+        Write(String),
     }
-    let map = fixture.map(&[
-        ("src/R.php", "inst/R.php"),
-        ("src/W.php", "inst/W.php"),
-        ("src/C.php", "inst/C.php"),
-    ]);
-    fs::remove_file(fixture.path("inst/R.php")).expect("消せる");
-    fs::create_dir(fixture.path("reports")).expect("作れる");
-    // 読めない計装済みコードを2回、フィルタを通して1回、内容の変わった元のファイルを1回読み込む。報告の置き場は
-    // 起動したときのカレントディレクトリからの相対パスで、読み込む前にカレントディレクトリを変える
+    let cases = [
+        ("missing", Damage::Remove, "unreadable"),
+        ("directory", Damage::Directory, "unreadable"),
+        ("empty", Damage::Write(String::new()), "mismatch"),
+        (
+            "truncated",
+            Damage::Write(B_INSTRUMENTED[..30].to_owned()),
+            "mismatch",
+        ),
+        (
+            "different",
+            Damage::Write(B_INSTRUMENTED.replace("[3]", "[2]")),
+            "mismatch",
+        ),
+    ];
+    for (name, damage, reason) in cases {
+        let (fixture, map) = fixture_with_b();
+        let instrumented = fixture.path("inst/B.php");
+        match damage {
+            Damage::Remove => fs::remove_file(&instrumented).expect("消せる"),
+            Damage::Directory => {
+                fs::remove_file(&instrumented).expect("消せる");
+                fs::create_dir(&instrumented).expect("ディレクトリを作れる");
+            }
+            Damage::Write(text) => fs::write(&instrumented, text).expect("書ける"),
+        }
+        fixture.file(
+            "run.php",
+            "<?php\necho \"before\\n\";\nrequire __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+        );
+
+        let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+        assert_stopped_by_the_extension(&out, reason, &fixture.path("src/B.php"), name);
+        assert!(out.stdout.starts_with("before\n"), "{name}: {out:?}");
+        assert!(!out.stdout.contains("original"), "{name}: {out:?}");
+    }
+}
+
+#[test]
+fn instrumented_code_that_cannot_be_opened_for_lack_of_descriptors_stops_php() {
+    let (fixture, map) = fixture_with_b();
     fixture.file(
         "run.php",
-        &format!(
-            "<?php\n$root = '{}';\nchdir(sys_get_temp_dir());\n\
-             echo include \"$root/src/R.php\", include \"$root/src/R.php\";\n\
-             echo include \"php://filter/read=string.tolower/resource=$root/src/W.php\";\n\
-             file_put_contents(\"$root/src/C.php\", \"<?php\\nreturn 'changed';\\n\");\n\
-             echo include \"$root/src/C.php\", \"\\n\", getmypid(), \"\\n\";\n",
-            fixture.root().display()
-        ),
+        "<?php\n$handles = [];\nwhile (($handle = @fopen('/dev/null', 'r')) !== false) { $handles[] = $handle; }\narray_pop($handles);\ninclude __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let out = fixture.php_in_shell("ulimit -n 40 &&", Ext::Map(&map, 4), "run.php");
+
+    assert_stopped_by_the_extension(
+        &out,
+        "unreadable",
+        &fixture.path("src/B.php"),
+        "descriptors",
+    );
+    assert!(!out.stdout.contains("original"), "{out:?}");
+}
+
+#[test]
+fn instrumented_path_that_is_a_fifo_stops_php_without_waiting() {
+    let (fixture, map) = fixture_with_b();
+    let instrumented = fixture.path("inst/B.php");
+    fs::remove_file(&instrumented).expect("消せる");
+    let made = Command::new("mkfifo")
+        .arg(&instrumented)
+        .status()
+        .expect("mkfifo を起動できる");
+    assert!(made.success());
+    fixture.file(
+        "run.php",
+        "<?php\nrequire __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let out = fixture.php_in_shell("timeout 20", Ext::Map(&map, 4), "run.php");
+
+    assert_stopped_by_the_extension(&out, "unreadable", &fixture.path("src/B.php"), "fifo");
+}
+
+#[test]
+fn stop_for_unusable_instrumented_code_cannot_be_caught_hidden_or_turned_into_success() {
+    let (fixture, map) = fixture_with_b();
+    fs::remove_file(fixture.path("inst/B.php")).expect("消せる");
+    fixture.file("src/outer.php", "<?php\ninclude_once __DIR__ . '/B.php';\n");
+    fixture.file(
+        "run.php",
+        "<?php\n\
+         set_error_handler(function () { echo \"handler\\n\"; return true; });\n\
+         register_shutdown_function(function () { echo 'shutdown ', json_encode(error_get_last()['type'] ?? null), \"\\n\"; });\n\
+         try {\n\
+             require __DIR__ . '/src/outer.php';\n\
+         } catch (\\Throwable $e) {\n\
+             echo \"caught\\n\";\n\
+         }\n\
+         echo \"after\\n\";\n",
     );
 
     let out = fixture.php_with(
         Ext::Map(&map, 4),
-        &["-d", "ptest.report=reports/skip"],
+        &["-d", "display_errors=0", "-d", "log_errors=0"],
         &[XDEBUG_OFF],
         "run.php",
     );
 
-    let mut lines = out.stdout.lines();
-    assert_eq!(lines.next(), Some("RRwchanged"), "{out:?}");
-    let pid = lines.next().expect("pid がある");
+    assert_eq!(out.code, Some(255), "{out:?}");
+    // shutdown 関数は動く。error_get_last() は E_ERROR(1)
+    assert_eq!(out.stdout, "shutdown 1\n", "{out:?}");
     assert_eq!(
-        reports_in(&fixture.path("reports")),
-        vec![
-            (
-                format!("skip.{pid}.unavailable"),
-                format!("unreadable\0{}", fixture.path("src/R.php").display())
-            ),
-            (
-                format!("skip.{pid}.wrapper"),
-                format!("wrapper\0{}", fixture.path("src/W.php").display())
-            ),
-        ],
-        "{out:?}"
+        out.stderr,
+        unavailable_line("unreadable", &fixture.path("src/B.php"))
     );
 }
 
 #[test]
-fn without_the_report_setting_or_with_a_report_place_that_cannot_be_written_php_runs_as_before() {
+fn script_of_the_map_and_a_forked_child_stop_where_the_instrumented_code_cannot_be_used() {
     let (fixture, map) = fixture_with_b();
     fs::remove_file(fixture.path("inst/B.php")).expect("消せる");
-    script(
-        &fixture,
-        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
-    );
-
-    let without = fixture.php(Ext::Map(&map, 4), "run.php");
-    let unwritable = fixture.php_with(
-        Ext::Map(&map, 4),
-        &["-d", "ptest.report=no/such/dir/skip"],
-        &[XDEBUG_OFF],
+    fixture.file(
         "run.php",
+        "<?php\n$pid = pcntl_fork();\nif ($pid === 0) { require __DIR__ . '/src/B.php'; echo \"child ran\\n\"; exit(0); }\npcntl_waitpid($pid, $status);\necho 'child ', pcntl_wexitstatus($status), \"\\n\";\n",
     );
 
-    assert_eq!(without.stdout, "original\n", "{without:?}");
-    assert_eq!(unwritable.code, without.code);
-    assert_eq!(unwritable.stdout, without.stdout);
-    // 報告を書けないときは、最後の手段として、標準エラー出力(ptest がワーカーを起動したパイプ)に1行書く
-    let original = fixture.path("src/B.php").display().to_string();
-    assert_eq!(
-        unwritable.stderr,
-        format!(
-            "\nptest-extension: unavailable unreadable {}:{original}\n{}",
-            original.len(),
-            without.stderr
-        )
+    let forked = fixture.php(Ext::Map(&map, 4), "run.php");
+    let script = fixture.php(Ext::Map(&map, 4), "src/B.php");
+
+    assert_eq!(forked.code, Some(0), "{forked:?}");
+    assert!(forked.stdout.ends_with("child 255\n"), "{forked:?}");
+    assert!(!forked.stdout.contains("child ran"), "{forked:?}");
+    assert!(
+        forked
+            .stderr
+            .contains(&unavailable_line("unreadable", &fixture.path("src/B.php"))),
+        "{forked:?}"
     );
-    assert!(!fixture.path("no").exists());
+    assert_stopped_by_the_extension(&script, "unreadable", &fixture.path("src/B.php"), "script");
 }
 
 #[test]
-fn kinds_of_skip_and_their_first_files_are_read_without_building_anything() {
+fn line_on_stderr_is_written_only_while_stderr_is_still_a_pipe() {
+    let (fixture, map) = fixture_with_b();
+    fs::remove_file(fixture.path("inst/B.php")).expect("消せる");
+    fixture.file("run.php", "<?php\nrequire __DIR__ . '/src/B.php';\n");
+
+    let out = fixture.php_in_shell("exec 2>stderr.txt;", Ext::Map(&map, 4), "run.php");
+
+    assert_eq!(out.code, Some(255), "{out:?}");
+    let written = fs::read_to_string(fixture.path("stderr.txt")).expect("読める");
+    assert!(!written.contains("ptest-extension:"), "{written}");
+}
+
+#[test]
+fn stop_for_unusable_instrumented_code_ends_php_cleanly_with_the_system_allocator() {
+    let (fixture, map) = fixture_with_b();
+    fs::remove_file(fixture.path("inst/B.php")).expect("消せる");
+    fixture.file("src/outer.php", "<?php\nrequire_once __DIR__ . '/B.php';\n");
+    fixture.file(
+        "run.php",
+        "<?php\nfor ($i = 0; $i < 3; $i++) { echo $i; }\ninclude __DIR__ . '/src/outer.php';\n",
+    );
+
+    let out = fixture.php_with(
+        Ext::Map(&map, 4),
+        &[],
+        &[XDEBUG_OFF, ("USE_ZEND_ALLOC", "0")],
+        "run.php",
+    );
+
+    assert_stopped_by_the_extension(
+        &out,
+        "unreadable",
+        &fixture.path("src/B.php"),
+        "USE_ZEND_ALLOC=0",
+    );
+}
+
+#[test]
+fn reads_through_a_wrapper_are_told_by_a_bit_and_the_first_file_without_building_anything() {
     let fixture = Fixture::new();
-    for name in ["R", "W"] {
-        let text = format!("<?php\nreturn '{name}';\n");
-        fixture.file(&format!("src/{name}.php"), &text);
-        fixture.file(&format!("inst/{name}.php"), &text);
-    }
-    let map = fixture.map(&[("src/R.php", "inst/R.php"), ("src/W.php", "inst/W.php")]);
-    fs::write(fixture.path("inst/R.php"), "<?php\nreturn 'X';\n").expect("書ける");
-    let show = "echo Ptest\\Internal\\Coverage::skipped(), ' ', json_encode([Ptest\\Internal\\Coverage::first(1), Ptest\\Internal\\Coverage::first(2)]), \"\\n\";\n";
+    let text = "<?php\nreturn 'W';\n";
+    fixture.file("src/W.php", text);
+    fixture.file("inst/W.php", text);
+    let map = fixture.map(&[("src/W.php", "inst/W.php")]);
+    let show = "echo Ptest\\Internal\\Coverage::skipped(), ' ', json_encode(Ptest\\Internal\\Coverage::first(1)), \"\\n\";\n";
     fixture.file(
         "run.php",
         &format!(
-            "<?php\n{show}include __DIR__ . '/src/W.php';\n{show}include 'php://filter/read=string.tolower/resource=' . __DIR__ . '/src/W.php';\n{show}include __DIR__ . '/src/R.php';\n{show}"
+            "<?php\n{show}include __DIR__ . '/src/W.php';\n{show}include 'php://filter/read=string.tolower/resource=' . __DIR__ . '/src/W.php';\n{show}"
         ),
     );
 
@@ -1515,16 +1512,9 @@ fn kinds_of_skip_and_their_first_files_are_read_without_building_anything() {
         .display()
         .to_string()
         .replace('/', "\\/");
-    let r = fixture
-        .path("src/R.php")
-        .display()
-        .to_string()
-        .replace('/', "\\/");
     assert_eq!(
         out.stdout,
-        format!(
-            "0 [null,null]\n0 [null,null]\n1 [\"wrapper\\u0000{w}\",null]\n3 [\"wrapper\\u0000{w}\",\"mismatch\\u0000{r}\"]\n"
-        ),
+        format!("0 null\n0 null\n1 \"wrapper\\u0000{w}\"\n"),
         "{out:?}"
     );
 }

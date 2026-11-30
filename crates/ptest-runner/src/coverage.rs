@@ -20,46 +20,42 @@ use crate::worker::{CoverageProcess, php_command};
 /// `.ptest/` の下の、計装済みコードと対応表を置くディレクトリ。実行のたびに消して作り直す。
 const DIR: &str = "instrumented";
 
-/// `DIR` の下の、ptest の拡張が差し替えなかったファイルを報告する置き場。
-const REPORTS: &str = "reports";
-
-/// 報告のファイルの名前の始まり。拡張は `<始まり>.<プロセス ID>.<理由>` のファイルを作る。
-const REPORT_NAME: &str = "skip";
-
-/// ptest の拡張が、差し替えなかったファイルを報告する置き場。拡張は、プロセスごとに、利用者の stream wrapper か
-/// フィルタを通して読まれたファイル(`<始まり>.<プロセス ID>.wrapper`)と、計装済みのコードを読めなかったか内容が
-/// 違ったファイル(`<始まり>.<プロセス ID>.unavailable`)を、最初の1つだけ書く。内容は、理由と元のファイルの実体の
-/// パスを NUL で区切ったもの。拡張は差し替えなかったときに C の入出力で書くので、プロセスがその後にどう終わっても
-/// (`exit()`、異常終了、上限時間で止められた)残る。「元のファイルの内容が変わっていた」は書かれない。
+/// ptest の拡張が計装済みのコードに差し替えなかったことの、実行全体の知らせ。全てのワーカーで共有する。
 ///
-/// 返事をするプロセスは、拡張に問い合わせた結果を返事に添えるので(`note`)、報告のファイルを書けなかった場合
-/// (置き場が消された、開けるファイルが残っていない)も、本体に届く。
+/// - 利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行されたファイル。ワーカーは、そのプロセス
+///   で初めてのときに、拡張に問い合わせた最初のファイルを返事に添える(`note`)。返事をせずに終わったプロセスの分は
+///   届かない。カバレッジが足りないことの知らせで、テストの結果には関わらない。
+/// - 計装済みのコードを使えなかったこと。拡張はその場で php を止め、その前に標準エラー出力に1行書く。ワーカーの
+///   標準エラー出力を読むスレッドが、その行を取り除いて覚える(`unavailable_found`)。テストが fork した子の行も、
+///   同じ標準エラー出力に届く。
 #[derive(Debug, Clone)]
 pub struct Reports {
-    dir: PathBuf,
-    /// 返事で届いた、wrapper かフィルタを通して読まれた最初のファイル(元の実体のパス)。
+    /// 返事で届いた最初のファイル(元の実体のパス)。
     wrapper: Arc<Mutex<Option<Vec<u8>>>>,
+    /// 標準エラー出力の行から分かった、最初の、計装済みのコードを使えなかったことの説明。
+    unavailable: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl PartialEq for Reports {
     fn eq(&self, other: &Reports) -> bool {
-        self.dir == other.dir && Arc::ptr_eq(&self.wrapper, &other.wrapper)
+        Arc::ptr_eq(&self.wrapper, &other.wrapper)
     }
 }
 
 impl Eq for Reports {}
 
-impl Reports {
-    pub fn new(dir: PathBuf) -> Reports {
+impl Default for Reports {
+    fn default() -> Reports {
         Reports {
-            dir,
             wrapper: Arc::new(Mutex::new(None)),
+            unavailable: Arc::new(Mutex::new(None)),
         }
     }
+}
 
-    /// ワーカーの返事(デコードした値)に添えられた、拡張が差し替えなかったファイルを読む。計装済みのコードを
-    /// 使えなかったなら、その説明を返す。wrapper かフィルタを通したものは、実行の終わりに出すために覚える。
-    pub fn note(&self, value: &crate::wire::Value) -> Option<Vec<u8>> {
+impl Reports {
+    /// ワーカーの返事(デコードした値)に添えられた、wrapper かフィルタを通して読まれたファイルを覚える。
+    pub fn note(&self, value: &crate::wire::Value) {
         if let Some(report) = value
             .get("skipped_wrapper")
             .and_then(crate::wire::Value::as_bytes)
@@ -69,103 +65,170 @@ impl Reports {
                 *first = Some(path_of(report).to_vec());
             }
         }
-        value
-            .get("skipped_unavailable")
-            .and_then(crate::wire::Value::as_bytes)
-            .map(unavailable_message)
     }
 
-    /// プロセス `pid` が計装済みのコードを読めなかったか内容が違ったときに、拡張が書くファイル。
-    pub fn unavailable_of(&self, pid: u32) -> UnavailableReport {
-        UnavailableReport {
-            path: self.dir.join(format!("{REPORT_NAME}.{pid}.unavailable")),
+    /// 計装済みのコードを使えなかったことの説明を覚える(最初のものだけ)。
+    pub fn unavailable_found(&self, message: Vec<u8>) {
+        let mut first = self
+            .unavailable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if first.is_none() {
+            *first = Some(message);
         }
     }
 
-    /// どれかのプロセスが、計装済みのコードを読めなかったか、内容が違ったなら、その説明。
-    pub fn any_unavailable(&self) -> Option<Vec<u8>> {
-        self.list()
-            .into_iter()
-            .find(|(name, _)| name.ends_with(".unavailable"))
-            .map(|(_, report)| unavailable_message(&report))
-    }
-
-    /// 利用者の stream wrapper かフィルタを通して読まれたファイルがあれば、最初に報告されたもの(元の実体の
-    /// パス)。
-    pub fn wrapper(&self) -> Option<Vec<u8>> {
-        let noted = self
-            .wrapper
+    /// 計装済みのコードを使えなかったことが分かっていれば、その説明。
+    pub fn unavailable(&self) -> Option<Vec<u8>> {
+        self.unavailable
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if noted.is_some() {
-            return noted;
+            .clone()
+    }
+
+    /// wrapper かフィルタを通して読まれたファイルがあれば、最初に届いたもの(元の実体のパス)。
+    pub fn wrapper(&self) -> Option<Vec<u8>> {
+        self.wrapper
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// 計装済みのコードを使えなかったときに、拡張が php を止める前に標準エラー出力に書く行の始まり。行は
+/// `<始まり><理由> <パスのバイト数>:<パス>\n` である。
+const MARK: &[u8] = b"ptest-extension: unavailable ";
+
+/// 拡張が php を止めたときの fatal error の説明の始まり(`<始まり><パス> cannot be used (<理由>)...`)。
+const FATAL: &[u8] = b"ptest: the instrumented code of ";
+
+/// ワーカーの標準エラー出力から、拡張が書いた行を取り除き、その内容を取り出すもの。行は読み取りの区切りを
+/// またいで届くことがあるので、行の始まりかもしれない終わりの部分は、次の読み取りまで持っておく。
+#[derive(Debug, Default)]
+pub struct MarkFilter {
+    pending: Vec<u8>,
+}
+
+impl MarkFilter {
+    /// `bytes` を足し、渡してよい部分と、見つけた行の説明を返す。
+    pub fn feed(&mut self, bytes: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut found = Vec::new();
+        let mut at = 0;
+        loop {
+            let Some(start) = data[at..]
+                .windows(MARK.len())
+                .position(|w| w == MARK)
+                .map(|p| at + p)
+            else {
+                // 終わりが行の始まりの途中かもしれない分は持っておく
+                let keep = (1..MARK.len())
+                    .rev()
+                    .find(|&n| data.len() - at >= n && data[data.len() - n..] == MARK[..n])
+                    .unwrap_or(0);
+                out.extend_from_slice(&data[at..data.len() - keep]);
+                self.pending = data[data.len() - keep..].to_vec();
+                return (out, found);
+            };
+            out.extend_from_slice(&data[at..start]);
+            match parse_mark(&data[start + MARK.len()..]) {
+                Mark::Complete { report, length } => {
+                    found.push(unavailable_message(&report));
+                    at = start + MARK.len() + length;
+                }
+                Mark::Incomplete if data.len() - start <= MAX_MARK => {
+                    self.pending = data[start..].to_vec();
+                    return (out, found);
+                }
+                Mark::Incomplete | Mark::Invalid => {
+                    out.extend_from_slice(MARK);
+                    at = start + MARK.len();
+                }
+            }
         }
-        self.list()
-            .into_iter()
-            .find(|(name, _)| name.ends_with(".wrapper"))
-            .map(|(_, report)| path_of(&report).to_vec())
     }
 
-    /// 報告のファイルの名前と内容。書かれた順。
-    fn list(&self) -> Vec<(String, Vec<u8>)> {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Vec::new();
+    /// 持っておいた残りを返す(出力が終わったとき)。
+    pub fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+/// 拡張が書く行の長さの上限(パスの長さの上限と、理由と長さの分)。
+const MAX_MARK: usize = 4096 + 128;
+
+enum Mark {
+    /// 行が全て届いた。`report` は理由と NUL の後に元のパス、`length` は始まりの後の行の長さ。
+    Complete {
+        report: Vec<u8>,
+        length: usize,
+    },
+    Incomplete,
+    Invalid,
+}
+
+/// 拡張が書いた行の、始まりの後の `<理由> <パスのバイト数>:<パス>\n` を読む。
+fn parse_mark(rest: &[u8]) -> Mark {
+    let Some(space) = rest.iter().take(16).position(|&b| b == b' ') else {
+        return if rest.len() < 16 {
+            Mark::Incomplete
+        } else {
+            Mark::Invalid
         };
-        let mut reports: Vec<(std::time::SystemTime, String, Vec<u8>)> = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let time = entry.metadata().and_then(|m| m.modified()).ok()?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let report = fs::read(entry.path()).ok()?;
-                Some((time, name, report))
-            })
-            .collect();
-        reports.sort();
-        reports
-            .into_iter()
-            .map(|(_, name, report)| (name, report))
-            .collect()
+    };
+    let reason = &rest[..space];
+    if !reason.iter().all(u8::is_ascii_lowercase) {
+        return Mark::Invalid;
+    }
+    let after = &rest[space + 1..];
+    let Some(colon) = after.iter().take(12).position(|&b| b == b':') else {
+        return if after.iter().all(u8::is_ascii_digit) && after.len() < 12 {
+            Mark::Incomplete
+        } else {
+            Mark::Invalid
+        };
+    };
+    let Some(length) = std::str::from_utf8(&after[..colon])
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+    else {
+        return Mark::Invalid;
+    };
+    let path_start = space + 1 + colon + 1;
+    let Some(path) = rest.get(path_start..path_start + length) else {
+        return Mark::Incomplete;
+    };
+    match rest.get(path_start + length) {
+        None => Mark::Incomplete,
+        Some(b'\n') => {
+            let mut report = reason.to_vec();
+            report.push(0);
+            report.extend_from_slice(path);
+            Mark::Complete {
+                report,
+                length: path_start + length + 1,
+            }
+        }
+        Some(_) => Mark::Invalid,
     }
 }
 
-/// 1つのプロセスの、計装済みのコードを読めなかったか内容が違ったという報告。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnavailableReport {
-    path: PathBuf,
-}
-
-impl UnavailableReport {
-    /// 報告があれば、その説明。プロセスが返事をせずに終わったときに呼ぶ。
-    pub fn message(&self) -> Option<Vec<u8>> {
-        let report = fs::read(&self.path).ok()?;
-        Some(unavailable_message(&report))
-    }
-}
-
-/// 報告のファイルを書けなかったときに、拡張が標準エラー出力に書く行の始まり。行は
-/// `<始まり><理由> <パスのバイト数>:<パス>` である。
-const STDERR_MARK: &[u8] = b"ptest-extension: unavailable ";
-
-/// プロセスが最後に出した内容 `output` に、拡張が標準エラー出力に書いた、計装済みのコードを使えなかったという
-/// 行があれば、その説明。
-pub fn unavailable_in_output(output: &[u8]) -> Option<Vec<u8>> {
-    let at = output
-        .windows(STDERR_MARK.len())
-        .position(|w| w == STDERR_MARK)?;
-    let rest = &output[at + STDERR_MARK.len()..];
-    let space = rest.iter().position(|&b| b == b' ')?;
-    let (reason, rest) = (&rest[..space], &rest[space + 1..]);
-    let colon = rest.iter().position(|&b| b == b':')?;
-    let length: usize = std::str::from_utf8(&rest[..colon]).ok()?.parse().ok()?;
-    let path = rest.get(colon + 1..colon + 1 + length)?;
-    let mut report = reason.to_vec();
+/// php が読み込みの fatal error として出した説明 `message` が、拡張が php を止めたときのものなら、その説明。
+pub fn unavailable_in_fatal(message: &[u8]) -> Option<Vec<u8>> {
+    let at = message.windows(FATAL.len()).position(|w| w == FATAL)?;
+    let rest = &message[at + FATAL.len()..];
+    let end = rest.windows(17).position(|w| w == b" cannot be used (")?;
+    let reason_start = end + 17;
+    let reason_end = reason_start + rest[reason_start..].iter().position(|&b| b == b')')?;
+    let mut report = rest[reason_start..reason_end].to_vec();
     report.push(0);
-    report.extend_from_slice(path);
+    report.extend_from_slice(&rest[..end]);
     Some(unavailable_message(&report))
 }
 
-/// 報告の内容(理由と、NUL の後に元のファイルのパス)のうち、パス。
+/// 理由と NUL の後に元のファイルのパスを並べたもののうち、パス。
 fn path_of(report: &[u8]) -> &[u8] {
     report
         .iter()
@@ -173,7 +236,7 @@ fn path_of(report: &[u8]) -> &[u8] {
         .map_or(report, |at| &report[at + 1..])
 }
 
-/// 計装済みのコードを読めなかった(理由が `unreadable`)か、内容が違った(`mismatch`)という報告の説明。
+/// 計装済みのコードを読めなかった(理由が `unreadable`)か、内容が違った(`mismatch`)ときの説明。
 fn unavailable_message(report: &[u8]) -> Vec<u8> {
     let what = if report.starts_with(b"mismatch\0") {
         "が、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)"
@@ -233,10 +296,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(unwritable(&dir, error)),
     }
-    let reports = dir.join(REPORTS);
-    for created in [&code, &reports] {
-        fs::create_dir_all(created).map_err(|e| unwritable(created, e))?;
-    }
+    fs::create_dir_all(&code).map_err(|e| unwritable(&code, e))?;
     // 検査用: 計装の誤りでコンパイルできなくなった場合を作るため、このファイルの計装済みのコードを壊す
     let broken = std::env::var_os("PTEST_BREAK_INSTRUMENTED").map(PathBuf::from);
     let mut written = Vec::new();
@@ -281,14 +341,11 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     // 値に入れない。ワーカーはプロジェクトのルートで起動するので、ルートからの相対パスで渡す
     settings.push(OsString::from(format!("ptest.map={PTEST_DIR}/{DIR}/map")));
     settings.push(OsString::from(format!("ptest.records={records}")));
-    settings.push(OsString::from(format!(
-        "ptest.report={PTEST_DIR}/{DIR}/{REPORTS}/{REPORT_NAME}"
-    )));
     Ok(Prepared {
         process: CoverageProcess {
             settings,
             records,
-            reports: Reports::new(reports),
+            reports: Reports::default(),
         },
         keys: KeyMap::new(setup.plan, &left_out),
         left_out: left_out
@@ -784,20 +841,43 @@ mod tests {
     }
 
     #[test]
-    fn line_of_the_extension_on_stderr_is_read_whatever_the_path_contains() {
-        let output = b"before\nptest-extension: unavailable mismatch 12:/a b\nc:d.php\nafter";
+    fn lines_of_the_extension_are_taken_out_of_stderr_whatever_the_path_contains_and_however_it_is_split()
+     {
+        let text: &[u8] = b"before\nptest-extension: unavailable mismatch 12:/a b\nc:d.php\nafter ptest-extension: x\n";
+        let expected_message = "計装の対象のファイル /a b\nc:d.php の計装済みのコードが、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)";
+        for split in 0..=text.len() {
+            let mut filter = MarkFilter::default();
+            let (mut out, mut found) = filter.feed(&text[..split]);
+            let (more, more_found) = filter.feed(&text[split..]);
+            out.extend(more);
+            found.extend(more_found);
+            out.extend(filter.finish());
 
-        let message = unavailable_in_output(output).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "before\nafter ptest-extension: x\n",
+                "{split}"
+            );
+            assert_eq!(found.len(), 1, "{split}");
+            assert_eq!(
+                String::from_utf8(found[0].clone()).unwrap(),
+                expected_message
+            );
+        }
+    }
+
+    #[test]
+    fn fatal_error_of_the_extension_is_told_from_other_fatal_errors() {
+        let message = b"Fatal error: ptest: the instrumented code of /p/src/a.php cannot be used (unreadable); php is stopped";
 
         assert_eq!(
-            String::from_utf8(message).unwrap(),
-            "計装の対象のファイル /a b\nc:d.php の計装済みのコードが、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)"
+            String::from_utf8(unavailable_in_fatal(message).unwrap()).unwrap(),
+            "計装の対象のファイル /p/src/a.php の計装済みのコードを読めません(ptest が書いた計装済みのコードが、実行の途中で消されたか壊れました)"
         );
         assert_eq!(
-            unavailable_in_output(b"ptest-extension: unavailable unreadable 99:/a"),
+            unavailable_in_fatal(b"Fatal error: Cannot redeclare f()"),
             None
         );
-        assert_eq!(unavailable_in_output(b"nothing"), None);
     }
 
     #[test]
