@@ -414,34 +414,45 @@ fn run_lint(setup: &Setup<'_>, paths: &[&Path]) -> Result<(Vec<bool>, Vec<u8>), 
 /// php は、ファイルごとに「No syntax errors detected in <パス>」か「Errors parsing <パス>」の行を出し、
 /// 全てコンパイルできれば 0、どれかができなければ 255 で終わる。そうなっていなければ `None`。
 fn verdicts(code: Option<i32>, text: &[u8], paths: &[&Path]) -> Option<Vec<bool>> {
-    let lines: Vec<&[u8]> = text
-        .split(|&b| b == b'\n')
-        .map(<[u8]>::trim_ascii_end)
-        .collect();
-    let says = |prefix: &[u8], path: &Path| {
-        let mut wanted = prefix.to_vec();
-        wanted.extend_from_slice(path.as_os_str().as_encoded_bytes());
-        lines.contains(&wanted.as_slice())
-    };
-    let compiles = paths
-        .iter()
-        .map(|path| {
-            match (
-                says(b"No syntax errors detected in ", path),
-                says(b"Errors parsing ", path),
-            ) {
-                (true, false) => Some(true),
-                (false, true) => Some(false),
-                _ => None,
+    // パスには改行も含まれ得るので、行に分けずに、php が出すはずの判定の文字列を、渡した順に探す
+    let mut from = 0;
+    let mut compiles = Vec::with_capacity(paths.len());
+    for path in paths {
+        let path = path.as_os_str().as_encoded_bytes();
+        let verdict = |prefix: &[u8]| {
+            let mut wanted = prefix.to_vec();
+            wanted.extend_from_slice(path);
+            wanted.push(b'\n');
+            find_line(text, from, &wanted).map(|at| at + wanted.len())
+        };
+        match (
+            verdict(b"No syntax errors detected in "),
+            verdict(b"Errors parsing "),
+        ) {
+            (Some(end), None) => {
+                compiles.push(true);
+                from = end;
             }
-        })
-        .collect::<Option<Vec<bool>>>()?;
+            (None, Some(end)) => {
+                compiles.push(false);
+                from = end;
+            }
+            _ => return None,
+        }
+    }
     let all = compiles.iter().all(|c| *c);
     match code {
         Some(0) if all => Some(compiles),
         Some(255) if !all => Some(compiles),
         _ => None,
     }
+}
+
+/// `text` の `from` 以降で、行の初めから始まる `wanted` の位置。
+fn find_line(text: &[u8], from: usize, wanted: &[u8]) -> Option<usize> {
+    (from..text.len())
+        .filter(|&at| at == 0 || text[at - 1] == b'\n')
+        .find(|&at| text[at..].starts_with(wanted))
 }
 
 /// 計装の誤りで、計装済みコード `file` を php がコンパイルできない問題。php が出した内容 `output` の中の

@@ -2411,6 +2411,7 @@ fn project_whose_directory_name_has_characters_special_to_php_settings_gets_the_
         "single'quote",
         "back\\slash",
         "名前",
+        "new\nline",
     ] {
         let project = Project::named(name)
             .file("src/twice.php", TWICE)
