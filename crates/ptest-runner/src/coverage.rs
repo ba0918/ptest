@@ -103,10 +103,22 @@ const MARK: &[u8] = b"ptest-extension: unavailable ";
 const FATAL: &[u8] = b"ptest: the instrumented code of ";
 
 /// ワーカーの標準エラー出力から、拡張が書いた行を取り除き、その内容を取り出すもの。行は読み取りの区切りを
-/// またいで届くことがあるので、行の始まりかもしれない終わりの部分は、次の読み取りまで持っておく。
-#[derive(Debug, Default)]
+/// またいで届くことがあるので、行の初めから始まって、拡張の行の始まりに合う終わりの部分だけは、次の読み取り
+/// まで持っておく(行の途中のものは、すぐに渡す)。
+#[derive(Debug)]
 pub struct MarkFilter {
     pending: Vec<u8>,
+    /// これまでに渡したものが、行の終わりで終わっているか(`pending` の前の位置が、行の初めか)。
+    line_start: bool,
+}
+
+impl Default for MarkFilter {
+    fn default() -> MarkFilter {
+        MarkFilter {
+            pending: Vec::new(),
+            line_start: true,
+        }
+    }
 }
 
 impl MarkFilter {
@@ -123,13 +135,25 @@ impl MarkFilter {
                 .position(|w| w == MARK)
                 .map(|p| at + p)
             else {
-                // 終わりが行の始まりの途中かもしれない分は持っておく
+                // 行の初めから始まる終わりの部分が、拡張の行の始まりに合えば持っておく
+                let line_start = |p: usize| {
+                    if p == 0 {
+                        self.line_start
+                    } else {
+                        data[p - 1] == b'\n'
+                    }
+                };
                 let keep = (1..MARK.len())
                     .rev()
-                    .find(|&n| data.len() - at >= n && data[data.len() - n..] == MARK[..n])
+                    .find(|&n| {
+                        data.len() - at >= n
+                            && data[data.len() - n..] == MARK[..n]
+                            && line_start(data.len() - n)
+                    })
                     .unwrap_or(0);
                 out.extend_from_slice(&data[at..data.len() - keep]);
                 self.pending = data[data.len() - keep..].to_vec();
+                self.note_line_start(&data, data.len() - keep);
                 return (out, found);
             };
             out.extend_from_slice(&data[at..start]);
@@ -140,6 +164,7 @@ impl MarkFilter {
                 }
                 Mark::Incomplete if data.len() - start <= MAX_MARK => {
                     self.pending = data[start..].to_vec();
+                    self.note_line_start(&data, start);
                     return (out, found);
                 }
                 Mark::Incomplete | Mark::Invalid => {
@@ -148,6 +173,15 @@ impl MarkFilter {
                 }
             }
         }
+    }
+
+    /// 持っておいた部分の前の位置(`data` の `held`)が、行の初めかを覚える。
+    fn note_line_start(&mut self, data: &[u8], held: usize) {
+        self.line_start = if held == 0 {
+            self.line_start
+        } else {
+            data[held - 1] == b'\n'
+        };
     }
 
     /// 持っておいた残りを返す(出力が終わったとき)。
@@ -864,6 +898,71 @@ mod tests {
                 expected_message
             );
         }
+    }
+
+    #[test]
+    fn output_that_only_ends_like_the_start_of_a_line_of_the_extension_mid_line_is_passed_at_once()
+    {
+        let mut filter = MarkFilter::default();
+
+        let (out, found) = filter.feed(b"waiting to stop");
+
+        assert_eq!(out, b"waiting to stop");
+        assert!(found.is_empty());
+        assert_eq!(filter.finish(), b"");
+    }
+
+    #[test]
+    fn output_that_ends_with_the_start_of_a_line_of_the_extension_at_a_line_start_is_held() {
+        let mut filter = MarkFilter::default();
+
+        let (out, _) = filter.feed(b"one\nptest-ext");
+
+        assert_eq!(out, b"one\n");
+        assert_eq!(filter.finish(), b"ptest-ext");
+    }
+
+    #[test]
+    fn start_of_a_line_of_the_extension_is_held_only_after_a_line_end_from_an_earlier_read() {
+        let mut filter = MarkFilter::default();
+
+        let (first, _) = filter.feed(b"partial");
+        let (second, _) = filter.feed(b" ptest-ext");
+        let (third, _) = filter.feed(b"\n");
+        let (fourth, _) = filter.feed(b"ptest-ext");
+
+        assert_eq!(first, b"partial");
+        assert_eq!(second, b" ptest-ext");
+        assert_eq!(third, b"\n");
+        assert_eq!(fourth, b"");
+        assert_eq!(filter.finish(), b"ptest-ext");
+    }
+
+    #[test]
+    fn line_of_the_extension_split_across_three_reads_is_recognised() {
+        let mut filter = MarkFilter::default();
+        let (mut out, mut found) = filter.feed(b"a\nptest-ext");
+        for part in [&b"ension: unavailable unread"[..], b"able 4:/a.p\nb\n"] {
+            let (more, more_found) = filter.feed(part);
+            out.extend(more);
+            found.extend(more_found);
+        }
+
+        assert_eq!(out, b"a\nb\n");
+        assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn line_that_only_resembles_a_line_of_the_extension_is_passed_unchanged() {
+        let text: &[u8] =
+            b"ptest-extension: unavailable Not a line\nptest-extension: unavailable x 99:/a\n";
+        let mut filter = MarkFilter::default();
+
+        let (mut out, found) = filter.feed(text);
+        out.extend(filter.finish());
+
+        assert_eq!(out, text);
+        assert!(found.is_empty());
     }
 
     #[test]
