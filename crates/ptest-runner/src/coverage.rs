@@ -4,6 +4,7 @@
 //! 元のファイルのパスの名前で OPcache のファイルキャッシュに入れる。ワーカーは、ptest が決めた OPcache の
 //! 設定で起動し、そのキャッシュから計装済みのコードを読む。キャッシュは実行のたびに作り直す。
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -108,6 +109,8 @@ pub struct Prepared {
     /// ワーカーを起動するときに足すもの。
     pub process: CoverageProcess,
     pub keys: KeyMap,
+    /// 計装の対象のファイルの実体のパスから、出力に使う形のパスを引く表(対象から外したファイルを除く)。
+    pub targets: HashMap<PathBuf, PathBuf>,
     /// 元のファイルも php がコンパイルできないので、計装の対象から外したファイル(出力に使う形)。1行も
     /// 実行されないので、カバレッジには関わらない。
     pub left_out: Vec<PathBuf>,
@@ -205,6 +208,14 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             prepend,
         },
         keys: KeyMap::new(setup.plan, &uncompilable),
+        targets: setup
+            .plan
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !uncompilable.contains(index))
+            .map(|(_, t)| (t.real.clone(), t.path.clone()))
+            .collect(),
         left_out: uncompilable
             .iter()
             .map(|&i| setup.plan.targets[i].path.clone())

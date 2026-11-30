@@ -21,8 +21,6 @@ final class Coverage
     /** stream wrapper の確認に開く、ptest 自身のファイル。 */
     private static string $probe = '';
 
-    /** 本体が書いた、計装の対象のファイルの一覧。 */
-    private static string $targetsFile = '';
 
     /** 準備ファイルかテストファイルを最後に読み込んだ時点で、読み込まれていたファイルの数。 */
     private static int $seen = 0;
@@ -38,7 +36,6 @@ final class Coverage
     public static function check(string $targets, string $probe): ?string
     {
         self::$probe = $probe;
-        self::$targetsFile = $targets;
         $list = @file_get_contents($targets);
         if ($list === false) {
             return '計装の対象のファイルの一覧を読めません';
@@ -80,8 +77,8 @@ final class Coverage
      * 含む)かを確かめる。wrapper が差し替えられていたら、このプロセスでは、この後に読み込むファイルに
      * OPcache を使わない(利用者の wrapper を通して読み込ませる)。初めて見つけたときだけ、その理由
      * (`opcache` か `wrapper`)を返す。wrapper のときは、準備ファイルかテストファイルを最後に読み込んだ後に
-     * 初めて読み込まれた計装の対象のファイルも返す(差し替えの後に読み込まれたなら、利用者の wrapper を
-     * 通らずに計装済みのコードで実行されている)。`$afterLoad` は、準備ファイルかテストファイルを読み込んだ
+     * 初めて読み込まれたファイルも返す(その中の計装の対象のファイルは、差し替えの後に読み込まれたなら、
+     * 利用者の wrapper を通らずに計装済みのコードで実行されている)。`$afterLoad` は、準備ファイルかテストファイルを読み込んだ
      * 直後の確認か(そこを次の起点にする。テストごとには `get_included_files()` を呼ばない)。
      *
      * @return array{cause: string, loaded: list<string>}|null
@@ -99,32 +96,44 @@ final class Coverage
                 return ['cause' => 'opcache', 'loaded' => []];
             }
         }
-        $handle = @fopen(self::$probe, 'rb');
-        if ($handle !== false) {
-            $type = stream_get_meta_data($handle)['wrapper_type'] ?? '';
-            fclose($handle);
-            if ($type === 'plainfile') {
-                return self::rebase($afterLoad);
-            }
-        } elseif (in_array('file', stream_get_wrappers(), true) && (string) ini_get('open_basedir') !== '') {
-            // テストが open_basedir を狭めて開けないときは確かめられないので、差し替えられていないものと
-            // して扱う(外されただけなら、`file` が一覧に無い)
+        if (!self::wrapperReplaced()) {
             return self::rebase($afterLoad);
         }
         self::$off = true;
         ini_set('opcache.enable', '0');
-        $targets = [];
-        $fields = explode("\0", (string) @file_get_contents(self::$targetsFile));
-        for ($i = 0; $i + 1 < count($fields); $i += 2) {
-            $targets[$fields[$i]] = true;
+        // どれが計装の対象かは本体が選ぶ(ここでファイルを読むと、利用者の wrapper を通る)
+        return ['cause' => 'wrapper', 'loaded' => array_slice(get_included_files(), self::$seen)];
+    }
+
+    /**
+     * `file` の stream wrapper が差し替えられているか。ptest のファイルを1つ開いて、どの wrapper が開いたかを
+     * 見る。確かめられないとき(`open_basedir` が設定されている、開けなかった)は、差し替えられていないものと
+     * する。`open_basedir` があるときに開かないのは、開けないと利用者のエラーハンドラに warning が届くため。
+     * 確かめる間は ptest のエラーハンドラを置くので、失敗しても利用者のエラーハンドラにも
+     * `error_get_last()` にも残らない。利用者の wrapper が投げた例外は、テストに伝えない。
+     */
+    private static function wrapperReplaced(): bool
+    {
+        if (!in_array('file', stream_get_wrappers(), true)) {
+            return true;
         }
-        $loaded = [];
-        foreach (array_slice(get_included_files(), self::$seen) as $file) {
-            if (isset($targets[$file])) {
-                $loaded[] = $file;
+        if ((string) ini_get('open_basedir') !== '') {
+            return false;
+        }
+        set_error_handler(static fn (): bool => true);
+        try {
+            $handle = fopen(self::$probe, 'rb');
+            if ($handle === false) {
+                return false;
             }
+            $type = stream_get_meta_data($handle)['wrapper_type'] ?? '';
+            fclose($handle);
+            return $type !== 'plainfile';
+        } catch (\Throwable) {
+            return true;
+        } finally {
+            restore_error_handler();
         }
-        return ['cause' => 'wrapper', 'loaded' => $loaded];
     }
 
     /** `$afterLoad` なら、今読み込まれているファイルの数を、差し替えを見つけたときの起点にする。 */

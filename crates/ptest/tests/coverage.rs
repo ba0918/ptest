@@ -64,13 +64,31 @@ impl Project {
 
     /// `ptest run --format jsonl --verbose` に `args` を付けて、環境に `env` を足して実行する。
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+        command
+            .args(["run", "--format", "jsonl", "--verbose"])
+            .args(args);
+        self.run_command(command, env)
+    }
+
+    /// `run` と同じく実行する。ただし、開けるファイルの数の上限を `files` にする。
+    fn run_with_file_limit(&self, files: u32, args: &[&str]) -> Run {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("ulimit -n {files} && exec \"$0\" \"$@\""))
+            .arg(env!("CARGO_BIN_EXE_ptest"))
+            .args(["run", "--format", "jsonl", "--verbose"])
+            .args(args);
+        self.run_command(command, &[])
+    }
+
+    fn run_command(&self, mut command: Command, env: &[(&str, &str)]) -> Run {
         let report = self.logs.path().join("coverage-report");
         let _ignored = fs::remove_file(&report);
         let stdout = self.logs.path().join("stdout");
         let stderr = self.logs.path().join("stderr");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ptest"))
-            .args(["run", "--format", "jsonl", "--verbose"])
-            .args(args)
+        let mut child = command
             .env("PTEST_COVERAGE_REPORT", &report)
             .envs(env.iter().copied())
             .current_dir(self.root())
@@ -1035,6 +1053,134 @@ fn loaded_before_notices(run: &Run, file: &str) -> usize {
         .lines()
         .filter(|line| line.contains(file) && line.contains("差し替えを ptest が見つける前に"))
         .count()
+}
+
+/// 前準備で `file` の stream wrapper を `class` に差し替えるテストファイル。`class` は、開かれたパスを
+/// `$path`、開くモードを `$mode` として受け、`stream_open` の本体を `open` にする。
+fn wrapper_test_file(class: &str, open: &str, tests: &str) -> String {
+    format!(
+        "final class {class} {{\n\
+         public static array $opened = [];\n\
+         public $context; private $h;\n\
+         public function stream_open($path, $mode, $options, &$opened) {{ {open} stream_wrapper_restore('file'); try {{ $this->h = fopen($path, $mode); }} finally {{ stream_wrapper_unregister('file'); stream_wrapper_register('file', self::class); }} return $this->h !== false; }}\n\
+         public function stream_read($n) {{ return fread($this->h, $n); }}\n\
+         public function stream_eof() {{ return feof($this->h); }}\n\
+         public function stream_stat() {{ return fstat($this->h); }}\n\
+         public function stream_close() {{ fclose($this->h); }}\n\
+         public function stream_set_option($o, $a, $b) {{ return false; }}\n\
+         }}\n\
+         #[BeforeEach] function replace(): void {{ {class}::$opened = []; stream_wrapper_unregister('file'); stream_wrapper_register('file', {class}::class); }}\n\
+         {tests}"
+    )
+}
+
+#[test]
+fn exception_that_the_wrapper_of_the_user_throws_at_the_check_of_ptest_does_not_reach_the_test() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &wrapper_test_file(
+            "Strict",
+            "if (!str_ends_with($path, 'A.php')) { throw new \\LogicException('unexpected file access: ' . basename($path)); }",
+            "#[Test] function reads(): void { $s = file_get_contents(__FILE__); stream_wrapper_restore('file'); assert_true(strlen($s) > 0); }\n\
+             #[Test] function second(): void { stream_wrapper_restore('file'); assert_true(true); }\n",
+        ),
+    );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    plain.assert_passed(2);
+    assert_eq!(
+        plain.results(),
+        covered.results(),
+        "{}{}",
+        covered.stdout,
+        covered.stderr
+    );
+    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+    covered.assert_no_ptest_paths();
+}
+
+#[test]
+fn the_wrapper_of_the_user_sees_one_access_from_ptest_and_it_is_the_check() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &wrapper_test_file(
+            "Rec",
+            "self::$opened[] = basename($path);",
+            "#[Test] function records(): void { file_get_contents(__FILE__); stream_wrapper_restore('file'); fail(json_encode(Rec::$opened)); }\n",
+        ),
+    );
+
+    let message = |run: &Run| {
+        run.failures()["T\\A\\records"]["failures"][0]["message"]
+            .as_str()
+            .expect("文字列")
+            .to_owned()
+    };
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    assert_eq!(message(&plain), "[\"A.php\"]");
+    assert_eq!(
+        message(&covered),
+        "[\"ptest.php\",\"A.php\"]",
+        "{}",
+        covered.stderr
+    );
+}
+
+#[test]
+fn test_with_open_basedir_set_sees_no_warning_nor_last_error_from_the_check_of_ptest() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            "final class S { public static array $errs = []; }\n\
+             #[BeforeEach] function narrow(): void { S::$errs = []; set_error_handler(function ($n, $m) { S::$errs[] = $m; return true; }); ini_set('open_basedir', __DIR__ . PATH_SEPARATOR . dirname(__DIR__) . '/src'); error_clear_last(); }\n\
+             #[Test, Isolated] function nothing_reported(): void { $last = error_get_last(); restore_error_handler(); assert_eq([[], null], [S::$errs, $last]); }\n\
+             #[Test] function same_in_a_worker(): void { $last = error_get_last(); restore_error_handler(); assert_eq([[], null], [S::$errs, $last]); }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    plain.assert_passed(2);
+    assert_eq!(
+        plain.results(),
+        covered.results(),
+        "{}{}",
+        covered.stdout,
+        covered.stderr
+    );
+    assert_eq!(wrapper_notices(&covered), 0, "{}", covered.stderr);
+}
+
+#[test]
+fn check_that_cannot_open_its_file_because_descriptors_ran_out_keeps_the_instrumented_code_on() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "final class Fd { public static array $h = []; }\n\
+         #[Test] function a_runs_out(): void { while (($h = @fopen('/dev/null', 'r')) !== false) { Fd::$h[] = $h; } error_clear_last(); assert_true(count(Fd::$h) > 10); }\n\
+         #[Test] function b_later(): void { $last = error_get_last(); Fd::$h = []; require dirname(__DIR__) . '/src/twice.php'; assert_eq([null, 4], [$last, \\twice(2)]); }\n",
+    );
+
+    let plain = project.run_with_file_limit(256, &["--workers", "1"]);
+    let covered = project.run_with_file_limit(256, &["--coverage", "--workers", "1"]);
+
+    plain.assert_passed(2);
+    assert_eq!(
+        plain.results(),
+        covered.results(),
+        "{}{}",
+        covered.stdout,
+        covered.stderr
+    );
+    assert_eq!(covered.stderr, "");
+    assert_eq!(
+        covered.covered("T\\A\\b_later"),
+        vec![place("src/twice.php", 4)]
+    );
 }
 
 #[test]

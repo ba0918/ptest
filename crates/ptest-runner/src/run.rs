@@ -3,7 +3,7 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
@@ -159,6 +159,7 @@ pub fn run(
         opcache_told: false,
         wrapper_told: false,
         loaded_told: HashSet::new(),
+        targets: HashMap::new(),
         bootstrap: options
             .config
             .bootstrap
@@ -220,6 +221,7 @@ pub fn run(
                     processes: options.workers.get().min(jobs.len()),
                 })?;
                 state.keys = Some(prepared.keys);
+                state.targets = prepared.targets;
                 if let Some(path) = options.coverage_report {
                     state.report = Some(BufWriter::new(File::create(path).map_err(|error| {
                         Problem::new(
@@ -353,6 +355,8 @@ struct State<'a> {
     /// wrapper の差し替えを見つける前に読み込まれたことを、標準エラー出力に出したファイル。ファイルごとに
     /// 実行1回につき1回だけ出す。
     loaded_told: HashSet<PathBuf>,
+    /// `--coverage` の実行で、計装の対象のファイルの実体のパスから、出力に使う形のパスを引く表。
+    targets: HashMap<PathBuf, PathBuf>,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -494,8 +498,13 @@ impl State<'_> {
                     self.output.write(worker, line.as_bytes());
                 }
                 if let CoverageOff::WrapperReplaced { loaded } = cause {
+                    // ワーカーは、読み込まれたファイルを全て送る。計装の対象のものだけを出す
                     for file in loaded {
-                        let path = self.paths.display(&file);
+                        use std::os::unix::ffi::OsStrExt;
+                        let real = Path::new(std::ffi::OsStr::from_bytes(&file));
+                        let Some(path) = self.targets.get(real).cloned() else {
+                            continue;
+                        };
                         if !self.loaded_told.insert(path.clone()) {
                             continue;
                         }
