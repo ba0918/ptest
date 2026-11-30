@@ -170,32 +170,32 @@ fn parse(stdout: &[u8]) -> Option<Answer> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
-    /// 問い合わせに答えるスクリプト。`plain` は起動されたままの答え、`loading` は `-d extension=ptest` を
-    /// 付けて起動されたときの答え。答えは、問い合わせと同じ欄の並び。
+    /// 検査のためのコマンド(`tests/fixtures/php/`)。検査の中でスクリプトを書いてすぐ実行すると、同時に動く
+    /// 他の検査が起動したプロセスに書き込みのファイルが引き継がれ、実行に失敗することがある(ETXTBSY)。
+    fn fixture(name: &str) -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/php")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// `dir` を、問い合わせに答えるコマンド(`answering`)の答えの置き場にして、そのコマンドを返す。`plain` は
+    /// 起動されたままの答え、`loading` は `-d extension=ptest` を付けて起動されたときの答え。答えは、問い合わせと
+    /// 同じ欄の並び。
     fn fake_php(dir: &Path, plain: &[&str], loading: &[&str]) -> String {
         let answer = |fields: &[&str]| {
-            // printf の書式で、NUL は 3 桁の 8 進数で書く(後ろに数字の欄が続くため)
-            let mut text = String::from("\\000ptest-extension-probe\\000");
+            let mut text = MARK.to_owned();
             for field in fields {
                 text.push_str(field);
-                text.push_str("\\000");
+                text.push('\0');
             }
             text
         };
-        let script = dir.join("php");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ncase \"$*\" in\n*extension=ptest*) echo 'PHP Warning:  PHP Startup: noise'; printf '{}' ;;\n*) printf '{}' ;;\nesac\n",
-                answer(loading),
-                answer(plain)
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        script.to_string_lossy().into_owned()
+        fs::write(dir.join("plain"), answer(plain)).unwrap();
+        fs::write(dir.join("loading"), answer(loading)).unwrap();
+        fixture("answering")
     }
 
     fn version() -> &'static str {
@@ -309,11 +309,8 @@ mod tests {
     #[test]
     fn php_that_does_not_answer_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("php");
-        fs::write(&script, "#!/bin/sh\necho nothing\nexit 1\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let problems = check(&script.to_string_lossy(), dir.path()).unwrap_err();
+        let problems = check(&fixture("failing"), dir.path()).unwrap_err();
 
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].kind, ProblemKind::Extension);

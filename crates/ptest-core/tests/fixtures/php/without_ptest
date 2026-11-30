@@ -1,0 +1,8 @@
+#!/bin/sh
+# ptest の拡張の確認の問い合わせに答えず、それ以外は php に渡すコマンド
+case "$*" in
+*ptest-extension-probe*)
+    exit 0
+    ;;
+esac
+exec php "$@"

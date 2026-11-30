@@ -137,13 +137,7 @@ fn length_and_hash_of_a_target_are_those_of_the_content_that_was_instrumented() 
 fn extension_that_php_cannot_use_is_reported_with_the_syntax_errors_of_the_sources_and_only_with_coverage()
  {
     let dir = project();
-    let php = dir.path().join("no-ptest");
-    fs::write(
-        &php,
-        "#!/bin/sh\ncase \"$*\" in *ptest-extension-probe*) exit 0 ;; esac\nexec php \"$@\"\n",
-    )
-    .expect("書ける");
-    fs::set_permissions(&php, fs::Permissions::from_mode(0o755)).expect("権限を変えられる");
+    let php = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php/without_ptest");
     write(
         dir.path(),
         "ptest.toml",
