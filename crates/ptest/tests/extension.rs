@@ -549,3 +549,216 @@ echo b(), ' ', Count::$calls, \"\\n\";
     assert_eq!(with.stdout, without.stdout);
     assert!(with.stderr.starts_with("hits 3\n"), "{with:?}");
 }
+
+#[test]
+fn map_that_keeps_the_contents_leaves_resources_open_files_realpath_cache_and_memory_as_without_the_extension()
+ {
+    let fixture = Fixture::new();
+    fixture.file("src/A.php", A_ORIGINAL);
+    fixture.file("inst/A.php", A_ORIGINAL);
+    fixture.file("src/B.php", B_ORIGINAL);
+    fixture.file("inst/B.php", B_ORIGINAL);
+    let map = fixture.map(&[("src/A.php", "inst/A.php"), ("src/B.php", "inst/B.php")]);
+    fixture.file(
+        "run.php",
+        "<?php
+function show(string $label): void {
+    $cache = realpath_cache_get();
+    ksort($cache);
+    $paths = array_map(fn ($entry) => [$entry['realpath'], $entry['is_dir']], $cache);
+    echo $label, ' resource ', get_resource_id(fopen('php://memory', 'r')), ' resources ', count(get_resources()),
+        ' descriptors ', count(scandir('/proc/self/fd')), ' cache ', json_encode($paths, JSON_UNESCAPED_SLASHES), \"\\n\";
+}
+show('before');
+$before = memory_get_usage();
+require __DIR__ . '/src/A.php';
+$a = memory_get_usage();
+require_once 'src/../src/B.php';
+$b = memory_get_usage();
+echo 'memory ', $a - $before, ' ', $b - $a, \"\\n\";
+show('after');
+",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 10), "run.php");
+
+    assert_eq!(without.code, Some(0), "{without:?}");
+    assert_eq!(with, without);
+}
+
+/// 開けないファイルの読み込みの検査で使う、利用者の `file` の stream wrapper。`Failing::$how` が
+/// `'open'` なら開くのに失敗し、`'throw'` なら開くときに、`'read'` なら読むときに例外を投げる。
+const FAILING: &str = "<?php
+final class Failing {
+    public static string $how = 'open';
+    public $context;
+    public static function on(): void { stream_wrapper_unregister('file'); stream_wrapper_register('file', self::class); }
+    public function stream_open(string $path, string $mode, int $options, ?string &$opened): bool {
+        if (self::$how === 'throw') { throw new RuntimeException('open ' . basename($path)); }
+        return self::$how !== 'open';
+    }
+    public function stream_read(int $n): string { throw new RuntimeException('read'); }
+    public function stream_eof(): bool { return false; }
+    public function stream_stat(): array { return []; }
+    public function stream_set_option(int $o, int $a, ?int $b): bool { return false; }
+    public function url_stat(string $p, int $f): array|false { stream_wrapper_restore('file'); $r = @stat($p); self::on(); return $r; }
+}
+";
+
+#[test]
+fn files_that_cannot_be_opened_give_the_same_warnings_and_last_error_as_without_the_extension() {
+    let fixture = Fixture::new();
+    fixture.file("src/B.php", B_ORIGINAL);
+    fixture.file("inst/B.php", B_INSTRUMENTED);
+    fixture.file("src/U.php", B_ORIGINAL);
+    fixture.file("inst/U.php", B_INSTRUMENTED);
+    fs::create_dir_all(fixture.path("src/dir")).expect("ディレクトリを作れる");
+    fixture.file("failing.php", FAILING);
+    let map = fixture.map(&[
+        ("src/B.php", "inst/B.php"),
+        ("src/U.php", "inst/U.php"),
+        ("src/dir", "inst/B.php"),
+    ]);
+    fs::set_permissions(
+        fixture.path("src/U.php"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .expect("読めなくできる");
+    let missing = "__DIR__ . '/src/missing.php'";
+    let dir = "__DIR__ . '/src/dir'";
+    let unreadable = "__DIR__ . '/src/U.php'";
+    let mapped = "__DIR__ . '/src/B.php'";
+    let cases = [
+        format!("var_dump(include {missing});"),
+        format!("var_dump(@include {missing});"),
+        format!("var_dump(include_once {missing}, include_once {missing});"),
+        format!("require {missing};"),
+        format!("require_once {missing};"),
+        format!("@require {missing};"),
+        format!("var_dump(include {dir});"),
+        format!("var_dump(include_once {dir});"),
+        format!("require {dir};"),
+        format!("var_dump(include {unreadable});"),
+        format!("var_dump(@include_once {unreadable});"),
+        format!("require_once {unreadable};"),
+        "var_dump(include '');".to_owned(),
+        "var_dump(include \"src/B.php\\0x\");".to_owned(),
+        "var_dump(include str_repeat('long/', 1000) . 'B.php');".to_owned(),
+        "var_dump(include 'http://localhost.invalid/B.php');".to_owned(),
+        format!("set_error_handler(fn () => true);\nvar_dump(include {dir});"),
+        format!(
+            "set_error_handler(function ($n, $m) {{ throw new ErrorException($m); }});\ntry {{ include {dir}; }} catch (ErrorException $e) {{ echo get_class($e), ': ', $e->getMessage(), ' ', $e->getLine(), \"\\n\"; }}"
+        ),
+        format!(
+            "set_error_handler(function ($n, $m, $f, $l) {{ echo $m, ' ', $l, ' ', json_encode(array_map(fn ($frame) => [$frame['function'], $frame['line'] ?? null], debug_backtrace())), \"\\n\"; return true; }});\nfunction load() {{ return include {unreadable}; }}\nvar_dump(load());"
+        ),
+        format!("error_reporting(0);\nvar_dump(include {dir}, include {unreadable});"),
+        format!(
+            "spl_autoload_register(function ($class) {{ include {dir}; }});\nvar_dump(class_exists('Missing'));"
+        ),
+        format!("require __DIR__ . '/failing.php';\nFailing::on();\nvar_dump(include {mapped});"),
+        format!(
+            "require __DIR__ . '/failing.php';\nFailing::$how = 'throw';\nFailing::on();\ntry {{ include {mapped}; }} catch (RuntimeException $e) {{ echo $e->getMessage(), \"\\n\"; }}"
+        ),
+        format!(
+            "require __DIR__ . '/failing.php';\nFailing::$how = 'read';\nFailing::on();\ntry {{ include {mapped}; }} catch (RuntimeException $e) {{ echo $e->getMessage(), \"\\n\"; }}"
+        ),
+    ];
+    for (number, case) in cases.iter().enumerate() {
+        fixture.file(
+            "run.php",
+            &format!(
+                "<?php\nregister_shutdown_function(function () {{ $last = error_get_last(); set_error_handler(null); @stream_wrapper_restore('file'); echo 'last ', json_encode($last, JSON_UNESCAPED_SLASHES), ' resources ', count(get_resources()), ' descriptors ', count(scandir('/proc/self/fd')), \"\\n\"; }});\n{case}\n"
+            ),
+        );
+
+        let without = fixture.php(Ext::Without, "run.php");
+        let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+        assert_eq!(with, without, "{number}: {case}");
+    }
+}
+
+#[test]
+fn eval_and_functions_that_read_the_source_see_the_original() {
+    let (fixture, map) = fixture_with_b();
+    script(
+        &fixture,
+        "$file = __DIR__ . '/src/B.php';
+require $file;
+echo b(), \"\\n\";
+echo json_encode([file_get_contents($file), highlight_file($file, true), php_strip_whitespace($file), show_source($file, true)]), \"\\n\";
+eval('function e() { return __FILE__ . \" \" . __LINE__; }');
+echo e(), \"\\n\";
+",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert!(without.stdout.contains("return 'original';"), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    assert!(with.stderr.starts_with("hits 3\n"), "{with:?}");
+}
+
+/// 対応表に無い phar を 3 種類(圧縮なし、zip、gz 圧縮)作るスクリプト。読み込むと、中の `lib.php` が返す値を返す。
+const MAKE_PHARS: &str = r#"<?php
+// 対応表に無い phar を 3 種類作る: 圧縮なし、zip、gz 圧縮。読み込むと、中の lib.php が返す値を返す。
+foreach (['plain', 'zip', 'gz'] as $name) {
+    $base = __DIR__ . "/build-$name";
+    $phar = new Phar("$base.phar");
+    $phar['lib.php'] = "<?php return '$name ' . basename(__FILE__);\n";
+    $built = "$base.phar";
+    if ($name === 'zip') {
+        $phar = $phar->convertToExecutable(Phar::ZIP, Phar::NONE, '.zip.phar');
+        $built = "$base.zip.phar";
+    }
+    if ($name === 'gz') {
+        $phar = $phar->compress(Phar::GZ);
+        $built = "$base.phar.gz";
+    }
+    $phar->setStub("<?php Phar::mapPhar('$name.phar'); return include 'phar://$name.phar/lib.php'; __HALT_COMPILER();");
+    unset($phar);
+    rename($built, __DIR__ . "/$name.phar");
+    @unlink("$base.phar");
+}
+"#;
+
+#[test]
+fn phars_not_in_the_map_load_as_without_the_extension_and_a_zip_phar_loaded_repeatedly_does_not_grow_memory()
+ {
+    let (fixture, map) = fixture_with_b();
+    fixture.file("make.php", MAKE_PHARS);
+    let made = fixture.php_with(
+        Ext::Without,
+        &["-d", "phar.readonly=0"],
+        &[XDEBUG_OFF],
+        "make.php",
+    );
+    assert_eq!(made.code, Some(0), "{made:?}");
+    script(
+        &fixture,
+        "require __DIR__ . '/src/B.php';
+foreach (['plain', 'zip', 'gz'] as $name) {
+    var_dump(include __DIR__ . \"/$name.phar\");
+}
+$before = memory_get_usage();
+for ($i = 0; $i < 300; $i++) {
+    include __DIR__ . '/zip.phar';
+}
+echo 'grown ', memory_get_usage() - $before, ' resources ', count(get_resources()), \"\\n\";
+",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert!(
+        without.stdout.contains("string(10) \"gz lib.php\""),
+        "{without:?}"
+    );
+    assert!(without.stdout.contains("grown 0 "), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    assert!(with.stderr.starts_with("hits \n"), "{with:?}");
+}
