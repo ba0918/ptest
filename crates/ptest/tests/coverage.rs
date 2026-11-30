@@ -119,7 +119,23 @@ impl Project {
         self.run_command(command, env)
     }
 
-    fn run_command(&self, mut command: Command, env: &[(&str, &str)]) -> Run {
+    fn run_command(&self, command: Command, env: &[(&str, &str)]) -> Run {
+        let (code, stdout, stderr) = self.execute(command, env);
+        let lines = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
+            .collect();
+        Run {
+            lines,
+            code,
+            stdout,
+            stderr,
+            covered: self.saved(),
+        }
+    }
+
+    /// `command` をプロジェクトのルートで実行し、終了コード、標準出力、標準エラー出力を返す。
+    fn execute(&self, mut command: Command, env: &[(&str, &str)]) -> (Option<i32>, String, String) {
         let stdout = self.logs.path().join("stdout");
         let stderr = self.logs.path().join("stderr");
         let mut child = command
@@ -143,18 +159,11 @@ impl Project {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        let stdout = fs::read_to_string(&stdout).expect("標準出力は UTF-8");
-        let lines = stdout
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("{e}: {line}")))
-            .collect();
-        Run {
-            lines,
-            code: status.code(),
-            stdout,
-            stderr: String::from_utf8_lossy(&fs::read(&stderr).expect("読める")).into_owned(),
-            covered: self.saved(),
-        }
+        (
+            status.code(),
+            fs::read_to_string(&stdout).expect("標準出力は UTF-8"),
+            String::from_utf8_lossy(&fs::read(&stderr).expect("読める")).into_owned(),
+        )
     }
 
     fn coverage(&self) -> Run {
@@ -3357,4 +3366,43 @@ fn coverage_is_in_the_summary_even_when_every_test_is_skipped() {
         coverage_of(&run),
         &serde_json::json!({"lines_total": 2, "lines_covered": 0, "percent": 0.0})
     );
+}
+
+#[test]
+fn text_summary_has_a_line_of_coverage_after_the_counts() {
+    let counted = Project::new()
+        .file(
+            "src/three.php",
+            &format!("<?php\n{}{}", statements("a", 1), statements("b", 2)),
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/three.php';\n\
+             #[Test] function a(): void { \\a(); assert_true(true); }\n",
+        );
+    let nothing = Project::new()
+        .file("src/top.php", "<?php\n$x = 1;\n")
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    let text = |project: &Project, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+        command.arg("run").args(args);
+        project.execute(command, &[]).1
+    };
+
+    for (project, line) in [
+        (&counted, "カバレッジ: 33.3% (1/3 行)"),
+        (&nothing, "カバレッジ: 対象の行なし"),
+    ] {
+        let stdout = text(project, &["--coverage"]);
+        let lines: Vec<&str> = stdout.lines().collect();
+        let counts = lines
+            .iter()
+            .position(|l| l.starts_with("対象 "))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert_eq!(lines.get(counts + 1), Some(&line), "{stdout}");
+        assert!(
+            !text(project, &[]).contains("カバレッジ"),
+            "--coverage なしには出ない"
+        );
+    }
 }

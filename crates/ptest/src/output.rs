@@ -348,8 +348,22 @@ pub fn deprecation_text(deprecation: &Deprecation) -> String {
 
 /// 集計を text 形式にする(末尾に改行を含む)。
 pub fn summary_text(summary: &Summary) -> String {
+    let coverage = match summary.coverage {
+        None => String::new(),
+        Some(coverage) => match coverage.percent_tenths() {
+            None => "カバレッジ: 対象の行なし\n".to_owned(),
+            Some(tenths) => format!(
+                "カバレッジ: {}.{}% ({}/{} 行)\n",
+                tenths / 10,
+                tenths % 10,
+                coverage.lines_covered,
+                coverage.lines_total
+            ),
+        },
+    };
     format!(
         "対象 {} 件: 成功 {}、失敗 {}、スキップ {}、未実行 {}\n\
+         {coverage}\
          deprecation {} 件、失敗にしなかった warning と notice {} 件\n\
          時間 {:.1} ms、ワーカー {}\n",
         summary.total,
