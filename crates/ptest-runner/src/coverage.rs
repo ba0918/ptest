@@ -30,9 +30,9 @@ const MAX_FILES: u32 = 100_000;
 pub enum Kind {
     /// 計装済みのコードを、OPcache のファイルキャッシュに入れるプロセス。
     Primer,
-    /// ワーカー、作り直したワーカー、`#[Isolated]` のテストのプロセス。`writable` なら、キャッシュに無い
-    /// ファイル(テストファイルなど)をキャッシュに書き込む。
-    Worker { writable: bool },
+    /// ワーカー、作り直したワーカー、`#[Isolated]` のテストのプロセス。キャッシュを読むだけで、書き込まない
+    /// (書き込むと、テストが一時的に入れ替えたファイルのコードで、計装済みのコードを消すか置き換える)。
+    Worker,
 }
 
 /// `kind` のプロセスに `-d` で渡す OPcache の設定。利用者の設定に関わらず、キャッシュ `cache` の計装済みの
@@ -43,7 +43,7 @@ pub fn settings(cache: &Path, kind: Kind, max_files: u32) -> Vec<OsString> {
     let (only, read_only, protection) = match kind {
         // 書いた直後のファイルも、待たずにキャッシュに入れる
         Kind::Primer => ("1", "0", "0"),
-        Kind::Worker { writable } => ("0", if writable { "0" } else { "1" }, "2"),
+        Kind::Worker => ("0", "1", "2"),
     };
     let mut file_cache = OsString::from("opcache.file_cache=");
     file_cache.push(cache);
@@ -123,8 +123,6 @@ pub struct Setup<'a> {
     pub library: &'a Path,
     /// キャッシュを作るプロセスを、同時にいくつまで動かすか。
     pub processes: usize,
-    /// ワーカーにキャッシュへの書き込みを許すか(`#[Isolated]` のテストがある実行)。
-    pub writable: bool,
 }
 
 /// 計装済みのコードを書き、キャッシュに入れる。入れられないファイルがあれば、実行を中止する問題を返す。
@@ -190,13 +188,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     }
     let targets_file = dir.join("targets");
     fs::write(&targets_file, targets).map_err(|e| unwritable(&targets_file, e))?;
-    let mut settings = settings(
-        &cache,
-        Kind::Worker {
-            writable: setup.writable,
-        },
-        max_files,
-    );
+    let mut settings = settings(&cache, Kind::Worker, max_files);
     let prepend = user_prepend(setup);
     if prepend.is_some() {
         // 利用者の auto_prepend_file が計装済みのコードを実行しても通過記録を受けられるよう、通過記録を受ける
@@ -600,20 +592,18 @@ mod tests {
     }
 
     #[test]
-    fn primer_writes_the_cache_only_and_workers_read_it_and_write_only_when_allowed() {
+    fn primer_writes_the_cache_only_and_workers_only_read_it() {
         let has = |settings: &[OsString], wanted: &str| settings.iter().any(|s| s == wanted);
         let cache = Path::new("/p/.ptest/coverage/opcache");
         let primer = settings(cache, Kind::Primer, MAX_FILES);
-        let reader = settings(cache, Kind::Worker { writable: false }, MAX_FILES);
-        let writer = settings(cache, Kind::Worker { writable: true }, MAX_FILES);
+        let reader = settings(cache, Kind::Worker, MAX_FILES);
 
         assert!(has(&primer, "opcache.file_cache_only=1"));
         assert!(has(&primer, "opcache.file_update_protection=0"));
         assert!(has(&reader, "opcache.file_cache_only=0"));
         assert!(has(&reader, "opcache.file_cache_read_only=1"));
         assert!(has(&reader, "opcache.file_update_protection=2"));
-        assert!(has(&writer, "opcache.file_cache_read_only=0"));
-        for all in [&primer, &reader, &writer] {
+        for all in [&primer, &reader] {
             assert!(has(all, "opcache.file_cache=/p/.ptest/coverage/opcache"));
             assert!(has(all, "opcache.jit=disable"));
             assert!(has(all, "opcache.optimization_level=0"));

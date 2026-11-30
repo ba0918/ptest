@@ -499,8 +499,7 @@ fn run_without_coverage_creates_no_instrumented_code_nor_cache_and_passes_no_opc
 }
 
 #[test]
-fn every_kind_of_php_process_gets_the_opcache_settings_and_workers_may_write_the_cache_only_with_isolated_tests()
- {
+fn every_kind_of_php_process_gets_the_opcache_settings_and_workers_never_write_the_cache() {
     let project = Project::new()
         .file("src/twice.php", TWICE)
         .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
@@ -542,10 +541,68 @@ fn every_kind_of_php_process_gets_the_opcache_settings_and_workers_may_write_the
     assert_eq!(workers.len(), 2, "{workers:?}");
     for worker in &workers {
         assert!(
-            worker.contains("-d opcache.file_cache_read_only=0"),
+            worker.contains("-d opcache.file_cache_read_only=1"),
             "{worker}"
         );
     }
+}
+
+/// `src/conf.php` を別の内容のファイルと入れ替えて読み込み、`rename` で元に戻すテスト。
+const SWAPS_CONF: &str = "#[Test] function a_swaps(): void {\n\
+     $file = dirname(__DIR__) . '/src/conf.php';\n\
+     rename($file, \"$file.bak\");\n\
+     file_put_contents($file, \"<?php\\nreturn (function (): int {\\n    return 2;\\n})();\\n\");\n\
+     try {\n\
+         assert_eq(2, include $file);\n\
+     } finally {\n\
+         rename(\"$file.bak\", $file);\n\
+     }\n\
+     }\n";
+
+const SWAPPED_CONF: &str = "<?php\nreturn (function (): int {\n    return 1;\n})();\n";
+
+#[test]
+fn source_file_swapped_for_a_moment_and_restored_by_rename_runs_instrumented_afterwards() {
+    for isolated in [false, true] {
+        let mut body = SWAPS_CONF.to_owned();
+        body.push_str("#[Test] function b_same_worker(): void { assert_eq(1, include dirname(__DIR__) . '/src/conf.php'); }\n");
+        if isolated {
+            body.push_str("#[Test, Isolated] function c_new_process(): void { assert_eq(1, include dirname(__DIR__) . '/src/conf.php'); }\n");
+        }
+        let project = Project::new()
+            .file("src/conf.php", SWAPPED_CONF)
+            .tests("A", &body);
+        age(&project, &["src/conf.php"], 10);
+
+        let run = project.coverage();
+
+        run.assert_passed(if isolated { 3 } else { 2 });
+        assert_eq!(
+            run.covered("T\\A\\b_same_worker"),
+            vec![place("src/conf.php", 3)],
+            "isolated: {isolated}"
+        );
+        if isolated {
+            assert_eq!(
+                run.covered("T\\A\\c_new_process"),
+                vec![place("src/conf.php", 3)]
+            );
+        }
+    }
+
+    let only_isolated_after = Project::new().file("src/conf.php", SWAPPED_CONF).tests(
+        "A",
+        &format!("{SWAPS_CONF}#[Test, Isolated] function c_new_process(): void {{ assert_eq(1, include dirname(__DIR__) . '/src/conf.php'); }}\n"),
+    );
+    age(&only_isolated_after, &["src/conf.php"], 10);
+
+    let run = only_isolated_after.coverage();
+
+    run.assert_passed(2);
+    assert_eq!(
+        run.covered("T\\A\\c_new_process"),
+        vec![place("src/conf.php", 3)]
+    );
 }
 
 #[test]

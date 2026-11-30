@@ -218,9 +218,6 @@ pub fn run(
                     xdebug_mode: xdebug_mode.as_deref(),
                     library: &library,
                     processes: options.workers.get().min(jobs.len()),
-                    writable: jobs
-                        .iter()
-                        .any(|job| job.tests.iter().any(|t| matches!(t, JobTest::Isolated(_)))),
                 })?;
                 state.keys = Some(prepared.keys);
                 if let Some(path) = options.coverage_report {
