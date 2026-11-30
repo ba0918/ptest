@@ -138,6 +138,12 @@ impl<'a> Saving<'a> {
         first
     }
 
+    /// プロジェクトのテストファイル(絞り込みの前)に今は無いテストファイルの、保存したカバレッジを消す
+    /// (名前を替えたか消したテストファイルの分が、残って読まれないようにする)。
+    pub fn forget_removed(&self) -> io::Result<()> {
+        store::keep_only(&self.dir, self.known.keys().map(PathBuf::as_path))
+    }
+
     /// 集計に出す行カバレッジ。
     pub fn summary(&self) -> CoverageSummary {
         CoverageSummary {

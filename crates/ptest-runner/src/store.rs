@@ -130,6 +130,28 @@ pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
     fs::rename(&temporary, dir.join(name))
 }
 
+/// `dir` から、`test_files` 以外のテストファイルのカバレッジを消す。
+pub(crate) fn keep_only<'p>(
+    dir: &Path,
+    test_files: impl IntoIterator<Item = &'p Path>,
+) -> io::Result<()> {
+    let keep: std::collections::HashSet<String> = test_files.into_iter().map(file_name).collect();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let stale = path.extension().is_some_and(|e| e == EXTENSION)
+            && !entry.file_name().to_str().is_some_and(|n| keep.contains(n));
+        if stale {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `root` のプロジェクトに保存してある全てのカバレッジ。読めないものと形の違うものは除く。テストファイルの
 /// パスの順。
 pub fn read_all(root: &Path) -> Vec<TestFileCoverage> {

@@ -3122,6 +3122,77 @@ fn aborted_run_saves_the_tests_with_results_and_keeps_the_previous_coverage_of_t
     );
 }
 
+/// `tests/A.php` に、`first` と、`flag` があれば異常終了する `second` を書く。
+fn renamed_project() -> Project {
+    Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        &format!(
+            "require __DIR__ . '/../src/lines.php';\n\
+             #[Test] function first(): void {{ assert_eq(1, \\one()); }}\n\
+             #[Test] function second(): void {{ \\two(); if ({FLAG}) {{ exit(1); }} assert_true(true); }}\n"
+        ),
+    )
+}
+
+#[test]
+fn coverage_saved_under_the_old_name_of_a_renamed_test_file_is_removed() {
+    let project = renamed_project();
+    project.coverage().assert_passed(2);
+    fs::rename(
+        project.root().join("tests/A.php"),
+        project.root().join("tests/B.php"),
+    )
+    .expect("名前を替えられる");
+    project.raise_flag();
+
+    let run = project.coverage();
+
+    assert_eq!(run.summary()["failed"], 1, "{}", run.stdout);
+    let saved = ptest_runner::store::read_all(project.root());
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    assert_eq!(saved[0].test_file, Path::new("tests/B.php"));
+    assert_eq!(
+        project.saved(),
+        saved_of(&[("T\\A\\first", &[("src/lines.php", 4)])])
+    );
+}
+
+#[test]
+fn coverage_of_a_deleted_test_file_is_removed() {
+    let project = renamed_project().tests(
+        "B",
+        "#[Test] function other(): void { assert_true(true); }\n",
+    );
+    project.coverage().assert_passed(3);
+    fs::remove_file(project.root().join("tests/B.php")).expect("消せる");
+
+    project.coverage().assert_passed(2);
+
+    assert_eq!(
+        project.saved().keys().collect::<Vec<_>>(),
+        ["T\\A\\first", "T\\A\\second"]
+    );
+}
+
+#[test]
+fn runs_narrowed_by_a_path_or_a_filter_keep_the_coverage_of_test_files_that_still_exist() {
+    let project = renamed_project().tests(
+        "B",
+        "#[Test] function other(): void { assert_true(true); }\n",
+    );
+    project.coverage().assert_passed(3);
+    let all = project.saved();
+
+    project
+        .run(&["--coverage", "--filter", "first"], &[])
+        .assert_passed(1);
+    project
+        .run(&["--coverage", "tests/B.php"], &[])
+        .assert_passed(1);
+
+    assert_eq!(project.saved(), all);
+}
+
 #[test]
 fn coverage_saved_by_one_run_survives_the_instrumented_code_made_again_by_the_next() {
     let project = Project::new().file("src/lines.php", LINES).tests(

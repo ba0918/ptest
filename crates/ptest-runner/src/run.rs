@@ -290,9 +290,20 @@ pub fn run(
             _ => state.stopped_problem(&job_files, &stopped),
         });
         // 実行を中止するときも、それまでに結果が出たテストの分は保存する
-        let saved = match state.saving.as_mut().map(Saving::finish) {
-            Some(Err((test_file, error))) => Err(save_problem(&test_file, &error)),
-            _ => Ok(()),
+        let saved = match state.saving.as_mut() {
+            Some(saving) => match saving.finish() {
+                Err((test_file, error)) => Err(save_problem(&test_file, &error)),
+                Ok(()) => saving.forget_removed().map_err(|error| {
+                    Problem::new(
+                        ProblemKind::Internal,
+                        format!(
+                            "無くなったテストファイルのカバレッジを消せません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                        ),
+                        Vec::new(),
+                    )
+                }),
+            },
+            None => Ok(()),
         };
         if let Some(reports) = &reports {
             tell_skipped(reports, &paths, options.output.as_ref());
