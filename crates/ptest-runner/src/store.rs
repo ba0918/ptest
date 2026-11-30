@@ -130,6 +130,13 @@ pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
     fs::rename(&temporary, dir.join(name))
 }
 
+/// `dir` にファイルを作って消せるかを確かめる(ディレクトリがあっても書き込めない場合がある)。
+pub(crate) fn check_writable(dir: &Path) -> io::Result<()> {
+    let probe = dir.join("write-check.tmp");
+    fs::write(&probe, b"")?;
+    fs::remove_file(&probe)
+}
+
 /// `dir` から、`test_files` 以外のテストファイルのカバレッジを消す。
 pub(crate) fn keep_only<'p>(
     dir: &Path,

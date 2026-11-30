@@ -45,7 +45,8 @@ struct Changes {
 }
 
 impl<'a> Saving<'a> {
-    /// プロジェクトのルート `root` の置き場所を作る。作れなければエラー。
+    /// プロジェクトのルート `root` の置き場所を作り、書き込めるかを確かめる。作れないか書き込めなければ
+    /// エラー(テストを始める前に分かるようにする)。
     pub fn new(
         root: &Path,
         keys: KeyMap,
@@ -53,6 +54,7 @@ impl<'a> Saving<'a> {
     ) -> io::Result<Saving<'a>> {
         let dir = store::dir(root);
         fs::create_dir_all(&dir)?;
+        store::check_writable(&dir)?;
         Ok(Saving {
             dir,
             keys,

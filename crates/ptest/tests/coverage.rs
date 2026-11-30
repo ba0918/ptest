@@ -3227,6 +3227,15 @@ fn run_that_cannot_write_the_coverage_before_or_during_the_tests_stops_with_exit
             "A",
             "#[Test] function first(): void { assert_true(true); }\n",
         );
+    // 前からある、書き込めないディレクトリ
+    let read_only = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        "#[Test] function first(): void { assert_true(true); }\n",
+    );
+    let locked = read_only.root().join(".ptest/coverage");
+    fs::create_dir_all(&locked).expect("作れる");
+    fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o555))
+        .expect("権限を変えられる");
     // 最初のテストファイルの結果が出た後に、置き場所をファイルに替える
     let during = Project::new()
         .file("src/lines.php", LINES)
@@ -3245,8 +3254,11 @@ fn run_that_cannot_write_the_coverage_before_or_during_the_tests_stops_with_exit
             "#[Test] function later(): void { assert_true(true); }\n",
         );
 
-    for (project, named) in [(&before, "カバレッジの置き場所"), (&during, "tests/A.php")]
-    {
+    for (project, named) in [
+        (&before, "カバレッジの置き場所"),
+        (&read_only, "カバレッジの置き場所"),
+        (&during, "tests/A.php"),
+    ] {
         let run = project.run(&["--coverage", "--workers", "1"], &[]);
 
         let error = stopped(&run);
@@ -3254,6 +3266,14 @@ fn run_that_cannot_write_the_coverage_before_or_during_the_tests_stops_with_exit
         let message = error["message"].as_str().expect("文字列");
         assert!(message.contains("カバレッジ"), "{message}");
         assert!(message.contains(named), "{message}");
+        if named == "カバレッジの置き場所" {
+            // テストを始める前に止まる
+            assert!(
+                !run.lines.iter().any(|l| l["type"] == "test"),
+                "{}",
+                run.stdout
+            );
+        }
     }
 }
 
