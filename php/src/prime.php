@@ -7,7 +7,12 @@ declare(strict_types=1);
 //
 // 引数は、対応の一覧(元のファイルの実体のパス、計装済みのファイルのパス、元のファイルの更新時刻を `\0` で
 // 区切って並べたもの)、このプロセスが受け持つ範囲(始まりと終わりの位置)、結果を書くファイル。結果は
-// serialize() した配列で、入れられなかったファイルの位置と理由を持つ。
+// serialize() した配列で、コンパイルできなかったファイル(`failed`)と、コンパイルできたのにキャッシュに
+// 入らなかったファイル(`uncached`)の位置と理由を持つ。
+//
+// 1つのプロセスで複数のファイルをコンパイルすると、前のファイルの宣言が後のファイルのコンパイルに効く
+// (同じ名前の関数が2つあると、後のファイルは宣言し直しの fatal error になる)。ここでは、コンパイルできない
+// 理由を調べずに返し、本体がそのファイルだけを新しいプロセスでコンパイルし直す。
 
 namespace Ptest\Internal\Prime;
 
@@ -129,12 +134,10 @@ function compile(string $path): ?array
 }
 
 $failed = [];
-// 元のファイルもコンパイルできないファイル。1行も実行されないので、計装の対象から外す
-$uncompilable = [];
 // コンパイルしているファイルの位置。構文エラー(E_PARSE)はプロセスを終わらせるので、終わるときに、
-// どのファイルで止まったかを結果に書く(本体が元のファイルを確かめ、残りを別のプロセスで続ける)
+// どのファイルで止まったかを結果に書く(本体が残りを別のプロセスで続ける)
 $current = null;
-register_shutdown_function(static function () use (&$current, &$failed, &$uncompilable, $resultFile): void {
+register_shutdown_function(static function () use (&$current, &$failed, $resultFile): void {
     if ($current === null) {
         return;
     }
@@ -142,7 +145,7 @@ register_shutdown_function(static function () use (&$current, &$failed, &$uncomp
     $error = error_get_last() ?? ['message' => 'コンパイルの途中で終わりました', 'file' => '', 'line' => 0];
     file_put_contents($resultFile, serialize([
         'failed' => $failed,
-        'uncompilable' => $uncompilable,
+        'uncached' => [],
         'stopped' => ['index' => $current, 'message' => $error['message'], 'file' => $error['file'], 'line' => $error['line']],
     ]));
 });
@@ -150,26 +153,17 @@ Swap::on();
 foreach ($entries as $index => $original) {
     $current = $index;
     $error = compile($original);
-    if ($error === null) {
-        continue;
-    }
-    // 計装済みのコードを読ませずに、元のファイルをコンパイルし直す
-    $swap = Swap::$map[$original];
-    unset(Swap::$map[$original]);
-    $again = compile($original);
-    Swap::$map[$original] = $swap;
-    if ($again !== null) {
-        $uncompilable[] = $index;
-    } else {
-        $failed[] = ['index' => $index, 'instrumented' => true] + $error;
+    if ($error !== null) {
+        $failed[] = ['index' => $index] + $error;
     }
 }
 Swap::off();
 $current = null;
-$reported = [...array_column($failed, 'index'), ...$uncompilable];
+$uncached = [];
+$reported = array_column($failed, 'index');
 foreach ($entries as $index => $original) {
     if (!in_array($index, $reported, true) && !opcache_is_script_cached_in_file_cache($original)) {
-        $failed[] = ['index' => $index, 'message' => 'OPcache のファイルキャッシュに入りませんでした'];
+        $uncached[] = ['index' => $index, 'message' => 'OPcache のファイルキャッシュに入りませんでした'];
     }
 }
-file_put_contents($resultFile, serialize(['failed' => $failed, 'uncompilable' => $uncompilable]));
+file_put_contents($resultFile, serialize(['failed' => $failed, 'uncached' => $uncached]));

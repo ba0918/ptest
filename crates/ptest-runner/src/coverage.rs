@@ -222,6 +222,10 @@ fn display(root: &Path, path: &Path) -> PathBuf {
 
 /// 対象のファイルを、`processes` 個までのプロセスに分けてキャッシュに入れる。元のファイルも php が
 /// コンパイルできないファイルの位置を返す(そのファイルは1行も実行されないので、対象から外す)。
+///
+/// 1つのプロセスでまとめてコンパイルすると、前のファイルの宣言が後のファイルのコンパイルに効くので、
+/// コンパイルできなかったファイルは、1つずつ新しいプロセスでコンパイルし直してから判断する。どのファイルが
+/// 対象になるかが、他のファイルやワーカーの数で変わらないようにするためである。
 fn prime(
     setup: &Setup<'_>,
     dir: &Path,
@@ -250,14 +254,49 @@ fn prime(
         .step_by(per)
         .map(|start| (start, (start + per).min(count)))
         .collect();
-    let outcomes: Vec<Result<Vec<usize>, Problem>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = ranges
+    let mut failed = Vec::new();
+    for outcome in in_parallel(&ranges, |range| primer.range(range)) {
+        failed.extend(outcome?);
+    }
+    failed.sort_unstable_by_key(|(index, _)| *index);
+    if failed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let groups: Vec<Vec<usize>> = failed
+        .chunks(failed.len().div_ceil(processes))
+        .map(|chunk| chunk.iter().map(|(index, _)| *index).collect())
+        .collect();
+    let mut uncompilable = Vec::new();
+    let mut broken = Vec::new();
+    for outcome in in_parallel(&groups, |group| primer.alone(group)) {
+        let (left_out, instrumented) = outcome?;
+        uncompilable.extend(left_out);
+        broken.extend(instrumented);
+    }
+    if !broken.is_empty() {
+        broken.sort_unstable_by_key(index_of);
+        let list = Value::list(broken);
+        return Err(
+            failure_problem(setup.plan, &primer.paths, &list).unwrap_or_else(|| {
+                Problem::new(
+                    ProblemKind::Internal,
+                    "計装済みのコードを、php がコンパイルできません。".to_owned(),
+                    Vec::new(),
+                )
+            }),
+        );
+    }
+    uncompilable.sort_unstable();
+    Ok(uncompilable)
+}
+
+/// `items` のそれぞれに `work` を、別々のスレッドで同時に行う。結果は `items` の順。
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|scope| {
+        let work = &work;
+        let handles: Vec<_> = items
             .iter()
-            .enumerate()
-            .map(|(number, &range)| {
-                let primer = &primer;
-                scope.spawn(move || primer.range(number, range))
-            })
+            .map(|item| scope.spawn(move || work(item)))
             .collect();
         handles
             .into_iter()
@@ -266,13 +305,14 @@ fn prime(
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             })
             .collect()
-    });
-    let mut uncompilable = Vec::new();
-    for outcome in outcomes {
-        uncompilable.extend(outcome?);
-    }
-    uncompilable.sort_unstable();
-    Ok(uncompilable)
+    })
+}
+
+/// 結果の項目の、ファイルの位置。
+fn index_of(item: &Value) -> Option<usize> {
+    item.get("index")
+        .and_then(Value::as_int)
+        .and_then(|i| usize::try_from(i).ok())
 }
 
 /// キャッシュを作るプロセスを起動するもの。
@@ -285,13 +325,15 @@ struct Primer<'a> {
 }
 
 impl Primer<'_> {
-    /// 位置 `start` から `end` の手前までのファイルを入れる。構文エラーでプロセスが止まったら、そのファイルの
-    /// 元のファイルを確かめてから、残りを新しいプロセスで続ける。
-    fn range(&self, number: usize, (start, end): (usize, usize)) -> Result<Vec<usize>, Problem> {
-        let mut uncompilable = Vec::new();
+    /// 位置 `start` から `end` の手前までのファイルを入れる。コンパイルできなかったファイルの位置と、結果の
+    /// 項目を返す。構文エラーでプロセスが止まったら、そのファイルをコンパイルできなかったものとして、残りを
+    /// 新しいプロセスで続ける。
+    fn range(&self, &(start, end): &(usize, usize)) -> Result<Vec<(usize, Value)>, Problem> {
+        let mut failed = Vec::new();
         let mut start = start;
         while start < end {
-            let result = self.dir.join(format!("primed-{number}-{start}"));
+            let result = self.dir.join(format!("primed-{start}-{end}"));
+            let _ignored = fs::remove_file(&result);
             let mut command = php_command(
                 self.setup.php,
                 self.setup.root,
@@ -317,38 +359,56 @@ impl Primer<'_> {
             let value = fs::read(&result)
                 .ok()
                 .and_then(|bytes| Value::decode(&bytes).ok());
-            let Some(failed) = value.as_ref().and_then(|v| v.get("failed")) else {
+            let (Some(compile), Some(uncached)) = (
+                value.as_ref().and_then(|v| v.get("failed")),
+                value.as_ref().and_then(|v| v.get("uncached")),
+            ) else {
                 return Err(self.ended(&output));
             };
-            if let Some(problem) = failure_problem(self.setup.plan, &self.paths, failed) {
+            if let Some(problem) = failure_problem(self.setup.plan, &self.paths, uncached) {
                 return Err(problem);
             }
-            uncompilable.extend(indexes(value.as_ref().and_then(|v| v.get("uncompilable"))));
+            for item in compile.items().into_iter().flatten() {
+                let index = index_of(item)
+                    .filter(|i| (start..end).contains(i))
+                    .ok_or_else(|| self.ended(&output))?;
+                failed.push((index, item.clone()));
+            }
             let Some(stopped) = value.as_ref().and_then(|v| v.get("stopped")) else {
                 break;
             };
-            let index = stopped
-                .get("index")
-                .and_then(Value::as_int)
-                .and_then(|i| usize::try_from(i).ok())
+            let index = index_of(stopped)
                 .filter(|i| (start..end).contains(i))
                 .ok_or_else(|| self.ended(&output))?;
+            failed.push((index, stopped.clone()));
+            start = index + 1;
+        }
+        Ok(failed)
+    }
+
+    /// 位置が `group` のファイルを、1つずつ新しいプロセスで入れる。それでもコンパイルできないファイルのうち、
+    /// 元のファイルもコンパイルできないものの位置と、元のファイルはコンパイルできる(計装の誤りである)ものの
+    /// 結果の項目を返す。
+    fn alone(&self, group: &[usize]) -> Result<(Vec<usize>, Vec<Value>), Problem> {
+        let mut uncompilable = Vec::new();
+        let mut broken = Vec::new();
+        for &index in group {
+            let Some((_, mut item)) = self.range(&(index, index + 1))?.into_iter().next() else {
+                continue;
+            };
             if self.compiles(&self.setup.plan.targets[index].real) {
-                let mut item = stopped.clone();
                 if let Value::Array(entries) = &mut item {
                     entries.push((
                         crate::wire::Key::Str(b"instrumented".to_vec()),
                         Value::Bool(true),
                     ));
                 }
-                let list = Value::list(vec![item]);
-                return Err(failure_problem(self.setup.plan, &self.paths, &list)
-                    .unwrap_or_else(|| self.ended(&output)));
+                broken.push(item);
+            } else {
+                uncompilable.push(index);
             }
-            uncompilable.push(index);
-            start = index + 1;
         }
-        Ok(uncompilable)
+        Ok((uncompilable, broken))
     }
 
     /// キャッシュを作る php が、結果を書かずに終わった。
@@ -378,16 +438,6 @@ impl Primer<'_> {
             .output()
             .is_ok_and(|output| output.status.success())
     }
-}
-
-/// 結果の中の、位置の並び。
-fn indexes(value: Option<&Value>) -> Vec<usize> {
-    value
-        .and_then(Value::items)
-        .into_iter()
-        .flatten()
-        .filter_map(|i| i.as_int().and_then(|i| usize::try_from(i).ok()))
-        .collect()
 }
 
 /// キャッシュを作るプロセスが返した、入れられなかったファイルの問題。
