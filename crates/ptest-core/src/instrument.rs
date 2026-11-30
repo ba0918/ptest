@@ -202,6 +202,7 @@ fn instrument_here(
         labels: 0,
         depth: 0,
         short_tag: None,
+        ticks: false,
         insertions: Vec::new(),
         recorded: Vec::new(),
     };
@@ -212,13 +213,13 @@ fn instrument_here(
         return Err(short_open_tag(line_of(&result.source_map, offset)));
     }
     // `__COMPILER_HALT_OFFSET__` は計装済みのソースでの位置になるので、記録を足すと、元のファイルを読む
-    // コードが後ろのデータを読み違える
+    // コードが後ろのデータを読み違える。`declare(ticks=...)` の範囲では、記録の文も tick の回数に入る
     let halts = result
         .program
         .stmts
         .iter()
         .any(|stmt| matches!(stmt.kind, StmtKind::HaltCompiler(_)));
-    if halts {
+    if halts || walker.ticks {
         return Ok(Instrumented {
             source: source.to_vec(),
             lines: Vec::new(),
@@ -307,6 +308,8 @@ struct Walker<'a> {
     labels: usize,
     depth: usize,
     short_tag: Option<u32>,
+    /// `declare(ticks=...)` を見たか。
+    ticks: bool,
     insertions: Vec<(u32, Insertion)>,
     recorded: Vec<u32>,
 }
@@ -442,7 +445,8 @@ impl Walker<'_> {
                 self.visit_expr(&looped.condition)
             }
             StmtKind::Declare(declare) => {
-                for (_, expr) in declare.directives.iter() {
+                for (name, expr) in declare.directives.iter() {
+                    self.ticks |= name.eq_ignore_ascii_case("ticks");
                     self.visit_expr(expr)?;
                 }
                 match declare.body {

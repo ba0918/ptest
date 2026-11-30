@@ -445,12 +445,11 @@ fn declaration_only_statements_get_no_records() {
              static $count = 0;\n\
              global $config;\n\
              ;\n\
-             declare(ticks=1);\n\
              again:\n\
              $count++;\n\
              if ($count < 2) goto again;\n\
          }\n",
-        &[9, 10],
+        &[8, 9],
     );
 }
 
@@ -552,6 +551,27 @@ fn file_with_halt_compiler_is_left_as_it_is() {
     assert_eq!(result.source, source);
     assert!(result.lines.is_empty(), "{:?}", result.lines);
     lints(source).expect("元のソースは php -l を通る");
+}
+
+#[test]
+fn file_with_a_ticks_declaration_anywhere_is_left_as_it_is() {
+    for source in [
+        &b"<?php\ndeclare(ticks=1);\nfunction f()\n{\n    return 1;\n}\n"[..],
+        b"<?php\ndeclare(strict_types=1, TICKS=2);\nfunction f()\n{\n    return 1;\n}\n",
+        b"<?php\nfunction f()\n{\n    $a = 1;\n    declare(ticks=1) {\n        $a++;\n    }\n    return $a;\n}\n",
+        b"<?php\nfunction g()\n{\n    return 2;\n}\ndeclare(ticks=1):\n    g();\nenddeclare;\n",
+    ] {
+        let result = instrumented(source);
+
+        assert_eq!(
+            result.source,
+            source,
+            "{}",
+            String::from_utf8_lossy(&result.source)
+        );
+        assert!(result.lines.is_empty(), "{:?}", result.lines);
+        lints(source).expect("元のソースは php -l を通る");
+    }
 }
 
 #[test]

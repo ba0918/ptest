@@ -1407,6 +1407,42 @@ fn unused_array_element_of_an_undefined_variable_fails_with_and_without_coverage
 }
 
 #[test]
+fn ticks_of_a_source_file_with_a_ticks_declaration_are_counted_the_same_with_and_without_coverage()
+{
+    let project = Project::new()
+        .file(
+            "src/t.php",
+            "<?php\ndeclare(ticks=1);\nfunction work(): int\n{\n    $a = 1;\n    $b = 2;\n    return $a + $b;\n}\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function counts(): void {\n\
+             $n = 0;\n\
+             $tick = function () use (&$n): void { $n++; };\n\
+             register_tick_function($tick);\n\
+             require __DIR__ . '/../src/t.php';\n\
+             \\work();\n\
+             unregister_tick_function($tick);\n\
+             fail(\"ticks: {$n}\");\n\
+             }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    let message = |run: &Run| run.failures()["T\\A\\counts"]["failures"][0]["message"].clone();
+    assert!(
+        message(&plain)
+            .as_str()
+            .is_some_and(|m| m.contains("ticks: ")),
+        "{}",
+        plain.stdout
+    );
+    assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
+    assert_eq!(covered.covered("T\\A\\counts"), Vec::new());
+}
+
+#[test]
 fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
     let project = Project::new().file("src/twice.php", TWICE).tests(
         "A",
