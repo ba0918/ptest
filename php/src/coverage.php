@@ -21,48 +21,43 @@ final class Coverage
     /** stream wrapper の確認に開く、ptest 自身のファイル。 */
     private static string $probe = '';
 
-    /** @var array<string, true> 計装の対象のファイル(実体のパス => true)。 */
-    private static array $targets = [];
+    /** 本体が書いた、計装の対象のファイルの一覧。 */
+    private static string $targetsFile = '';
 
     /** 前回の確認の時点で、読み込まれていたファイルの数(`get_included_files()` の数)。 */
     private static int $seen = 0;
 
     /**
-     * ワーカーの起動時に、計装の対象のファイルが全て OPcache のファイルキャッシュにあるかを確かめる。
-     * `$targets` は、本体が書いた一覧(実体のパスと、計装したときの更新時刻を `\0` で区切って並べたもの)。
-     * 計装した後に更新時刻が変わったファイルと、無くなったファイルは、実行の途中で書き換えられたか消された
-     * ものなので確かめない。キャッシュに無いファイルがあれば、その説明を返す。
+     * ワーカーの起動時に、計装の対象のファイルが OPcache のファイルキャッシュにあるかを、1つだけ確かめる
+     * (全てが入ったことは、キャッシュを作るプロセスが確かめている。キャッシュは php の構成ごとの置き場に
+     * 入るので、構成が違えば1つ目で分かる)。`$targets` は、本体が書いた一覧(実体のパスと、計装したときの
+     * 更新時刻を `\0` で区切って並べたもの)。計装した後に更新時刻が変わったファイルと、無くなったファイルは、
+     * 実行の途中で書き換えられたか消されたものなので、次のファイルを確かめる。キャッシュに無ければ、その
+     * 説明を返す。
      */
     public static function check(string $targets, string $probe): ?string
     {
         self::$probe = $probe;
+        self::$targetsFile = $targets;
         $list = @file_get_contents($targets);
         if ($list === false) {
             return '計装の対象のファイルの一覧を読めません';
         }
         $fields = explode("\0", $list);
-        $missing = [];
         $count = intdiv(count($fields), 2);
         for ($i = 0; $i < $count; $i++) {
             $path = $fields[$i * 2];
-            self::$targets[$path] = true;
             if (\opcache_is_script_cached_in_file_cache($path)) {
-                continue;
+                break;
             }
             $mtime = @filemtime($path);
             if ($mtime === false || $mtime !== (int) $fields[$i * 2 + 1]) {
                 continue;
             }
-            $missing[] = $path;
+            return "php ワーカーが、計装済みのコードを OPcache のファイルキャッシュから読めません({$path})";
         }
-        if ($missing === []) {
-            self::$seen = count(get_included_files());
-            return null;
-        }
-        $shown = array_slice($missing, 0, 10);
-        $rest = count($missing) - count($shown);
-        return 'php ワーカーが、計装済みのコードを OPcache のファイルキャッシュから読めません(' . implode('、', $shown)
-            . ($rest > 0 ? " ほか {$rest} ファイル" : '') . ')';
+        self::$seen = count(get_included_files());
+        return null;
     }
 
     /** テスト1件の通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて取り出し、捨てる。 */
@@ -117,9 +112,14 @@ final class Coverage
         }
         self::$off = true;
         ini_set('opcache.enable', '0');
+        $targets = [];
+        $fields = explode("\0", (string) @file_get_contents(self::$targetsFile));
+        for ($i = 0; $i + 1 < count($fields); $i += 2) {
+            $targets[$fields[$i]] = true;
+        }
         $loaded = [];
         foreach (array_slice($included, $since) as $file) {
-            if (isset(self::$targets[$file])) {
+            if (isset($targets[$file])) {
                 $loaded[] = $file;
             }
         }
