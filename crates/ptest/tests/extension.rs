@@ -813,3 +813,75 @@ fn php_other_than_the_cli_stops_before_the_script() {
     assert!(!stdout.contains("ran"), "{output:?}");
     assert_ne!(output.status.code(), Some(0), "{output:?}");
 }
+
+/// 何度も読み込める計装の対象 `src/R.php`。元は 1 を、計装済みコード(の代わりに置いた別の内容)は 2 を返す。
+/// 関数を含めない: php は、関数を含むファイルをコンパイルするたびに、拡張の有無に関わらずメモリを増やす。
+const R_ORIGINAL: &str = "<?php\nreturn 1;\n";
+const R_INSTRUMENTED: &str = "<?php\nreturn 2;\n";
+
+/// `src/R.php` と、その計装済みコードと、対応表を置く。
+fn fixture_with_r() -> (Fixture, PathBuf) {
+    let fixture = Fixture::new();
+    fixture.file("src/R.php", R_ORIGINAL);
+    fixture.file("inst/R.php", R_INSTRUMENTED);
+    let map = fixture.map(&[("src/R.php", "inst/R.php")]);
+    (fixture, map)
+}
+
+#[test]
+fn including_a_substituted_file_a_hundred_thousand_times_does_not_grow_memory() {
+    let (fixture, map) = fixture_with_r();
+    script(
+        &fixture,
+        "function rss(): int { preg_match('/VmRSS:\\s+(\\d+)/', file_get_contents('/proc/self/status'), $m); return (int) $m[1]; }
+$sum = 0;
+for ($i = 0; $i < 1000; $i++) { $sum += include __DIR__ . '/src/R.php'; }
+$memory = memory_get_usage();
+$rss = rss();
+for ($i = 0; $i < 99000; $i++) { $sum += include __DIR__ . '/src/R.php'; }
+echo $sum, ' ', memory_get_usage() - $memory, ' ', rss() - $rss, \"\\n\";
+",
+    );
+    let no_pcov = ["-d", "pcov.enabled=0"];
+
+    let without = fixture.php_with(Ext::Without, &no_pcov, &[XDEBUG_OFF], "run.php");
+    let with = fixture.php_with(Ext::Map(&map, 4), &no_pcov, &[XDEBUG_OFF], "run.php");
+
+    // 合計、php のメモリの増分(バイト)、RSS の増分(KB)。malloc で確保したものは RSS で見る。
+    let numbers = |out: &Out| -> Vec<i64> {
+        out.stdout
+            .split_whitespace()
+            .map(|n| n.parse().unwrap_or_else(|_| panic!("{out:?}")))
+            .collect()
+    };
+    let without_numbers = numbers(&without);
+    let with_numbers = numbers(&with);
+    assert_eq!((without_numbers[0], with_numbers[0]), (100_000, 200_000));
+    assert!(without_numbers[1] < 1024, "{without:?}");
+    assert_eq!(with_numbers[1], without_numbers[1], "{with:?}");
+    assert!(with_numbers[2] < 1024, "{with:?} {without:?}");
+    assert_eq!(status(&with)["substituted"], 100_000);
+}
+
+#[test]
+fn substituting_a_thousand_times_with_the_system_allocator_does_not_crash() {
+    let (fixture, map) = fixture_with_r();
+    script(
+        &fixture,
+        "$sum = 0;
+for ($i = 0; $i < 1000; $i++) { $sum += include __DIR__ . '/src/R.php'; }
+echo $sum, \"\\n\";
+",
+    );
+
+    let out = fixture.php_with(
+        Ext::Map(&map, 4),
+        &[],
+        &[XDEBUG_OFF, ("USE_ZEND_ALLOC", "0")],
+        "run.php",
+    );
+
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert_eq!(out.stdout, "2000\n");
+    assert_eq!(status(&out)["substituted"], 1000);
+}
