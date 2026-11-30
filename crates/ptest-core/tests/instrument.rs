@@ -554,6 +554,76 @@ fn file_with_halt_compiler_is_left_as_it_is() {
 }
 
 #[test]
+fn closures_in_the_arguments_of_assert_get_no_records() {
+    check(
+        "<?php\n\
+         function f(array $xs)\n\
+         {\n\
+             assert((function () use ($xs) {\n\
+                 return $xs !== [];\n\
+             })());\n\
+             \\assert((function () {\n\
+                 return true;\n\
+             })(), 'description');\n\
+             ASSERT(array_map(function ($x) {\n\
+                 return $x;\n\
+             }, $xs) !== []);\n\
+             return (function () {\n\
+                 return 1;\n\
+             })();\n\
+         }\n",
+        &[4, 7, 10, 13, 14],
+    );
+}
+
+#[test]
+fn closures_in_the_arguments_of_a_call_that_php_resolves_to_assert_get_no_records_and_others_do() {
+    check(
+        "<?php\n\
+         namespace App;\n\
+         use function assert as check;\n\
+         function f()\n\
+         {\n\
+             assert((function () {\n\
+                 return true;\n\
+             })());\n\
+             check((function () {\n\
+                 return true;\n\
+             })());\n\
+             Sub\\assert((function () {\n\
+                 return true;\n\
+             })());\n\
+             namespace\\assert((function () {\n\
+                 return true;\n\
+             })());\n\
+         }\n",
+        &[6, 9, 12, 13, 15, 16],
+    );
+    check(
+        "<?php\n\
+         namespace App;\n\
+         use function Other\\verify as assert;\n\
+         function f()\n\
+         {\n\
+             assert((function () {\n\
+                 return true;\n\
+             })());\n\
+         }\n",
+        &[6, 7],
+    );
+    check(
+        "<?php\n\
+         function f()\n\
+         {\n\
+             namespace\\assert((function () {\n\
+                 return true;\n\
+             })());\n\
+         }\n",
+        &[4],
+    );
+}
+
+#[test]
 fn file_with_a_ticks_declaration_anywhere_is_left_as_it_is() {
     for source in [
         &b"<?php\ndeclare(ticks=1);\nfunction f()\n{\n    return 1;\n}\n"[..],

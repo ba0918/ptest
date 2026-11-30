@@ -1634,6 +1634,32 @@ fn unused_array_element_of_an_undefined_variable_fails_with_and_without_coverage
 }
 
 #[test]
+fn message_of_a_failed_assert_with_a_closure_in_its_arguments_is_the_same_with_and_without_coverage()
+ {
+    let project = Project::new()
+        .file(
+            "src/check.php",
+            "<?php\nnamespace App;\n\nfunction all_positive(array $xs): bool\n{\n    assert((function () use ($xs) {\n        foreach ($xs as $x) {\n            if ($x <= 0) {\n                return false;\n            }\n        }\n        return true;\n    })());\n    return true;\n}\n\nfunction not_empty(array $xs): bool\n{\n    \\assert((function () use ($xs) {\n        return $xs !== [];\n    })());\n    return true;\n}\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/check.php';\n\
+             #[Test] function negative(): void { assert_true(\\App\\all_positive([1, -1])); }\n\
+             #[Test] function nothing(): void { assert_true(\\App\\not_empty([])); }\n",
+        );
+
+    let plain = project.run(&[], &[]);
+    let covered = project.coverage();
+
+    assert_eq!(plain.summary()["failed"], 2, "{}", plain.stdout);
+    assert_eq!(plain.results(), covered.results(), "{}", covered.stdout);
+    assert_eq!(
+        covered.covered("T\\A\\negative"),
+        vec![place("src/check.php", 6)]
+    );
+}
+
+#[test]
 fn ticks_of_a_source_file_with_a_ticks_declaration_are_counted_the_same_with_and_without_coverage()
 {
     let project = Project::new()

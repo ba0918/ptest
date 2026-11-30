@@ -6,8 +6,8 @@ use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
-    ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind, PropertyHook,
-    PropertyHookBody, Stmt, StmtKind,
+    ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind, Name, NameKind,
+    PropertyHook, PropertyHookBody, Stmt, StmtKind, UseKind,
 };
 use php_ast::visitor::{
     Visitor, walk_class_member, walk_enum_member, walk_expr, walk_property_hook, walk_stmt,
@@ -203,6 +203,9 @@ fn instrument_here(
         depth: 0,
         short_tag: None,
         ticks: false,
+        global_namespace: true,
+        function_imports: Vec::new(),
+        in_assert: 0,
         insertions: Vec::new(),
         recorded: Vec::new(),
     };
@@ -310,6 +313,12 @@ struct Walker<'a> {
     short_tag: Option<u32>,
     /// `declare(ticks=...)` を見たか。
     ticks: bool,
+    /// 今の名前空間が、グローバルの名前空間か。
+    global_namespace: bool,
+    /// 今の名前空間の `use function` の取り込み(小文字の、取り込んだ名前と、先頭の `\` を除いた元の名前)。
+    function_imports: Vec<(String, String)>,
+    /// php が `assert()` として扱う呼び出しの引数の中にいる深さ。
+    in_assert: usize,
     insertions: Vec<(u32, Insertion)>,
     recorded: Vec<u32>,
 }
@@ -464,6 +473,29 @@ impl Walker<'_> {
                 }
                 ControlFlow::Continue(())
             }
+            StmtKind::Namespace(namespace) => {
+                self.global_namespace = namespace.name.is_none();
+                self.function_imports.clear();
+                walk_stmt(self, stmt)
+            }
+            StmtKind::Use(declaration) => {
+                for item in declaration.uses.iter() {
+                    if !matches!(item.kind.unwrap_or(declaration.kind), UseKind::Function) {
+                        continue;
+                    }
+                    let target = item
+                        .name
+                        .join_parts()
+                        .trim_start_matches('\\')
+                        .to_ascii_lowercase();
+                    let local = match item.alias.and_then(|a| a.as_str()) {
+                        Some(alias) => alias.to_ascii_lowercase(),
+                        None => target.rsplit('\\').next().unwrap_or(&target).to_owned(),
+                    };
+                    self.function_imports.push((local, target));
+                }
+                ControlFlow::Continue(())
+            }
             StmtKind::Function(_) => self.function_body(|this| walk_stmt(this, stmt)),
             StmtKind::Class(_)
             | StmtKind::Interface(_)
@@ -484,6 +516,37 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             _ => walk_stmt(self, stmt),
+        }
+    }
+
+    /// 呼び出す関数の名前 `name` を、php がグローバルの `assert` に解決するか。php はその呼び出しを
+    /// 特別にコンパイルし、失敗したときの説明に引数のコードを入れる。名前空間の中の修飾されない `assert` は、
+    /// 実行時に解決されるが、php は `assert` という名前の関数を他に定義させないので、同じく扱う。
+    fn is_assert(&self, name: &Expr<'_, '_>) -> bool {
+        let unqualified = |local: &str| {
+            let local = local.to_ascii_lowercase();
+            match self.function_imports.iter().find(|(l, _)| *l == local) {
+                Some((_, target)) => target == "assert",
+                None => local == "assert",
+            }
+        };
+        match &name.kind {
+            ExprKind::Name(name) => self.name_is_assert(name, unqualified),
+            ExprKind::Identifier(name) => unqualified(name.as_str()),
+            _ => false,
+        }
+    }
+
+    fn name_is_assert(&self, name: &Name<'_, '_>, unqualified: impl Fn(&str) -> bool) -> bool {
+        let last = name.parts_slice().last().copied().unwrap_or_default();
+        match name.kind() {
+            NameKind::Unqualified => unqualified(last),
+            NameKind::FullyQualified => name
+                .join_parts()
+                .trim_start_matches('\\')
+                .eq_ignore_ascii_case("assert"),
+            NameKind::Relative => self.global_namespace && last.eq_ignore_ascii_case("assert"),
+            _ => false,
         }
     }
 
@@ -509,7 +572,8 @@ impl Walker<'_> {
         walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
     ) -> ControlFlow<TooDeep> {
         let outer = (self.in_body, self.covered);
-        self.in_body = in_body;
+        // php は、失敗した assert() の説明に引数のコードを入れるので、そこにある本体には記録を置かない
+        self.in_body = in_body && self.in_assert == 0;
         self.covered = None;
         let result = walk(self);
         (self.in_body, self.covered) = outer;
@@ -534,6 +598,12 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             ExprKind::Binary(_) => walk_binary_chain(self, expr),
             ExprKind::Closure(_) => self.function_body(|this| walk_expr(this, expr)),
             ExprKind::AnonymousClass(_) => self.class_body(|this| walk_expr(this, expr)),
+            ExprKind::FunctionCall(call) if self.is_assert(call.name) => {
+                self.in_assert += 1;
+                let result = walk_expr(self, expr);
+                self.in_assert -= 1;
+                result
+            }
             _ => walk_expr(self, expr),
         };
         self.depth -= 1;
