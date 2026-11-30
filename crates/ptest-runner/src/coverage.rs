@@ -26,6 +26,12 @@ const DIR: &str = "coverage";
 /// (共有メモリが満杯になる場合を作るため)。
 const MAX_FILES: u32 = 100_000;
 
+/// OPcache がファイルキャッシュのファイルの名前に足すもの。
+const CACHE_SUFFIX: &str = ".bin";
+
+/// ファイルの名前の長さの上限(バイト)。Linux の多くのファイルシステムの値。
+const NAME_MAX: usize = 255;
+
 /// 設定を渡す php のプロセスの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -524,10 +530,20 @@ fn failure_problem(plan: &CoveragePlan, paths: &Paths, failed: &Value) -> Option
         .filter(|l| *l > 0);
     let others = items.len() - 1;
     let instrumented = first.get("instrumented").and_then(Value::as_bool) == Some(true);
+    let name_bytes = target
+        .real
+        .file_name()
+        .map_or(0, |name| name.as_encoded_bytes().len());
     let mut message = if !instrumented && target.mtime == 0 {
         format!(
             "計装の対象のファイル {} の更新時刻が 0(1970年1月1日)なので、OPcache がキャッシュに入れません。touch などで更新時刻を変えてください",
             path_text(&target.path)
+        )
+    } else if !instrumented && name_bytes + CACHE_SUFFIX.len() > NAME_MAX {
+        format!(
+            "計装の対象のファイル {} の名前が長すぎて({name_bytes} バイト)、OPcache がキャッシュのファイル(名前の後ろに {CACHE_SUFFIX} を付けたもの)を作れません。名前を {} バイト以下にしてください",
+            path_text(&target.path),
+            NAME_MAX - CACHE_SUFFIX.len()
         )
     } else if instrumented {
         format!(

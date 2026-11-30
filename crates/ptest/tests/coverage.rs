@@ -1789,6 +1789,25 @@ fn source_file_whose_modification_time_is_zero_stops_the_run_with_the_cause_and_
 }
 
 #[test]
+fn source_file_whose_name_is_too_long_for_the_cache_stops_the_run_with_the_cause() {
+    let long = format!("src/{}.php", "a".repeat(248));
+    let fits = format!("src/{}.php", "b".repeat(247));
+    let project = Project::new()
+        .file(&long, TWICE)
+        .file(&fits, TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+
+    let run = project.coverage();
+
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains(&long), "{message}");
+    assert!(!message.contains(&fits), "{message}");
+    assert!(message.contains("名前が長すぎ"), "{message}");
+    run.assert_no_ptest_paths();
+}
+
+#[test]
 fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_run() {
     let project = Project::new()
         .file("src/twice.php", TWICE)
