@@ -998,3 +998,40 @@ fn source_files_that_the_auto_prepend_file_of_the_user_loads_run_instrumented() 
         vec![place("src/conf.php", 3)]
     );
 }
+
+#[test]
+fn coverage_with_the_opcache_of_the_user_enabled_with_another_file_cache_reaches_and_leaves_that_cache_alone()
+ {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+    );
+    let ini = project.logs.path().join("ini");
+    let user_cache = project.logs.path().join("user-cache");
+    fs::create_dir_all(&ini).expect("作れる");
+    fs::create_dir_all(&user_cache).expect("作れる");
+    fs::write(
+        ini.join("zz-user.ini"),
+        format!(
+            "opcache.enable=1\nopcache.enable_cli=1\nopcache.file_cache={}\nopcache.file_cache_only=0\nopcache.file_update_protection=0\n",
+            user_cache.display()
+        ),
+    )
+    .expect("書ける");
+    let scan = format!(":{}", ini.display());
+
+    let run = project.run(&["--coverage"], &[("PHP_INI_SCAN_DIR", &scan)]);
+
+    run.assert_passed(1);
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+    assert_eq!(
+        fs::read_dir(&user_cache).expect("読める").count(),
+        0,
+        "利用者のキャッシュの置き場に書かれた"
+    );
+    // この設定の php は、--coverage でなければ利用者の置き場に書く(上の確認が、置き場を見ていることの確かめ)
+    project
+        .run(&[], &[("PHP_INI_SCAN_DIR", &scan)])
+        .assert_passed(1);
+    assert!(fs::read_dir(&user_cache).expect("読める").count() > 0);
+}
