@@ -1555,8 +1555,9 @@ fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_ru
 }
 
 #[test]
-fn bootstrap_that_only_unregisters_the_file_wrapper_gets_the_same_results_with_coverage() {
-    let project = Project::new()
+fn bootstrap_or_test_file_that_only_unregisters_the_file_wrapper_gets_the_same_results_with_coverage()
+ {
+    let in_bootstrap = Project::new()
         .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
         .file(
             "tests/bootstrap.php",
@@ -1567,19 +1568,33 @@ fn bootstrap_that_only_unregisters_the_file_wrapper_gets_the_same_results_with_c
             "A",
             "#[Test] function a(): void { assert_eq(4, \\twice(2)); }\n",
         );
-
-    let plain = project.plain();
-    let covered = project.coverage();
-
-    assert_eq!(
-        plain.results(),
-        covered.results(),
-        "{}{}",
-        covered.stdout,
-        covered.stderr
+    // テストファイルは読み込まれた後なので、その後のテストで sources のファイルを読み込めるかが比べられる
+    let in_test_file = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "stream_wrapper_unregister('file');\n\
+         #[Test] function loads(): void { $loaded = @include __DIR__ . '/../src/twice.php'; assert_eq(true, function_exists('twice'), (string) $loaded); }\n\
+         #[Test] function restores_and_loads(): void { stream_wrapper_restore('file'); require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
     );
-    assert_eq!(plain.code, covered.code);
-    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+
+    for project in [&in_bootstrap, &in_test_file] {
+        let plain = project.plain();
+        let covered = project.coverage();
+
+        assert_eq!(
+            plain.results(),
+            covered.results(),
+            "{}{}",
+            covered.stdout,
+            covered.stderr
+        );
+        assert_eq!(plain.code, covered.code);
+        assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+    }
+    // 外されたのを見つけた後は、wrapper が戻されても、そのプロセスでは計装済みのコードを使わない
+    assert_eq!(
+        in_test_file.coverage().covered("T\\A\\restores_and_loads"),
+        Vec::new()
+    );
 }
 
 #[test]
