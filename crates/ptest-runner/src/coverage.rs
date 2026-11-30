@@ -37,6 +37,8 @@ pub enum Kind {
 
 /// `kind` のプロセスに `-d` で渡す OPcache の設定。利用者の設定に関わらず、キャッシュ `cache` の計装済みの
 /// コードを、元のファイルの更新時刻と比べて読ませる。JIT は無効にする。
+///
+/// 決めていない `opcache.jit_` の項目は、JIT のコンパイルの調整で、JIT を無効にしているので効かない。
 pub fn settings(cache: &Path, kind: Kind, max_files: u32) -> Vec<OsString> {
     let (only, read_only, protection) = match kind {
         // 書いた直後のファイルも、待たずにキャッシュに入れる
@@ -45,10 +47,14 @@ pub fn settings(cache: &Path, kind: Kind, max_files: u32) -> Vec<OsString> {
     };
     let mut file_cache = OsString::from("opcache.file_cache=");
     file_cache.push(cache);
+    // 共有メモリのロックのファイルを作る場所(利用者の設定の場所に書かない)
+    let mut lockfile = OsString::from("opcache.lockfile_path=");
+    lockfile.push(cache);
     let mut settings = vec![
         "opcache.enable=1".into(),
         "opcache.enable_cli=1".into(),
         file_cache,
+        lockfile,
     ];
     settings.extend(
         [
@@ -72,6 +78,24 @@ pub fn settings(cache: &Path, kind: Kind, max_files: u32) -> Vec<OsString> {
             "opcache.memory_consumption=1024".to_owned(),
             format!("opcache.max_accelerated_files={max_files}"),
             "opcache.interned_strings_buffer=64".to_owned(),
+            // 利用者の値では、OPcache が標準エラー出力に記録やオペコードを書く
+            "opcache.log_verbosity_level=1".to_owned(),
+            "opcache.error_log=".to_owned(),
+            "opcache.opt_debug_level=0".to_owned(),
+            // 相対パスの読み込みで、include_path を毎回たどり直させる(OPcache を使わない php と同じ)
+            "opcache.revalidate_path=1".to_owned(),
+            // 次は php の既定の値。キャッシュの読み方と使い方を、利用者の設定で変えない
+            "opcache.file_cache_consistency_checks=1".to_owned(),
+            "opcache.use_cwd=1".to_owned(),
+            "opcache.validate_permission=0".to_owned(),
+            "opcache.validate_root=0".to_owned(),
+            "opcache.dups_fix=0".to_owned(),
+            "opcache.max_wasted_percentage=5".to_owned(),
+            "opcache.force_restart_timeout=180".to_owned(),
+            "opcache.preferred_memory_model=".to_owned(),
+            "opcache.preload_user=".to_owned(),
+            "opcache.protect_memory=0".to_owned(),
+            "opcache.huge_code_pages=0".to_owned(),
         ]
         .into_iter()
         .map(OsString::from),
@@ -593,6 +617,8 @@ mod tests {
             assert!(has(all, "opcache.file_cache=/p/.ptest/coverage/opcache"));
             assert!(has(all, "opcache.jit=disable"));
             assert!(has(all, "opcache.optimization_level=0"));
+            assert!(has(all, "opcache.log_verbosity_level=1"));
+            assert!(has(all, "opcache.opt_debug_level=0"));
             assert!(has(all, "opcache.record_warnings=1"));
             assert_eq!(all.len(), primer.len());
         }

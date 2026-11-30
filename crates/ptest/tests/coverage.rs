@@ -675,6 +675,34 @@ fn coverage_with_the_opcache_settings_of_the_user_set_against_it_still_reaches_a
     );
 }
 
+#[test]
+fn opcache_settings_of_the_user_that_make_php_write_logs_and_opcodes_leave_stderr_as_without_coverage()
+ {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n\
+             #[Test, Isolated] function b(): void { require __DIR__ . '/../src/twice.php'; assert_eq(6, \\twice(3)); }\n",
+        );
+    let ini = project.logs.path().join("ini");
+    fs::create_dir_all(&ini).expect("作れる");
+    fs::write(
+        ini.join("zz-verbose.ini"),
+        "opcache.log_verbosity_level=4\nopcache.opt_debug_level=0x30000\n",
+    )
+    .expect("書ける");
+    let scan = format!(":{}", ini.display());
+
+    let plain = project.run(&[], &[("PHP_INI_SCAN_DIR", &scan)]);
+    let covered = project.run(&["--coverage"], &[("PHP_INI_SCAN_DIR", &scan)]);
+
+    plain.assert_passed(2);
+    covered.assert_passed(2);
+    assert_eq!(plain.stderr, covered.stderr);
+    assert_eq!(covered.covered("T\\A\\b"), vec![place("src/twice.php", 4)]);
+}
+
 /// `file` の stream wrapper を、読み込む PHP のソースから `final ` を取り除くもの(ソースを書き換える道具が
 /// この方法を使う)に差し替える関数 `replace_file_wrapper()`。
 const REWRITING_WRAPPER: &str = r#"<?php
