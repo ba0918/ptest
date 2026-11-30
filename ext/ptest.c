@@ -5,10 +5,10 @@
  * executes instrumented code, and a php that loads the extension through its own configuration must behave as
  * if it were not there.
  *
- * With ptest.map, when php compiles a file whose real path is in the map, php opens and reads the original as
- * it always does, and only the bytes handed to the compiler are replaced by the instrumented code. php keeps
- * naming the file by the original path, so __FILE__, errors, get_included_files() and the resources stay those
- * of the original.
+ * With ptest.map, when php compiles a file and opens it with its own plain file wrapper at a real path that is in
+ * the map, php opens, names and closes the original as it always does, and only the bytes it reads are replaced by
+ * the instrumented code. So __FILE__, errors, get_included_files() and the resources stay those of the original.
+ * The extension never predicts which file php will open: it looks at the handle after php has opened it.
  *
  * The map is a sequence of entries of 6 fields, each field ended by a NUL byte (which no path contains):
  *   real path of the original, path of the instrumented code,
@@ -69,12 +69,7 @@ static bool ptest_map_ready;
 static zend_long ptest_records;
 static zend_class_entry *ptest_coverage_ce;
 static zend_op_array *(*ptest_next_compile_file)(zend_file_handle *file_handle, int type);
-
-/*
- * The instrumented code read with malloc() while php's own buffer for it is being replaced. Kept here, not on
- * the stack, so that it can be freed at the end of the request if emalloc() bails out on memory_limit.
- */
-static char *ptest_pending;
+static zend_result (*ptest_next_stream_open)(zend_file_handle *handle);
 
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.map", "", PHP_INI_SYSTEM, NULL)
@@ -172,7 +167,8 @@ static char *ptest_read_file(const char *path, size_t *length)
 	char *buffer = NULL;
 	size_t capacity = 0;
 	size_t done = 0;
-	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	/* O_NONBLOCK: a FIFO in place of the file must not hang php; it is refused below as not a regular file. */
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 
 	if (fd < 0) {
 		return NULL;
@@ -268,15 +264,25 @@ static bool ptest_load_map(const char *path)
 	return true;
 }
 
+/* ptest needs one byte per line of the instrumented files; anything near this is not a map ptest wrote. */
+#define PTEST_MAX_RECORDS ((size_t) INT32_MAX)
+
 static bool ptest_parse_records(const char *text)
 {
 	size_t value;
 
-	if (!text || !ptest_parse_length(text, &value) || value > ZSTR_MAX_LEN) {
+	if (!text || !ptest_parse_length(text, &value) || value > PTEST_MAX_RECORDS) {
 		return false;
 	}
 	ptest_records = (zend_long) value;
 	return true;
+}
+
+static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
+{
+	if (ptest_skipped[reason]++ == 0) {
+		ptest_first_skipped[reason] = entry->original;
+	}
 }
 
 /* The length of the "scheme://" that text starts with, as php_resolve_path() (main/fopen_wrappers.c) sees one; 0 if none. */
@@ -293,135 +299,37 @@ static size_t ptest_scheme_length(const char *text)
 	return (size_t) (p + 3 - text);
 }
 
-/* The real path of dir/name, when dir is a plain directory (possibly written as file://); NULL otherwise. */
-static zend_string *ptest_realpath_in(const char *dir, size_t dir_length, const char *name, size_t length)
+/*
+ * The file of the map that a name points to, by its text alone: made absolute against the working directory and
+ * normalised without resolving symbolic links (CWD_EXPAND), so that neither the file system nor a stream wrapper of
+ * the user is asked. Used only to count a read through a wrapper when php did not report the path it opened; a
+ * name that matches only once symbolic links are resolved goes uncounted.
+ */
+static ptest_entry *ptest_find_by_name(const char *name)
 {
 	char path[MAXPATHLEN];
-	size_t scheme = ptest_scheme_length(dir);
-	char *real;
-	zend_string *resolved;
+	size_t scheme;
 
-	if (scheme) {
-		if (scheme != 7 || strncasecmp(dir, "file://", 7) != 0) {
-			return NULL;
-		}
-		dir += 7;
-		dir_length -= 7;
-	}
-	if (dir_length + 1 + length + 1 > sizeof(path)) {
-		return NULL;
-	}
-	memcpy(path, dir, dir_length);
-	path[dir_length] = '/';
-	memcpy(path + dir_length + 1, name, length);
-	path[dir_length + 1 + length] = '\0';
-	real = tsrm_realpath(path, NULL);
-	if (!real) {
-		return NULL;
-	}
-	resolved = zend_string_init(real, strlen(real), 0);
-	efree(real);
-	return resolved;
-}
-
-/*
- * php_resolve_path() for a name searched in the include_path, looking only at plain directories. php asks the
- * stream wrappers in the include_path whether the file exists (url_stat), and it asks once more when it opens the
- * file; for a wrapper of the user that would be a call more than without this extension. A file that php finds
- * through such a wrapper is not a file of the map anyway, and is told apart after php has read it.
- */
-static zend_string *ptest_resolve_plain(const char *name, size_t length)
-{
-	const char *entry = PG(include_path);
-	zend_string *executed;
-
-	while (entry && *entry) {
-		const char *end = strchr(entry + ptest_scheme_length(entry), DEFAULT_DIR_SEPARATOR);
-		size_t entry_length = end ? (size_t) (end - entry) : strlen(entry);
-		zend_string *resolved = ptest_realpath_in(entry, entry_length, name, length);
-
-		if (resolved) {
-			return resolved;
-		}
-		entry = end ? end + 1 : NULL;
-	}
-	/* php's fallback: the directory of the script being executed. */
-	if (zend_is_executing() && (executed = zend_get_executed_filename_ex()) != NULL) {
-		size_t dir_length = ZSTR_LEN(executed);
-
-		while (dir_length > 0 && !IS_SLASH(ZSTR_VAL(executed)[dir_length - 1])) {
-			dir_length--;
-		}
-		if (dir_length > 1) {
-			return ptest_realpath_in(ZSTR_VAL(executed), dir_length - 1, name, length);
-		}
-	}
-	return NULL;
-}
-
-/*
- * The real path php would give the file, decided from the name alone. Nothing is opened or read here: phar
- * replaces the reader or the whole handle of its archives in its own hook, so a file that is not in the map must
- * reach the next hook exactly as php made it.
- */
-static zend_string *ptest_resolve(const char *name, size_t length)
-{
-	zend_string *text;
-	zend_string *resolved;
-
-	/* php://filter opens the path after "/resource=" with php's own wrappers (main/streams, php_fopen_wrapper.c). */
-	if (length > 13 && strncasecmp(name, "php://filter/", 13) == 0) {
+	/* php://filter opens the path after "/resource=" (ext/standard/php_fopen_wrapper.c). */
+	while (strncasecmp(name, "php://filter/", 13) == 0) {
 		const char *resource = strstr(name + 6, "/resource=");
 
-		return resource ? ptest_resolve(resource + 10, length - (size_t) (resource + 10 - name)) : NULL;
+		if (!resource) {
+			return NULL;
+		}
+		name = resource + 10;
 	}
-	if (PG(include_path) && strstr(PG(include_path), "://") && !ptest_scheme_length(name) && !IS_ABSOLUTE_PATH(name, length)
-		&& !(name[0] == '.' && (IS_SLASH(name[1]) || (name[1] == '.' && IS_SLASH(name[2]))))) {
-		return ptest_resolve_plain(name, length);
+	scheme = ptest_scheme_length(name);
+	if (scheme) {
+		if (scheme != 7 || strncasecmp(name, "file://", 7) != 0) {
+			return NULL;
+		}
+		name += 7;
 	}
-	text = zend_string_init(name, length, 0);
-	resolved = zend_resolve_path(text);
-	zend_string_release(text);
-	return resolved;
-}
-
-static ptest_entry *ptest_lookup(const zend_file_handle *handle)
-{
-	zend_string *path;
-	ptest_entry *entry;
-
-	if (handle->opened_path) {
-		return zend_hash_find_ptr(&ptest_map, handle->opened_path);
-	}
-	if (!handle->filename) {
+	if (!expand_filepath_with_mode(name, path, NULL, 0, CWD_EXPAND)) {
 		return NULL;
 	}
-	path = ptest_resolve(ZSTR_VAL(handle->filename), ZSTR_LEN(handle->filename));
-	if (!path) {
-		return NULL;
-	}
-	entry = zend_hash_find_ptr(&ptest_map, path);
-	zend_string_release(path);
-	return entry;
-}
-
-/* Whether php read the bytes itself: through its plain file wrapper, with no stream filter in between. */
-static bool ptest_read_by_php(const zend_file_handle *handle)
-{
-	const php_stream *stream;
-
-	if (handle->type != ZEND_HANDLE_STREAM || handle->handle.stream.reader != (zend_stream_reader_t) _php_stream_read) {
-		return false;
-	}
-	stream = handle->handle.stream.handle;
-	return stream->wrapper == &php_plain_files_wrapper && !stream->readfilters.head;
-}
-
-static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
-{
-	if (ptest_skipped[reason]++ == 0) {
-		ptest_first_skipped[reason] = entry->original;
-	}
+	return zend_hash_str_find_ptr(&ptest_map, path, strlen(path));
 }
 
 /* The instrumented code of entry; NULL, with the reason counted, when it cannot be read or is not what ptest wrote. */
@@ -442,77 +350,274 @@ static char *ptest_read_instrumented(const ptest_entry *entry)
 	return code;
 }
 
-/* Puts code in place of php's buffer, laid out as zend_stream_fixup() makes it (ZEND_MMAP_AHEAD zero bytes after). */
-static void ptest_replace_buffer(zend_file_handle *handle, char *code, size_t length)
-{
-	char *buffer;
+/*
+ * A file of the map that php has opened with its own plain file wrapper. php's reader, sizer and closer are put
+ * behind these, so that php opens, names and closes the original exactly as without the extension, and only the
+ * bytes it reads are decided here. The bytes live in malloc() memory: php's own heap then holds one version only,
+ * the buffer php reads them into.
+ */
+typedef struct {
+	void *stream;
+	zend_stream_reader_t reader;
+	zend_stream_fsizer_t fsizer;
+	zend_stream_closer_t closer;
+	const ptest_entry *entry;
+	bool decided;
+	/* php's reader failed on the original: php fails the read as it would without the extension. */
+	bool failed;
+	char *bytes;
+	size_t length;
+	size_t served;
+} ptest_source;
 
-	/* Freed first, so that php's memory never holds the original and the instrumented code at once. */
-	efree(handle->buf);
-	handle->buf = NULL;
-	handle->len = 0;
-	ptest_pending = code;
-	buffer = safe_emalloc(1, length, ZEND_MMAP_AHEAD);
-	ptest_pending = NULL;
-	memcpy(buffer, code, length);
-	memset(buffer + length, 0, ZEND_MMAP_AHEAD);
-	free(code);
-	handle->buf = buffer;
-	handle->len = length;
+/* Reads the original through php's reader, as php would, into malloc() memory. */
+static bool ptest_read_original(ptest_source *source, size_t hint)
+{
+	size_t capacity = hint > 0 && hint < SIZE_MAX - 1 ? hint + 1 : 8192;
+	size_t done = 0;
+	char *buffer = malloc(capacity);
+
+	if (!buffer) {
+		return false;
+	}
+	for (;;) {
+		ssize_t got;
+
+		if (done == capacity) {
+			char *larger = capacity < SIZE_MAX / 2 ? realloc(buffer, capacity * 2) : NULL;
+
+			if (!larger) {
+				free(buffer);
+				return false;
+			}
+			buffer = larger;
+			capacity *= 2;
+		}
+		got = source->reader(source->stream, buffer + done, capacity - done);
+		if (got < 0) {
+			free(buffer);
+			return false;
+		}
+		if (got == 0) {
+			break;
+		}
+		done += (size_t) got;
+	}
+	source->bytes = buffer;
+	source->length = done;
+	return true;
 }
 
-static zend_op_array *ptest_compile_file(zend_file_handle *handle, int type)
+/*
+ * Decides once what php reads: the instrumented code when the original is what ptest instrumented and the
+ * instrumented code is what ptest wrote, the original otherwise. While the instrumented code is checked, both
+ * versions are in malloc() memory.
+ */
+static void ptest_decide(ptest_source *source, size_t hint)
 {
-	ptest_entry *entry;
-	char *buffer;
-	size_t length;
+	const ptest_entry *entry = source->entry;
 	char *code;
 
-	/*
-	 * The primary script is opened by the SAPI, not by php's include machinery, and a buffer that is already
-	 * filled was read by someone else: neither is what the map describes.
-	 */
-	if (handle->primary_script || handle->buf) {
-		return ptest_next_compile_file(handle, type);
+	source->decided = true;
+	if (!ptest_read_original(source, hint)) {
+		source->failed = true;
+		return;
 	}
-	entry = ptest_lookup(handle);
-	if (!entry || EG(exception)) {
-		return ptest_next_compile_file(handle, type);
-	}
-	if (zend_stream_fixup(handle, &buffer, &length) == FAILURE) {
-		/*
-		 * The rest of what compile_file() does when the open fails (Zend/zend_language_scanner.l). Calling it
-		 * would open the file a second time and warn twice.
-		 */
-		zend_llist_add_element(&CG(open_files), handle);
-		handle->in_list = 1;
-		if (!EG(exception)) {
-			zend_message_dispatcher(type == ZEND_REQUIRE ? ZMSG_FAILED_REQUIRE_FOPEN : ZMSG_FAILED_INCLUDE_FOPEN,
-				ZSTR_VAL(handle->filename));
-		}
-		return NULL;
-	}
-	if (!ptest_read_by_php(handle)) {
-		/* A stream wrapper or filter of the user produced these bytes: they win. */
-		ptest_skip(PTEST_WRAPPER, entry);
-		return ptest_next_compile_file(handle, type);
-	}
-	if (!handle->opened_path || !zend_string_equals_cstr(handle->opened_path, entry->original, strlen(entry->original))) {
-		/* php found another file than the name pointed to before it was opened: not one of the map. */
-		return ptest_next_compile_file(handle, type);
-	}
-	if (length != entry->original_length || XXH64(buffer, length, 0) != entry->original_hash) {
+	if (source->length != entry->original_length || XXH64(source->bytes, source->length, 0) != entry->original_hash) {
 		/* The file changed after ptest instrumented it: what php read now is what runs. */
 		ptest_skip(PTEST_CHANGED, entry);
-		return ptest_next_compile_file(handle, type);
+		return;
 	}
 	code = ptest_read_instrumented(entry);
 	if (!code) {
-		return ptest_next_compile_file(handle, type);
+		return;
 	}
-	ptest_replace_buffer(handle, code, entry->instrumented_length);
+	free(source->bytes);
+	source->bytes = code;
+	source->length = entry->instrumented_length;
 	ptest_substituted++;
-	return ptest_next_compile_file(handle, type);
+}
+
+/* zend_stream_fixup() asks for the size first and allocates that much; the decision is taken here. */
+static size_t ptest_source_fsizer(void *handle)
+{
+	ptest_source *source = handle;
+	size_t size = source->fsizer(source->stream);
+
+	if (size == (size_t) -1) {
+		/* php gives up without reading when it cannot tell the size. */
+		return size;
+	}
+	if (!source->decided) {
+		ptest_decide(source, size);
+	}
+	return source->failed ? size : source->length;
+}
+
+static ssize_t ptest_source_reader(void *handle, char *buffer, size_t length)
+{
+	ptest_source *source = handle;
+	size_t left;
+
+	if (!source->decided) {
+		ptest_decide(source, 0);
+	}
+	if (source->failed) {
+		return -1;
+	}
+	left = source->length - source->served;
+	if (length > left) {
+		length = left;
+	}
+	memcpy(buffer, source->bytes + source->served, length);
+	source->served += length;
+	return (ssize_t) length;
+}
+
+static void ptest_source_closer(void *handle)
+{
+	ptest_source *source = handle;
+
+	if (source->closer && source->stream) {
+		source->closer(source->stream);
+	}
+	free(source->bytes);
+	free(source);
+}
+
+static void ptest_take_over(zend_file_handle *handle, const ptest_entry *entry)
+{
+	ptest_source *source = calloc(1, sizeof(*source));
+
+	if (!source) {
+		/* Not enough memory for a few words: the original runs, as when the instrumented code cannot be read. */
+		ptest_skip(PTEST_UNREADABLE, entry);
+		return;
+	}
+	source->stream = handle->handle.stream.handle;
+	source->reader = handle->handle.stream.reader;
+	source->fsizer = handle->handle.stream.fsizer;
+	source->closer = handle->handle.stream.closer;
+	source->entry = entry;
+	handle->handle.stream.handle = source;
+	handle->handle.stream.reader = ptest_source_reader;
+	handle->handle.stream.fsizer = ptest_source_fsizer;
+	handle->handle.stream.closer = ptest_source_closer;
+}
+
+/*
+ * Looks at a handle php has opened and not read yet. Nothing is opened, read or resolved here: which file it is
+ * comes from what php reports (opened_path, the wrapper, the filters).
+ */
+static void ptest_adopt(zend_file_handle *handle)
+{
+	ptest_entry *entry = handle->opened_path ? zend_hash_find_ptr(&ptest_map, handle->opened_path) : NULL;
+	const php_stream *stream;
+
+	if (handle->type != ZEND_HANDLE_STREAM || handle->buf) {
+		return;
+	}
+	if (handle->handle.stream.reader == (zend_stream_reader_t) _php_stream_read) {
+		stream = handle->handle.stream.handle;
+		if (stream->wrapper == &php_plain_files_wrapper && !stream->readfilters.head) {
+			if (entry) {
+				ptest_take_over(handle, entry);
+			}
+			return;
+		}
+	}
+	/* A stream wrapper or filter of the user produces these bytes: they win. */
+	if (!entry && handle->filename) {
+		entry = ptest_find_by_name(ZSTR_VAL(handle->filename));
+	}
+	if (entry) {
+		ptest_skip(PTEST_WRAPPER, entry);
+	}
+}
+
+static ssize_t ptest_stdio_reader(void *handle, char *buffer, size_t length)
+{
+	return (ssize_t) fread(buffer, 1, length, handle);
+}
+
+static size_t ptest_stdio_fsizer(void *handle)
+{
+	struct stat info;
+
+	if (fstat(fileno(handle), &info) != 0) {
+		return (size_t) -1;
+	}
+	return S_ISREG(info.st_mode) ? (size_t) info.st_size : 0;
+}
+
+static void ptest_stdio_closer(void *handle)
+{
+	if (handle && handle != stdin) {
+		fclose(handle);
+	}
+}
+
+/*
+ * The SAPI opens the script it runs as a FILE * (sapi/cli/php_cli.c), named by the path php_execute_script() made
+ * with symbolic links resolved. zend_stream_fixup() would turn it into a stream read with fread(); this does the same
+ * (as zend_stream.c does), so that the script can be taken over like any other file of the map.
+ */
+static void ptest_adopt_primary(zend_file_handle *handle)
+{
+	FILE *fp = handle->handle.fp;
+	ptest_entry *entry = handle->opened_path ? zend_hash_find_ptr(&ptest_map, handle->opened_path) : NULL;
+
+	if (!entry || !fp || isatty(fileno(fp))) {
+		return;
+	}
+	handle->type = ZEND_HANDLE_STREAM;
+	handle->handle.stream.handle = fp;
+	handle->handle.stream.isatty = 0;
+	handle->handle.stream.reader = ptest_stdio_reader;
+	handle->handle.stream.fsizer = ptest_stdio_fsizer;
+	handle->handle.stream.closer = ptest_stdio_closer;
+	ptest_take_over(handle, entry);
+}
+
+/*
+ * The handle being compiled, innermost first. The open hook acts only on it, so that php's other uses of
+ * zend_stream_open() (highlight_file(), php_strip_whitespace(), phar's own handles) are left alone.
+ */
+static zend_file_handle *ptest_compiling;
+
+static zend_op_array *ptest_compile_file(zend_file_handle *handle, int type)
+{
+	zend_file_handle *volatile outer = ptest_compiling;
+	zend_op_array *volatile op_array = NULL;
+
+	if (!handle->buf) {
+		if (handle->type == ZEND_HANDLE_STREAM) {
+			/* include_once, require_once and spl_autoload() open the file before they compile it. */
+			ptest_adopt(handle);
+		} else if (handle->type == ZEND_HANDLE_FP && handle->primary_script) {
+			ptest_adopt_primary(handle);
+		}
+	}
+	ptest_compiling = handle;
+	zend_try {
+		op_array = ptest_next_compile_file(handle, type);
+	} zend_catch {
+		ptest_compiling = outer;
+		zend_bailout();
+	} zend_end_try();
+	ptest_compiling = outer;
+	return op_array;
+}
+
+/* php opens the file itself, exactly as without the extension; only a successful open is looked at. */
+static zend_result ptest_stream_open(zend_file_handle *handle)
+{
+	zend_result result = ptest_next_stream_open(handle);
+
+	if (result == SUCCESS && handle == ptest_compiling) {
+		ptest_adopt(handle);
+	}
+	return result;
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_status, 0, 0, IS_ARRAY, 0)
@@ -601,7 +706,7 @@ static PHP_MINIT_FUNCTION(ptest)
 		return FAILURE;
 	}
 	if (!ptest_parse_records(INI_STR("ptest.records"))) {
-		zend_error(E_CORE_WARNING, "ptest: ptest.records must be a non-negative integer");
+		zend_error(E_CORE_WARNING, "ptest: ptest.records must be an integer from 0 to %zu", PTEST_MAX_RECORDS);
 		return FAILURE;
 	}
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
@@ -619,15 +724,20 @@ static PHP_MINIT_FUNCTION(ptest)
 	 */
 	ptest_next_compile_file = zend_compile_file;
 	zend_compile_file = ptest_compile_file;
+	ptest_next_stream_open = zend_stream_open_function;
+	zend_stream_open_function = ptest_stream_open;
 	return SUCCESS;
 }
 
 static PHP_MSHUTDOWN_FUNCTION(ptest)
 {
 	(void) type;
-	if (ptest_next_compile_file) {
+	/* Only when still ours: a module that wrapped them later restores them to ours itself. */
+	if (ptest_next_compile_file && zend_compile_file == ptest_compile_file) {
 		zend_compile_file = ptest_next_compile_file;
-		ptest_next_compile_file = NULL;
+	}
+	if (ptest_next_stream_open && zend_stream_open_function == ptest_stream_open) {
+		zend_stream_open_function = ptest_next_stream_open;
 	}
 	if (ptest_map_ready) {
 		zend_hash_destroy(&ptest_map);
@@ -651,21 +761,12 @@ static PHP_RINIT_FUNCTION(ptest)
 	if (!ptest_coverage_ce) {
 		return SUCCESS;
 	}
+	ptest_compiling = NULL;
 	hits = zend_string_alloc((size_t) ptest_records, 0);
 	memset(ZSTR_VAL(hits), 0, (size_t) ptest_records + 1);
 	ZVAL_STR(&value, hits);
 	zend_update_static_property(ptest_coverage_ce, "hits", sizeof("hits") - 1, &value);
 	zval_ptr_dtor(&value);
-	return SUCCESS;
-}
-
-static PHP_RSHUTDOWN_FUNCTION(ptest)
-{
-	(void) type;
-	(void) module_number;
-	/* Left behind only when emalloc() bailed out in the middle of ptest_replace_buffer(). */
-	free(ptest_pending);
-	ptest_pending = NULL;
 	return SUCCESS;
 }
 
@@ -676,7 +777,7 @@ zend_module_entry ptest_module_entry = {
 	PHP_MINIT(ptest),
 	PHP_MSHUTDOWN(ptest),
 	PHP_RINIT(ptest),
-	PHP_RSHUTDOWN(ptest),
+	NULL,
 	NULL,
 	PHP_PTEST_VERSION,
 	STANDARD_MODULE_PROPERTIES

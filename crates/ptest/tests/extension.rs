@@ -124,6 +124,37 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// `php` と同じく実行する。ただし php を `sh -c '{prefix} php …'` で起動する(`ulimit` と `timeout` のため)。
+    fn php_in_shell(&self, prefix: &str, ext: Ext, script: &str) -> Out {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("{prefix} php \"$@\""))
+            .arg("php");
+        if let Ext::Map(map, records) = ext {
+            command
+                .arg("-d")
+                .arg(extension_setting())
+                .arg("-d")
+                .arg(format!("ptest.map={}", map.display()))
+                .arg("-d")
+                .arg(format!("ptest.records={records}"));
+        }
+        let output = command
+            .arg(script)
+            .env(XDEBUG_OFF.0, XDEBUG_OFF.1)
+            .current_dir(self.root())
+            .output()
+            .expect("php を起動できる");
+        Out {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
 fn extension_setting() -> String {
     format!("extension={}", support::extension().display())
 }
@@ -509,6 +540,11 @@ fn source_read_through_a_stream_wrapper_or_filter_of_the_user_runs_what_it_retur
             "ORIGINAL",
         ),
         (
+            "compression wrapper",
+            "require 'compress.zlib://' . __DIR__ . '/src/B.php';\n",
+            "original",
+        ),
+        (
             "filters that keep the source",
             "include_once 'php://filter/read=string.rot13|string.rot13/resource=src/B.php';\n",
             "original",
@@ -625,6 +661,9 @@ final class Failing {
 }
 ";
 
+/// 拡張はファイルを開かない(php が開いた後のハンドルを見るだけ)ので、ここに並べた開けない場合は、どれも
+/// php 自身の処理で warning と error になる。対応表にあるディレクトリ、読めないファイル、利用者の wrapper が
+/// 開くのに失敗する場合を含めて、それが拡張なしと同じであることを示す。
 #[test]
 fn files_that_cannot_be_opened_give_the_same_warnings_and_last_error_as_without_the_extension() {
     let fixture = Fixture::new();
@@ -1007,4 +1046,219 @@ echo memory_get_usage() - $before, \"\\n\";
 
     assert_eq!(with.stdout, without.stdout);
     assert!(with.stderr.starts_with("hits 5\n"), "{with:?}");
+}
+
+#[test]
+fn file_of_the_map_loaded_by_a_name_relative_to_the_working_directory_is_substituted() {
+    for load in ["include", "require", "include_once", "require_once"] {
+        let (fixture, map) = fixture_with_b();
+        script(
+            &fixture,
+            &format!(
+                "chdir(__DIR__);\nset_include_path('/nonexistent');\n{load} 'src/B.php';\necho b(), \"\\n\";\n"
+            ),
+        );
+        fixture.file(
+            "other/run.php",
+            &fs::read_to_string(fixture.path("run.php"))
+                .expect("読める")
+                .replace("chdir(__DIR__)", "chdir(dirname(__DIR__))"),
+        );
+
+        let out = fixture.php(Ext::Map(&map, 4), "other/run.php");
+
+        assert_eq!(out.stdout, "original\n", "{load}: {out:?}");
+        assert!(out.stderr.starts_with("hits 3\n"), "{load}: {out:?}");
+        assert_eq!(status(&out)["substituted"], 1, "{load}");
+    }
+}
+
+/// 名前が `vfs://root/` の下にある 2 つのファイルを返す利用者の stream wrapper。呼ばれた順に記録する。
+const VFS: &str = "<?php
+final class Vfs {
+    public static array $log = [];
+    public $context;
+    private int $at = 0;
+    private string $code = '';
+    const FILES = ['vfs://root/a.php' => \"<?php include 'b.php'; return 'a';\\n\", 'vfs://root/b.php' => \"<?php return 'b';\\n\"];
+    public function url_stat(string $p, int $f): array|false { self::$log[] = \"stat $p\"; return isset(self::FILES[$p]) ? ['size' => strlen(self::FILES[$p]), 'mode' => 0100644] : false; }
+    public function stream_open($path, $mode, $options, &$opened): bool { self::$log[] = \"open $path\"; if (!isset(self::FILES[$path])) { return false; } $this->code = self::FILES[$path]; return true; }
+    public function stream_read(int $n): string { $r = substr($this->code, $this->at, $n); $this->at += strlen($r); return $r; }
+    public function stream_eof(): bool { return $this->at >= strlen($this->code); }
+    public function stream_stat(): array { return ['size' => strlen($this->code)]; }
+    public function stream_set_option($o, $a, $b): bool { return false; }
+}
+stream_wrapper_register('vfs', Vfs::class);
+";
+
+#[test]
+fn script_loaded_through_a_stream_wrapper_of_the_user_that_includes_a_relative_name_calls_the_wrapper_as_without_the_extension()
+ {
+    let (fixture, map) = fixture_with_b();
+    fixture.file("vfs.php", VFS);
+    script(
+        &fixture,
+        "require __DIR__ . '/vfs.php';\nvar_dump(include 'vfs://root/a.php');\necho json_encode(Vfs::$log, JSON_UNESCAPED_SLASHES), \"\\n\";\n",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert!(
+        without.stdout.contains("stat vfs://root/b.php"),
+        "{without:?}"
+    );
+    assert_eq!(with.stdout, without.stdout);
+}
+
+#[test]
+fn file_that_a_stream_wrapper_in_the_include_path_has_wins_over_a_file_of_the_map_as_without_the_extension()
+ {
+    let (fixture, map) = fixture_with_b();
+    script(
+        &fixture,
+        "final class Mem {
+    public static int $calls = 0;
+    public $context;
+    private int $at = 0;
+    const CODE = \"<?php function b() { return 'from wrapper'; }\\n\";
+    public function url_stat(string $p, int $f): array|false { self::$calls++; return str_ends_with($p, 'B.php') ? ['size' => strlen(self::CODE), 'mode' => 0100644] : false; }
+    public function stream_open($path, $mode, $options, &$opened): bool { self::$calls++; return true; }
+    public function stream_read(int $n): string { $r = substr(self::CODE, $this->at, $n); $this->at += strlen($r); return $r; }
+    public function stream_eof(): bool { return $this->at >= strlen(self::CODE); }
+    public function stream_stat(): array { return ['size' => strlen(self::CODE)]; }
+    public function stream_set_option($o, $a, $b): bool { return false; }
+}
+stream_wrapper_register('mem', Mem::class);
+set_include_path('mem://x' . PATH_SEPARATOR . __DIR__ . '/src');
+include 'B.php';
+$cache = array_keys(realpath_cache_get());
+sort($cache);
+echo b(), ' ', Mem::$calls, ' ', json_encode($cache, JSON_UNESCAPED_SLASHES), \"\\n\";
+",
+    );
+
+    let without = fixture.php(Ext::Without, "run.php");
+    let with = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    assert!(without.stdout.starts_with("from wrapper "), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    for reason in ["wrapper", "changed", "unreadable", "mismatch"] {
+        assert_eq!(skipped(&with, reason), (0, None), "{reason}: {with:?}");
+    }
+}
+
+#[test]
+fn instrumented_code_that_cannot_be_opened_for_lack_of_descriptors_leaves_the_original_running_and_is_counted()
+ {
+    let (fixture, map) = fixture_with_b();
+    script(
+        &fixture,
+        "$handles = [];
+while (($handle = @fopen('/dev/null', 'r')) !== false) { $handles[] = $handle; }
+array_pop($handles);
+$loaded = include __DIR__ . '/src/B.php';
+echo var_export($loaded, true), ' ', b(), \"\\n\";
+array_map('fclose', $handles);
+echo count(scandir('/proc/self/fd')), \"\\n\";
+",
+    );
+    let without = fixture.php_in_shell("ulimit -n 40 &&", Ext::Without, "run.php");
+    let with = fixture.php_in_shell("ulimit -n 40 &&", Ext::Map(&map, 4), "run.php");
+
+    assert!(without.stdout.starts_with("1 original\n"), "{without:?}");
+    assert_eq!((&with.stdout, with.code), (&without.stdout, without.code));
+    assert_eq!(
+        skipped(&with, "unreadable"),
+        (1, Some(fixture.path("src/B.php").display().to_string()))
+    );
+}
+
+#[test]
+fn file_of_the_map_run_as_the_script_itself_is_substituted() {
+    let fixture = Fixture::new();
+    fixture.file(
+        "src/B.php",
+        &format!("<?php\n{SHOW_HITS}{SHOW_STATUS}function b() {{\n    return 'original';\n}}\necho b(), \"\\n\";\n"),
+    );
+    fixture.file(
+        "inst/B.php",
+        &format!("<?php\n{SHOW_HITS}{SHOW_STATUS}function b() {{\n    \\Ptest\\Internal\\Coverage::$hits[5]=1;return 'original';\n}}\necho b(), \"\\n\";\n"),
+    );
+    let map = fixture.map(&[("src/B.php", "inst/B.php")]);
+
+    let out = fixture.php(Ext::Map(&map, 8), "src/B.php");
+
+    assert_eq!(out.stdout, "original\n", "{out:?}");
+    assert!(out.stderr.starts_with("hits 5\n"), "{out:?}");
+    assert_eq!(status(&out)["substituted"], 1);
+}
+
+#[test]
+fn instrumented_path_that_is_a_fifo_is_counted_as_unreadable_without_waiting() {
+    let (fixture, map) = fixture_with_b();
+    let instrumented = fixture.path("inst/B.php");
+    fs::remove_file(&instrumented).expect("消せる");
+    let made = Command::new("mkfifo")
+        .arg(&instrumented)
+        .status()
+        .expect("mkfifo を起動できる");
+    assert!(made.success());
+    script(
+        &fixture,
+        "require __DIR__ . '/src/B.php';\necho b(), \"\\n\";\n",
+    );
+
+    let out = fixture.php_in_shell("timeout 20", Ext::Map(&map, 4), "run.php");
+
+    assert_eq!(out.stdout, "original\n", "{out:?}");
+    assert_eq!(skipped(&out, "unreadable").0, 1, "{out:?}");
+}
+
+#[test]
+fn record_store_longer_than_the_extension_accepts_stops_with_its_own_message() {
+    let (fixture, map) = fixture_with_b();
+    script(&fixture, "echo 'ran', \"\\n\";\n");
+
+    let out = fixture.php(Ext::Map(&map, 1 << 31), "run.php");
+
+    assert!(!out.stdout.contains("ran"), "{out:?}");
+    assert!(out.stdout.contains("ptest: ptest.records"), "{out:?}");
+}
+
+#[test]
+fn substituting_a_large_file_many_times_does_not_grow_the_memory_of_the_process() {
+    let fixture = Fixture::new();
+    let padding = "x".repeat(64 * 1024);
+    fixture.file("src/L.php", &format!("<?php\n/* {padding} */\nreturn 1;\n"));
+    fixture.file(
+        "inst/L.php",
+        &format!("<?php\n/* {padding} */\nreturn 2;\n"),
+    );
+    let map = fixture.map(&[("src/L.php", "inst/L.php")]);
+    script(
+        &fixture,
+        "function rss(): int { preg_match('/VmRSS:\\s+(\\d+)/', file_get_contents('/proc/self/status'), $m); return (int) $m[1]; }
+$sum = 0;
+for ($i = 0; $i < 100; $i++) { $sum += include __DIR__ . '/src/L.php'; }
+$rss = rss();
+for ($i = 0; $i < 4900; $i++) { $sum += include __DIR__ . '/src/L.php'; }
+echo $sum, ' ', rss() - $rss, \"\\n\";
+",
+    );
+
+    let out = fixture.php_with(
+        Ext::Map(&map, 4),
+        &["-d", "pcov.enabled=0"],
+        &[XDEBUG_OFF],
+        "run.php",
+    );
+
+    let numbers: Vec<i64> = out
+        .stdout
+        .split_whitespace()
+        .map(|n| n.parse().unwrap_or_else(|_| panic!("{out:?}")))
+        .collect();
+    assert_eq!(numbers[0], 10_000, "{out:?}");
+    assert!(numbers[1] < 1024, "RSS の増分(KB): {out:?}");
 }
