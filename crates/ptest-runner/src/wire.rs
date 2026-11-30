@@ -260,31 +260,37 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
         Err(error) => return Err(error),
     }
     let length = u32::from_be_bytes(length);
-    let usize_of = |n: u32| {
-        usize::try_from(n).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "長さを扱えない"))
-    };
-    // 最上位のビットが立っていれば、長さの後に通過記録の長さが続き、内容の後に通過記録がそのまま続く
-    let hits = if length & HITS_FOLLOW != 0 {
-        let mut hits = [0; 4];
-        input.read_exact(&mut hits)?;
-        Some(usize_of(u32::from_be_bytes(hits))?)
-    } else {
-        None
-    };
-    let mut body = vec![0; usize_of(length & !HITS_FOLLOW)?];
+    let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
+    let body_length =
+        usize::try_from(length & !HITS_FOLLOW).map_err(|_| invalid("長さを扱えない"))?;
+    if body_length > MAX_BODY {
+        return Err(invalid("内容が長すぎる"));
+    }
+    let mut body = vec![0; body_length];
     input.read_exact(&mut body)?;
-    let mut value = Value::decode(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("読めない内容: {e:?}")))?;
-    if let Some(hits) = hits {
-        let mut bytes = vec![0; hits];
-        input.read_exact(&mut bytes)?;
+    let mut value = Value::decode(&body).map_err(|e| invalid(&format!("読めない内容: {e:?}")))?;
+    // 最上位のビットが立っていれば、内容の後に通過記録が、長さの付いたかたまりの並びで続き、長さ 0 で終わる
+    if length & HITS_FOLLOW != 0 {
+        let mut hits = Vec::new();
+        loop {
+            let mut piece = [0; 4];
+            input.read_exact(&mut piece)?;
+            let piece = usize::try_from(u32::from_be_bytes(piece))
+                .map_err(|_| invalid("長さを扱えない"))?;
+            if piece == 0 {
+                break;
+            }
+            if piece > MAX_HITS_PIECE || piece % 4 != 0 {
+                return Err(invalid("通過記録のかたまりの長さが正しくない"));
+            }
+            let start = hits.len();
+            hits.resize(start + piece, 0);
+            input.read_exact(&mut hits[start..])?;
+        }
         let Value::Array(entries) = &mut value else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "通過記録の付いた内容が配列でない",
-            ));
+            return Err(invalid("通過記録の付いた内容が配列でない"));
         };
-        entries.push((Key::Str(b"hits".to_vec()), Value::Str(bytes)));
+        entries.push((Key::Str(b"hits".to_vec()), Value::Str(hits)));
     }
     Ok(Some(value))
 }
@@ -292,17 +298,40 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
 /// 本体に送る内容の長さの、通過記録が後ろに続くことを示すビット。
 const HITS_FOLLOW: u32 = 0x8000_0000;
 
+/// 通過記録のかたまりの長さの上限(ワーカーは 64 KiB ずつ送る)。
+const MAX_HITS_PIECE: usize = 65536;
+
+/// 内容の長さの上限。これより長いものは、やり取りが崩れたものとして扱う(読み込みを待ち続けないように)。
+const MAX_BODY: usize = 256 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn piece_of_hits_that_is_too_long_or_not_of_whole_keys_is_invalid() {
+        let body = b"a:1:{s:4:\"type\";s:6:\"result\";}";
+        for piece in [65540u32, 6] {
+            let mut frame = (body.len() as u32 | HITS_FOLLOW).to_be_bytes().to_vec();
+            frame.extend_from_slice(body);
+            frame.extend_from_slice(&piece.to_be_bytes());
+
+            let error = read_message(&mut frame.as_slice()).unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{piece}");
+        }
+    }
+
+    #[test]
     fn hits_written_after_the_content_are_read_into_it() {
         let body = b"a:1:{s:4:\"type\";s:6:\"result\";}";
         let mut frame = (body.len() as u32 | HITS_FOLLOW).to_be_bytes().to_vec();
-        frame.extend_from_slice(&3u32.to_be_bytes());
         frame.extend_from_slice(body);
-        frame.extend_from_slice(b"abc");
+        frame.extend_from_slice(&4u32.to_be_bytes());
+        frame.extend_from_slice(b"abcd");
+        frame.extend_from_slice(&8u32.to_be_bytes());
+        frame.extend_from_slice(b"efghijkl");
+        frame.extend_from_slice(&0u32.to_be_bytes());
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(body);
         let mut input = frame.as_slice();
@@ -311,7 +340,7 @@ mod tests {
         let second = read_message(&mut input).unwrap().unwrap();
 
         assert_eq!(first.get("type"), Some(&Value::str("result")));
-        assert_eq!(first.get("hits"), Some(&Value::str("abc")));
+        assert_eq!(first.get("hits"), Some(&Value::str("abcdefghijkl")));
         assert_eq!(second.get("hits"), None);
         assert!(input.is_empty());
     }

@@ -2683,3 +2683,98 @@ fn instrumented_code_read_by_a_worker_started_through_a_php_setting_that_does_no
         run.stdout
     );
 }
+
+/// 関数 `name` を、通過記録を置く文 `statements` 個で書いたファイルの内容。
+fn function_of_statements(name: &str, statements: usize) -> String {
+    let body: String = (0..statements)
+        .map(|i| format!("    $x = {i};\n"))
+        .collect();
+    format!("<?php\nfunction {name}(): void\n{{\n{body}}}\n")
+}
+
+#[test]
+fn lines_of_a_test_are_sent_whole_for_none_one_piece_and_several_pieces() {
+    // ワーカーは通過記録を 64 KiB(16384 行分)ずつ送る
+    let project = Project::new()
+        .file("src/p1.php", &function_of_statements("p1", 16384))
+        .file("src/p2.php", &function_of_statements("p2", 16384))
+        .file("src/p3.php", &function_of_statements("p3", 100))
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/p1.php';\n\
+             require_once __DIR__ . '/../src/p2.php';\n\
+             require_once __DIR__ . '/../src/p3.php';\n\
+             #[Test] function a_none(): void { assert_true(true); }\n\
+             #[Test] function b_one_piece(): void { \\p1(); assert_true(true); }\n\
+             #[Test] function c_two_pieces(): void { \\p1(); \\p2(); assert_true(true); }\n\
+             #[Test] function d_two_pieces_and_more(): void { \\p1(); \\p2(); \\p3(); assert_true(true); }\n\
+             #[Test] function e_after(): void { \\p3(); assert_true(true); }\n",
+        );
+
+    let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    run.assert_passed(5);
+    let count = |id: &str| run.covered(id).len();
+    assert_eq!(count("T\\A\\a_none"), 0);
+    assert_eq!(count("T\\A\\b_one_piece"), 16384);
+    assert_eq!(count("T\\A\\c_two_pieces"), 2 * 16384);
+    assert_eq!(count("T\\A\\d_two_pieces_and_more"), 2 * 16384 + 100);
+    assert_eq!(count("T\\A\\e_after"), 100);
+}
+
+#[test]
+fn source_code_that_a_signal_handler_runs_while_the_lines_are_sent_does_not_break_the_reply() {
+    // シグナルのハンドラは、通過記録を送る処理(Hits::send)の途中で呼ばれたときだけ、まだ通っていない行を通る。
+    // テストが fork した子が、2 秒の間シグナルを送り続ける
+    let mut project = Project::new().file("ptest.toml", "timeout = 20\n");
+    for f in 0..12 {
+        project = project.file(
+            &format!("src/s{f}.php"),
+            &function_of_statements(&format!("s{f}"), 5000),
+        );
+    }
+    let loads: String = (0..12)
+        .map(|f| format!("require_once __DIR__ . '/../src/s{f}.php';\n"))
+        .collect();
+    let calls: String = (0..11).map(|f| format!("\\s{f}(); ")).collect();
+    let project = project.tests(
+        "A",
+        &format!(
+            "{loads}\
+             #[Test] function a_signalled(): void {{\n\
+             pcntl_async_signals(true);\n\
+             pcntl_signal(SIGUSR1, function () {{ foreach (debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS) as $f) {{ if (($f['function'] ?? '') === 'send' && str_ends_with($f['class'] ?? '', 'Hits')) {{ \\s11(); return; }} }} }});\n\
+             $parent = getmypid();\n\
+             if (pcntl_fork() === 0) {{ $end = hrtime(true) + 2_000_000_000; while (hrtime(true) < $end) {{ posix_kill($parent, SIGUSR1); usleep(200); }} posix_kill(getmypid(), SIGKILL); }}\n\
+             {calls}\n\
+             assert_true(true);\n\
+             }}\n\
+             #[Test] function b_waits(): void {{ $end = hrtime(true) + 2_500_000_000; while (hrtime(true) < $end) {{ }} pcntl_signal(SIGUSR1, SIG_DFL); assert_true(true); }}\n\
+             #[Test] function c_after(): void {{ \\s0(); assert_true(true); }}\n"
+        ),
+    );
+
+    let started = Instant::now();
+    let plain = project.run(&["--workers", "1"], &[]);
+    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    plain.assert_passed(3);
+    assert_eq!(
+        plain.results(),
+        covered.results(),
+        "{}{}",
+        covered.stdout,
+        covered.stderr
+    );
+    assert!(
+        !covered.stderr.contains("作り直しました"),
+        "{}",
+        covered.stderr
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(covered.covered("T\\A\\c_after").len(), 5000);
+}

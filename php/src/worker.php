@@ -101,12 +101,13 @@ final class Channel
             return;
         }
         // `hits` が true なら、通過記録を serialize() に含めず、長さの最上位のビットを立てて、内容の後ろに
-        // 少しずつ続ける(通った行の数に比例する php のメモリを使わないため)
+        // 長さの付いたかたまりで続け、長さ 0 で終える(通った行の数に比例する php のメモリを使わないため。
+        // 先に数えないので、送る途中で動いたコードが通った行も、そのまま同じ返事に入る)
         unset($message['hits']);
-        $count = Hits::count();
         $body = serialize($message);
-        $this->write(pack('NN', strlen($body) | 0x80000000, 4 * $count) . $body);
+        $this->write(pack('N', strlen($body) | 0x80000000) . $body);
         Hits::send($this);
+        $this->write(pack('N', 0));
     }
 
     public function write(string $bytes): void
@@ -445,15 +446,9 @@ final class Hits
     /** 1回に送る通過記録の大きさ(バイト)。取り出しに使う php のメモリは、通った行の数に関わらず、これで決まる。 */
     private const PIECE = 65536;
 
-    /** 通った行の数。 */
-    public static function count(): int
-    {
-        return substr_count(Coverage::$hits, '1');
-    }
-
     /**
-     * 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて `PIECE` バイトずつ `$channel` に書き、消す。
-     * 書くのは `count()` の数だけである(間でコードは動かない)。キーの配列や、全体の大きさの文字列は作らない。
+     * 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて、`PIECE` バイトまでのかたまりごとに長さを
+     * 付けて `$channel` に書き、消す。キーの配列や、全体の大きさの文字列は作らない。
      */
     public static function send(Channel $channel): void
     {
@@ -471,13 +466,14 @@ final class Hits
             $to += 4;
             Coverage::$hits[$at] = "\0";
             if ($to === self::PIECE) {
+                $channel->write(pack('N', self::PIECE));
                 $channel->write($piece);
                 $to = 0;
             }
             $at = strpos(Coverage::$hits, '1', $at + 1);
         }
         if ($to > 0) {
-            $channel->write(substr($piece, 0, $to));
+            $channel->write(pack('N', $to) . substr($piece, 0, $to));
         }
     }
 }
