@@ -2895,32 +2895,49 @@ fn coverage_of_a_test_that_crashes_times_out_or_fails_to_load_is_deleted() {
             "Crash",
             &format!(
                 "require_once __DIR__ . '/../src/lines.php';\n\
-                 #[Test] function dies(): void {{ \\one(); if ({FLAG}) {{ exit(1); }} assert_true(true); }}\n"
+                 #[Test] function dies(): void {{ \\one(); if ({FLAG}) {{ exit(1); }} assert_true(true); }}\n\
+                 #[Test] function stays(): void {{ assert_eq(2, \\two()); }}\n"
             ),
         )
         .tests(
             "Timeout",
             &format!(
                 "require_once __DIR__ . '/../src/lines.php';\n\
-                 #[Test] function loops(): void {{ \\one(); while ({FLAG}) {{}} assert_true(true); }}\n"
+                 #[Test] function loops(): void {{ \\one(); while ({FLAG}) {{}} assert_true(true); }}\n\
+                 #[Test] function stays(): void {{ assert_eq(2, \\two()); }}\n"
             ),
         )
         .tests(
             "Load",
+            // ワーカーの読み込みは通り、2回目の読み込み(#[Isolated] のテストのプロセス)だけが失敗する
             &format!(
                 "require_once __DIR__ . '/../src/lines.php';\n\
-                 if ({FLAG}) {{ throw new \\RuntimeException('読み込めない'); }}\n\
-                 #[Test] function loaded(): void {{ assert_eq(1, \\one()); }}\n"
+                 if ({FLAG}) {{ $loads = dirname(__DIR__) . '/loads'; if (is_file($loads)) {{ throw new \\RuntimeException('読み込めない'); }} touch($loads); }}\n\
+                 #[Test] function loaded(): void {{ assert_eq(1, \\one()); }}\n\
+                 #[Test, Isolated] function isolated(): void {{ assert_eq(2, \\two()); }}\n"
             ),
         );
-    project.coverage().assert_passed(3);
-    assert_eq!(project.saved().len(), 3, "{:?}", project.saved());
+    project.coverage().assert_passed(6);
+    assert_eq!(project.saved().len(), 6, "{:?}", project.saved());
     project.raise_flag();
 
     let run = project.coverage();
 
     assert_eq!(run.summary()["failed"], 3, "{}", run.stdout);
-    assert_eq!(project.saved(), BTreeMap::new());
+    assert_eq!(
+        run.failures()["T\\Load\\isolated"]["failures"][0]["kind"],
+        "load",
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        project.saved(),
+        saved_of(&[
+            ("T\\Crash\\stays", &[("src/lines.php", 8)]),
+            ("T\\Load\\loaded", &[("src/lines.php", 4)]),
+            ("T\\Timeout\\stays", &[("src/lines.php", 8)]),
+        ])
+    );
 }
 
 #[test]
@@ -3022,6 +3039,68 @@ fn coverage_of_every_case_is_deleted_when_the_cases_from_function_throws() {
     assert_eq!(
         project.saved(),
         saved_of(&[("T\\A\\other", &[("src/lines.php", 4)])])
+    );
+}
+
+#[test]
+fn coverage_of_a_test_function_removed_from_its_file_is_deleted_when_the_file_is_saved_again() {
+    let body = |second: &str| {
+        format!(
+            "require __DIR__ . '/../src/lines.php';\n\
+             #[Test] function first(): void {{ assert_eq(1, \\one()); }}\n{second}"
+        )
+    };
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        &body("#[Test] function second(): void { assert_eq(2, \\two()); }\n"),
+    );
+    project.coverage().assert_passed(2);
+    fs::write(
+        project.root().join("tests/A.php"),
+        format!(
+            "{}{}",
+            HEADER.replace("namespace T;", "namespace T\\A;"),
+            body("")
+        ),
+    )
+    .expect("書ける");
+
+    project.coverage().assert_passed(1);
+
+    assert_eq!(
+        project.saved(),
+        saved_of(&[("T\\A\\first", &[("src/lines.php", 4)])])
+    );
+}
+
+#[test]
+fn earlier_reason_to_stop_the_run_is_shown_rather_than_a_later_failure_to_save() {
+    // 1件目が、計装済みコードを消し、カバレッジの置き場所をファイルに替える。2件目の読み込みで実行が
+    // 中止され、その後の保存も失敗する
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        "#[Test] function a_breaks(): void {\n\
+         foreach (glob(dirname(__DIR__) . '/.ptest/instrumented/code/*.php') as $f) { unlink($f); }\n\
+         $dir = dirname(__DIR__) . '/.ptest/coverage';\n\
+         foreach (glob($dir . '/*') as $f) { unlink($f); }\n\
+         rmdir($dir);\n\
+         file_put_contents($dir, 'ディレクトリでない');\n\
+         assert_true(true);\n\
+         }\n\
+         #[Test] function b_loads(): void { require dirname(__DIR__) . '/src/lines.php'; assert_eq(1, \\one()); }\n",
+    );
+
+    let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let message = stopped(&run)["message"]
+        .as_str()
+        .expect("文字列")
+        .to_owned();
+    assert!(message.contains("src/lines.php"), "{message}");
+    assert!(!message.contains("保存できません"), "{message}");
+    assert!(
+        fs::metadata(project.root().join(".ptest/coverage")).is_ok_and(|m| m.is_file()),
+        "保存も失敗する状態だった"
     );
 }
 
