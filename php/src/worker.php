@@ -527,9 +527,9 @@ final class Worker
      */
     public static function checkCoverageOff(): void
     {
-        $cause = Coverage::turnedOff();
-        if ($cause !== null) {
-            self::$channel->send(['type' => 'coverage_off', 'cause' => $cause]);
+        $off = Coverage::turnedOff();
+        if ($off !== null) {
+            self::$channel->send(['type' => 'coverage_off'] + $off);
         }
     }
 

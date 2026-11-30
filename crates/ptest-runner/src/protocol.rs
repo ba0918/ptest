@@ -188,12 +188,13 @@ pub enum Reply {
 }
 
 /// `--coverage` の実行で、ワーカーが計装済みのコードを使わなくなった理由。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoverageOff {
     /// テストか準備ファイルが OPcache を止めた(`ini_set('opcache.enable', '0')`)。
     OpcacheDisabled,
-    /// テストか準備ファイルが `file` の stream wrapper を差し替えた。
-    WrapperReplaced,
+    /// テストか準備ファイルが `file` の stream wrapper を差し替えた。`loaded` は、前回の確認の後に初めて
+    /// 読み込まれた計装の対象のファイル(差し替えの後なら、利用者の wrapper を通らずに実行された)。
+    WrapperReplaced { loaded: Vec<Vec<u8>> },
 }
 
 /// テスト1件の結果。
@@ -493,7 +494,15 @@ impl Reply {
             b"coverage_off" => Ok(Reply::CoverageOff(
                 match bytes(value, "cause")?.as_slice() {
                     b"opcache" => CoverageOff::OpcacheDisabled,
-                    b"wrapper" => CoverageOff::WrapperReplaced,
+                    b"wrapper" => CoverageOff::WrapperReplaced {
+                        loaded: value
+                            .get("loaded")
+                            .and_then(Value::items)
+                            .ok_or_else(|| invalid("loaded"))?
+                            .map(|file| file.as_bytes().map(<[u8]>::to_vec))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or_else(|| invalid("loaded"))?,
+                    },
                     _ => return Err(invalid("cause")),
                 },
             )),

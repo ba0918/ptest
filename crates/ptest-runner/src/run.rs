@@ -3,6 +3,7 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
@@ -157,6 +158,7 @@ pub fn run(
         report: None,
         opcache_told: false,
         wrapper_told: false,
+        loaded_told: HashSet::new(),
         bootstrap: options
             .config
             .bootstrap
@@ -351,6 +353,9 @@ struct State<'a> {
     /// エラー出力に出したか。それぞれ実行ごとに1回だけ出す。
     opcache_told: bool,
     wrapper_told: bool,
+    /// wrapper の差し替えを見つける前に読み込まれたことを、標準エラー出力に出したファイル。ファイルごとに
+    /// 実行1回につき1回だけ出す。
+    loaded_told: HashSet<PathBuf>,
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
@@ -475,13 +480,13 @@ impl State<'_> {
                 self.reporter.test(&outcome);
             }
             Event::CoverageOff { worker, cause } => {
-                let (told, line) = match cause {
+                let (told, line) = match &cause {
                     CoverageOff::OpcacheDisabled => (
                         &mut self.opcache_told,
                         "ptest: テストか準備ファイルが、OPcache を止めました(opcache.enable)。止めた後に\
                          読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n",
                     ),
-                    CoverageOff::WrapperReplaced => (
+                    CoverageOff::WrapperReplaced { .. } => (
                         &mut self.wrapper_told,
                         "ptest: テストか準備ファイルが、file の stream wrapper を差し替えました。差し替えた後に\
                          読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n",
@@ -490,6 +495,21 @@ impl State<'_> {
                 if !*told {
                     *told = true;
                     self.output.write(worker, line.as_bytes());
+                }
+                if let CoverageOff::WrapperReplaced { loaded } = cause {
+                    for file in loaded {
+                        let path = self.paths.display(&file);
+                        if !self.loaded_told.insert(path.clone()) {
+                            continue;
+                        }
+                        let line = format!(
+                            "ptest: {} は、file の stream wrapper の差し替えを ptest が見つける前に初めて読み込まれた\
+                             ので、差し替えた wrapper を通らずに、計装済みのコードで実行されました(差し替えより\
+                             前に読み込まれた場合も含みます)\n",
+                            path_text(&path)
+                        );
+                        self.output.write(worker, line.as_bytes());
+                    }
                 }
             }
             Event::Notice {

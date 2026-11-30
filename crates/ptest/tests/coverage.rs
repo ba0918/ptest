@@ -889,6 +889,95 @@ fn setup_of_a_test_that_replaces_the_file_wrapper_gets_the_same_results_with_cov
     assert_eq!(opcache_notices(&covered), 0, "{}", covered.stderr);
 }
 
+/// 標準エラー出力の、wrapper の差し替えを見つける前に `file` が読み込まれたことを知らせる行の数。
+fn loaded_before_notices(run: &Run, file: &str) -> usize {
+    run.stderr
+        .lines()
+        .filter(|line| line.contains(file) && line.contains("差し替えを ptest が見つける前に"))
+        .count()
+}
+
+#[test]
+fn source_file_loaded_after_the_wrapper_is_replaced_and_before_the_next_check_is_named_once_on_stderr()
+ {
+    let locked = "require __DIR__ . '/../src/Locked.php';\n";
+    let in_bootstrap = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            &format!("<?php\nrequire __DIR__ . '/wrapper.php';\nreplace_file_wrapper();\n{locked}"),
+        )
+        .file("tests/wrapper.php", REWRITING_WRAPPER)
+        .file("src/Locked.php", LOCKED)
+        .tests("A", EXTENDS_LOCKED)
+        .tests("B", EXTENDS_LOCKED)
+        .tests(
+            "C",
+            &EXTENDS_LOCKED.replace(
+                "#[Test] function rewritten",
+                "#[Test, Isolated] function rewritten",
+            ),
+        );
+    let in_test_file = rewriting_project(false).tests(
+        "A",
+        &format!("\\replace_file_wrapper();\n{locked}{EXTENDS_LOCKED}"),
+    );
+    let in_setup = rewriting_project(false).tests(
+        "A",
+        &format!(
+            "#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); require_once __DIR__ . '/../src/Locked.php'; }}\n{EXTENDS_LOCKED}"
+        ),
+    );
+
+    for (project, workers) in [
+        (&in_bootstrap, "1"),
+        (&in_bootstrap, "3"),
+        (&in_test_file, "1"),
+        (&in_setup, "1"),
+    ] {
+        let plain = project.run(&["--workers", workers], &[]);
+        let covered = project.run(&["--coverage", "--workers", workers], &[]);
+
+        assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
+        assert_eq!(
+            loaded_before_notices(&covered, "src/Locked.php"),
+            1,
+            "{}",
+            covered.stderr
+        );
+        assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+        assert_eq!(plain.stderr, "");
+        covered.assert_no_ptest_paths();
+    }
+}
+
+#[test]
+fn source_file_loaded_before_the_wrapper_is_replaced_in_an_earlier_step_is_not_named() {
+    let project = with_autoload(Project::new())
+        .file(
+            "tests/bootstrap.php",
+            &format!("{AUTOLOAD}\nrequire __DIR__ . '/wrapper.php';\nrequire __DIR__ . '/../src/twice.php';\n"),
+        )
+        .file("tests/wrapper.php", REWRITING_WRAPPER)
+        .file("src/twice.php", TWICE)
+        .file("src/Locked.php", LOCKED)
+        .tests(
+            "A",
+            &format!("#[BeforeEach] function replace(): void {{ \\replace_file_wrapper(); }}\n{EXTENDS_LOCKED}"),
+        );
+
+    let covered = project.coverage();
+
+    covered.assert_passed(1);
+    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+    assert_eq!(
+        loaded_before_notices(&covered, "src/"),
+        0,
+        "{}",
+        covered.stderr
+    );
+}
+
 /// 設定の `php` を、`script` の後で php を起動するスクリプトにする。`script` の中では、`$*` が php に渡す引数、
 /// `$root` がプロジェクトのルート。
 fn wrap_php(project: &Project, script: &str) {

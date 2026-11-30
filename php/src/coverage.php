@@ -21,6 +21,12 @@ final class Coverage
     /** stream wrapper の確認に開く、ptest 自身のファイル。 */
     private static string $probe = '';
 
+    /** @var array<string, true> 計装の対象のファイル(実体のパス => true)。 */
+    private static array $targets = [];
+
+    /** 前回の確認の時点で、読み込まれていたファイルの数(`get_included_files()` の数)。 */
+    private static int $seen = 0;
+
     /**
      * ワーカーの起動時に、計装の対象のファイルが全て OPcache のファイルキャッシュにあるかを確かめる。
      * `$targets` は、本体が書いた一覧(実体のパスと、計装したときの更新時刻を `\0` で区切って並べたもの)。
@@ -39,6 +45,7 @@ final class Coverage
         $count = intdiv(count($fields), 2);
         for ($i = 0; $i < $count; $i++) {
             $path = $fields[$i * 2];
+            self::$targets[$path] = true;
             if (\opcache_is_script_cached_in_file_cache($path)) {
                 continue;
             }
@@ -49,6 +56,7 @@ final class Coverage
             $missing[] = $path;
         }
         if ($missing === []) {
+            self::$seen = count(get_included_files());
             return null;
         }
         $shown = array_slice($missing, 0, 10);
@@ -76,17 +84,24 @@ final class Coverage
      * テストか準備ファイルが、OPcache を止めたか、`file` の stream wrapper を差し替えた(外しただけの場合を
      * 含む)かを確かめる。wrapper が差し替えられていたら、このプロセスでは、この後に読み込むファイルに
      * OPcache を使わない(利用者の wrapper を通して読み込ませる)。初めて見つけたときだけ、その理由
-     * (`opcache` か `wrapper`)を返す。
+     * (`opcache` か `wrapper`)を返す。wrapper のときは、前回の確認の後に初めて読み込まれた計装の対象の
+     * ファイルも返す(差し替えの後に読み込まれたなら、利用者の wrapper を通らずに計装済みのコードで
+     * 実行されている)。
+     *
+     * @return array{cause: string, loaded: list<string>}|null
      */
-    public static function turnedOff(): ?string
+    public static function turnedOff(): ?array
     {
         if (self::$off) {
             return null;
         }
+        $included = get_included_files();
+        $since = self::$seen;
+        self::$seen = count($included);
         $status = \opcache_get_status(false);
         if (!is_array($status) || ($status['opcache_enabled'] ?? false) !== true) {
             self::$off = true;
-            return 'opcache';
+            return ['cause' => 'opcache', 'loaded' => []];
         }
         $handle = @fopen(self::$probe, 'rb');
         if ($handle !== false) {
@@ -98,6 +113,12 @@ final class Coverage
         }
         self::$off = true;
         ini_set('opcache.enable', '0');
-        return 'wrapper';
+        $loaded = [];
+        foreach (array_slice($included, $since) as $file) {
+            if (isset(self::$targets[$file])) {
+                $loaded[] = $file;
+            }
+        }
+        return ['cause' => 'wrapper', 'loaded' => $loaded];
     }
 }
