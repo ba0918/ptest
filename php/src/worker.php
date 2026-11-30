@@ -396,9 +396,6 @@ final class Errors
  */
 final class Hits
 {
-    /** 利用者の wrapper かフィルタを通して読まれたファイルを、このプロセスで本体に知らせたか。 */
-    private static bool $told = false;
-
     /**
      * 拡張が置き場を用意していて、その長さが `$records` か。違えば、その説明を返す。
      */
