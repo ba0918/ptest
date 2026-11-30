@@ -762,3 +762,54 @@ echo 'grown ', memory_get_usage() - $before, ' resources ', count(get_resources(
     assert_eq!(with.stdout, without.stdout);
     assert!(with.stderr.starts_with("hits \n"), "{with:?}");
 }
+
+#[test]
+fn php_that_enables_opcache_on_the_cli_or_a_map_that_cannot_be_read_stops_before_the_script() {
+    let (fixture, map) = fixture_with_b();
+    fixture.file("broken", "not a map");
+    script(&fixture, "echo 'ran', \"\\n\";\n");
+    let missing = fixture.path("missing");
+    let broken = fixture.path("broken");
+    let cases: [(&str, Ext, &[&str]); 4] = [
+        (
+            "opcache",
+            Ext::Map(&map, 4),
+            &["-d", "opcache.enable_cli=1"],
+        ),
+        ("missing map", Ext::Map(&missing, 4), &[]),
+        ("broken map", Ext::Map(&broken, 4), &[]),
+        ("records", Ext::Map(&map, 4), &["-d", "ptest.records=-1"]),
+    ];
+    for (name, ext, args) in cases {
+        let out = fixture.php_with(ext, args, &[XDEBUG_OFF], "run.php");
+
+        assert!(!out.stdout.contains("ran"), "{name}: {out:?}");
+        assert_ne!(out.code, Some(0), "{name}: {out:?}");
+        assert!(
+            format!("{}{}", out.stdout, out.stderr).contains("Unable to start ptest module"),
+            "{name}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn php_other_than_the_cli_stops_before_the_script() {
+    let (fixture, map) = fixture_with_b();
+    script(&fixture, "echo 'ran', \"\\n\";\n");
+    let output = Command::new("php-cgi")
+        .arg("-d")
+        .arg(extension_setting())
+        .arg("-d")
+        .arg(format!("ptest.map={}", map.display()))
+        .arg(fixture.path("run.php"))
+        .env("XDEBUG_MODE", "off")
+        .output();
+    let Ok(output) = output else {
+        eprintln!("php-cgi を起動できないので、この検査を飛ばした");
+        return;
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("ran"), "{output:?}");
+    assert_ne!(output.status.code(), Some(0), "{output:?}");
+}

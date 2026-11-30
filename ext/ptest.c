@@ -21,6 +21,7 @@
 
 #include "php.h"
 #include "php_ini.h"
+#include "SAPI.h"
 #include "main/php_streams.h"
 #include "php_ptest.h"
 
@@ -176,9 +177,16 @@ static char *ptest_read_file(const char *path, size_t *length)
 	if (fd < 0) {
 		return NULL;
 	}
-	if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+	if (fstat(fd, &info) != 0) {
+		int error = errno;
+
 		close(fd);
-		errno = EISDIR;
+		errno = error;
+		return NULL;
+	}
+	if (!S_ISREG(info.st_mode)) {
+		close(fd);
+		errno = S_ISDIR(info.st_mode) ? EISDIR : EINVAL;
 		return NULL;
 	}
 	for (;;) {
@@ -552,6 +560,22 @@ static void ptest_register_coverage_class(void)
 	zend_declare_property_string(ptest_coverage_ce, "hits", sizeof("hits") - 1, "", ZEND_ACC_PUBLIC | ZEND_ACC_STATIC);
 }
 
+/* A boolean php setting as php's configuration (php.ini and -d) gives it, before the module that owns it starts. */
+static bool ptest_config_bool(const char *name, bool fallback)
+{
+	char *value;
+	zend_string *text;
+	bool result;
+
+	if (cfg_get_string(name, &value) == FAILURE) {
+		return fallback;
+	}
+	text = zend_string_init(value, strlen(value), 1);
+	result = zend_ini_parse_bool(text);
+	zend_string_release(text);
+	return result;
+}
+
 static PHP_MINIT_FUNCTION(ptest)
 {
 	const char *map;
@@ -561,6 +585,20 @@ static PHP_MINIT_FUNCTION(ptest)
 	map = INI_STR("ptest.map");
 	if (!map || !*map) {
 		return SUCCESS;
+	}
+	/*
+	 * ptest checks these before it starts the workers; the extension checks them again for a php started some
+	 * other way. Failing the startup keeps the script from running without its instrumented code.
+	 */
+	if (strcmp(sapi_module.name, "cli") != 0) {
+		/* Other SAPIs (cgi among them) use OPcache whatever opcache.enable_cli says. */
+		zend_error(E_CORE_WARNING, "ptest: ptest.map works only with the cli SAPI, not %s", sapi_module.name);
+		return FAILURE;
+	}
+	if (ptest_config_bool("opcache.enable", true) && ptest_config_bool("opcache.enable_cli", false)) {
+		/* OPcache would keep the compiled instrumented code under the original path, past the run. */
+		zend_error(E_CORE_WARNING, "ptest: ptest.map does not work while opcache.enable_cli is on");
+		return FAILURE;
 	}
 	if (!ptest_parse_records(INI_STR("ptest.records"))) {
 		zend_error(E_CORE_WARNING, "ptest: ptest.records must be a non-negative integer");
