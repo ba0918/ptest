@@ -204,6 +204,20 @@ fn encode_compact(coverage: &Compact) -> Vec<u8> {
     put_number(&mut out, coverage.tests.len() as u64);
     for (id, entries) in &coverage.tests {
         put_bytes(&mut out, id.as_bytes());
+        // 読むときは、同じファイルの続きで行の差が 0 以下のものを形の違いとして扱うので、そうなる並びなら
+        // 並べ直し、重複と 0 行目を除く
+        let readable = entries.iter().all(|e| e.1 > 0)
+            && entries
+                .windows(2)
+                .all(|w| w[0].0 != w[1].0 || w[0].1 < w[1].1);
+        let entries: std::borrow::Cow<'_, [(u32, u32)]> = if readable {
+            entries.into()
+        } else {
+            let mut sorted: Vec<(u32, u32)> = entries.iter().copied().filter(|e| e.1 > 0).collect();
+            sorted.sort_unstable();
+            sorted.dedup();
+            sorted.into()
+        };
         let files: Vec<&[(u32, u32)]> = entries.chunk_by(|a, b| a.0 == b.0).collect();
         put_number(&mut out, files.len() as u64);
         for lines in files {
@@ -357,6 +371,26 @@ mod tests {
             changed[at] ^= 0x10;
             assert_eq!(decode(&changed), None, "{at}");
         }
+    }
+
+    #[test]
+    fn lines_given_out_of_order_or_twice_are_written_so_that_they_are_read_back() {
+        let mut tests = BTreeMap::new();
+        tests.insert("T\\a".to_owned(), vec![(0, 5), (1, 2), (0, 3), (0, 3)]);
+        let coverage = Compact {
+            test_file: PathBuf::from("tests/a.php"),
+            paths: vec![PathBuf::from("src/a.php"), PathBuf::from("src/b.php")],
+            tests,
+        };
+
+        let read = decode(&encode_compact(&coverage)).map(|c| c.tests);
+
+        let mut expected = BTreeMap::new();
+        expected.insert(
+            "T\\a".to_owned(),
+            vec![at("src/a.php", 3), at("src/a.php", 5), at("src/b.php", 2)],
+        );
+        assert_eq!(read, Some(expected));
     }
 
     #[test]
