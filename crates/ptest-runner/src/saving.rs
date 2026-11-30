@@ -3,8 +3,8 @@
 //! テストファイルの結果が全て出たら([`Saving::file_done`])、前回の内容に今回の分を反映して書く。実行の
 //! 終わりには([`Saving::finish`])、まだ書いていないテストファイルを、結果が出たテストの分だけ反映して書く。
 //!
-//! - 成功したテストと失敗したテストは、今回の分で置き換える。タイムアウト、異常終了、読み込みの失敗に
-//!   なったテストは、前回の分を消す。結果の出なかったテストは、前回の分を残す。
+//! - 成功したテストと失敗したテストは、今回の分で置き換える。タイムアウト、異常終了、読み込みの失敗、
+//!   データの準備の失敗になったテストは、前回の分を消す。結果の出なかったテストは、前回の分を残す。
 //! - テストファイルに今は無いテストと組の、前回の分は消す。`#[CasesFrom]` のテストは、組が分かったら、今の
 //!   組に無いキーの前回の分を消す。組に分かれない結果になったら、全ての組の前回の分を消す。
 
@@ -94,10 +94,11 @@ impl<'a> Saving<'a> {
         }
         positions.sort_unstable();
         positions.dedup();
+        // データの準備の失敗では、テストは実行されていない(空のカバレッジは「どの行も通らない」と区別できない)
         let lost = result.failures.iter().any(|failure| {
             matches!(
                 failure.kind,
-                FailureKind::Timeout | FailureKind::Crash | FailureKind::Load
+                FailureKind::Timeout | FailureKind::Crash | FailureKind::Load | FailureKind::Data
             )
         });
         let changes = self.changes(file, test_file);

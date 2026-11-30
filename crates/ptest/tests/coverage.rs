@@ -3026,6 +3026,33 @@ fn coverage_of_every_case_is_deleted_when_the_cases_from_function_throws() {
 }
 
 #[test]
+fn coverage_of_a_case_that_fails_in_data_preparation_is_deleted() {
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        &format!(
+            "require __DIR__ . '/../src/lines.php';\n\
+             function rows(): array {{ return ['x' => [1], 'y' => {FLAG} ? [2, 3] : [2]]; }}\n\
+             #[Test, CasesFrom('rows')] function each(int $n): void {{ assert_true($n === 1 ? \\one() === 1 : \\two() === 2); }}\n"
+        ),
+    );
+    project.coverage().assert_passed(2);
+    project.raise_flag();
+
+    let run = project.coverage();
+
+    assert_eq!(
+        run.failures()["T\\A\\each[y]"]["failures"][0]["kind"],
+        "data",
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        project.saved(),
+        saved_of(&[("T\\A\\each[x]", &[("src/lines.php", 4)])])
+    );
+}
+
+#[test]
 fn lines_that_an_isolated_test_passed_are_saved() {
     let project = Project::new().file("src/lines.php", LINES).tests(
         "A",
