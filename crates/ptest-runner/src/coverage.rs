@@ -524,7 +524,12 @@ fn failure_problem(plan: &CoveragePlan, paths: &Paths, failed: &Value) -> Option
         .filter(|l| *l > 0);
     let others = items.len() - 1;
     let instrumented = first.get("instrumented").and_then(Value::as_bool) == Some(true);
-    let mut message = if instrumented {
+    let mut message = if !instrumented && target.mtime == 0 {
+        format!(
+            "計装の対象のファイル {} の更新時刻が 0(1970年1月1日)なので、OPcache がキャッシュに入れません。touch などで更新時刻を変えてください",
+            path_text(&target.path)
+        )
+    } else if instrumented {
         format!(
             "計装の対象のファイル {} の計装済みのコードを、php がコンパイルできません(元のファイルはコンパイルできるので、ptest の計装の誤りです): {}",
             path_text(&target.path),

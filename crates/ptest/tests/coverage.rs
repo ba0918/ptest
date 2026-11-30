@@ -1766,6 +1766,29 @@ fn child_class_whose_parent_has_two_variants_in_the_sources_runs_with_coverage()
 }
 
 #[test]
+fn source_file_whose_modification_time_is_zero_stops_the_run_with_the_cause_and_the_remedy() {
+    let project = Project::new()
+        .file("src/old.php", TWICE)
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    fs::File::options()
+        .write(true)
+        .open(project.root().join("src/old.php"))
+        .expect("開ける")
+        .set_modified(std::time::UNIX_EPOCH)
+        .expect("更新時刻を変えられる");
+
+    let run = project.coverage();
+
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("src/old.php"), "{message}");
+    assert!(message.contains("更新時刻が 0"), "{message}");
+    assert!(message.contains("touch"), "{message}");
+    run.assert_no_ptest_paths();
+}
+
+#[test]
 fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_run() {
     let project = Project::new()
         .file("src/twice.php", TWICE)
