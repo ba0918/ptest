@@ -2717,3 +2717,32 @@ fn source_code_that_a_signal_handler_runs_while_the_lines_are_sent_does_not_brea
     );
     assert_eq!(covered.covered("T\\A\\c_after").len(), 5000);
 }
+
+#[test]
+fn roots_of_the_garbage_collector_in_the_first_tests_of_a_file_are_the_same_with_and_without_coverage()
+ {
+    let project = Project::new()
+        .file(
+            "src/add.php",
+            "<?php\nnamespace App;\nfunction add(int $a, int $b): int\n{\n    $c = $a + $b;\n    return $c;\n}\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/add.php';\n\
+             #[Test] function t1(): void { \\App\\add(1, 2); fail('roots: ' . gc_status()['roots']); }\n\
+             #[Test] function t2(): void { \\App\\add(1, 2); fail('roots: ' . gc_status()['roots']); }\n\
+             #[Test] function t3(): void { \\App\\add(1, 2); fail('roots: ' . gc_status()['roots']); }\n",
+        )
+        .tests(
+            "B",
+            "#[Test] function t1(): void { fail('roots: ' . gc_status()['roots']); }\n",
+        );
+
+    let plain = project.run(&["--workers", "1"], &[]);
+    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let message = |run: &Run, id: &str| run.failures()[id]["failures"][0]["message"].clone();
+    for id in ["T\\A\\t1", "T\\A\\t2", "T\\A\\t3", "T\\B\\t1"] {
+        assert_eq!(message(&plain, id), message(&covered, id), "{id}");
+    }
+}
