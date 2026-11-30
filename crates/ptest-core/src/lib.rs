@@ -6,6 +6,7 @@ pub mod check;
 pub mod config;
 pub mod coverage;
 pub mod discovery;
+pub mod extension;
 pub mod instrument;
 pub mod php_version;
 pub mod problem;
