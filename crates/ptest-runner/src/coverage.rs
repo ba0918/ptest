@@ -175,6 +175,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
         .and_then(|n| n.parse().ok())
         .unwrap_or(MAX_FILES);
     let uncompilable = prime(setup, &dir, &cache, &map_file, max_files)?;
+    wait_for_the_second(&dir, setup.plan).map_err(|e| unwritable(&dir, e))?;
     let mut targets = Vec::new();
     for (index, target) in setup.plan.targets.iter().enumerate() {
         if uncompilable.contains(&index) {
@@ -209,6 +210,38 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             .map(|&i| setup.plan.targets[i].path.clone())
             .collect(),
     })
+}
+
+/// 計装の対象のファイルの中に、今の秒に保存されたものがあれば、その秒が終わるまで待つ。OPcache は
+/// ファイルが変わったかを秒の単位の更新時刻で見るので、同じ秒の中でテストがそのファイルを書き換えると、
+/// 古いコードが実行される。今の秒は、ファイルシステムの時計で決める(壁時計より遅れることがある)。
+fn wait_for_the_second(dir: &Path, plan: &CoveragePlan) -> io::Result<()> {
+    let Some(latest) = plan.targets.iter().map(|t| t.mtime).max() else {
+        return Ok(());
+    };
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    // 壁時計で前の秒より古ければ、ファイルシステムの時計を見るまでもない
+    if latest < wall - 1 {
+        return Ok(());
+    }
+    let clock = dir.join("clock");
+    // 時計が進まない場合に備えた上限
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    for written in 0u64.. {
+        // 中身を変えて書くと、更新時刻が今になる
+        fs::write(&clock, written.to_string())?;
+        let now = fs::metadata(&clock)?
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if now != latest || std::time::Instant::now() > give_up {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 /// 利用者の php の `auto_prepend_file`。設定されていないか、問い合わせられなければ `None`。`php -r` は

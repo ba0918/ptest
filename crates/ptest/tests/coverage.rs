@@ -1633,6 +1633,79 @@ fn unused_array_element_of_an_undefined_variable_fails_with_and_without_coverage
     }
 }
 
+/// 時計の秒が変わった直後まで待つ。
+fn just_after_a_second_begins() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("1970 年より後");
+    std::thread::sleep(
+        Duration::from_millis(1050) - Duration::from_nanos(u64::from(now.subsec_nanos())),
+    );
+}
+
+/// `src/conf.php` を書き換えて読み込み直すテスト。
+const REWRITES_CONF: &str = "#[Test] function rewrites(): void {\n\
+     $file = dirname(__DIR__) . '/src/conf.php';\n\
+     file_put_contents($file, \"<?php\\nreturn (function (): int {\\n    return 2;\\n})();\\n\");\n\
+     assert_eq(2, include $file);\n\
+     }\n";
+
+#[test]
+fn source_file_saved_in_the_second_the_run_starts_and_rewritten_by_a_test_runs_its_new_content() {
+    for round in 0..2 {
+        let project = Project::new().tests("A", REWRITES_CONF);
+        just_after_a_second_begins();
+        let project = project.file("src/conf.php", SWAPPED_CONF);
+
+        let run = project.coverage();
+
+        assert_eq!(
+            run.code,
+            Some(0),
+            "round {round}: {}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn run_whose_source_files_are_old_does_not_wait_for_the_second_to_end() {
+    let project = Project::new()
+        .file("src/conf.php", SWAPPED_CONF)
+        .tests("A", REWRITES_CONF);
+    age(&project, &["src/conf.php"], 10);
+    let fresh = Project::new()
+        .file("src/conf.php", SWAPPED_CONF)
+        .tests("A", REWRITES_CONF);
+
+    project.coverage().assert_passed(1);
+    fresh.coverage().assert_passed(1);
+
+    let names = |project: &Project| -> Vec<String> {
+        fs::read_dir(project.root().join(".ptest/coverage"))
+            .expect("読める")
+            .map(|e| {
+                e.expect("読める")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    };
+    // 待つかどうかは、ファイルシステムの時計を読むために書くファイルがあるかで分かる
+    assert!(
+        !names(&project).contains(&"clock".to_owned()),
+        "{:?}",
+        names(&project)
+    );
+    assert!(
+        names(&fresh).contains(&"clock".to_owned()),
+        "{:?}",
+        names(&fresh)
+    );
+}
+
 #[test]
 fn message_of_a_failed_assert_with_a_closure_in_its_arguments_is_the_same_with_and_without_coverage()
  {
