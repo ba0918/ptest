@@ -20,7 +20,7 @@ use crate::coverage::{self, KeyMap, Setup};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
+use crate::protocol::{CaseResult, CasesRequest, CoverageOff, Failure, NoticeKind, TestRequest};
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -155,6 +155,7 @@ pub fn run(
         output: Arc::clone(&options.output),
         keys: None,
         report: None,
+        opcache_told: false,
         wrapper_told: false,
         bootstrap: options
             .config
@@ -346,8 +347,9 @@ struct State<'a> {
     keys: Option<KeyMap>,
     /// `RunOptions::coverage_report` に書き出すもの。
     report: Option<BufWriter<File>>,
-    /// テストか準備ファイルが `file` の stream wrapper を差し替えたことを、標準エラー出力に出したか。実行
-    /// ごとに1回だけ出す。
+    /// テストか準備ファイルが、OPcache を止めたことと、`file` の stream wrapper を差し替えたことを、標準
+    /// エラー出力に出したか。それぞれ実行ごとに1回だけ出す。
+    opcache_told: bool,
     wrapper_told: bool,
 }
 
@@ -472,11 +474,21 @@ impl State<'_> {
                 }
                 self.reporter.test(&outcome);
             }
-            Event::WrapperReplaced { worker } => {
-                if !self.wrapper_told {
-                    self.wrapper_told = true;
-                    let line = "ptest: テストか準備ファイルが、file の stream wrapper を差し替えました。差し替えた後に\
-                         読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n";
+            Event::CoverageOff { worker, cause } => {
+                let (told, line) = match cause {
+                    CoverageOff::OpcacheDisabled => (
+                        &mut self.opcache_told,
+                        "ptest: テストか準備ファイルが、OPcache を止めました(opcache.enable)。止めた後に\
+                         読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n",
+                    ),
+                    CoverageOff::WrapperReplaced => (
+                        &mut self.wrapper_told,
+                        "ptest: テストか準備ファイルが、file の stream wrapper を差し替えました。差し替えた後に\
+                         読み込まれた sources のファイルは、計装されずに実行され、そこで通った行はカバレッジに入りません\n",
+                    ),
+                };
+                if !*told {
+                    *told = true;
                     self.output.write(worker, line.as_bytes());
                 }
             }

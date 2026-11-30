@@ -181,8 +181,18 @@ pub enum Reply {
     /// `--coverage` の実行で、計装済みのコードを実行できなくなった(計装の対象のファイルがキャッシュに無い、
     /// OPcache の共有メモリが満杯になった)。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
-    /// `--coverage` の実行で、テストか準備ファイルが `file` の stream wrapper を差し替えたので、ワーカーは
-    /// その後に読み込むファイルに計装済みのコードを使わなくなった。返事ではない(`notice` と同じく扱う)。
+    /// `--coverage` の実行で、テストか準備ファイルが OPcache を止めたか `file` の stream wrapper を差し替えた
+    /// ので、ワーカーはその後に読み込むファイルに計装済みのコードを使わなくなった。返事ではない(`notice` と
+    /// 同じく扱う)。
+    CoverageOff(CoverageOff),
+}
+
+/// `--coverage` の実行で、ワーカーが計装済みのコードを使わなくなった理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageOff {
+    /// テストか準備ファイルが OPcache を止めた(`ini_set('opcache.enable', '0')`)。
+    OpcacheDisabled,
+    /// テストか準備ファイルが `file` の stream wrapper を差し替えた。
     WrapperReplaced,
 }
 
@@ -480,7 +490,13 @@ impl Reply {
             b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {
                 message: bytes(value, "message")?,
             }),
-            b"wrapper_replaced" => Ok(Reply::WrapperReplaced),
+            b"coverage_off" => Ok(Reply::CoverageOff(
+                match bytes(value, "cause")?.as_slice() {
+                    b"opcache" => CoverageOff::OpcacheDisabled,
+                    b"wrapper" => CoverageOff::WrapperReplaced,
+                    _ => return Err(invalid("cause")),
+                },
+            )),
             b"notice" => {
                 let kind = match bytes(value, "kind")?.as_slice() {
                     b"deprecation" => NoticeKind::Deprecation,

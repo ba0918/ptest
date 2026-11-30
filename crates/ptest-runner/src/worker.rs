@@ -329,7 +329,7 @@ impl Worker {
             }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
-        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::WrapperReplaced);
+        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::CoverageOff(_));
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;

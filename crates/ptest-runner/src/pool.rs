@@ -22,7 +22,8 @@ use ptest_core::problem::path_text;
 
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
+    CaseResult, CasesRequest, Command, CoverageOff, Failure, FailureKind, Notice, Place, Reply,
+    TestRequest,
 };
 use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
 
@@ -99,9 +100,9 @@ pub enum Event {
         notice: Notice,
     },
     /// `--coverage` の実行で、`worker` 番のワーカー(`#[Isolated]` のテストのプロセスを含む)が、テストか
-    /// 準備ファイルが `file` の stream wrapper を差し替えたのを見つけ、その後に読み込むファイルに計装済みの
-    /// コードを使わなくなった。
-    WrapperReplaced { worker: usize },
+    /// 準備ファイルが OPcache を止めたか `file` の stream wrapper を差し替えたのを見つけ、その後に読み込む
+    /// ファイルに計装済みのコードを使わなくなった。
+    CoverageOff { worker: usize, cause: CoverageOff },
 }
 
 /// 実行を続けられなくなった。
@@ -534,8 +535,9 @@ impl Driver<'_> {
                     running,
                     notice,
                 }),
-                Ok(Reply::WrapperReplaced) => self.event(Event::WrapperReplaced {
+                Ok(Reply::CoverageOff(cause)) => self.event(Event::CoverageOff {
                     worker: self.number,
+                    cause,
                 }),
                 result => return result,
             }
@@ -661,7 +663,7 @@ impl Driver<'_> {
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)
-                | Reply::WrapperReplaced),
+                | Reply::CoverageOff(_)),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -894,7 +896,7 @@ impl Driver<'_> {
                     | Reply::Unrecoverable { .. }
                     | Reply::Notice(_)
                     | Reply::CoverageUnavailable { .. }
-                    | Reply::WrapperReplaced),
+                    | Reply::CoverageOff(_)),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1274,7 +1276,7 @@ impl Driver<'_> {
                 | Reply::Loaded
                 | Reply::LoadFailed { .. }
                 | Reply::Notice(_)
-                | Reply::WrapperReplaced) => {
+                | Reply::CoverageOff(_)) => {
                     return Err(self.unexpected(Some(running(progress)), &reply));
                 }
             }

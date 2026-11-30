@@ -784,6 +784,11 @@ fn wrapper_notices(run: &Run) -> usize {
         .count()
 }
 
+/// 標準エラー出力の、OPcache が止められたことを知らせる行の数。
+fn opcache_notices(run: &Run) -> usize {
+    run.stderr.matches("OPcache を止めました").count()
+}
+
 fn rewriting_project(bootstrap_replaces: bool) -> Project {
     let bootstrap = if bootstrap_replaces {
         format!("{AUTOLOAD}\nrequire __DIR__ . '/wrapper.php';\nreplace_file_wrapper();\n")
@@ -819,8 +824,51 @@ fn bootstrap_that_replaces_the_file_wrapper_gets_the_same_results_with_coverage_
         assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
         assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
         assert_eq!(wrapper_notices(&plain), 0, "{}", plain.stderr);
+        assert_eq!(opcache_notices(&covered), 0, "{}", covered.stderr);
         covered.assert_no_ptest_paths();
     }
+}
+
+#[test]
+fn bootstrap_or_setup_that_turns_opcache_off_gets_the_same_results_with_coverage_and_one_line_on_stderr()
+ {
+    let uses_twice = "#[Test] function a(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n";
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nini_set('opcache.enable', false);\n",
+        )
+        .file("src/twice.php", TWICE)
+        .tests("A", uses_twice)
+        .tests("B", uses_twice)
+        .tests("C", &uses_twice.replace("#[Test]", "#[Test, Isolated]"));
+
+    for workers in ["1", "3"] {
+        let plain = project.run(&["--workers", workers], &[]);
+        let covered = project.run(&["--coverage", "--workers", workers], &[]);
+
+        plain.assert_passed(3);
+        assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+        assert_eq!(opcache_notices(&covered), 1, "{}", covered.stderr);
+        assert_eq!(wrapper_notices(&covered), 0, "{}", covered.stderr);
+        assert_eq!(opcache_notices(&plain), 0, "{}", plain.stderr);
+        covered.assert_no_ptest_paths();
+    }
+
+    let setup = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            &format!("#[BeforeEach] function off(): void {{ ini_set('opcache.enable', 'off'); }}\n{uses_twice}"),
+        );
+
+    let plain = setup.plain();
+    let covered = setup.coverage();
+
+    plain.assert_passed(1);
+    assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
+    assert_eq!(opcache_notices(&covered), 1, "{}", covered.stderr);
 }
 
 #[test]
@@ -838,6 +886,7 @@ fn setup_of_a_test_that_replaces_the_file_wrapper_gets_the_same_results_with_cov
     plain.assert_passed(1);
     assert_eq!(plain.results(), covered.results(), "{}", covered.stderr);
     assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+    assert_eq!(opcache_notices(&covered), 0, "{}", covered.stderr);
 }
 
 /// 設定の `php` を、`script` の後で php を起動するスクリプトにする。`script` の中では、`$*` が php に渡す引数、

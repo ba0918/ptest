@@ -15,7 +15,7 @@ final class Coverage
     /** @var array<int, int> 通った行のキー。 */
     public static array $hits = [];
 
-    /** `file` の stream wrapper が差し替えられたのを見つけて、計装済みのコードを使わなくしたか。 */
+    /** 計装済みのコードを使えなくなったのを見つけたか(OPcache が止められた、`file` の stream wrapper が差し替えられた)。 */
     private static bool $off = false;
 
     /** stream wrapper の確認に開く、ptest 自身のファイル。 */
@@ -73,25 +73,31 @@ final class Coverage
     }
 
     /**
-     * `file` の stream wrapper が差し替えられた(外されただけの場合を含む)かを確かめる。差し替えられて
-     * いたら、このプロセスでは、この後に読み込むファイルに OPcache を使わない(利用者の wrapper を通して
-     * 読み込ませる)。初めて見つけたときだけ true を返す。
+     * テストか準備ファイルが、OPcache を止めたか、`file` の stream wrapper を差し替えた(外しただけの場合を
+     * 含む)かを確かめる。wrapper が差し替えられていたら、このプロセスでは、この後に読み込むファイルに
+     * OPcache を使わない(利用者の wrapper を通して読み込ませる)。初めて見つけたときだけ、その理由
+     * (`opcache` か `wrapper`)を返す。
      */
-    public static function wrapperReplaced(): bool
+    public static function turnedOff(): ?string
     {
         if (self::$off) {
-            return false;
+            return null;
+        }
+        $status = \opcache_get_status(false);
+        if (!is_array($status) || ($status['opcache_enabled'] ?? false) !== true) {
+            self::$off = true;
+            return 'opcache';
         }
         $handle = @fopen(self::$probe, 'rb');
         if ($handle !== false) {
             $type = stream_get_meta_data($handle)['wrapper_type'] ?? '';
             fclose($handle);
             if ($type === 'plainfile') {
-                return false;
+                return null;
             }
         }
         self::$off = true;
         ini_set('opcache.enable', '0');
-        return true;
+        return 'wrapper';
     }
 }

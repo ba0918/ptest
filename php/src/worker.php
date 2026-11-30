@@ -508,7 +508,7 @@ final class Worker
     {
         self::$loading = false;
         if (self::$coverage) {
-            self::checkWrapper();
+            self::checkCoverageOff();
         }
         if (!self::$loadingBootstrap) {
             Cycles::outsideEnd();
@@ -522,13 +522,14 @@ final class Worker
     }
 
     /**
-     * `--coverage` の実行で、テストか準備ファイルが `file` の stream wrapper を差し替えていたら、計装済みの
-     * コードを使わなくして、本体に知らせる(プロセスごとに1回)。
+     * `--coverage` の実行で、テストか準備ファイルが OPcache を止めたか、`file` の stream wrapper を差し替えて
+     * いたら、計装済みのコードを使わなくして、本体に知らせる(プロセスごとに1回)。
      */
-    public static function checkWrapper(): void
+    public static function checkCoverageOff(): void
     {
-        if (Coverage::wrapperReplaced()) {
-            self::$channel->send(['type' => 'wrapper_replaced']);
+        $cause = Coverage::turnedOff();
+        if ($cause !== null) {
+            self::$channel->send(['type' => 'coverage_off', 'cause' => $cause]);
         }
     }
 
@@ -1519,7 +1520,7 @@ final class TestFunction
             Errors::ensure();
         }
         if (Worker::$coverage) {
-            Worker::checkWrapper();
+            Worker::checkCoverageOff();
         }
 
         if ($setupPassed) {
