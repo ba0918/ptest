@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod instrument;
 pub mod php_version;
 pub mod problem;
+pub mod xxh64;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
