@@ -460,7 +460,8 @@ final class Hits
             $at = strpos(Coverage::$hits, '1', $at + 1);
         }
         if ($to > 0) {
-            $channel->write(pack('N', $to) . substr($piece, 0, $to));
+            $channel->write(pack('N', $to));
+            $channel->write(substr($piece, 0, $to));
         }
     }
 }
