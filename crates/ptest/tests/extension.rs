@@ -1345,3 +1345,40 @@ fn file_of_the_map_read_through_a_wrapper_of_the_user_is_counted_however_it_is_n
         );
     }
 }
+
+#[test]
+fn file_of_the_map_set_as_the_auto_append_file_is_substituted() {
+    let fixture = Fixture::new();
+    fixture.file(
+        "run.php",
+        &format!("<?php\n{SHOW_HITS}echo 'run', \"\\n\";\n"),
+    );
+    fixture.file(
+        "src/A.php",
+        &A_ORIGINAL.replace(
+            "}\n}\n",
+            "}\n}\nvar_dump((new A)->where(), get_included_files());\n",
+        ),
+    );
+    fixture.file(
+        "inst/A.php",
+        &A_INSTRUMENTED.replace(
+            "}\n}\n",
+            "}\n}\nvar_dump((new A)->where(), get_included_files());\n",
+        ),
+    );
+    let map = fixture.map(&[("src/A.php", "inst/A.php")]);
+    let append = format!("auto_append_file={}", fixture.path("src/A.php").display());
+
+    let without = fixture.php_with(Ext::Without, &["-d", &append], &[XDEBUG_OFF], "run.php");
+    let with = fixture.php_with(
+        Ext::Map(&map, 10),
+        &["-d", &append],
+        &[XDEBUG_OFF],
+        "run.php",
+    );
+
+    assert!(without.stdout.contains("src/A.php"), "{without:?}");
+    assert_eq!(with.stdout, without.stdout);
+    assert!(with.stderr.starts_with("hits 5\n"), "{with:?}");
+}
