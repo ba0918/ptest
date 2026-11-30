@@ -3,8 +3,6 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +14,7 @@ use ptest_core::coverage::CoveragePlan;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
-use crate::coverage::{self, KeyMap, Reports, Setup};
+use crate::coverage::{self, Reports, Setup};
 use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
@@ -60,9 +58,6 @@ pub struct TestOutcome {
     /// 失敗したテストが標準出力に書いた内容。
     pub output: Option<String>,
     pub skip_reason: Option<String>,
-    /// `--coverage` の実行で、テストの前準備から境界の処理までに通った行。ファイルの順、行の順。
-    /// `--coverage` でないか、実行しなかったテストでは `None`。
-    pub covered: Option<Vec<Location>>,
 }
 
 /// 失敗の内容1つ。
@@ -131,9 +126,6 @@ pub struct RunOptions<'a> {
     pub coverage: Option<&'a CoveragePlan>,
     /// `--coverage` の実行で、ワーカーに ptest の拡張の読み込みの指定(`-d extension=ptest`)を足すか。
     pub load_extension: bool,
-    /// 検査用: テストごとの通過記録を書き出すファイル。1行がテスト1件で、テストの ID の後に、タブで
-    /// 区切って `ファイル:行` を並べる。カバレッジの保存ができるまで、本体に届いた内容を確かめるのに使う。
-    pub coverage_report: Option<&'a Path>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -156,8 +148,6 @@ pub fn run(
         cases_from: Vec::new(),
         skipping_told: false,
         output: Arc::clone(&options.output),
-        keys: None,
-        report: None,
         saving: None,
         save_failed: None,
         bootstrap: options
@@ -220,31 +210,16 @@ pub fn run(
                     processes: options.workers.get(),
                 })?;
                 state.saving = Some(
-                    Saving::new(options.root, prepared.keys.clone(), &plan.tests).map_err(
-                        |error| {
-                            Problem::new(
-                                ProblemKind::Internal,
-                                format!(
-                                    "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
-                                ),
-                                Vec::new(),
-                            )
-                        },
-                    )?,
-                );
-                state.keys = Some(prepared.keys);
-                if let Some(path) = options.coverage_report {
-                    state.report = Some(BufWriter::new(File::create(path).map_err(|error| {
+                    Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
                         Problem::new(
                             ProblemKind::Internal,
                             format!(
-                                "通過記録の検査用の出力 {} を作れません({error})",
-                                path_text(path)
+                                "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
                             ),
                             Vec::new(),
                         )
-                    })?));
-                }
+                    })?,
+                );
                 Some(prepared.process)
             }
             None => None,
@@ -402,10 +377,6 @@ struct State<'a> {
     output: Arc<dyn OutputSink>,
     /// 準備ファイル(出力に使う形)。
     bootstrap: Option<PathBuf>,
-    /// `--coverage` の実行で、通過記録のキーからファイルと行を引く表。
-    keys: Option<KeyMap>,
-    /// `RunOptions::coverage_report` に書き出すもの。
-    report: Option<BufWriter<File>>,
     /// `--coverage` の実行で、テスト単位のカバレッジを保存するもの。
     saving: Option<Saving<'a>>,
     /// カバレッジを保存できずに実行を中止するときの問題。
@@ -458,7 +429,6 @@ impl State<'_> {
                 failures: Vec::new(),
                 output: None,
                 skip_reason: test.skip_reason.clone(),
-                covered: None,
             };
             self.reporter.test(&outcome);
         }
@@ -553,7 +523,6 @@ impl State<'_> {
                     saving.result(file, &run_file.path, run_test, id.clone(), &result);
                 }
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
-                self.write_report(&outcome);
                 match outcome.status {
                     Status::Passed => self.passed += 1,
                     Status::Failed => self.failed += 1,
@@ -614,23 +583,7 @@ impl State<'_> {
             failures: result.failures.iter().map(|f| self.failure(f)).collect(),
             output: (failed && !result.output.is_empty()).then(|| bytes_text(&result.output)),
             skip_reason: None,
-            covered: self.keys.as_ref().map(|keys| keys.places(&result.hits)),
         }
-    }
-
-    /// 検査用の出力に、テスト1件の通過記録を書く。書けなくても実行は続ける。
-    fn write_report(&mut self, outcome: &TestOutcome) {
-        let (Some(report), Some(covered)) = (self.report.as_mut(), outcome.covered.as_ref()) else {
-            return;
-        };
-        let mut line = outcome.id.clone();
-        for place in covered {
-            line.push_str(&format!("\t{}:{}", path_text(&place.file), place.line));
-        }
-        line.push('\n');
-        let _ignored = report
-            .write_all(line.as_bytes())
-            .and_then(|()| report.flush());
     }
 
     fn failure(&self, failure: &Failure) -> FailureOutcome {

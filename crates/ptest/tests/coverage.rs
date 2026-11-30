@@ -1,8 +1,7 @@
-//! 一時的なプロジェクトで `ptest run --coverage` を実行して、計装済みのコードが実行されること、通過記録が
-//! テストごとに本体に届くこと、結果が `--coverage` の有無で変わらないことを確かめる。
+//! 一時的なプロジェクトで `ptest run --coverage` を実行して、計装済みのコードが実行されること、テスト単位の
+//! カバレッジが保存され、集計に出ること、結果が `--coverage` の有無で変わらないことを確かめる。
 //!
-//! 本体に届いた通過記録は、保存ができるまでの検査用の出力(環境変数 `PTEST_COVERAGE_REPORT` に指定した
-//! ファイル)で見る。
+//! 保存したカバレッジは、`ptest_runner::store` で読む。
 //!
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる。設定の `php` を、`-d extension=<ビルドした
 //! もの>` を足して php を起動するスクリプトにする(利用者の設定で拡張を読み込んでいる場合に当たる)。
@@ -59,7 +58,7 @@ struct Run {
     code: Option<i32>,
     stdout: String,
     stderr: String,
-    /// テストの ID ごとの、本体に届いた通過記録(ファイルと行)。`--coverage` でなければ空。
+    /// 実行の後に保存してあったカバレッジ: テストの ID ごとの、通ったファイルと行。
     covered: BTreeMap<String, Vec<(String, u32)>>,
 }
 
@@ -121,12 +120,9 @@ impl Project {
     }
 
     fn run_command(&self, mut command: Command, env: &[(&str, &str)]) -> Run {
-        let report = self.logs.path().join("coverage-report");
-        let _ignored = fs::remove_file(&report);
         let stdout = self.logs.path().join("stdout");
         let stderr = self.logs.path().join("stderr");
         let mut child = command
-            .env("PTEST_COVERAGE_REPORT", &report)
             .env("PTEST_TEST_EXTENSION", support::extension())
             .envs(env.iter().copied())
             .current_dir(self.root())
@@ -157,9 +153,7 @@ impl Project {
             code: status.code(),
             stdout,
             stderr: String::from_utf8_lossy(&fs::read(&stderr).expect("読める")).into_owned(),
-            covered: fs::read_to_string(&report)
-                .map(|text| parse_report(&text))
-                .unwrap_or_default(),
+            covered: self.saved(),
         }
     }
 
@@ -170,23 +164,6 @@ impl Project {
     fn plain(&self) -> Run {
         self.run(&[], &[])
     }
-}
-
-/// 検査用の出力: 1行がテスト1件で、テストの ID の後に、タブで区切って `ファイル:行` が続く。
-fn parse_report(text: &str) -> BTreeMap<String, Vec<(String, u32)>> {
-    text.lines()
-        .map(|line| {
-            let mut fields = line.split('\t');
-            let id = fields.next().expect("ID がある").to_owned();
-            let places = fields
-                .map(|field| {
-                    let (file, line) = field.rsplit_once(':').expect("ファイル:行");
-                    (file.to_owned(), line.parse().expect("行は数"))
-                })
-                .collect();
-            (id, places)
-        })
-        .collect()
 }
 
 impl Run {
@@ -201,12 +178,12 @@ impl Run {
         assert_eq!(self.summary()["passed"], passed, "{}", self.stdout);
     }
 
-    /// テスト `id` に届いた通過記録。
+    /// テスト `id` の、保存してあったカバレッジ。
     fn covered(&self, id: &str) -> Vec<(String, u32)> {
         match self.covered.get(id) {
             Some(places) => places.clone(),
             None => panic!(
-                "{id} の通過記録が届いていない: {:?}\n{}",
+                "{id} のカバレッジが保存されていない: {:?}\n{}",
                 self.covered, self.stderr
             ),
         }

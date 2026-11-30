@@ -90,8 +90,6 @@ fn run_run(args: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
-    // 検査用: カバレッジの保存ができるまで、本体に届いた通過記録をこのファイルに書き出す
-    let report = std::env::var_os("PTEST_COVERAGE_REPORT").map(PathBuf::from);
     let options = RunOptions {
         root: &root,
         config: &plan.config,
@@ -101,7 +99,6 @@ fn run_run(args: &RunArgs) -> ExitCode {
         output: Arc::new(StderrSink),
         coverage: plan.coverage.as_ref(),
         load_extension: plan.extension.is_some_and(|e| e.load),
-        coverage_report: report.as_deref(),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,
