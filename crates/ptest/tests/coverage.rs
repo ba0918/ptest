@@ -1197,3 +1197,107 @@ fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_ru
     assert!(message.contains("計装"), "{message}");
     run.assert_no_ptest_paths();
 }
+
+#[test]
+fn bootstrap_that_only_unregisters_the_file_wrapper_gets_the_same_results_with_coverage() {
+    let project = Project::new()
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/twice.php';\nstream_wrapper_unregister('file');\n",
+        )
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            "#[Test] function a(): void { assert_eq(4, \\twice(2)); }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    assert_eq!(
+        plain.results(),
+        covered.results(),
+        "{}{}",
+        covered.stdout,
+        covered.stderr
+    );
+    assert_eq!(plain.code, covered.code);
+    assert_eq!(wrapper_notices(&covered), 1, "{}", covered.stderr);
+}
+
+#[test]
+fn php_that_makes_the_cache_and_cannot_start_stops_the_run_with_what_php_wrote() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    wrap_php(
+        &project,
+        "case \"$*\" in *prime.php*) echo 'Fatal Error Unable to allocate shared memory segment' >&2; exit 254 ;; esac",
+    );
+
+    let run = project.coverage();
+
+    let error = stopped(&run);
+    let message = error["message"].as_str().expect("文字列");
+    assert!(
+        message.contains("Unable to allocate shared memory segment"),
+        "{message}"
+    );
+    assert!(message.contains("254"), "{message}");
+    assert_eq!(run.lines.iter().filter(|l| l["type"] == "test").count(), 0);
+}
+
+#[test]
+fn lines_passed_in_the_collection_at_the_end_of_a_worker_go_to_the_test_that_waited_for_it() {
+    let project = Project::new()
+        .file(
+            "src/destructed.php",
+            "<?php\nfunction destructed(): void\n{\n    $x = 1;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/destructed.php';\n\
+             final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { \\destructed(); } }\n\
+             #[Test] function warm(): void { assert_true(true); }\n\
+             #[Test] function leaves(): void { new Loop(); assert_true(true); }\n\
+             #[Test] function last(): void { assert_true(true); }\n",
+        );
+
+    let run = project.run(
+        &["--coverage", "--workers", "1"],
+        &[("PTEST_COLLECT_LIMITS", "0:0:1")],
+    );
+
+    run.assert_passed(3);
+    assert_eq!(run.summary()["collections_skipped"], true, "{}", run.stdout);
+    assert_eq!(run.covered("T\\A\\leaves"), Vec::new());
+    assert_eq!(
+        run.covered("T\\A\\last"),
+        vec![place("src/destructed.php", 4)]
+    );
+}
+
+#[test]
+fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
+    let project = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+    );
+    let first = project.coverage();
+    first.assert_passed(1);
+    assert_eq!(first.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+    // 同じ秒のうちに書き換えても、新しいコードが計装されて実行される
+    let project = project.file(
+        "src/twice.php",
+        "<?php\nfunction twice(int $n): int\n{\n    $m = $n;\n    return $m + $n;\n}\n",
+    );
+
+    let second = project.coverage();
+
+    second.assert_passed(1);
+    assert_eq!(
+        second.covered("T\\A\\a"),
+        vec![place("src/twice.php", 4), place("src/twice.php", 5)]
+    );
+}
