@@ -832,6 +832,7 @@ mod tests {
                 })
                 .collect(),
             tests: Default::default(),
+            took: Default::default(),
         }
     }
 
@@ -1038,7 +1039,8 @@ mod tests {
         assert_eq!(
             records(&CoveragePlan {
                 targets: vec![],
-                tests: Default::default()
+                tests: Default::default(),
+                took: Default::default(),
             }),
             Ok(1)
         );

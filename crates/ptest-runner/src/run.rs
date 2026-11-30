@@ -332,7 +332,11 @@ pub fn run(
         },
         deprecations: state.deprecations,
         warnings: state.warnings,
-        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        // `--coverage` では、テストの前に行った計装の時間も含める(計装済みコードの確認は、この中で行う)
+        duration_ms: match options.coverage {
+            Some(plan) => (started.elapsed() + plan.took).as_secs_f64() * 1000.0,
+            None => started.elapsed().as_secs_f64() * 1000.0,
+        },
         workers,
         collections_skipped: state.skipping_told,
         coverage: state.saving.as_ref().map(Saving::summary),

@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
@@ -23,6 +24,8 @@ pub struct CoveragePlan {
     /// テストファイル(出力に使う形のパス)ごとの、ファイルにある全てのテスト関数(絞り込みの前)。保存した
     /// カバレッジから、ファイルに今は無いテストの分を除くのに使う。
     pub tests: HashMap<PathBuf, Vec<KnownTest>>,
+    /// 計画(対象のファイルを選んで計装する)にかかった時間。集計の実行全体の時間に含める。
+    pub took: Duration,
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -110,6 +113,7 @@ pub fn plan(
     discovery: &Discovery,
     syntax: SyntaxVersion,
 ) -> Result<CoveragePlan, Vec<Problem>> {
+    let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
     let (files, walk_errors) = php_files(root, &config.sources);
     let mut problems: Vec<Problem> = walk_errors
@@ -173,6 +177,7 @@ pub fn plan(
         Ok(CoveragePlan {
             targets,
             tests: known_tests(discovery),
+            took: started.elapsed(),
         })
     } else {
         Err(problems)
