@@ -4102,3 +4102,48 @@ fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
         assert_no_absolute_root(project, &lines);
     }
 }
+
+#[test]
+fn reply_of_a_worker_that_cannot_be_decoded_stops_the_run_with_an_internal_error_at_once() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    fs::create_dir(dir.path().join("tests")).expect("作れる");
+    fs::write(dir.path().join("ptest.toml"), "timeout = 30\n").expect("書ける");
+    fs::write(
+        dir.path().join("tests/a.php"),
+        "<?php\nnamespace T;\nuse Ptest\\Test;\nuse function Ptest\\assert_true;\n\
+         #[Test] function a_garbles(): void {\n\
+         $channel = (new \\ReflectionProperty(\\Ptest\\Internal\\Worker::class, 'channel'))->getValue();\n\
+         $socket = (new \\ReflectionProperty($channel, 'socket'))->getValue($channel);\n\
+         fwrite($socket, \"\\x00\\x00\\x00\\x05hello\");\n\
+         assert_true(true);\n\
+         }\n\
+         #[Test] function b_after(): void { assert_true(true); }\n",
+    )
+    .expect("書ける");
+
+    let started = std::time::Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ptest"))
+        .args(["run", "--format", "jsonl", "--workers", "1"])
+        .current_dir(dir.path())
+        .output()
+        .expect("ptest を起動できる");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    let last: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().expect("行がある")).expect("JSON");
+    assert_eq!(last["type"], "error", "{stdout}");
+    assert_eq!(last["kind"], "internal", "{stdout}");
+    assert!(
+        last["message"]
+            .as_str()
+            .expect("文字列")
+            .contains("返事を読めません"),
+        "{stdout}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}

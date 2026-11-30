@@ -331,6 +331,12 @@ impl Worker {
             }
             let value = match read {
                 Ok(Some(value)) => value,
+                // 届いたものが読めないのは、やり取りの誤りである(ワーカーが終わったのではない)
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Err(WorkerError::Protocol(ProtocolError {
+                        reason: error.to_string(),
+                    }));
+                }
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             // 拡張が差し替えなかったファイルは、返事に添えて届く。使えなかったなら、受け取ったものを渡さない
