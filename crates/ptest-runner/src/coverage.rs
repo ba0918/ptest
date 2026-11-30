@@ -351,7 +351,11 @@ enum LintFailure {
     Spawn(io::Error),
     /// php が、渡したファイルの全てについて判定を出して終わらなかった。`status` は終わり方、`output` は php が
     /// 出した内容。
-    Unfinished { status: String, output: Vec<u8> },
+    Unfinished {
+        status: String,
+        signal: bool,
+        output: Vec<u8>,
+    },
 }
 
 impl LintFailure {
@@ -366,7 +370,11 @@ impl LintFailure {
                 ),
                 Vec::new(),
             ),
-            LintFailure::Unfinished { status, output } => {
+            LintFailure::Unfinished {
+                status,
+                signal,
+                output,
+            } => {
                 let mut text = output;
                 for (file, target) in files.iter().zip(&setup.plan.targets) {
                     text = replace(
@@ -376,8 +384,15 @@ impl LintFailure {
                     );
                 }
                 let text = crate::paths::Paths::new(setup.root).relative_in(&text);
+                let cause = if signal {
+                    "php がシグナルで止められました(メモリやプロセスの資源の制限、外からの停止など)。"
+                } else if text.windows(6).any(|w| w.eq_ignore_ascii_case(b"memory")) {
+                    "php がメモリを使い切りました。"
+                } else {
+                    "ptest.toml の php を確認してください。"
+                };
                 let mut message = format!(
-                    "計装済みのコードの構文の確認(php -n -l)を行えませんでした(php が {status} で終わり、全てのファイルの判定を出しませんでした)。ptest.toml の php を確認してください。"
+                    "計装済みのコードの構文の確認(php -n -l)を行えませんでした(php が {status} で終わり、全てのファイルの判定を出しませんでした)。{cause}"
                 );
                 let shown = bytes_text(text.trim_ascii());
                 if !shown.is_empty() {
@@ -394,6 +409,9 @@ impl LintFailure {
 fn run_lint(setup: &Setup<'_>, paths: &[&Path]) -> Result<(Vec<bool>, Vec<u8>), LintFailure> {
     let output = php_command(setup.php, setup.root, None, &[])
         .arg("-n")
+        // ptest の確認のためのプロセスなので、利用者の設定(-n で読まない)の代わりに、メモリの上限を外す
+        .arg("-d")
+        .arg("memory_limit=-1")
         .arg("-l")
         .args(paths)
         .stdin(std::process::Stdio::null())
@@ -405,6 +423,7 @@ fn run_lint(setup: &Setup<'_>, paths: &[&Path]) -> Result<(Vec<bool>, Vec<u8>), 
         Some(compiles) => Ok((compiles, text)),
         None => Err(LintFailure::Unfinished {
             status: output.status.to_string(),
+            signal: std::os::unix::process::ExitStatusExt::signal(&output.status).is_some(),
             output: text,
         }),
     }

@@ -2344,7 +2344,7 @@ fn syntax_check_of_the_instrumented_code_that_php_cannot_carry_out_stops_the_run
     for (lint, what) in [("exit 1", "exit status: 1"), ("kill -9 $$", "signal: 9")] {
         wrap_php(
             &project,
-            &format!("case \"$*\" in *\"-n -l\"*) {lint} ;; esac"),
+            &format!("case \"$*\" in \"-n \"*) {lint} ;; esac"),
         );
 
         let run = project.coverage();
@@ -2554,4 +2554,28 @@ fn reports_of_the_extension_are_kept_under_the_ptest_directory_only_for_the_run_
     let project = project.tests("A", USES_TWICE);
     project.coverage().assert_passed(1);
     assert_eq!(fs::read_dir(&reports).expect("置き場がある").count(), 0);
+}
+
+#[test]
+fn source_file_that_php_compiles_only_with_the_memory_limit_of_the_user_is_instrumented() {
+    let numbers: Vec<String> = (0..2_500_000).map(|n| n.to_string()).collect();
+    let project = Project::new()
+        .file(
+            "src/big.php",
+            &format!(
+                "<?php\nnamespace App;\nfunction big(): int\n{{\n    return 1;\n}}\nconst BIG = [{}];\n",
+                numbers.join(",")
+            ),
+        )
+        .tests(
+            "A",
+            "#[Test] function a(): void { require_once __DIR__ . '/../src/big.php'; assert_eq(1, \\App\\big()); }\n",
+        );
+
+    let plain = run_with_user_ini(&project, &[], "memory_limit=-1\n");
+    let covered = run_with_user_ini(&project, &["--coverage"], "memory_limit=-1\n");
+
+    plain.assert_passed(1);
+    covered.assert_passed(1);
+    assert_eq!(covered.covered("T\\A\\a"), vec![place("src/big.php", 5)]);
 }
