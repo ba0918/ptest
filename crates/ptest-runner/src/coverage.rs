@@ -809,27 +809,6 @@ impl KeyMap {
     pub fn path(&self, index: usize) -> &Path {
         &self.files[index].path
     }
-
-    /// `keys` のファイル(表の位置)と行。ファイルの順、行の順に並べ、重複は除く。通過記録を置いた行の
-    /// キーでないものは除く。
-    pub fn positions(&self, keys: &[u32]) -> Vec<(usize, u32)> {
-        let mut places: Vec<(usize, u32)> =
-            keys.iter().filter_map(|&key| self.place(key)).collect();
-        places.sort_unstable();
-        places.dedup();
-        places
-    }
-
-    /// `keys` のファイルと行。並びは [`KeyMap::positions`] と同じ。
-    pub fn places(&self, keys: &[u32]) -> Vec<Location> {
-        self.positions(keys)
-            .into_iter()
-            .map(|(index, line)| Location {
-                file: self.files[index].path.clone(),
-                line,
-            })
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -862,16 +841,15 @@ mod tests {
         let keys = KeyMap::new(&plan, &[]);
         let key = |file: usize, line: u32| plan.targets[file].keys.key(line).unwrap();
 
-        let places = keys.places(&[key(1, 2), key(0, 1), key(0, 3), key(1, 1), key(0, 1), 0, 99]);
+        let read = |k: u32| {
+            keys.place(k)
+                .map(|(index, line)| (keys.path(index).to_path_buf(), line))
+        };
 
-        let expected: Vec<Location> = [("a.php", 1), ("a.php", 3), ("b.php", 1), ("b.php", 2)]
-            .into_iter()
-            .map(|(file, line)| Location {
-                file: PathBuf::from(file),
-                line,
-            })
-            .collect();
-        assert_eq!(places, expected);
+        assert_eq!(read(key(0, 3)), Some((PathBuf::from("a.php"), 3)));
+        assert_eq!(read(key(1, 1)), Some((PathBuf::from("b.php"), 1)));
+        assert_eq!(read(0), None);
+        assert_eq!(read(99), None);
     }
 
     /// `files`(名前と内容)を一時ディレクトリに書いて、`php -n -l` で一度に確かめた終了コードと出力を返す。
