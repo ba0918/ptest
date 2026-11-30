@@ -82,6 +82,9 @@ static const char *const ptest_report_names[PTEST_REPORTS] = {"wrapper", "unavai
 static pid_t ptest_reported[PTEST_REPORTS];
 /* Points into the map, which lives until the module shuts down. */
 static const char *ptest_first_skipped[PTEST_REASONS];
+/* The first file whose instrumented code could not be used (unreadable or mismatch), and why. */
+static const char *ptest_first_unavailable;
+static ptest_reason ptest_first_unavailable_reason;
 
 static HashTable ptest_map;
 static bool ptest_map_ready;
@@ -299,6 +302,31 @@ static bool ptest_parse_records(const char *text)
 }
 
 /*
+ * The last resort when the report cannot be created (the directory was removed, no descriptor is left): one line on
+ * the standard error of the process, which ptest reads when the process ends without replying. Written only when
+ * that is still the pipe ptest started the worker with, so that a file a test opened in its place is not touched.
+ * The path is preceded by its length, so that the line can be read whatever the path contains.
+ */
+static void ptest_tell_stderr(ptest_reason reason, const char *original)
+{
+	struct stat stderr_stat;
+	char line[MAXPATHLEN + 128];
+	int length;
+
+	if (fstat(STDERR_FILENO, &stderr_stat) != 0 || !S_ISFIFO(stderr_stat.st_mode)) {
+		return;
+	}
+	length = snprintf(line, sizeof(line), "\nptest-extension: unavailable %s %zu:%s\n", ptest_reason_names[reason],
+		strlen(original), original);
+	if (length < 0 || (size_t) length >= sizeof(line)) {
+		return;
+	}
+	if (write(STDERR_FILENO, line, (size_t) length) < 0) {
+		/* Nothing more can be done. */
+	}
+}
+
+/*
  * Creates <ptest.report>.<pid>.<report> holding "<reason>\0<original path>", with C I/O only, so that nothing the
  * script can see changes. Errors are ignored: the report is ptest's business, and php must run as it would without.
  */
@@ -320,6 +348,9 @@ static void ptest_write_report(ptest_report_kind report, ptest_reason reason, co
 	}
 	fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
 	if (fd < 0) {
+		if (report == PTEST_REPORT_UNAVAILABLE) {
+			ptest_tell_stderr(reason, original);
+		}
 		return;
 	}
 	/* Both writes are ignored on failure: ptest reads what it finds. */
@@ -334,6 +365,10 @@ static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
 	if (ptest_skipped[reason]++ == 0) {
 		ptest_first_skipped[reason] = entry->original;
+	}
+	if ((reason == PTEST_UNREADABLE || reason == PTEST_MISMATCH) && !ptest_first_unavailable) {
+		ptest_first_unavailable = entry->original;
+		ptest_first_unavailable_reason = reason;
 	}
 	/* A changed original is what the test asked for; ptest is not told. */
 	if (reason == PTEST_WRAPPER) {
@@ -712,6 +747,64 @@ static zend_result ptest_stream_open(zend_file_handle *handle)
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_status, 0, 0, IS_ARRAY, 0)
 ZEND_END_ARG_INFO()
 
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_skipped, 0, 0, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_first, 0, 1, IS_STRING, 1)
+	ZEND_ARG_TYPE_INFO(0, what, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+/* Bits of Ptest\Internal\Coverage::skipped(). */
+#define PTEST_SKIPPED_WRAPPER 1
+#define PTEST_SKIPPED_UNAVAILABLE 2
+
+/*
+ * Ptest\Internal\Coverage::skipped(): which kinds of skip this process has had, as bits. A plain integer, so that
+ * the worker can ask before every reply without building anything the script could see.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, skipped)
+{
+	zend_long bits = 0;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (ptest_skipped[PTEST_WRAPPER] > 0) {
+		bits |= PTEST_SKIPPED_WRAPPER;
+	}
+	if (ptest_skipped[PTEST_UNREADABLE] > 0 || ptest_skipped[PTEST_MISMATCH] > 0) {
+		bits |= PTEST_SKIPPED_UNAVAILABLE;
+	}
+	RETURN_LONG(bits);
+}
+
+/*
+ * Ptest\Internal\Coverage::first($what): "<reason>\0<original path>" of the first skip of the kind $what (one bit of
+ * skipped()) in this process, or null.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, first)
+{
+	zend_long what;
+	ptest_reason reason;
+	const char *original;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG(what)
+	ZEND_PARSE_PARAMETERS_END();
+	if (what == PTEST_SKIPPED_WRAPPER) {
+		reason = PTEST_WRAPPER;
+		original = ptest_first_skipped[PTEST_WRAPPER];
+	} else if (what == PTEST_SKIPPED_UNAVAILABLE) {
+		reason = ptest_first_unavailable_reason;
+		original = ptest_first_unavailable;
+	} else {
+		RETURN_NULL();
+	}
+	if (!original) {
+		RETURN_NULL();
+	}
+	RETURN_STR(zend_string_concat3(ptest_reason_names[reason], strlen(ptest_reason_names[reason]), "", 1, original,
+		strlen(original)));
+}
+
 /*
  * Ptest\Internal\Coverage::status(): how many files were substituted, and for each reason how many were not and
  * the first of them, so that ptest can tell the run about them.
@@ -741,6 +834,8 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
 
 static const zend_function_entry ptest_coverage_methods[] = {
 	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, skipped, arginfo_ptest_skipped, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, first, arginfo_ptest_first, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_FE_END
 };
 

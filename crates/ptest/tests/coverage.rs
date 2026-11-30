@@ -2188,9 +2188,9 @@ fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_wi
         .tests(
             "A",
             "#[Test] function looks(): void { require __DIR__ . '/../src/look.php'; fail(json_encode(\\look())); }\n\
-             #[Test] function roots_1(): void { \\look(); fail('roots: ' . gc_status()['roots']); }\n\
-             #[Test] function roots_2(): void { \\look(); fail('roots: ' . gc_status()['roots']); }\n\
-             #[Test] function roots_3(): void { \\look(); fail('roots: ' . gc_status()['roots']); }\n",
+             #[Test] function roots_1(): void { \\look(); fail('roots: ' . gc_status()['roots'] . ' memory: ' . memory_get_usage()); }\n\
+             #[Test] function roots_2(): void { \\look(); fail('roots: ' . gc_status()['roots'] . ' memory: ' . memory_get_usage()); }\n\
+             #[Test] function roots_3(): void { \\look(); fail('roots: ' . gc_status()['roots'] . ' memory: ' . memory_get_usage()); }\n",
         );
 
     let plain = project.run(&["--workers", "1"], &[]);
@@ -2204,17 +2204,37 @@ fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_wi
         "{}",
         plain.stdout
     );
-    for id in [
-        "T\\A\\looks",
-        "T\\A\\roots_1",
-        "T\\A\\roots_2",
-        "T\\A\\roots_3",
-    ] {
+    assert_eq!(
+        message(&plain, "T\\A\\looks"),
+        message(&covered, "T\\A\\looks"),
+        "{}",
+        covered.stderr
+    );
+    // roots は同じ。メモリの使用量は、起動時からの差(計装済みのコードと通過記録の置き場の分)を除き、テストの
+    // 間で同じだけ変わる(ptest が通過記録を扱うことで、テストの間に増えたり減ったりしない)
+    let seen = |run: &Run| -> Vec<(String, i64)> {
+        ["T\\A\\roots_1", "T\\A\\roots_2", "T\\A\\roots_3"]
+            .into_iter()
+            .map(|id| {
+                let text = message(run, id).as_str().expect("文字列").to_owned();
+                let (roots, memory) = text.split_once(" memory: ").expect("形");
+                (roots.to_owned(), memory.parse().expect("数"))
+            })
+            .collect()
+    };
+    let (plain_seen, covered_seen) = (seen(&plain), seen(&covered));
+    for at in 0..3 {
         assert_eq!(
-            message(&plain, id),
-            message(&covered, id),
-            "{id}: {}",
+            plain_seen[at].0, covered_seen[at].0,
+            "{at}: {}",
             covered.stderr
+        );
+    }
+    for at in 1..3 {
+        assert_eq!(
+            plain_seen[at].1 - plain_seen[at - 1].1,
+            covered_seen[at].1 - covered_seen[at - 1].1,
+            "{plain_seen:?} {covered_seen:?}"
         );
     }
 }
@@ -2578,4 +2598,58 @@ fn source_file_that_php_compiles_only_with_the_memory_limit_of_the_user_is_instr
     plain.assert_passed(1);
     covered.assert_passed(1);
     assert_eq!(covered.covered("T\\A\\a"), vec![place("src/big.php", 5)]);
+}
+
+/// `.ptest/instrumented` を丸ごと消すテストのコード(拡張は、報告のファイルを書けなくなる)。
+const REMOVES_INSTRUMENTED: &str = "$rm = function (string $d) use (&$rm): void { foreach (scandir($d) as $e) { if ($e === '.' || $e === '..') { continue; } $p = \"$d/$e\"; is_dir($p) ? $rm($p) : unlink($p); } rmdir($d); }; $rm(dirname(__DIR__) . '/.ptest/instrumented');";
+
+#[test]
+fn instrumented_code_that_cannot_be_used_where_the_extension_cannot_write_its_report_stops_the_run()
+{
+    let after = "#[Test] function z_after(): void { assert_true(true); }\n";
+    let removes_and_returns = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function removes(): void {{ {REMOVES_INSTRUMENTED} require_once dirname(__DIR__) . '/src/twice.php'; assert_eq(4, \\twice(2)); }}\n{after}"
+        ),
+    );
+    let removes_and_exits = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "#[Test] function removes(): void {{ {REMOVES_INSTRUMENTED} require_once dirname(__DIR__) . '/src/twice.php'; exit(0); }}\n{after}"
+        ),
+    );
+    let without_descriptors = Project::new().file("src/twice.php", TWICE).tests(
+        "A",
+        &format!(
+            "final class Fd {{ public static array $h = []; }}\n\
+             #[Test] function removes(): void {{\n\
+             posix_setrlimit(POSIX_RLIMIT_NOFILE, 64, 64);\n\
+             while (($h = @fopen('/dev/null', 'r')) !== false) {{ Fd::$h[] = $h; }}\n\
+             array_pop(Fd::$h);\n\
+             @include dirname(__DIR__) . '/src/twice.php';\n\
+             Fd::$h = [];\n\
+             assert_true(true);\n\
+             }}\n{after}"
+        ),
+    );
+
+    for (name, project) in [
+        ("returns", &removes_and_returns),
+        ("exits", &removes_and_exits),
+        ("descriptors", &without_descriptors),
+    ] {
+        let run = project.run(&["--coverage", "--workers", "1"], &[]);
+
+        let error = stopped(&run);
+        assert_eq!(error["kind"], "internal", "{name}: {error}");
+        let message = error["message"].as_str().expect("文字列");
+        assert!(message.contains("src/twice.php"), "{name}: {message}");
+        assert_eq!(
+            run.lines.iter().filter(|l| l["type"] == "test").count(),
+            0,
+            "{name}: {}",
+            run.stdout
+        );
+    }
 }

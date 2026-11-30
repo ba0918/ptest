@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::coverage::{Reports, UnavailableReport};
+use crate::coverage::{Reports, UnavailableReport, unavailable_in_output};
 use crate::library::WORKER;
 use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
@@ -149,6 +149,8 @@ pub struct Worker {
     check_deadline: bool,
     /// `--coverage` の実行で、このプロセスが計装済みのコードを使えなかったときに、拡張が書く報告。
     unavailable: Option<UnavailableReport>,
+    /// `--coverage` の実行で、拡張が差し替えなかったファイルの報告の置き場。
+    reports: Option<Reports>,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -249,6 +251,7 @@ impl Worker {
             deadline: None,
             check_deadline: false,
             unavailable,
+            reports: config.coverage.as_ref().map(|c| c.reports.clone()),
         })
     }
 
@@ -295,10 +298,12 @@ impl Worker {
     /// 上限時間で止めたことを含む)の代わりに `CoverageUnavailable` を返す。そのテストの結果は渡さない。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
         let received = self.receive_message();
-        if let Some(message) = self
-            .unavailable
-            .as_ref()
-            .and_then(UnavailableReport::message)
+        // 返事をせずに終わったプロセスは、拡張が書いた報告のファイルか、標準エラー出力の行で見る
+        if received.is_err()
+            && let Some(report) = &self.unavailable
+            && let Some(message) = report
+                .message()
+                .or_else(|| unavailable_in_output(&self.process.tail()))
         {
             return Ok(Reply::CoverageUnavailable { message });
         }
@@ -329,6 +334,12 @@ impl Worker {
                 Ok(Some(value)) => value,
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
+            // 拡張が差し替えなかったファイルは、返事に添えて届く。使えなかったなら、受け取ったものを渡さない
+            if let Some(reports) = &self.reports
+                && let Some(message) = reports.note(&value)
+            {
+                return Ok(Reply::CoverageUnavailable { message });
+            }
             self.process.stdout.active();
             if !asks_to_read_stdout(&value) {
                 break value;

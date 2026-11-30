@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ptest_core::coverage::{CoveragePlan, Fingerprint};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
@@ -30,12 +31,50 @@ const REPORT_NAME: &str = "skip";
 /// 違ったファイル(`<始まり>.<プロセス ID>.unavailable`)を、最初の1つだけ書く。内容は、理由と元のファイルの実体の
 /// パスを NUL で区切ったもの。拡張は差し替えなかったときに C の入出力で書くので、プロセスがその後にどう終わっても
 /// (`exit()`、異常終了、上限時間で止められた)残る。「元のファイルの内容が変わっていた」は書かれない。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 返事をするプロセスは、拡張に問い合わせた結果を返事に添えるので(`note`)、報告のファイルを書けなかった場合
+/// (置き場が消された、開けるファイルが残っていない)も、本体に届く。
+#[derive(Debug, Clone)]
 pub struct Reports {
     dir: PathBuf,
+    /// 返事で届いた、wrapper かフィルタを通して読まれた最初のファイル(元の実体のパス)。
+    wrapper: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
+impl PartialEq for Reports {
+    fn eq(&self, other: &Reports) -> bool {
+        self.dir == other.dir && Arc::ptr_eq(&self.wrapper, &other.wrapper)
+    }
+}
+
+impl Eq for Reports {}
+
 impl Reports {
+    pub fn new(dir: PathBuf) -> Reports {
+        Reports {
+            dir,
+            wrapper: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// ワーカーの返事(デコードした値)に添えられた、拡張が差し替えなかったファイルを読む。計装済みのコードを
+    /// 使えなかったなら、その説明を返す。wrapper かフィルタを通したものは、実行の終わりに出すために覚える。
+    pub fn note(&self, value: &crate::wire::Value) -> Option<Vec<u8>> {
+        if let Some(report) = value
+            .get("skipped_wrapper")
+            .and_then(crate::wire::Value::as_bytes)
+        {
+            let mut first = self.wrapper.lock().unwrap_or_else(PoisonError::into_inner);
+            if first.is_none() {
+                *first = Some(path_of(report).to_vec());
+            }
+        }
+        value
+            .get("skipped_unavailable")
+            .and_then(crate::wire::Value::as_bytes)
+            .map(unavailable_message)
+    }
+
     /// プロセス `pid` が計装済みのコードを読めなかったか内容が違ったときに、拡張が書くファイル。
     pub fn unavailable_of(&self, pid: u32) -> UnavailableReport {
         UnavailableReport {
@@ -54,6 +93,14 @@ impl Reports {
     /// 利用者の stream wrapper かフィルタを通して読まれたファイルがあれば、最初に報告されたもの(元の実体の
     /// パス)。
     pub fn wrapper(&self) -> Option<Vec<u8>> {
+        let noted = self
+            .wrapper
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if noted.is_some() {
+            return noted;
+        }
         self.list()
             .into_iter()
             .find(|(name, _)| name.ends_with(".wrapper"))
@@ -89,12 +136,33 @@ pub struct UnavailableReport {
 }
 
 impl UnavailableReport {
-    /// 報告があれば、その説明。ワーカーの返事ごとに呼ぶので、ふつうはファイルの有無を1回問い合わせるだけにする。
+    /// 報告があれば、その説明。プロセスが返事をせずに終わったときに呼ぶ。
     pub fn message(&self) -> Option<Vec<u8>> {
-        fs::symlink_metadata(&self.path).ok()?;
         let report = fs::read(&self.path).ok()?;
         Some(unavailable_message(&report))
     }
+}
+
+/// 報告のファイルを書けなかったときに、拡張が標準エラー出力に書く行の始まり。行は
+/// `<始まり><理由> <パスのバイト数>:<パス>` である。
+const STDERR_MARK: &[u8] = b"ptest-extension: unavailable ";
+
+/// プロセスが最後に出した内容 `output` に、拡張が標準エラー出力に書いた、計装済みのコードを使えなかったという
+/// 行があれば、その説明。
+pub fn unavailable_in_output(output: &[u8]) -> Option<Vec<u8>> {
+    let at = output
+        .windows(STDERR_MARK.len())
+        .position(|w| w == STDERR_MARK)?;
+    let rest = &output[at + STDERR_MARK.len()..];
+    let space = rest.iter().position(|&b| b == b' ')?;
+    let (reason, rest) = (&rest[..space], &rest[space + 1..]);
+    let colon = rest.iter().position(|&b| b == b':')?;
+    let length: usize = std::str::from_utf8(&rest[..colon]).ok()?.parse().ok()?;
+    let path = rest.get(colon + 1..colon + 1 + length)?;
+    let mut report = reason.to_vec();
+    report.push(0);
+    report.extend_from_slice(path);
+    Some(unavailable_message(&report))
 }
 
 /// 報告の内容(理由と、NUL の後に元のファイルのパス)のうち、パス。
@@ -220,7 +288,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
         process: CoverageProcess {
             settings,
             records,
-            reports: Reports { dir: reports },
+            reports: Reports::new(reports),
         },
         keys: KeyMap::new(setup.plan, &left_out),
         left_out: left_out
@@ -713,6 +781,23 @@ mod tests {
         let mut other = paths[0].as_os_str().to_os_string();
         other.push("x");
         assert_eq!(verdicts(code, &text, &[Path::new(&other), paths[1]]), None);
+    }
+
+    #[test]
+    fn line_of_the_extension_on_stderr_is_read_whatever_the_path_contains() {
+        let output = b"before\nptest-extension: unavailable mismatch 12:/a b\nc:d.php\nafter";
+
+        let message = unavailable_in_output(output).unwrap();
+
+        assert_eq!(
+            String::from_utf8(message).unwrap(),
+            "計装の対象のファイル /a b\nc:d.php の計装済みのコードが、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)"
+        );
+        assert_eq!(
+            unavailable_in_output(b"ptest-extension: unavailable unreadable 99:/a"),
+            None
+        );
+        assert_eq!(unavailable_in_output(b"nothing"), None);
     }
 
     #[test]

@@ -12,6 +12,9 @@ final class Channel
     /** 指示を待つとき、眠る前にスピン待ちする上限(ナノ秒)。本体の `SPIN_LIMIT` と同じにする。 */
     private const SPIN_NANOS = 100_000;
 
+    /** `--coverage` の実行で、ptest の拡張が差し替えなかった種類のうち、本体に知らせたもの(`Coverage::skipped()` のビット)。 */
+    private static int $toldSkipped = 0;
+
     /**
      * @param resource $socket
      * @param bool $spin 指示を待つとき、眠る前に `SPIN_NANOS` の間スピン待ちするか
@@ -64,6 +67,20 @@ final class Channel
     public function send(array $message): void
     {
         $this->leaveIfForked();
+        if (Worker::$coverage) {
+            // ptest の拡張が、このプロセスで初めて差し替えなかった種類があれば、最初のファイルを添える(拡張の
+            // 報告のファイルを書けなかった場合も、返事で本体に届くように)。整数を1つ読むだけで、何も作らない
+            $new = Coverage::skipped() & ~self::$toldSkipped;
+            if ($new !== 0) {
+                self::$toldSkipped |= $new;
+                if (($new & 2) !== 0) {
+                    $message['skipped_unavailable'] = Coverage::first(2);
+                }
+                if (($new & 1) !== 0) {
+                    $message['skipped_wrapper'] = Coverage::first(1);
+                }
+            }
+        }
         if (!isset($message['hits']) || $message['hits'] === '') {
             $body = serialize($message);
             $frame = pack('N', strlen($body)) . $body;
@@ -544,11 +561,11 @@ final class Worker
                         Cycles::neverSkip();
                     }
                     if ($message['coverage'] !== null) {
-                        self::$coverage = true;
                         $missing = Hits::check((int) $message['coverage']);
                         if ($missing !== null) {
                             self::coverageAbort($missing);
                         }
+                        self::$coverage = true;
                     }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);

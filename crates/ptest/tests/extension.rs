@@ -1475,6 +1475,56 @@ fn without_the_report_setting_or_with_a_report_place_that_cannot_be_written_php_
     );
 
     assert_eq!(without.stdout, "original\n", "{without:?}");
-    assert_eq!(unwritable, without);
+    assert_eq!(unwritable.code, without.code);
+    assert_eq!(unwritable.stdout, without.stdout);
+    // 報告を書けないときは、最後の手段として、標準エラー出力(ptest がワーカーを起動したパイプ)に1行書く
+    let original = fixture.path("src/B.php").display().to_string();
+    assert_eq!(
+        unwritable.stderr,
+        format!(
+            "\nptest-extension: unavailable unreadable {}:{original}\n{}",
+            original.len(),
+            without.stderr
+        )
+    );
     assert!(!fixture.path("no").exists());
+}
+
+#[test]
+fn kinds_of_skip_and_their_first_files_are_read_without_building_anything() {
+    let fixture = Fixture::new();
+    for name in ["R", "W"] {
+        let text = format!("<?php\nreturn '{name}';\n");
+        fixture.file(&format!("src/{name}.php"), &text);
+        fixture.file(&format!("inst/{name}.php"), &text);
+    }
+    let map = fixture.map(&[("src/R.php", "inst/R.php"), ("src/W.php", "inst/W.php")]);
+    fs::write(fixture.path("inst/R.php"), "<?php\nreturn 'X';\n").expect("書ける");
+    let show = "echo Ptest\\Internal\\Coverage::skipped(), ' ', json_encode([Ptest\\Internal\\Coverage::first(1), Ptest\\Internal\\Coverage::first(2)]), \"\\n\";\n";
+    fixture.file(
+        "run.php",
+        &format!(
+            "<?php\n{show}include __DIR__ . '/src/W.php';\n{show}include 'php://filter/read=string.tolower/resource=' . __DIR__ . '/src/W.php';\n{show}include __DIR__ . '/src/R.php';\n{show}"
+        ),
+    );
+
+    let out = fixture.php(Ext::Map(&map, 4), "run.php");
+
+    let w = fixture
+        .path("src/W.php")
+        .display()
+        .to_string()
+        .replace('/', "\\/");
+    let r = fixture
+        .path("src/R.php")
+        .display()
+        .to_string()
+        .replace('/', "\\/");
+    assert_eq!(
+        out.stdout,
+        format!(
+            "0 [null,null]\n0 [null,null]\n1 [\"wrapper\\u0000{w}\",null]\n3 [\"wrapper\\u0000{w}\",\"mismatch\\u0000{r}\"]\n"
+        ),
+        "{out:?}"
+    );
 }
