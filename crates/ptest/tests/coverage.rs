@@ -732,6 +732,89 @@ fn coverage_with_the_opcache_settings_of_the_user_set_against_it_still_reaches_a
     );
 }
 
+/// `ini` の内容を、利用者の php の設定(`PHP_INI_SCAN_DIR` で読ませる追加の ini)にして実行する。
+fn run_with_user_ini(project: &Project, args: &[&str], ini: &str) -> Run {
+    let dir = project.logs.path().join("ini");
+    fs::create_dir_all(&dir).expect("作れる");
+    fs::write(dir.join("zz-user.ini"), ini).expect("書ける");
+    let scan = format!(":{}", dir.display());
+    project.run(args, &[("PHP_INI_SCAN_DIR", &scan)])
+}
+
+#[test]
+fn old_file_that_a_test_rewrites_and_includes_again_runs_its_new_content_whatever_the_user_sets_for_revalidation()
+ {
+    let project = Project::new()
+        .file("var/v.php", "<?php\nreturn 1;\n")
+        .tests(
+            "A",
+            "#[Test] function rewrites_an_old_file(): void {\n\
+             $file = dirname(__DIR__) . '/var/v.php';\n\
+             $a = include $file;\n\
+             file_put_contents($file, \"<?php\\nreturn 2;\\n\");\n\
+             $b = include $file;\n\
+             assert_eq([1, 2], [$a, $b]);\n\
+             }\n",
+        );
+    for ini in [
+        "opcache.validate_timestamps=0\n",
+        "opcache.revalidate_freq=60\n",
+    ] {
+        fs::write(project.root().join("var/v.php"), "<?php\nreturn 1;\n").expect("書ける");
+        age(&project, &["var/v.php"], 3600);
+
+        let run = run_with_user_ini(&project, &["--coverage"], ini);
+
+        assert_eq!(run.code, Some(0), "{ini}{}{}", run.stdout, run.stderr);
+    }
+}
+
+#[test]
+fn doc_comments_of_the_test_file_are_kept_with_coverage_when_the_user_drops_them() {
+    let project = Project::new().tests(
+        "A",
+        "/** 説明 */\nfunction documented(): void {}\n\
+         #[Test] function reads(): void { assert_eq('/** 説明 */', (new \\ReflectionFunction('T\\A\\documented'))->getDocComment()); }\n",
+    );
+
+    // 書いた直後のファイルは、ワーカーの OPcache がキャッシュに入れないので古くする
+    age(&project, &["tests/A.php"], 3600);
+
+    let plain = run_with_user_ini(&project, &[], "opcache.save_comments=0\n");
+    let covered = run_with_user_ini(&project, &["--coverage"], "opcache.save_comments=0\n");
+
+    plain.assert_passed(1);
+    covered.assert_passed(1);
+}
+
+#[test]
+fn is_readable_of_an_included_file_made_unreadable_is_false_with_coverage_when_the_user_enables_the_file_override()
+ {
+    let project = Project::new()
+        .file("var/locked.php", "<?php\nreturn 1;\n")
+        .tests(
+            "A",
+            "#[Test] function unreadable(): void {\n\
+             $file = dirname(__DIR__) . '/var/locked.php';\n\
+             include $file;\n\
+             chmod($file, 0);\n\
+             try {\n\
+                 assert_false(is_readable($file));\n\
+             } finally {\n\
+                 chmod($file, 0644);\n\
+             }\n\
+             }\n",
+        );
+    age(&project, &["var/locked.php"], 3600);
+
+    let ini = "opcache.enable_cli=1\nopcache.enable_file_override=1\n";
+    let plain = run_with_user_ini(&project, &[], "opcache.enable_file_override=1\n");
+    let covered = run_with_user_ini(&project, &["--coverage"], ini);
+
+    plain.assert_passed(1);
+    covered.assert_passed(1);
+}
+
 #[test]
 fn opcache_settings_of_the_user_that_make_php_write_logs_and_opcodes_leave_stderr_as_without_coverage()
  {
