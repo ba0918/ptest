@@ -628,34 +628,6 @@ fn file_that_a_test_rewrites_and_includes_again_runs_its_new_content_every_time(
 }
 
 #[test]
-fn source_file_that_php_cannot_compile_stops_the_run_with_coverage_and_names_the_file() {
-    let project = Project::new()
-        .file(
-            "src/collide.php",
-            "<?php\nnamespace N;\nuse Other\\X;\nclass X {}\n",
-        )
-        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-
-    let plain = project.plain();
-    let covered = project.coverage();
-
-    plain.assert_passed(1);
-    assert_eq!(covered.code, Some(2), "{}", covered.stdout);
-    let error = covered.lines.last().expect("行がある");
-    assert_eq!(error["type"], "error", "{}", covered.stdout);
-    assert_eq!(error["locations"][0]["file"], "src/collide.php", "{error}");
-    assert_eq!(error["locations"][0]["line"], 4, "{error}");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("Cannot redeclare"),
-        "{error}"
-    );
-    covered.assert_no_ptest_paths();
-}
-
-#[test]
 fn coverage_with_the_opcache_settings_of_the_user_set_against_it_still_reaches_and_leaves_the_cache_of_the_user_alone()
  {
     let project = Project::new()
@@ -1178,4 +1150,50 @@ fn project_without_an_auto_prepend_file_gets_no_prepend_setting_with_coverage() 
     for worker in php_runs(&project, "worker.php") {
         assert!(!worker.contains("auto_prepend_file"), "{worker}");
     }
+}
+
+#[test]
+fn source_file_that_php_cannot_compile_even_as_written_is_left_out_and_the_run_goes_on() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .file(
+            "src/collide.php",
+            "<?php\nnamespace N;\nuse Other\\X;\nclass X {\n    public function f(): int\n    {\n        return 1;\n    }\n}\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function a(): void { require __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n\
+             #[Test] function loads_it(): void { require __DIR__ . '/../src/collide.php'; }\n",
+        );
+
+    let plain = project.plain();
+    let run = project.coverage();
+
+    assert_eq!(plain.code, Some(1), "{}", plain.stdout);
+    assert_eq!(
+        plain.results(),
+        run.results(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+}
+
+#[test]
+fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_run() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+
+    let run = project.run(
+        &["--coverage"],
+        &[("PTEST_BREAK_INSTRUMENTED", "src/twice.php")],
+    );
+
+    let error = stopped(&run);
+    assert_eq!(error["locations"][0]["file"], "src/twice.php", "{error}");
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("計装"), "{message}");
+    run.assert_no_ptest_paths();
 }

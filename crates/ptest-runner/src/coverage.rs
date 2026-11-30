@@ -82,6 +82,9 @@ pub struct Prepared {
     /// ワーカーを起動するときに足すもの。
     pub process: CoverageProcess,
     pub keys: KeyMap,
+    /// 元のファイルも php がコンパイルできないので、計装の対象から外したファイル(出力に使う形)。1行も
+    /// 実行されないので、カバレッジには関わらない。
+    pub left_out: Vec<PathBuf>,
 }
 
 /// 準備に使うもの。
@@ -121,31 +124,46 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     for created in [&cache, &code] {
         fs::create_dir_all(created).map_err(|e| unwritable(created, e))?;
     }
+    // 検査用: 計装の誤りでコンパイルできなくなった場合を作るため、このファイルの計装済みのコードを壊す
+    let broken = std::env::var_os("PTEST_BREAK_INSTRUMENTED").map(PathBuf::from);
     let mut map = Vec::new();
-    let mut targets = Vec::new();
     for (index, target) in setup.plan.targets.iter().enumerate() {
         let file = code.join(format!("{index}.php"));
-        fs::write(&file, &target.code).map_err(|e| unwritable(&file, e))?;
-        let real = target.real.as_os_str().as_encoded_bytes();
+        let mut bytes = target.code.clone();
+        if broken.as_ref() == Some(&target.path) {
+            bytes.extend_from_slice(b"\n<?php (");
+        }
+        fs::write(&file, bytes).map_err(|e| unwritable(&file, e))?;
         let mtime = target.mtime.to_string();
-        for field in [real, file.as_os_str().as_encoded_bytes(), mtime.as_bytes()] {
+        for field in [
+            target.real.as_os_str().as_encoded_bytes(),
+            file.as_os_str().as_encoded_bytes(),
+            mtime.as_bytes(),
+        ] {
             map.extend_from_slice(field);
             map.push(0);
         }
-        for field in [real, mtime.as_bytes()] {
-            targets.extend_from_slice(field);
-            targets.push(0);
-        }
     }
     let map_file = dir.join("map");
-    let targets_file = dir.join("targets");
     fs::write(&map_file, map).map_err(|e| unwritable(&map_file, e))?;
-    fs::write(&targets_file, targets).map_err(|e| unwritable(&targets_file, e))?;
     let max_files = std::env::var("PTEST_OPCACHE_MAX_FILES")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(MAX_FILES);
-    prime(setup, &dir, &cache, &map_file, max_files)?;
+    let uncompilable = prime(setup, &dir, &cache, &map_file, max_files)?;
+    let mut targets = Vec::new();
+    for (index, target) in setup.plan.targets.iter().enumerate() {
+        if uncompilable.contains(&index) {
+            continue;
+        }
+        let mtime = target.mtime.to_string();
+        for field in [target.real.as_os_str().as_encoded_bytes(), mtime.as_bytes()] {
+            targets.extend_from_slice(field);
+            targets.push(0);
+        }
+    }
+    let targets_file = dir.join("targets");
+    fs::write(&targets_file, targets).map_err(|e| unwritable(&targets_file, e))?;
     let mut settings = settings(
         &cache,
         Kind::Worker {
@@ -167,7 +185,11 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             targets: targets_file,
             prepend,
         },
-        keys: KeyMap::new(setup.plan),
+        keys: KeyMap::new(setup.plan, &uncompilable),
+        left_out: uncompilable
+            .iter()
+            .map(|&i| setup.plan.targets[i].path.clone())
+            .collect(),
     })
 }
 
@@ -196,17 +218,18 @@ fn display(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
 }
 
-/// 対象のファイルを、`processes` 個までのプロセスに分けてキャッシュに入れる。
+/// 対象のファイルを、`processes` 個までのプロセスに分けてキャッシュに入れる。元のファイルも php が
+/// コンパイルできないファイルの位置を返す(そのファイルは1行も実行されないので、対象から外す)。
 fn prime(
     setup: &Setup<'_>,
     dir: &Path,
     cache: &Path,
     map_file: &Path,
     max_files: u32,
-) -> Result<(), Problem> {
+) -> Result<Vec<usize>, Problem> {
     let count = setup.plan.targets.len();
     if count == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let processes = setup.processes.clamp(1, count);
     let per = count.div_ceil(processes);
@@ -214,25 +237,24 @@ fn prime(
     // 利用者の auto_prepend_file が対象のファイルを先に読み込むと、元のコードがキャッシュに入り、計装済みの
     // コードはキャッシュにあるファイルを上書きしないので、ワーカーが計装されないコードを実行してしまう
     settings.push("auto_prepend_file=".into());
+    let primer = Primer {
+        setup,
+        dir,
+        map_file,
+        settings: &settings,
+        paths: Paths::new(setup.root),
+    };
     let ranges: Vec<(usize, usize)> = (0..count)
         .step_by(per)
         .map(|start| (start, (start + per).min(count)))
         .collect();
-    let outcomes: Vec<(PathBuf, io::Result<Output>)> = std::thread::scope(|scope| {
+    let outcomes: Vec<Result<Vec<usize>, Problem>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranges
             .iter()
             .enumerate()
-            .map(|(number, &(start, end))| {
-                let result = dir.join(format!("primed-{number}"));
-                let mut command = php_command(setup.php, setup.root, setup.xdebug_mode, &settings);
-                command
-                    .arg(setup.library.join(PRIMER))
-                    .arg(map_file)
-                    .arg(start.to_string())
-                    .arg(end.to_string())
-                    .arg(&result)
-                    .stdin(std::process::Stdio::null());
-                scope.spawn(move || (result, command.output()))
+            .map(|(number, &range)| {
+                let primer = &primer;
+                scope.spawn(move || primer.range(number, range))
             })
             .collect();
         handles
@@ -243,40 +265,127 @@ fn prime(
             })
             .collect()
     });
-    let paths = Paths::new(setup.root);
-    for (result, output) in outcomes {
-        let output = output.map_err(|error| {
-            Problem::new(
-                ProblemKind::Internal,
-                format!(
-                    "計装済みのコードを OPcache のキャッシュに入れる php を起動できません({error})。ptest.toml の php を確認してください。"
-                ),
-                Vec::new(),
-            )
-        })?;
-        let failed = fs::read(&result)
-            .ok()
-            .and_then(|bytes| Value::decode(&bytes).ok())
-            .and_then(|value| value.get("failed").cloned());
-        let Some(failed) = failed else {
-            let mut problem = Problem::new(
-                ProblemKind::Internal,
-                format!(
-                    "計装済みのコードを OPcache のキャッシュに入れる php が、途中で終わりました({})。",
-                    output.status
-                ),
-                Vec::new(),
-            );
-            let mut text = output.stdout;
-            text.extend_from_slice(&output.stderr);
-            problem.output = bytes_text(&paths.relative_in(&text));
-            return Err(problem);
-        };
-        if let Some(problem) = failure_problem(setup.plan, &paths, &failed) {
-            return Err(problem);
-        }
+    let mut uncompilable = Vec::new();
+    for outcome in outcomes {
+        uncompilable.extend(outcome?);
     }
-    Ok(())
+    uncompilable.sort_unstable();
+    Ok(uncompilable)
+}
+
+/// キャッシュを作るプロセスを起動するもの。
+struct Primer<'a> {
+    setup: &'a Setup<'a>,
+    dir: &'a Path,
+    map_file: &'a Path,
+    settings: &'a [OsString],
+    paths: Paths,
+}
+
+impl Primer<'_> {
+    /// 位置 `start` から `end` の手前までのファイルを入れる。構文エラーでプロセスが止まったら、そのファイルの
+    /// 元のファイルを確かめてから、残りを新しいプロセスで続ける。
+    fn range(&self, number: usize, (start, end): (usize, usize)) -> Result<Vec<usize>, Problem> {
+        let mut uncompilable = Vec::new();
+        let mut start = start;
+        while start < end {
+            let result = self.dir.join(format!("primed-{number}-{start}"));
+            let mut command = php_command(
+                self.setup.php,
+                self.setup.root,
+                self.setup.xdebug_mode,
+                self.settings,
+            );
+            command
+                .arg(self.setup.library.join(PRIMER))
+                .arg(self.map_file)
+                .arg(start.to_string())
+                .arg(end.to_string())
+                .arg(&result)
+                .stdin(std::process::Stdio::null());
+            let output = command.output().map_err(|error| {
+                Problem::new(
+                    ProblemKind::Internal,
+                    format!(
+                        "計装済みのコードを OPcache のキャッシュに入れる php を起動できません({error})。ptest.toml の php を確認してください。"
+                    ),
+                    Vec::new(),
+                )
+            })?;
+            let value = fs::read(&result)
+                .ok()
+                .and_then(|bytes| Value::decode(&bytes).ok());
+            let Some(failed) = value.as_ref().and_then(|v| v.get("failed")) else {
+                return Err(self.ended(&output));
+            };
+            if let Some(problem) = failure_problem(self.setup.plan, &self.paths, failed) {
+                return Err(problem);
+            }
+            uncompilable.extend(indexes(value.as_ref().and_then(|v| v.get("uncompilable"))));
+            let Some(stopped) = value.as_ref().and_then(|v| v.get("stopped")) else {
+                break;
+            };
+            let index = stopped
+                .get("index")
+                .and_then(Value::as_int)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|i| (start..end).contains(i))
+                .ok_or_else(|| self.ended(&output))?;
+            if self.compiles(&self.setup.plan.targets[index].real) {
+                let mut item = stopped.clone();
+                if let Value::Array(entries) = &mut item {
+                    entries.push((
+                        crate::wire::Key::Str(b"instrumented".to_vec()),
+                        Value::Bool(true),
+                    ));
+                }
+                let list = Value::list(vec![item]);
+                return Err(failure_problem(self.setup.plan, &self.paths, &list)
+                    .unwrap_or_else(|| self.ended(&output)));
+            }
+            uncompilable.push(index);
+            start = index + 1;
+        }
+        Ok(uncompilable)
+    }
+
+    /// キャッシュを作る php が、結果を書かずに終わった。
+    fn ended(&self, output: &Output) -> Problem {
+        let mut problem = Problem::new(
+            ProblemKind::Internal,
+            format!(
+                "計装済みのコードを OPcache のキャッシュに入れる php が、途中で終わりました({})。",
+                output.status
+            ),
+            Vec::new(),
+        );
+        let mut text = output.stdout.clone();
+        text.extend_from_slice(&output.stderr);
+        problem.output = bytes_text(&self.paths.relative_in(&text));
+        problem
+    }
+
+    /// 元のファイル `real` を、php がコンパイルできるか(`php -l`。OPcache は使わない)。
+    fn compiles(&self, real: &Path) -> bool {
+        php_command(self.setup.php, self.setup.root, self.setup.xdebug_mode, &[])
+            .arg("-d")
+            .arg("opcache.enable_cli=0")
+            .arg("-l")
+            .arg(real)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+}
+
+/// 結果の中の、位置の並び。
+fn indexes(value: Option<&Value>) -> Vec<usize> {
+    value
+        .and_then(Value::items)
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.as_int().and_then(|i| usize::try_from(i).ok()))
+        .collect()
 }
 
 /// キャッシュを作るプロセスが返した、入れられなかったファイルの問題。
@@ -298,17 +407,24 @@ fn failure_problem(plan: &CoveragePlan, paths: &Paths, failed: &Value) -> Option
         .and_then(|l| u32::try_from(l).ok())
         .filter(|l| *l > 0);
     let others = items.len() - 1;
-    let mut message = format!(
-        "計装の対象のファイル {} の計装済みのコードを、OPcache のキャッシュに入れられません: {}",
-        path_text(&target.path),
-        bytes_text(&paths.relative_in(reason))
-    );
+    let instrumented = first.get("instrumented").and_then(Value::as_bool) == Some(true);
+    let mut message = if instrumented {
+        format!(
+            "計装の対象のファイル {} の計装済みのコードを、php がコンパイルできません(元のファイルはコンパイルできるので、ptest の計装の誤りです): {}",
+            path_text(&target.path),
+            bytes_text(&paths.relative_in(reason))
+        )
+    } else {
+        format!(
+            "計装の対象のファイル {} の計装済みのコードを、OPcache のキャッシュに入れられません: {}",
+            path_text(&target.path),
+            bytes_text(&paths.relative_in(reason))
+        )
+    };
     if others > 0 {
         message.push_str(&format!("(ほかに {others} ファイルも入れられませんでした)"));
     }
-    message.push_str(
-        "。--coverage では、sources の全てのファイルを php がコンパイルできる必要があります。",
-    );
+    message.push('。');
     let locations = line
         .map(|line| {
             vec![Location {
@@ -328,11 +444,14 @@ pub struct KeyMap {
 }
 
 impl KeyMap {
-    pub fn new(plan: &CoveragePlan) -> KeyMap {
+    /// `plan` の対象のうち、位置が `left_out` のものを除いた表。
+    pub fn new(plan: &CoveragePlan, left_out: &[usize]) -> KeyMap {
         let mut files: Vec<(u32, u32, PathBuf)> = plan
             .targets
             .iter()
-            .map(|t| (t.keys.base(), t.keys.lines(), t.path.clone()))
+            .enumerate()
+            .filter(|(index, _)| !left_out.contains(index))
+            .map(|(_, t)| (t.keys.base(), t.keys.lines(), t.path.clone()))
             .collect();
         files.sort_by_key(|(base, _, _)| *base);
         KeyMap { files }
@@ -389,7 +508,7 @@ mod tests {
     #[test]
     fn keys_are_read_back_as_the_file_and_the_line_they_were_made_from() {
         let plan = plan(&[("a.php", 3), ("b.php", 2)]);
-        let keys = KeyMap::new(&plan);
+        let keys = KeyMap::new(&plan, &[]);
         let key = |file: usize, line: u32| plan.targets[file].keys.key(line).unwrap();
 
         let places = keys.places(&[key(1, 2), key(0, 1), key(0, 3), key(1, 1), key(0, 1), 0, 99]);

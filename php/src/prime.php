@@ -112,23 +112,64 @@ for ($i = (int) $start; $i < (int) $end; $i++) {
     Swap::$map[$original] = [$fields[$i * 3 + 1], (int) $fields[$i * 3 + 2]];
 }
 
-$failed = [];
-Swap::on();
-foreach ($entries as $index => $original) {
+/**
+ * `$path` をコンパイルして、OPcache のファイルキャッシュに入れる。fatal error になったら、その内容を返す。
+ *
+ * @return array{message: string, file: string, line: int}|null
+ */
+function compile(string $path): ?array
+{
     error_clear_last();
-    $compiled = @opcache_compile_file($original);
+    $compiled = @opcache_compile_file($path);
     $error = error_get_last();
     if ($error !== null && ($error['type'] & (E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR)) !== 0) {
-        $failed[] = ['index' => $index, 'message' => $error['message'], 'file' => $error['file'], 'line' => $error['line']];
-    } elseif (!$compiled) {
-        $failed[] = ['index' => $index, 'message' => 'コンパイルできませんでした'];
+        return ['message' => $error['message'], 'file' => $error['file'], 'line' => $error['line']];
+    }
+    return $compiled ? null : ['message' => 'コンパイルできませんでした', 'file' => $path, 'line' => 0];
+}
+
+$failed = [];
+// 元のファイルもコンパイルできないファイル。1行も実行されないので、計装の対象から外す
+$uncompilable = [];
+// コンパイルしているファイルの位置。構文エラー(E_PARSE)はプロセスを終わらせるので、終わるときに、
+// どのファイルで止まったかを結果に書く(本体が元のファイルを確かめ、残りを別のプロセスで続ける)
+$current = null;
+register_shutdown_function(static function () use (&$current, &$failed, &$uncompilable, $resultFile): void {
+    if ($current === null) {
+        return;
+    }
+    Swap::off();
+    $error = error_get_last() ?? ['message' => 'コンパイルの途中で終わりました', 'file' => '', 'line' => 0];
+    file_put_contents($resultFile, serialize([
+        'failed' => $failed,
+        'uncompilable' => $uncompilable,
+        'stopped' => ['index' => $current, 'message' => $error['message'], 'file' => $error['file'], 'line' => $error['line']],
+    ]));
+});
+Swap::on();
+foreach ($entries as $index => $original) {
+    $current = $index;
+    $error = compile($original);
+    if ($error === null) {
+        continue;
+    }
+    // 計装済みのコードを読ませずに、元のファイルをコンパイルし直す
+    $swap = Swap::$map[$original];
+    unset(Swap::$map[$original]);
+    $again = compile($original);
+    Swap::$map[$original] = $swap;
+    if ($again !== null) {
+        $uncompilable[] = $index;
+    } else {
+        $failed[] = ['index' => $index, 'instrumented' => true] + $error;
     }
 }
 Swap::off();
-$reported = array_column($failed, 'index');
+$current = null;
+$reported = [...array_column($failed, 'index'), ...$uncompilable];
 foreach ($entries as $index => $original) {
     if (!in_array($index, $reported, true) && !opcache_is_script_cached_in_file_cache($original)) {
         $failed[] = ['index' => $index, 'message' => 'OPcache のファイルキャッシュに入りませんでした'];
     }
 }
-file_put_contents($resultFile, serialize(['failed' => $failed]));
+file_put_contents($resultFile, serialize(['failed' => $failed, 'uncompilable' => $uncompilable]));
