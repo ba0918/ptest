@@ -7,7 +7,7 @@
 //! 書くときは、同じディレクトリの一時ファイルに書いてから名前を替える。最後に内容全体の XXH64 を置き、読む
 //! ときに確かめる。途中で切れたものや形の違うものは、無いものとして扱う。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -40,6 +40,62 @@ pub struct TestFileCoverage {
     pub tests: BTreeMap<String, Vec<Location>>,
 }
 
+/// [`TestFileCoverage`] と同じ内容を、通ったファイルを表の位置で持つ形。行ごとにパスを持たないので、保存と
+/// 読み込みでパスを複製しない。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Compact {
+    pub test_file: PathBuf,
+    /// 通ったファイルのパス(出力に使う形)の表。
+    pub paths: Vec<PathBuf>,
+    /// テストの ID ごとの、(`paths` の位置, 行)。同じファイルのものは続けて並べ、その中は行の昇順。
+    pub tests: BTreeMap<String, Vec<(u32, u32)>>,
+}
+
+impl Compact {
+    fn of(coverage: &TestFileCoverage) -> Compact {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut positions: HashMap<&Path, u32> = HashMap::new();
+        let mut tests = BTreeMap::new();
+        for (id, places) in &coverage.tests {
+            let mut entries = Vec::with_capacity(places.len());
+            for place in places {
+                let index = *positions.entry(&place.file).or_insert_with(|| {
+                    paths.push(place.file.clone());
+                    (paths.len() - 1) as u32
+                });
+                entries.push((index, place.line));
+            }
+            tests.insert(id.clone(), entries);
+        }
+        Compact {
+            test_file: coverage.test_file.clone(),
+            paths,
+            tests,
+        }
+    }
+
+    fn expand(self) -> TestFileCoverage {
+        let paths = self.paths;
+        TestFileCoverage {
+            test_file: self.test_file,
+            tests: self
+                .tests
+                .into_iter()
+                .map(|(id, entries)| {
+                    let places = entries
+                        .into_iter()
+                        .map(|(index, line)| Location {
+                            file: paths[index as usize].clone(),
+                            line,
+                        })
+                        .collect();
+                    (id, places)
+                })
+                .collect(),
+        }
+    }
+}
+
 /// プロジェクトのルート `root` の、カバレッジを置くディレクトリ。
 pub fn dir(root: &Path) -> PathBuf {
     root.join(PTEST_DIR).join(DIR)
@@ -54,23 +110,23 @@ fn file_name(test_file: &Path) -> String {
 }
 
 /// `dir` にある、テストファイル `test_file` のカバレッジ。無いか、読めないか、形が違えば空。
-pub fn load(dir: &Path, test_file: &Path) -> TestFileCoverage {
+pub(crate) fn load(dir: &Path, test_file: &Path) -> Compact {
     fs::read(dir.join(file_name(test_file)))
         .ok()
-        .and_then(|bytes| decode(&bytes))
+        .and_then(|bytes| decode_compact(&bytes))
         .filter(|saved| saved.test_file == test_file)
-        .unwrap_or_else(|| TestFileCoverage {
+        .unwrap_or_else(|| Compact {
             test_file: test_file.to_path_buf(),
-            tests: BTreeMap::new(),
+            ..Compact::default()
         })
 }
 
 /// `coverage` を `dir` に書く。一時ファイルに書いてから名前を替えるので、途中で止まっても、前の内容か新しい
 /// 内容のどちらかが残る。
-pub fn save(dir: &Path, coverage: &TestFileCoverage) -> io::Result<()> {
+pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
     let name = file_name(&coverage.test_file);
     let temporary = dir.join(format!("{name}.tmp"));
-    fs::write(&temporary, encode(coverage))?;
+    fs::write(&temporary, encode_compact(coverage))?;
     fs::rename(&temporary, dir.join(name))
 }
 
@@ -91,39 +147,51 @@ pub fn read_all(root: &Path) -> Vec<TestFileCoverage> {
 }
 
 /// 保存する形にする。
+pub fn encode(coverage: &TestFileCoverage) -> Vec<u8> {
+    encode_compact(&Compact::of(coverage))
+}
+
+/// 保存した形を読む。途中で切れているか、形が違えば `None`。
+pub fn decode(bytes: &[u8]) -> Option<TestFileCoverage> {
+    decode_compact(bytes).map(Compact::expand)
+}
+
+/// 保存する形にする。
 ///
 /// 印、版、テストファイルのパス、通ったファイルのパスの表、テストの数と、テストごとに ID、ファイルの数、
 /// ファイルごとに表の位置、行の数、行(前の行との差)を並べ、最後に、それまでの全体の XXH64 を置く。数は
-/// LEB128 の可変長、バイト列はその長さを前に置く。
-pub fn encode(coverage: &TestFileCoverage) -> Vec<u8> {
-    let mut paths: Vec<&Path> = coverage
-        .tests
-        .values()
-        .flatten()
-        .map(|place| place.file.as_path())
-        .collect();
-    paths.sort_unstable();
-    paths.dedup();
+/// LEB128 の可変長、バイト列はその長さを前に置く。表には、どれかのテストが通ったファイルだけを置く。
+fn encode_compact(coverage: &Compact) -> Vec<u8> {
+    // 使われている表の位置を、書く表の位置に付け替える
+    let mut used: Vec<Option<u32>> = vec![None; coverage.paths.len()];
+    let mut written: Vec<&Path> = Vec::new();
+    for &(index, _) in coverage.tests.values().flatten() {
+        let slot = &mut used[index as usize];
+        if slot.is_none() {
+            *slot = Some(written.len() as u32);
+            written.push(&coverage.paths[index as usize]);
+        }
+    }
     let mut out = MAGIC.to_vec();
     out.push(VERSION);
     put_bytes(&mut out, coverage.test_file.as_os_str().as_encoded_bytes());
-    put_number(&mut out, paths.len() as u64);
-    for path in &paths {
+    put_number(&mut out, written.len() as u64);
+    for path in &written {
         put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
     }
     put_number(&mut out, coverage.tests.len() as u64);
-    for (id, places) in &coverage.tests {
+    for (id, entries) in &coverage.tests {
         put_bytes(&mut out, id.as_bytes());
-        let files: Vec<&[Location]> = places.chunk_by(|a, b| a.file == b.file).collect();
+        let files: Vec<&[(u32, u32)]> = entries.chunk_by(|a, b| a.0 == b.0).collect();
         put_number(&mut out, files.len() as u64);
         for lines in files {
-            let index = paths.binary_search(&lines[0].file.as_path()).unwrap_or(0);
-            put_number(&mut out, index as u64);
+            let index = used[lines[0].0 as usize].unwrap_or(0);
+            put_number(&mut out, u64::from(index));
             put_number(&mut out, lines.len() as u64);
             let mut previous = 0;
-            for place in lines {
-                put_number(&mut out, u64::from(place.line.saturating_sub(previous)));
-                previous = place.line;
+            for &(_, line) in lines {
+                put_number(&mut out, u64::from(line.saturating_sub(previous)));
+                previous = line;
             }
         }
     }
@@ -132,8 +200,7 @@ pub fn encode(coverage: &TestFileCoverage) -> Vec<u8> {
     out
 }
 
-/// 保存した形を読む。途中で切れているか、形が違えば `None`。
-pub fn decode(bytes: &[u8]) -> Option<TestFileCoverage> {
+fn decode_compact(bytes: &[u8]) -> Option<Compact> {
     let body_length = bytes.len().checked_sub(8)?;
     let (body, sum) = bytes.split_at(body_length);
     if xxh64(body).to_le_bytes() != sum {
@@ -151,22 +218,25 @@ pub fn decode(bytes: &[u8]) -> Option<TestFileCoverage> {
     let mut tests = BTreeMap::new();
     for _ in 0..reader.number()? {
         let id = String::from_utf8(reader.bytes()?.to_vec()).ok()?;
-        let mut places = Vec::new();
+        let mut entries = Vec::new();
         for _ in 0..reader.number()? {
-            let file = paths.get(usize::try_from(reader.number()?).ok()?)?;
+            let index = u32::try_from(reader.number()?)
+                .ok()
+                .filter(|i| (*i as usize) < paths.len())?;
             let mut line: u32 = 0;
             for _ in 0..reader.number()? {
                 let step = u32::try_from(reader.number()?).ok().filter(|s| *s > 0)?;
                 line = line.checked_add(step)?;
-                places.push(Location {
-                    file: file.clone(),
-                    line,
-                });
+                entries.push((index, line));
             }
         }
-        tests.insert(id, places);
+        tests.insert(id, entries);
     }
-    (reader.at == body.len()).then_some(TestFileCoverage { test_file, tests })
+    (reader.at == body.len()).then_some(Compact {
+        test_file,
+        paths,
+        tests,
+    })
 }
 
 fn put_number(out: &mut Vec<u8>, mut number: u64) {
@@ -271,7 +341,7 @@ mod tests {
     fn coverage_of_another_test_file_or_one_that_cannot_be_read_is_taken_as_absent() {
         let dir = tempfile::tempdir().unwrap();
         let coverage = sample();
-        save(dir.path(), &coverage).unwrap();
+        save(dir.path(), &Compact::of(&coverage)).unwrap();
         let other = Path::new("tests/other.php");
         fs::copy(
             dir.path().join(file_name(&coverage.test_file)),
@@ -280,7 +350,7 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join(file_name(Path::new("tests/bad.php"))), b"x").unwrap();
 
-        assert_eq!(load(dir.path(), &coverage.test_file), coverage);
+        assert_eq!(load(dir.path(), &coverage.test_file).expand(), coverage);
         assert_eq!(load(dir.path(), other).tests, BTreeMap::new());
         assert_eq!(
             load(dir.path(), Path::new("tests/bad.php")).tests,

@@ -15,12 +15,11 @@ use std::path::{Path, PathBuf};
 
 use ptest_core::check::{RunCases, RunTest};
 use ptest_core::coverage::{KnownCases, KnownTest};
-use ptest_core::problem::Location;
 
 use crate::coverage::KeyMap;
 use crate::protocol::{CaseResult, FailureKind};
 use crate::run::CoverageSummary;
-use crate::store::{self, TestFileCoverage};
+use crate::store;
 
 /// 保存するもの。
 pub struct Saving<'a> {
@@ -147,41 +146,52 @@ impl<'a> Saving<'a> {
     }
 
     fn write(&self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
-        let previous = store::load(&self.dir, &changes.test_file);
-        let known = self.known.get(&changes.test_file);
-        let mut tests: BTreeMap<String, Vec<Location>> = previous
-            .tests
-            .into_iter()
-            .filter(|(id, _)| known.is_none_or(|known| still_there(id, known, changes)))
+        let mut saved = store::load(&self.dir, &changes.test_file);
+        if let Some(known) = self.known.get(&changes.test_file) {
+            let known: HashMap<&str, &KnownCases> = known
+                .iter()
+                .map(|test| (test.id.as_str(), &test.cases))
+                .collect();
+            saved.tests.retain(|id, _| still_there(id, &known, changes));
+        }
+        // 表の位置を、保存してあった表の位置に付け替える(無いファイルは表に足す)
+        let mut table: HashMap<PathBuf, u32> = saved
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| (path.clone(), index as u32))
             .collect();
+        let mut mapped: HashMap<usize, u32> = HashMap::new();
         for (id, result) in &changes.results {
             match result {
                 Some(positions) => {
-                    let places = positions
+                    let entries = positions
                         .iter()
-                        .map(|&(index, line)| Location {
-                            file: self.keys.path(index).to_path_buf(),
-                            line,
+                        .map(|&(index, line)| {
+                            let at = *mapped.entry(index).or_insert_with(|| {
+                                let path = self.keys.path(index);
+                                *table.entry(path.to_path_buf()).or_insert_with(|| {
+                                    saved.paths.push(path.to_path_buf());
+                                    (saved.paths.len() - 1) as u32
+                                })
+                            });
+                            (at, line)
                         })
                         .collect();
-                    tests.insert(id.clone(), places);
+                    saved.tests.insert(id.clone(), entries);
                 }
                 None => {
-                    tests.remove(id);
+                    saved.tests.remove(id);
                 }
             }
         }
-        let coverage = TestFileCoverage {
-            test_file: changes.test_file.clone(),
-            tests,
-        };
-        store::save(&self.dir, &coverage).map_err(|error| (changes.test_file.clone(), error))
+        store::save(&self.dir, &saved).map_err(|error| (changes.test_file.clone(), error))
     }
 }
 
-/// 前回保存したテスト `id` が、テストファイルの今のテスト関数 `known` と、今回の分 `changes` から見て、まだ
-/// あるか。
-fn still_there(id: &str, known: &[KnownTest], changes: &Changes) -> bool {
+/// 前回保存したテスト `id` が、テストファイルの今のテスト関数(ID と組の形)`known` と、今回の分 `changes`
+/// から見て、まだあるか。
+fn still_there(id: &str, known: &HashMap<&str, &KnownCases>, changes: &Changes) -> bool {
     let (function, key) = match id.split_once('[') {
         Some((function, rest)) => match rest.strip_suffix(']') {
             Some(key) => (function, Some(key)),
@@ -189,10 +199,10 @@ fn still_there(id: &str, known: &[KnownTest], changes: &Changes) -> bool {
         },
         None => (id, None),
     };
-    let Some(test) = known.iter().find(|test| test.id == function) else {
+    let Some(cases) = known.get(function) else {
         return false;
     };
-    match (&test.cases, key) {
+    match (*cases, key) {
         (KnownCases::None, None) => true,
         (KnownCases::Listed(labels), Some(key)) => labels.iter().any(|label| label == key),
         (KnownCases::From, Some(key)) => {
