@@ -1790,3 +1790,29 @@ fn second_run_after_editing_a_source_file_runs_the_new_instrumented_code() {
         vec![place("src/twice.php", 4), place("src/twice.php", 5)]
     );
 }
+
+#[test]
+fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_without_coverage() {
+    let project = Project::new()
+        .file(
+            "src/look.php",
+            "<?php\nfunction look(): array\n{\n    $handle = fopen(__FILE__, 'r');\n    $number = (int) $handle;\n    fclose($handle);\n    return [$number, get_included_files()];\n}\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function looks(): void { require __DIR__ . '/../src/look.php'; fail(json_encode(\\look())); }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    let message = |run: &Run| run.failures()["T\\A\\looks"]["failures"][0]["message"].clone();
+    assert!(
+        message(&plain)
+            .as_str()
+            .is_some_and(|m| m.contains("look.php")),
+        "{}",
+        plain.stdout
+    );
+    assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
+}

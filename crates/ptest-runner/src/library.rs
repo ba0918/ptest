@@ -46,10 +46,6 @@ const FILES: &[(&str, &str)] = &[
         "src/worker.php",
         include_str!("../../../php/src/worker.php"),
     ),
-    (
-        "src/coverage.php",
-        include_str!("../../../php/src/coverage.php"),
-    ),
     ("worker.php", include_str!("../../../php/worker.php")),
 ];
 
