@@ -7,11 +7,12 @@ use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
-    ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind, Name, NameKind,
-    PropertyHook, PropertyHookBody, Stmt, StmtKind, UseKind,
+    Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind, Name,
+    NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind, UseKind,
 };
 use php_ast::visitor::{
-    Visitor, walk_class_member, walk_enum_member, walk_expr, walk_property_hook, walk_stmt,
+    Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
+    walk_property_hook, walk_stmt,
 };
 use php_rs_parser::source_map::SourceMap;
 
@@ -20,6 +21,7 @@ use crate::discovery::collect::{
     MAX_WALK_DEPTH, SyntaxError, line_of, parse, short_open_tag, short_tag_in, too_deep,
     walk_binary_chain,
 };
+use crate::mutation::{Found, Site, Unit, replacements};
 use crate::php_version::SyntaxVersion;
 
 /// 通過記録を受けるクラス(名前空間込み、先頭の `\` なし)。
@@ -249,6 +251,17 @@ impl Instrumenter {
         }
         instrument_here(source, syntax, keys).map_err(InstrumentError::Syntax)
     }
+
+    /// [`crate::mutation::mutations`] と同じ一覧を、このスレッドの上で作る。
+    pub fn mutations(
+        &self,
+        source: &[u8],
+        syntax: SyntaxVersion,
+        path: &str,
+    ) -> Result<crate::mutation::Mutations, SyntaxError> {
+        let found = sites_here(source, syntax)?;
+        Ok(crate::mutation::build(source, path, &found))
+    }
 }
 
 fn instrument_here(
@@ -259,21 +272,7 @@ fn instrument_here(
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
     let result = parse(&arena, &text, syntax)?;
-    let mut walker = Walker {
-        text: &text,
-        lines: &result.source_map,
-        in_body: false,
-        covered: None,
-        labels: 0,
-        depth: 0,
-        short_tag: None,
-        ticks: false,
-        global_namespace: true,
-        function_imports: Vec::new(),
-        in_assert: 0,
-        insertions: Vec::new(),
-        recorded: Vec::new(),
-    };
+    let mut walker = Walker::new(&text, &result.source_map);
     if let ControlFlow::Break(TooDeep { offset }) = walker.statements(&result.program.stmts) {
         return Err(too_deep(line_of(&result.source_map, offset)));
     }
@@ -304,6 +303,60 @@ fn instrument_here(
         source: apply(source, &mut insertions, keys),
         lines: recorded,
     })
+}
+
+/// `source` の、mutant を作る二項演算子と関数([`crate::mutation`])。計装しないファイル(`declare(ticks=...)`
+/// か `__halt_compiler()` のあるもの)では、どちらも空。
+pub(crate) fn sites_here(source: &[u8], syntax: SyntaxVersion) -> Result<Found, SyntaxError> {
+    let text = parsable(source);
+    let arena = php_rs_parser::bumpalo::Bump::new();
+    let result = parse(&arena, &text, syntax)?;
+    let mut walker = Walker::new(&text, &result.source_map);
+    if let ControlFlow::Break(TooDeep { offset }) = walker.statements(&result.program.stmts) {
+        return Err(too_deep(line_of(&result.source_map, offset)));
+    }
+    if let Some(offset) = walker.short_tag {
+        return Err(short_open_tag(line_of(&result.source_map, offset)));
+    }
+    let halts = result
+        .program
+        .stmts
+        .iter()
+        .any(|stmt| matches!(stmt.kind, StmtKind::HaltCompiler(_)));
+    if halts || walker.ticks {
+        return Ok(Found::default());
+    }
+    Ok(walker.found)
+}
+
+/// 歩く前の [`Walker`]。
+impl<'a> Walker<'a> {
+    fn new(text: &'a str, lines: &'a SourceMap) -> Walker<'a> {
+        Walker {
+            text,
+            lines,
+            in_body: false,
+            covered: None,
+            labels: 0,
+            depth: 0,
+            short_tag: None,
+            ticks: false,
+            global_namespace: true,
+            function_imports: Vec::new(),
+            in_assert: 0,
+            insertions: Vec::new(),
+            recorded: Vec::new(),
+            statement_line: None,
+            constant: 0,
+            namespace: String::new(),
+            classes: Vec::new(),
+            property: None,
+            unit: None,
+            named: false,
+            anonymous: [0; 3],
+            found: Found::default(),
+        }
+    }
 }
 
 /// 解析器に渡すテキスト。UTF-8 として正しくないバイトは、同じ長さの [`STAND_IN`] にする(位置と行を
@@ -386,6 +439,23 @@ struct Walker<'a> {
     in_assert: usize,
     insertions: Vec<(u32, Insertion)>,
     recorded: Vec<u32>,
+    /// 今いる、通過記録のある一番内側の文の開始行。そういう文の中にいなければ `None`。
+    statement_line: Option<u32>,
+    /// 引数の既定値か属性の引数(定数式)の中にいる深さ。
+    constant: usize,
+    /// 今の名前空間の名前(グローバルなら空)。
+    namespace: String,
+    /// 今いるクラスの名前。名前のある関数の中の無名クラスは `None`(そのメソッドは、外の関数に含める)。
+    classes: Vec<Option<String>>,
+    /// 今いるプロパティの名前(フックの名前のため)。
+    property: Option<String>,
+    /// 今いる関数([`Found::units`] の番号)。
+    unit: Option<usize>,
+    /// 今いる関数が、名前のある関数かメソッドか。
+    named: bool,
+    /// 名前のある関数の外の、クロージャ、アロー関数、無名クラスの数。
+    anonymous: [u32; 3],
+    found: Found,
 }
 
 impl Walker<'_> {
@@ -455,12 +525,15 @@ impl Walker<'_> {
                 .push((stmt.span.start, Insertion::Record(line)));
             self.recorded.push(line);
         }
-        let outer = self.covered;
+        let outer = (self.covered, self.statement_line);
         if counts {
             self.covered = Some(line);
+            self.statement_line = Some(line);
+        } else {
+            self.statement_line = None;
         }
         self.children(stmt)?;
-        self.covered = outer;
+        (self.covered, self.statement_line) = outer;
         if record && brace_less {
             let end = stmt.span.end;
             let last = self.text.as_bytes()[..end as usize].last().copied();
@@ -540,6 +613,11 @@ impl Walker<'_> {
             }
             StmtKind::Namespace(namespace) => {
                 self.global_namespace = namespace.name.is_none();
+                self.namespace = namespace
+                    .name
+                    .as_ref()
+                    .map(|name| name.join_parts().trim_start_matches('\\').to_owned())
+                    .unwrap_or_default();
                 self.function_imports.clear();
                 walk_stmt(self, stmt)
             }
@@ -561,11 +639,37 @@ impl Walker<'_> {
                 }
                 ControlFlow::Continue(())
             }
-            StmtKind::Function(_) => self.function_body(|this| walk_stmt(this, stmt)),
-            StmtKind::Class(_)
-            | StmtKind::Interface(_)
-            | StmtKind::Trait(_)
-            | StmtKind::Enum(_) => self.class_body(|this| walk_stmt(this, stmt)),
+            StmtKind::Function(function) => {
+                let name = self.qualified(function.name.as_str().unwrap_or_default());
+                let start = attributes_start(&function.attributes, stmt.span.start);
+                self.named_unit(name, start, stmt.span.end, |this| {
+                    this.function_body(|this| walk_stmt(this, stmt))
+                })
+            }
+            StmtKind::Class(class) => {
+                let name = class.name.and_then(|n| n.as_str()).unwrap_or_default();
+                self.in_class(Some(self.qualified(name)), |this| {
+                    this.class_body(|this| walk_stmt(this, stmt))
+                })
+            }
+            StmtKind::Interface(class) => {
+                let name = self.qualified(class.name.as_str().unwrap_or_default());
+                self.in_class(Some(name), |this| {
+                    this.class_body(|this| walk_stmt(this, stmt))
+                })
+            }
+            StmtKind::Trait(class) => {
+                let name = self.qualified(class.name.as_str().unwrap_or_default());
+                self.in_class(Some(name), |this| {
+                    this.class_body(|this| walk_stmt(this, stmt))
+                })
+            }
+            StmtKind::Enum(class) => {
+                let name = self.qualified(class.name.as_str().unwrap_or_default());
+                self.in_class(Some(name), |this| {
+                    this.class_body(|this| walk_stmt(this, stmt))
+                })
+            }
             StmtKind::Label(_) => {
                 self.labels += 1;
                 ControlFlow::Continue(())
@@ -615,6 +719,120 @@ impl Walker<'_> {
         }
     }
 
+    /// 名前空間込みの名前。
+    fn qualified(&self, name: &str) -> String {
+        if self.namespace.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}\\{name}", self.namespace)
+        }
+    }
+
+    /// 名前のある関数かメソッド `name`(範囲 `start..end`)の中を歩く。
+    fn named_unit(
+        &mut self,
+        name: String,
+        start: u32,
+        end: u32,
+        walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
+    ) -> ControlFlow<TooDeep> {
+        self.found.units.push(Unit { name, start, end });
+        let outer = (self.unit, self.named);
+        self.unit = Some(self.found.units.len() - 1);
+        self.named = true;
+        let result = walk(self);
+        (self.unit, self.named) = outer;
+        result
+    }
+
+    /// 名前の無いもの(`kind` は 0 がクロージャ、1 がアロー関数、2 が無名クラス)の中を歩く。名前のある関数の
+    /// 中なら、その関数のものとする。外なら、それを1つの関数とし、ファイルの中の順番で名前を付ける。
+    fn anonymous_unit(
+        &mut self,
+        kind: usize,
+        start: u32,
+        end: u32,
+        walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
+    ) -> ControlFlow<TooDeep> {
+        if self.named {
+            return if kind == 2 {
+                self.in_class(None, walk)
+            } else {
+                walk(self)
+            };
+        }
+        self.anonymous[kind] += 1;
+        let label = ["closure", "arrow", "class@anonymous"][kind];
+        let name = format!("{{{label}#{}}}", self.anonymous[kind]);
+        if kind == 2 {
+            self.in_class(Some(name), walk)
+        } else {
+            self.named_unit(name, start, end, |this| {
+                // 名前のある関数ではないので、中の無名のものも、これに含める
+                this.named = true;
+                walk(this)
+            })
+        }
+    }
+
+    fn in_class(
+        &mut self,
+        name: Option<String>,
+        walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
+    ) -> ControlFlow<TooDeep> {
+        self.classes.push(name);
+        let result = walk(self);
+        self.classes.pop();
+        result
+    }
+
+    /// メソッドかフック `member`(範囲 `start..end`)の中を歩く。名前のある関数の中の無名クラスのものなら、
+    /// その関数のものとする。
+    fn method_unit(
+        &mut self,
+        member: &str,
+        start: u32,
+        end: u32,
+        walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
+    ) -> ControlFlow<TooDeep> {
+        match self.classes.last().cloned().flatten() {
+            Some(class) => self.named_unit(format!("{class}::{member}"), start, end, walk),
+            None => walk(self),
+        }
+    }
+
+    /// 二項演算子のつながり `expr` の中で、mutant を作る演算子を、演算子の位置の順に記録する。
+    fn binary_sites(&mut self, expr: &Expr<'_, '_>) {
+        let (Some(line), Some(unit)) = (self.statement_line, self.unit) else {
+            return;
+        };
+        if !self.in_body || self.in_assert > 0 || self.constant > 0 {
+            return;
+        }
+        let mut chain = Vec::new();
+        let mut node = expr;
+        while let ExprKind::Binary(binary) = &node.kind {
+            chain.push(node);
+            node = binary.left;
+        }
+        for node in chain.into_iter().rev() {
+            let ExprKind::Binary(binary) = &node.kind else {
+                continue;
+            };
+            if replacements(binary.op).is_none() {
+                continue;
+            }
+            self.found.sites.push(Site {
+                op: binary.op,
+                line,
+                unit,
+                expr: (node.span.start, node.span.end),
+                left: (binary.left.span.start, binary.left.span.end),
+                right: (binary.right.span.start, binary.right.span.end),
+            });
+        }
+    }
+
     /// 関数、メソッド、クロージャ、プロパティフックの本体の中を歩く。
     fn function_body(
         &mut self,
@@ -636,12 +854,24 @@ impl Walker<'_> {
         in_body: bool,
         walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
     ) -> ControlFlow<TooDeep> {
-        let outer = (self.in_body, self.covered);
+        let outer = (
+            self.in_body,
+            self.covered,
+            self.statement_line,
+            self.constant,
+        );
         // php は、失敗した assert() の説明に引数のコードを入れるので、そこにある本体には記録を置かない
         self.in_body = in_body && self.in_assert == 0;
         self.covered = None;
+        self.statement_line = None;
+        self.constant = 0;
         let result = walk(self);
-        (self.in_body, self.covered) = outer;
+        (
+            self.in_body,
+            self.covered,
+            self.statement_line,
+            self.constant,
+        ) = outer;
         result
     }
 }
@@ -660,9 +890,25 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
     fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<TooDeep> {
         self.enter(expr.span.start)?;
         let result = match &expr.kind {
-            ExprKind::Binary(_) => walk_binary_chain(self, expr),
-            ExprKind::Closure(_) => self.function_body(|this| walk_expr(this, expr)),
-            ExprKind::AnonymousClass(_) => self.class_body(|this| walk_expr(this, expr)),
+            ExprKind::Binary(_) => {
+                self.binary_sites(expr);
+                walk_binary_chain(self, expr)
+            }
+            ExprKind::Closure(closure) => {
+                let start = attributes_start(&closure.attributes, expr.span.start);
+                self.anonymous_unit(0, start, expr.span.end, |this| {
+                    this.function_body(|this| walk_expr(this, expr))
+                })
+            }
+            ExprKind::ArrowFunction(arrow) => {
+                let start = attributes_start(&arrow.attributes, expr.span.start);
+                self.anonymous_unit(1, start, expr.span.end, |this| walk_expr(this, expr))
+            }
+            ExprKind::AnonymousClass(_) => {
+                self.anonymous_unit(2, expr.span.start, expr.span.end, |this| {
+                    this.class_body(|this| walk_expr(this, expr))
+                })
+            }
             ExprKind::FunctionCall(call) if self.is_assert(call.name) => {
                 self.in_assert += 1;
                 let result = walk_expr(self, expr);
@@ -675,10 +921,37 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
         result
     }
 
+    fn visit_param(&mut self, param: &Param<'arena, 'src>) -> ControlFlow<TooDeep> {
+        // 既定値は定数式
+        self.constant += 1;
+        let result = walk_param(self, param);
+        self.constant -= 1;
+        result
+    }
+
+    fn visit_attribute(&mut self, attribute: &Attribute<'arena, 'src>) -> ControlFlow<TooDeep> {
+        self.constant += 1;
+        let result = walk_attribute(self, attribute);
+        self.constant -= 1;
+        result
+    }
+
     fn visit_class_member(&mut self, member: &ClassMember<'arena, 'src>) -> ControlFlow<TooDeep> {
         match &member.kind {
-            ClassMemberKind::Method(_) => {
-                self.function_body(|this| walk_class_member(this, member))
+            ClassMemberKind::Method(method) => {
+                let name = method.name.as_str().unwrap_or_default();
+                let start = attributes_start(&method.attributes, member.span.start);
+                self.method_unit(name, start, member.span.end, |this| {
+                    this.function_body(|this| walk_class_member(this, member))
+                })
+            }
+            ClassMemberKind::Property(property) => {
+                let outer = self
+                    .property
+                    .replace(property.name.as_str().unwrap_or_default().to_owned());
+                let result = walk_class_member(self, member);
+                self.property = outer;
+                result
             }
             _ => walk_class_member(self, member),
         }
@@ -686,15 +959,40 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
 
     fn visit_enum_member(&mut self, member: &EnumMember<'arena, 'src>) -> ControlFlow<TooDeep> {
         match &member.kind {
-            EnumMemberKind::Method(_) => self.function_body(|this| walk_enum_member(this, member)),
+            EnumMemberKind::Method(method) => {
+                let name = method.name.as_str().unwrap_or_default();
+                let start = attributes_start(&method.attributes, member.span.start);
+                self.method_unit(name, start, member.span.end, |this| {
+                    this.function_body(|this| walk_enum_member(this, member))
+                })
+            }
             _ => walk_enum_member(self, member),
         }
     }
 
     fn visit_property_hook(&mut self, hook: &PropertyHook<'arena, 'src>) -> ControlFlow<TooDeep> {
         match &hook.body {
-            PropertyHookBody::Block(_) => self.function_body(|this| walk_property_hook(this, hook)),
+            PropertyHookBody::Block(_) => {
+                let kind = match hook.kind {
+                    PropertyHookKind::Get => "get",
+                    PropertyHookKind::Set => "set",
+                    _ => "hook",
+                };
+                let name = format!("${}::{kind}", self.property.as_deref().unwrap_or_default());
+                let start = attributes_start(&hook.attributes, hook.span.start);
+                self.method_unit(&name, start, hook.span.end, |this| {
+                    this.function_body(|this| walk_property_hook(this, hook))
+                })
+            }
             _ => walk_property_hook(self, hook),
         }
     }
+}
+
+/// 属性があれば、その先頭。無ければ `start`。
+fn attributes_start(attributes: &[Attribute<'_, '_>], start: u32) -> u32 {
+    attributes
+        .iter()
+        .map(|attribute| attribute.span.start)
+        .fold(start, u32::min)
 }

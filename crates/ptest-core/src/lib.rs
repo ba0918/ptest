@@ -8,6 +8,7 @@ pub mod coverage;
 pub mod discovery;
 pub mod extension;
 pub mod instrument;
+pub mod mutation;
 pub mod parallel;
 pub mod php_version;
 pub mod problem;
