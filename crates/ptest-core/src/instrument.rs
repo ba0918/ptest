@@ -22,7 +22,7 @@ use crate::discovery::collect::{
     MAX_WALK_DEPTH, SyntaxError, line_of, parse, short_open_tag, short_tag_in, too_deep,
     walk_binary_chain,
 };
-use crate::mutation::{Found, Site, Unit, replacements};
+use crate::mutation::{ANONYMOUS_LABELS, Found, Site, Unit, replacements};
 use crate::php_version::SyntaxVersion;
 
 /// 通過記録を受けるクラス(名前空間込み、先頭の `\` なし)。
@@ -830,7 +830,7 @@ impl Walker<'_> {
             };
         }
         self.anonymous[kind] += 1;
-        let label = ["closure", "arrow", "class@anonymous"][kind];
+        let label = ANONYMOUS_LABELS[kind];
         let name = format!("{{{label}#{}}}", self.anonymous[kind]);
         if kind == 2 {
             self.in_class(Some(name), walk)

@@ -107,17 +107,31 @@ pub fn mutations(
         .map_err(InstrumentError::Syntax)
 }
 
-/// ID の区切りの文字。関数の名前と演算子には現れない。
+/// ID の区切りの文字。演算子と名前のある関数の名前には現れない。名前のある関数の外のものの名前
+/// (`{closure#1}` など)には現れる。
 const SEPARATOR: char = '#';
+
+/// 名前のある関数の外のものの名前に使う種類(クロージャ、アロー関数、無名クラスの順)。名前は
+/// `{<種類>#<ファイルの中の順番>}` である。
+pub(crate) const ANONYMOUS_LABELS: [&str; 3] = ["closure", "arrow", "class@anonymous"];
 
 /// mutant の ID から、ファイルのパス(プロジェクトのルートからの相対パス)を取り出す。
 pub fn path_of_id(id: &str) -> Option<&str> {
-    let mut parts = id.rsplitn(5, SEPARATOR);
+    let mut parts = id.rsplitn(4, SEPARATOR);
     let _ordinal = parts.next()?;
     let _code = parts.next()?;
     let _operators = parts.next()?;
-    let _function = parts.next()?;
-    parts.next()
+    let (head, tail) = parts.next()?.rsplit_once(SEPARATOR)?;
+    // 名前のある関数の外のもの(`{closure#1}`、`{class@anonymous#1}::m`)は、名前の中に区切りの文字を持つ。
+    // 名前のある関数の名前は、数字で始まらない
+    if tail.starts_with(|c: char| c.is_ascii_digit()) {
+        let (path, label) = head.rsplit_once(SEPARATOR)?;
+        return ANONYMOUS_LABELS
+            .iter()
+            .any(|l| label.strip_prefix('{') == Some(*l))
+            .then_some(path);
+    }
+    Some(head)
 }
 
 /// 歩いて見つけた、mutant を作る二項演算子1つ。

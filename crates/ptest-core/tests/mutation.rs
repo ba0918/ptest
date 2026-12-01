@@ -296,6 +296,23 @@ fn ids_are_bounded_and_keep_the_path() {
     }
 }
 
+#[test]
+fn the_path_is_taken_from_ids_of_things_outside_named_functions() {
+    let result = list_at(
+        "<?php\n$f = function ($a) { return $a + 1; };\n$o = new class { function m($a) { return $a * 2; } };\n",
+        "src/x.php",
+    );
+    assert_eq!(result.mutants.len(), 2, "{:?}", result.mutants);
+    for mutant in &result.mutants {
+        assert_eq!(
+            ptest_core::mutation::path_of_id(&mutant.id),
+            Some("src/x.php"),
+            "{}",
+            mutant.id
+        );
+    }
+}
+
 fn function<'a>(result: &'a Mutations, name: &str) -> &'a ptest_core::mutation::Function {
     result
         .functions
