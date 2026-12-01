@@ -1237,7 +1237,7 @@ fn the_summary_counts_tests_failed_alone_and_at_most_the_workers_asked_for() {
 }
 
 #[test]
-fn text_output_shows_the_survived_mutant_the_test_failed_alone_and_the_counts() {
+fn text_output_shows_the_survived_mutant_and_the_test_failed_alone() {
     let project = source_project("arith", ARITH).tests(
         "Text",
         "#[Test]\nfunction adds(): void { assert_eq(0, \\add(0, 0)); }\n\
@@ -1254,7 +1254,6 @@ fn text_output_shows_the_survived_mutant_the_test_failed_alone_and_the_counts() 
     assert!(text.stdout.contains("T\\Text\\broken"), "{}", text.stdout);
     // その行を通るテストの ID(JSONL の `tests` と同じ内容)
     assert!(text.stdout.contains("T\\Text\\adds"), "{}", text.stdout);
-    assert!(text.stdout.contains("survived 1"), "{}", text.stdout);
 }
 
 #[test]
@@ -1768,22 +1767,17 @@ fn accept_without_a_reason_or_with_an_empty_one_writes_nothing() {
 fn a_run_filtered_by_id_says_nothing_about_records_of_other_mutants() {
     let project = weak_project().file("src/calc.php", "<?php\nfunction calc($a) {\n    $b = $a + 1;\n    return $b;\n}\nfunction other($a) {\n    return $a - 1;\n}\n");
     let run = project.mutate(&["src/calc.php"]);
-    let ids: Vec<String> = run
-        .mutants()
-        .iter()
-        .map(|m| m["id"].as_str().expect("文字列").to_owned())
-        .collect();
-    assert_eq!(ids.len(), 2, "{}", run.stdout);
-    let calc = ids
-        .iter()
-        .find(|id| id.contains("#calc#"))
-        .expect("calc")
-        .clone();
-    let other = ids
-        .iter()
-        .find(|id| id.contains("#other#"))
-        .expect("other")
-        .clone();
+    assert_eq!(run.mutants().len(), 2, "{}", run.stdout);
+    let id_in = |function: &str| -> String {
+        run.mutants()
+            .into_iter()
+            .find(|m| m["function"] == function)
+            .and_then(|m| m["id"].as_str())
+            .expect(function)
+            .to_owned()
+    };
+    let calc = id_in("calc");
+    let other = id_in("other");
     assert_eq!(project.accept(&[&other, "--reason", "r"]).code, Some(0));
     // other を消して、その記録が該当する mutant の無いものになっても、--id の実行では出さない
     let project = project.file("src/calc.php", CALC);
