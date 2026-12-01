@@ -297,6 +297,19 @@ fn ids_are_bounded_and_keep_the_path() {
 }
 
 #[test]
+fn hooks_of_promoted_properties_are_named_after_their_property() {
+    let result = list(
+        "<?php\nclass P {\n    public function __construct(\n        public int $a { set { $this->a = $value + 1; } },\n        public int $b { set { $this->b = $value - 1; } },\n    ) {}\n}\n",
+    );
+    let names: Vec<(&str, &str)> = result
+        .mutants
+        .iter()
+        .map(|m| (m.operator.as_str(), m.function.as_str()))
+        .collect();
+    assert_eq!(names, [("+", "P::$a::set"), ("-", "P::$b::set")]);
+}
+
+#[test]
 fn the_path_is_taken_from_ids_of_things_outside_named_functions() {
     let result = list_at(
         "<?php\n$f = function ($a) { return $a + 1; };\n$o = new class { function m($a) { return $a * 2; } };\n",

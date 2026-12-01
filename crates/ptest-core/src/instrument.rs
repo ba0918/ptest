@@ -1026,7 +1026,12 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
     fn visit_param(&mut self, param: &Param<'arena, 'src>) -> ControlFlow<TooDeep> {
         // 既定値は定数式
         self.constant += 1;
+        // コンストラクタで宣言するプロパティのフックは、その引数の名前のプロパティのもの
+        let outer = self
+            .property
+            .replace(param.name.as_str().unwrap_or_default().to_owned());
         let result = walk_param(self, param);
+        self.property = outer;
         self.constant -= 1;
         result
     }
