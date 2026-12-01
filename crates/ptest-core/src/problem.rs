@@ -85,3 +85,50 @@ impl Problem {
         }
     }
 }
+
+/// 資源の制限で php を起動できなかったときに、設定の php の代わりに確認を勧めること。
+pub const RESOURCE_LIMIT_HINT: &str =
+    "メモリやプロセスの資源の制限(ulimit など)を確認してください。";
+
+/// Linux の errno。本体は libc に依存しないので、値で持つ。
+const EAGAIN: i32 = 11;
+const ENOMEM: i32 = 12;
+const ENFILE: i32 = 23;
+const EMFILE: i32 = 24;
+
+/// `error` が、設定の誤りではなく、資源の制限(プロセスの数、メモリ、開けるファイルの数)で起きたか。
+/// これらは `ErrorKind` では見分けられないものがある(EMFILE、ENFILE)ので、errno で見分ける。
+pub fn is_resource_limit(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(EAGAIN | ENOMEM | ENFILE | EMFILE)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Error;
+
+    #[test]
+    fn process_memory_and_open_file_limits_are_resource_limits() {
+        for errno in [EAGAIN, ENOMEM, ENFILE, EMFILE] {
+            assert!(
+                is_resource_limit(&Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_command_or_permission_is_not_a_resource_limit() {
+        // ENOENT、EACCES
+        for errno in [2, 13] {
+            assert!(
+                !is_resource_limit(&Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+        assert!(!is_resource_limit(&Error::other("not from the OS")));
+    }
+}

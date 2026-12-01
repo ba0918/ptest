@@ -4,10 +4,11 @@
 //! か)、そのバージョン、スレッド対応版(ZTS)か、CLI の php か、CLI で OPcache が有効か。php は拡張の読み込み
 //! の失敗を終了コードで知らせないので、起動した php の中で `extension_loaded()` を見る。
 
+use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::problem::{Problem, ProblemKind, bytes_text};
+use crate::problem::{Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit};
 
 /// 拡張のヘッダ。バージョンを書く場所は、ここだけである。
 const HEADER: &str = include_str!("../../../ext/php_ptest.h");
@@ -130,11 +131,7 @@ fn ask(php: &str, root: &Path, load: bool) -> Result<Answer, Vec<Problem>> {
         .current_dir(root)
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| {
-            vec![problem(format!(
-                "ptest の拡張を確かめるために、設定の php のコマンド {php} を起動できません({error})。"
-            ))]
-        })?;
+        .map_err(|error| vec![spawn_problem(php, &error)])?;
     parse(&output.stdout).ok_or_else(|| {
         let mut text = output.stdout.clone();
         text.extend_from_slice(&output.stderr);
@@ -144,6 +141,19 @@ fn ask(php: &str, root: &Path, load: bool) -> Result<Answer, Vec<Problem>> {
             bytes_text(text.trim_ascii())
         ))]
     })
+}
+
+/// 拡張を確かめるために、設定の `php` のコマンドを起動できなかった問題。資源の制限で起動できなかったのなら、
+/// 設定の誤りと思わせないように、制限の確認を勧める。
+fn spawn_problem(php: &str, error: &io::Error) -> Problem {
+    let hint = if is_resource_limit(error) {
+        RESOURCE_LIMIT_HINT
+    } else {
+        ""
+    };
+    problem(format!(
+        "ptest の拡張を確かめるために、設定の php のコマンド {php} を起動できません({error})。{hint}"
+    ))
 }
 
 /// 問い合わせの答えを読む。最後の印の後に、欄が足りていなければ `None`。
@@ -170,6 +180,39 @@ fn parse(stdout: &[u8]) -> Option<Answer> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn php_that_cannot_start_for_a_resource_limit_points_at_the_limit() {
+        // EAGAIN(プロセスの数の制限)、EMFILE(開けるファイルの数の制限)
+        for errno in [11, 24] {
+            let error = io::Error::from_raw_os_error(errno);
+
+            let problem = spawn_problem("php", &error);
+
+            assert_eq!(problem.kind, ProblemKind::Extension);
+            assert_eq!(
+                problem.message,
+                format!(
+                    "ptest の拡張を確かめるために、設定の php のコマンド php を起動できません({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn php_that_cannot_start_because_it_is_missing_is_told_as_before() {
+        let error = io::Error::from_raw_os_error(2);
+
+        let problem = spawn_problem("php", &error);
+
+        assert_eq!(problem.kind, ProblemKind::Extension);
+        assert_eq!(
+            problem.message,
+            format!(
+                "ptest の拡張を確かめるために、設定の php のコマンド php を起動できません({error})。"
+            )
+        );
+    }
 
     /// 検査のためのコマンド(`tests/fixtures/php/`)。検査の中でスクリプトを書いてすぐ実行すると、同時に動く
     /// 他の検査が起動したプロセスに書き込みのファイルが引き継がれ、実行に失敗することがある(ETXTBSY)。
