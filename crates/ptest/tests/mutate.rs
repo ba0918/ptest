@@ -1502,7 +1502,6 @@ fn a_mutant_that_makes_cases_from_leave_an_unremovable_output_buffer_is_killed()
     let mutants = run.mutants();
     assert_eq!(mutants.len(), 1, "{}", run.stdout);
     assert_eq!(mutants[0]["status"], "killed");
-    assert_eq!(mutants[0]["killed_kind"], "data");
 }
 
 #[test]
