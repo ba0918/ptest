@@ -7,8 +7,9 @@ use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
-    Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind, Name,
-    NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind, UseKind,
+    Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
+    Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind,
+    UseKind,
 };
 use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
@@ -252,6 +253,30 @@ impl Instrumenter {
         instrument_here(source, syntax, keys).map_err(InstrumentError::Syntax)
     }
 
+    /// [`instrument_mutating`] と同じ計装を、このスレッドの上で行う。
+    pub fn instrument_mutating(
+        &self,
+        source: &[u8],
+        syntax: SyntaxVersion,
+        keys: &FileKeys,
+        path: &str,
+        first: u32,
+    ) -> Result<MutationInstrumented, InstrumentError> {
+        let lines = line_count(source);
+        if lines > u64::from(keys.lines) {
+            return Err(InstrumentError::KeyRange {
+                lines,
+                reserved: keys.lines,
+            });
+        }
+        let (instrumented, found) = instrument_walking(source, syntax, keys, Some(first))
+            .map_err(InstrumentError::Syntax)?;
+        Ok(MutationInstrumented {
+            instrumented,
+            mutations: crate::mutation::build(source, path, &found),
+        })
+    }
+
     /// [`crate::mutation::mutations`] と同じ一覧を、このスレッドの上で作る。
     pub fn mutations(
         &self,
@@ -269,10 +294,22 @@ fn instrument_here(
     syntax: SyntaxVersion,
     keys: &FileKeys,
 ) -> Result<Instrumented, SyntaxError> {
+    Ok(instrument_walking(source, syntax, keys, None)?.0)
+}
+
+/// 計装する。`switching` が `Some(最初の番号)` なら、mutant の切り替えも埋め込む。歩いて見つけた mutant の
+/// 場所と関数も返す。
+fn instrument_walking(
+    source: &[u8],
+    syntax: SyntaxVersion,
+    keys: &FileKeys,
+    switching: Option<u32>,
+) -> Result<(Instrumented, Found), SyntaxError> {
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
     let result = parse(&arena, &text, syntax)?;
     let mut walker = Walker::new(&text, &result.source_map);
+    walker.switching = switching;
     if let ControlFlow::Break(TooDeep { offset }) = walker.statements(&result.program.stmts) {
         return Err(too_deep(line_of(&result.source_map, offset)));
     }
@@ -287,22 +324,25 @@ fn instrument_here(
         .iter()
         .any(|stmt| matches!(stmt.kind, StmtKind::HaltCompiler(_)));
     if halts || walker.ticks {
-        return Ok(Instrumented {
+        let unchanged = Instrumented {
             source: source.to_vec(),
             lines: Vec::new(),
-        });
+        };
+        return Ok((unchanged, Found::default()));
     }
     let Walker {
         mut insertions,
         mut recorded,
+        found,
         ..
     } = walker;
     recorded.sort_unstable();
     recorded.dedup();
-    Ok(Instrumented {
+    let instrumented = Instrumented {
         source: apply(source, &mut insertions, keys),
         lines: recorded,
-    })
+    };
+    Ok((instrumented, found))
 }
 
 /// `source` の、mutant を作る二項演算子と関数([`crate::mutation`])。計装しないファイル(`declare(ticks=...)`
@@ -355,6 +395,7 @@ impl<'a> Walker<'a> {
             named: false,
             anonymous: [0; 3],
             found: Found::default(),
+            switching: None,
         }
     }
 }
@@ -382,12 +423,33 @@ enum Insertion {
     Record(u32),
     /// 波括弧の無い本体の終わり。`terminate` なら、本体が `;` でなく `?>` で終わっているので `;` を足す。
     Close { terminate: bool },
+    /// mutant の切り替えで包む被演算子(長さ `length`)の始まり。`number` は mutant の番号(0 はどれでもない)。
+    SwitchOpen { number: u32, length: u32 },
+    /// mutant の切り替えで包む被演算子(長さ `length`)の終わり。
+    SwitchClose { length: u32 },
+}
+
+impl Insertion {
+    /// 同じ位置に埋め込むものの順番。包む被演算子の終わりは、文の埋め込みより前で、内側のものから。包む
+    /// 被演算子の始まりは、文の埋め込みより後ろで、外側のものから。文の埋め込みどうしは、足した順。
+    fn order(&self) -> (u8, u32) {
+        match *self {
+            Insertion::SwitchClose { length } => (0, length),
+            Insertion::Open | Insertion::Record(_) | Insertion::Close { .. } => (1, 0),
+            Insertion::SwitchOpen { length, .. } => (2, u32::MAX - length),
+        }
+    }
+}
+
+/// mutant の切り替えで被演算子を包む呼び出しの始まり。改行を含まない。
+pub fn switch_call(number: u32) -> String {
+    format!("\\{RECORD_CLASS}::m({number}, ")
 }
 
 /// `insertions` を位置の順(同じ位置なら足した順)に `source` に埋め込む。
 /// 記録のキーは `keys` から取る(行が範囲の中にあることは、呼び出し側が確かめてある)。
 fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) -> Vec<u8> {
-    insertions.sort_by_key(|&(offset, _)| offset);
+    insertions.sort_by_key(|&(offset, insertion)| (offset, insertion.order()));
     let mut out = Vec::with_capacity(source.len() + insertions.len() * 48);
     let mut copied = 0;
     for &(offset, insertion) in insertions.iter() {
@@ -406,6 +468,10 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) ->
                 }
                 out.push(b'}');
             }
+            Insertion::SwitchOpen { number, .. } => {
+                out.extend_from_slice(switch_call(number).as_bytes());
+            }
+            Insertion::SwitchClose { .. } => out.push(b')'),
         }
     }
     out.extend_from_slice(&source[copied..]);
@@ -456,6 +522,8 @@ struct Walker<'a> {
     /// 名前のある関数の外の、クロージャ、アロー関数、無名クラスの数。
     anonymous: [u32; 3],
     found: Found,
+    /// mutant の切り替えを埋め込むなら、次の mutant の番号。
+    switching: Option<u32>,
 }
 
 impl Walker<'_> {
@@ -819,8 +887,23 @@ impl Walker<'_> {
             let ExprKind::Binary(binary) = &node.kind else {
                 continue;
             };
-            if replacements(binary.op).is_none() {
+            let Some((_, replaced)) = replacements(binary.op) else {
                 continue;
+            };
+            if let Some(number) = self.switching {
+                self.switching = Some(number + replaced.len() as u32);
+                self.wrap(binary.right, number);
+                // php は、左が false、true、null の定数の `==` などを、別の命令にコンパイルする
+                let equality = matches!(
+                    binary.op,
+                    BinaryOp::Equal
+                        | BinaryOp::NotEqual
+                        | BinaryOp::Identical
+                        | BinaryOp::NotIdentical
+                );
+                if equality && !matches!(binary.left.kind, ExprKind::Variable(_)) {
+                    self.wrap(binary.left, 0);
+                }
             }
             self.found.sites.push(Site {
                 op: binary.op,
@@ -831,6 +914,15 @@ impl Walker<'_> {
                 right: (binary.right.span.start, binary.right.span.end),
             });
         }
+    }
+
+    /// 被演算子 `operand` を、番号 `number` の切り替えの呼び出しで包む。
+    fn wrap(&mut self, operand: &Expr<'_, '_>, number: u32) {
+        let length = operand.span.end - operand.span.start;
+        self.insertions
+            .push((operand.span.start, Insertion::SwitchOpen { number, length }));
+        self.insertions
+            .push((operand.span.end, Insertion::SwitchClose { length }));
     }
 
     /// 関数、メソッド、クロージャ、プロパティフックの本体の中を歩く。
@@ -995,4 +1087,27 @@ fn attributes_start(attributes: &[Attribute<'_, '_>], start: u32) -> u32 {
         .iter()
         .map(|attribute| attribute.span.start)
         .fold(start, u32::min)
+}
+
+/// `ptest mutate` のための計装の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationInstrumented {
+    /// 通過記録と mutant の切り替えの両方を埋め込んだソースと、通過記録を置いた行。
+    pub instrumented: Instrumented,
+    /// mutant と関数の一覧。mutant の番号は、`first` から、一覧の順に1つずつ増える。
+    pub mutations: crate::mutation::Mutations,
+}
+
+/// `source` に、通過記録と mutant の切り替えの両方を埋め込む。
+pub fn instrument_mutating(
+    source: &[u8],
+    syntax: SyntaxVersion,
+    keys: &FileKeys,
+    path: &str,
+    first: u32,
+) -> Result<MutationInstrumented, InstrumentError> {
+    with_instrumenter(|instrumenter| {
+        instrumenter.instrument_mutating(source, syntax, keys, path, first)
+    })
+    .map_err(|error| InstrumentError::Thread(error.to_string()))?
 }

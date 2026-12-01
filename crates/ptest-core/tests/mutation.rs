@@ -342,3 +342,131 @@ fn files_with_ticks_or_halt_compiler_have_no_mutant() {
     assert!(list(ticks).mutants.is_empty());
     assert!(list(halt).mutants.is_empty());
 }
+
+// ---- 切り替えを埋め込む計装 ----
+
+fn mutating(source: &str, first: u32) -> ptest_core::instrument::MutationInstrumented {
+    let keys = KeySpace::new()
+        .reserve(line_count(source.as_bytes()))
+        .expect("予約できる");
+    ptest_core::instrument::instrument_mutating(
+        source.as_bytes(),
+        SyntaxVersion::Php85,
+        &keys,
+        "src/a.php",
+        first,
+    )
+    .unwrap_or_else(|error| panic!("計装できる: {error:?}"))
+}
+
+/// `\Ptest\Internal\Coverage::m(<番号>,` の番号を、書かれた順に。
+fn switch_numbers(text: &str) -> Vec<u32> {
+    let marker = "\\Ptest\\Internal\\Coverage::m(";
+    text.match_indices(marker)
+        .map(|(at, _)| {
+            let rest = &text[at + marker.len()..];
+            rest[..rest.find(',').expect("番号の後に , がある")]
+                .trim()
+                .parse()
+                .expect("番号は整数")
+        })
+        .collect()
+}
+
+fn lints(bytes: &[u8]) {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let path = dir.path().join("input.php");
+    std::fs::write(&path, bytes).expect("書ける");
+    let output = std::process::Command::new("php")
+        .args(["-n", "-l"])
+        .arg(&path)
+        .output()
+        .expect("php を起動できる");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(bytes)
+    );
+}
+
+/// 各行の、最初の空白でない文字までの元の中身が、同じ行の先頭に残っている(足したものは後ろに入る)。
+fn assert_same_lines(original: &str, result: &str) {
+    let a: Vec<&str> = original.split('\n').collect();
+    let b: Vec<&str> = result.split('\n').collect();
+    assert_eq!(a.len(), b.len(), "行数が変わった:\n{result}");
+    for (before, after) in a.iter().zip(&b) {
+        let mut rest = after.chars();
+        assert!(
+            before.chars().all(|c| rest.any(|d| d == c)),
+            "行の中身が変わった:\n{before}\n{after}"
+        );
+    }
+}
+
+const SAMPLE: &str = "<?php
+function f($a, $b, $c) {
+    if ($a
+        > $b
+        && $c) {
+        return $a
+            + ($b * $c)
+            - f($a, $b,
+                $c);
+    }
+    $s = \"v{$a[$b + 1]}\";
+    $t = foo() == $c and $a === 1;
+    if ($a) return $b % 2;
+    return $a <= 1 || $b != 2;
+}
+";
+
+#[test]
+fn switching_keeps_the_lines_and_compiles() {
+    let result = mutating(SAMPLE, 1);
+    let text = String::from_utf8(result.instrumented.source.clone()).expect("UTF-8");
+    assert_same_lines(SAMPLE, &text);
+    lints(&result.instrumented.source);
+}
+
+#[test]
+fn every_operator_gets_one_switch_numbered_by_its_first_mutant() {
+    let result = mutating(SAMPLE, 10);
+    let text = String::from_utf8(result.instrumented.source.clone()).expect("UTF-8");
+    let mut numbers: Vec<u32> = switch_numbers(&text)
+        .into_iter()
+        .filter(|&n| n > 0)
+        .collect();
+    numbers.sort_unstable();
+    // 置き換えが2つある演算子は、番号を2つ取り、1つめの番号を切り替えに書く
+    let mut expected = Vec::new();
+    let mut number = 10;
+    let mut index = 0;
+    let mutants = &result.mutations.mutants;
+    while index < mutants.len() {
+        expected.push(number);
+        let width = if index + 1 < mutants.len()
+            && mutants[index + 1].id != mutants[index].id
+            && mutants[index + 1].operator == mutants[index].operator
+            && mutants[index + 1].line == mutants[index].line
+            && ["<", "<=", ">", ">="].contains(&mutants[index].operator.as_str())
+        {
+            2
+        } else {
+            1
+        };
+        number += width;
+        index += width as usize;
+    }
+    assert_eq!(numbers, expected);
+    assert_eq!(result.mutations, list(SAMPLE));
+}
+
+#[test]
+fn switching_does_not_change_the_lines_of_the_records() {
+    let keys = KeySpace::new()
+        .reserve(line_count(SAMPLE.as_bytes()))
+        .expect("予約できる");
+    let plain = instrument(SAMPLE.as_bytes(), SyntaxVersion::Php85, &keys).expect("計装できる");
+    assert_eq!(mutating(SAMPLE, 1).instrumented.lines, plain.lines);
+}
