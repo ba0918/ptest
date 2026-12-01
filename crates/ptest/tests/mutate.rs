@@ -2088,6 +2088,7 @@ impl Server {
 }
 
 /// `add()` の mutant が killed になり、準備ファイルが `server` への接続を開いたままにするプロジェクト。
+/// テストを実行した子は、目印 `child-<pid>` を作る。
 fn connecting_project(server: &Server, config: &str) -> Project {
     source_project("arith", ARITH)
         .file(
@@ -2103,7 +2104,7 @@ fn connecting_project(server: &Server, config: &str) -> Project {
         )
         .tests(
             "Conn",
-            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+            &format!("#[Test]\nfunction adds(): void {{ {MARK_CHILD} assert_eq(5, \\add(2, 3)); }}\n"),
         )
 }
 
@@ -2117,13 +2118,8 @@ fn a_connection_the_bootstrap_leaves_open_stops_the_run_before_any_mutant() {
     let message = error["message"].as_str().expect("文字列");
     assert!(message.contains("tests/bootstrap.php"), "{message}");
     assert!(message.contains('1'), "{message}");
-    assert!(
-        !run.mutants()
-            .iter()
-            .any(|m| m["status"] == "killed" || m["status"] == "survived"),
-        "{}",
-        run.stdout
-    );
+    // 確認は最初の fork の前に行うので、テストを実行した子は(mutant を有効にした子も)1つも無い
+    assert!(marks_named(&project, "child-").is_empty());
 }
 
 #[test]
