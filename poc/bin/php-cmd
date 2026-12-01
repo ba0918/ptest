@@ -10,6 +10,7 @@
 #   fork    plain + pcntl
 #   fork-noopcache  fork から OPcache を CLI で無効にしたもの(opcache.enable_cli=0。製品の php ワーカーと同じ)
 #   db      plain + pcntl + PDO + pdo_sqlite + pdo_pgsql
+#   db-posix  db + posix(DB と fork の追加の観察で、子が自分に SIGKILL を送るのに使う)
 #
 # 拡張の絶対パスは、この環境の php が読む追加の ini ファイルから実行時に読み取る。
 # gmp と bcmath はどの条件でも読み込まない(brick/math に PHP 実装の計算を使わせるため)。
@@ -17,7 +18,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cond="${1:?条件名を指定する: plain | pcov | xdebug | fork | fork-noopcache | db}"
+cond="${1:?条件名を指定する: plain | pcov | xdebug | fork | fork-noopcache | db | db-posix}"
 pcov_dir="${2:-$here/vendor/brick/math/src}"
 
 scan_dir="$(php --ini | sed -n 's/^Scan for additional .ini files in: *//p' | tr -d '"')"
@@ -48,6 +49,11 @@ case "$cond" in
     db)
         args+=(-d "extension=$(ext_path pcntl)" -d "extension=$(ext_path pdo)"
                -d "extension=$(ext_path pdo_sqlite)" -d "extension=$(ext_path pdo_pgsql)")
+        ;;
+    db-posix)
+        args+=(-d "extension=$(ext_path pcntl)" -d "extension=$(ext_path pdo)"
+               -d "extension=$(ext_path pdo_sqlite)" -d "extension=$(ext_path pdo_pgsql)"
+               -d "extension=$(ext_path posix)")
         ;;
     *)
         echo "未知の条件: $cond" >&2
