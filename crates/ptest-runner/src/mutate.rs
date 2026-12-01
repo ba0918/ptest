@@ -21,6 +21,7 @@ use ptest_core::problem::{
     Location, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit, path_text,
 };
 
+use crate::coverage::unavailable_in_fatal;
 use crate::library;
 use crate::paths::Paths;
 use crate::protocol::{
@@ -1101,6 +1102,11 @@ fn fork(
     loop {
         match parent.fork_run(&shared.listener, mutant, &request, limit) {
             Ok(ran) => {
+                if let Some(message) = unavailable_in_child(shared, &ran) {
+                    shared.abort(unavailable_problem(&shared.paths, &message));
+                    parent.kill();
+                    return None;
+                }
                 if let Some(problem) = protocol_problem(number, unit, &ran) {
                     shared.abort(problem);
                     parent.kill();
@@ -1131,6 +1137,20 @@ fn fork(
             }
         }
     }
+}
+
+/// 結果を返さずに終わった子が、計装済みコードを読めずに止まっていたら、その説明。拡張が標準エラー出力に
+/// 書いた行は別のスレッドが読むので、まだ届いていないことがある。そのときは、子の出力の fatal error で
+/// 見分ける(どちらでも分からなければ、段階の終わりの確認で見つける)。
+fn unavailable_in_child(shared: &Shared<'_>, ran: &ForkRun) -> Option<Vec<u8>> {
+    let output = match &ran.end {
+        ChildEnd::Done => return None,
+        ChildEnd::TimedOut { output } | ChildEnd::Crashed { output, .. } => output,
+    };
+    let reports = &shared.worker.coverage.as_ref()?.reports;
+    reports
+        .unavailable()
+        .or_else(|| unavailable_in_fatal(output))
 }
 
 /// 子の返事が、テストの結果として扱えないもの(`ptest run` なら実行を中止するもの)なら、その問題。本体と

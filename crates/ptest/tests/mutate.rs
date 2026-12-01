@@ -1071,6 +1071,8 @@ fn instrumented_code_deleted_during_the_run_stops_the_run() {
         );
     let run = project.mutate(&["--workers", "1"]);
     run.assert_error("internal");
+    // 読めなかった子のテストは、単独で失敗したテストとして出さない
+    assert!(run.of_type("test").is_empty(), "{}", run.stdout);
 }
 
 // ---- mutant の実行、状態、タイムアウト ----
