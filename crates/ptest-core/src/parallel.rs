@@ -25,6 +25,13 @@ pub fn threads_within_address_space(wanted: usize, stack: u64) -> usize {
     threads_within(wanted, stack, limit, used)
 }
 
+/// このプロセスのアドレス空間の上限(`ulimit -v` の soft limit、バイト)。無制限か読めなければ `None`。
+pub fn address_space_limit_of_this_process() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|text| address_space_limit(&text))
+}
+
 /// [`threads_within_address_space`]。上限 `limit`(バイト。無ければ `None`)と、今使っている `used` から。
 fn threads_within(wanted: usize, stack: u64, limit: Option<u64>, used: u64) -> usize {
     let Some(limit) = limit else {

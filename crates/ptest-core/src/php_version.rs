@@ -1,10 +1,11 @@
 //! 設定の `php` のコマンドに、バージョンと Xdebug の有効なモードを問い合わせ、解析に使う構文バージョンと、
 //! ワーカーの `XDEBUG_MODE` を決める。
 
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crate::problem::{Problem, ProblemKind, bytes_text};
+use crate::problem::{Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit};
 
 /// 1行目にバージョン、2行目に Xdebug の有効なモードをカンマ区切りで出す(Xdebug が無ければ空)。
 const QUERY: &str = "echo PHP_VERSION, \"\\n\", function_exists('xdebug_info') ? implode(',', xdebug_info('mode')) : '';";
@@ -41,18 +42,13 @@ pub fn syntax_version_of(php: &str, root: &Path) -> Result<SyntaxVersion, Proble
 
 /// `php` のコマンドを `root` で1回起動して、バージョンと Xdebug の有効なモードを得る。
 pub fn inspect(php: &str, root: &Path) -> Result<PhpFacts, Problem> {
-    let unavailable = |reason: String| {
-        let message = format!(
-            "設定の php のコマンド {php} が使えません({reason})。PHP 8.5 以降のコマンドを、ptest.toml の php に指定してください。"
-        );
-        Problem::new(ProblemKind::Php, message, Vec::new())
-    };
+    let unavailable = |reason: String| php_problem(php, &reason, CONFIG_HINT);
     let output = Command::new(php)
         .arg("-r")
         .arg(QUERY)
         .current_dir(root)
         .output()
-        .map_err(|error| unavailable(format!("起動できません: {error}")))?;
+        .map_err(|error| spawn_problem(php, &error))?;
     if !output.status.success() {
         return Err(unavailable(format!(
             "バージョンの問い合わせが失敗しました: {}",
@@ -75,6 +71,26 @@ pub fn inspect(php: &str, root: &Path) -> Result<PhpFacts, Problem> {
             version.trim()
         ))),
     }
+}
+
+/// 設定の `php` が使えないときに勧めること。
+const CONFIG_HINT: &str = "PHP 8.5 以降のコマンドを、ptest.toml の php に指定してください。";
+
+/// 設定の `php` のコマンドが使えない問題。`reason` は使えない理由、`hint` は利用者に勧めること。
+fn php_problem(php: &str, reason: &str, hint: &str) -> Problem {
+    let message = format!("設定の php のコマンド {php} が使えません({reason})。{hint}");
+    Problem::new(ProblemKind::Php, message, Vec::new())
+}
+
+/// `php` のコマンドを起動できなかった問題。資源の制限で起動できなかったのなら、設定を直しても起動できない
+/// ので、制限の確認を勧める。
+fn spawn_problem(php: &str, error: &io::Error) -> Problem {
+    let hint = if is_resource_limit(error) {
+        RESOURCE_LIMIT_HINT
+    } else {
+        CONFIG_HINT
+    };
+    php_problem(php, &format!("起動できません: {error}"), hint)
 }
 
 /// 問い合わせの答えを、バージョンと Xdebug の有効なモードに分ける。モードの行が無ければ、モードは空。
@@ -153,6 +169,39 @@ mod tests {
         let problem = syntax_version_of("ptest-no-such-php-command", &here()).unwrap_err();
 
         assert_eq!(problem.kind, ProblemKind::Php);
+    }
+
+    #[test]
+    fn php_that_cannot_start_for_a_resource_limit_points_at_the_limit_not_the_setting() {
+        // EAGAIN(プロセスの数の制限)、EMFILE(開けるファイルの数の制限)
+        for errno in [11, 24] {
+            let error = io::Error::from_raw_os_error(errno);
+
+            let problem = spawn_problem("php", &error);
+
+            assert_eq!(problem.kind, ProblemKind::Php);
+            assert_eq!(
+                problem.message,
+                format!(
+                    "設定の php のコマンド php が使えません(起動できません: {error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn php_that_cannot_start_because_it_is_missing_points_at_the_setting() {
+        let error = io::Error::from_raw_os_error(2);
+
+        let problem = spawn_problem("php", &error);
+
+        assert_eq!(problem.kind, ProblemKind::Php);
+        assert_eq!(
+            problem.message,
+            format!(
+                "設定の php のコマンド php が使えません(起動できません: {error})。PHP 8.5 以降のコマンドを、ptest.toml の php に指定してください。"
+            )
+        );
     }
 
     #[test]

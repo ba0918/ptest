@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ptest_core::coverage::{CoveragePlan, Fingerprint};
 use ptest_core::parallel;
-use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
+use ptest_core::problem::{
+    Location, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit, path_text,
+};
 use ptest_core::xxh64::hex;
 
 use crate::library::PTEST_DIR;
@@ -565,13 +567,7 @@ impl LintFailure {
     fn problem(self, setup: &Setup<'_>, files: &[&Path]) -> Problem {
         match self {
             LintFailure::Broken(problem) => problem,
-            LintFailure::Spawn(error) => Problem::new(
-                ProblemKind::Internal,
-                format!(
-                    "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。ptest.toml の php を確認してください。"
-                ),
-                Vec::new(),
-            ),
+            LintFailure::Spawn(error) => lint_spawn_problem(&error),
             LintFailure::Unfinished {
                 status,
                 signal,
@@ -604,6 +600,23 @@ impl LintFailure {
             }
         }
     }
+}
+
+/// 構文の確認のために php を起動できなかったので、実行を中止する問題。資源の制限で起動できなかったのなら、
+/// 設定を直しても起動できないので、制限の確認を勧める。
+fn lint_spawn_problem(error: &io::Error) -> Problem {
+    let hint = if is_resource_limit(error) {
+        RESOURCE_LIMIT_HINT
+    } else {
+        "ptest.toml の php を確認してください。"
+    };
+    Problem::new(
+        ProblemKind::Internal,
+        format!(
+            "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。{hint}"
+        ),
+        Vec::new(),
+    )
 }
 
 /// `paths` を1回の `php -n -l` で確かめ、ファイルごとに、php がコンパイルできると判定したかと、php が出した
@@ -889,6 +902,39 @@ mod tests {
             tests: Default::default(),
             took: Default::default(),
         }
+    }
+
+    #[test]
+    fn lint_php_that_cannot_start_for_a_resource_limit_points_at_the_limit_not_the_setting() {
+        // EAGAIN(プロセスの数の制限)、EMFILE(開けるファイルの数の制限)
+        for errno in [11, 24] {
+            let error = io::Error::from_raw_os_error(errno);
+
+            let problem = lint_spawn_problem(&error);
+
+            assert_eq!(problem.kind, ProblemKind::Internal);
+            assert_eq!(
+                problem.message,
+                format!(
+                    "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn lint_php_that_cannot_start_because_it_is_missing_points_at_the_setting() {
+        let error = io::Error::from_raw_os_error(2);
+
+        let problem = lint_spawn_problem(&error);
+
+        assert_eq!(problem.kind, ProblemKind::Internal);
+        assert_eq!(
+            problem.message,
+            format!(
+                "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。ptest.toml の php を確認してください。"
+            )
+        );
     }
 
     #[test]

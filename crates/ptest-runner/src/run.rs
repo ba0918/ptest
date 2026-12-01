@@ -12,7 +12,9 @@ use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
-use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
+use ptest_core::problem::{
+    Location, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit, path_text,
+};
 
 use crate::coverage::{self, Reports, Setup};
 use crate::library::{self, PTEST_DIR};
@@ -690,12 +692,18 @@ impl State<'_> {
                 format!("php ワーカー {worker} の返事を読めなかったので、止めました。{during}"),
                 output.clone(),
             ),
-            StopReason::Worker(WorkerError::Spawn(error)) => (
-                format!(
-                    "php ワーカーを起動できません({error})。ptest.toml の php を確認してください。"
-                ),
-                Vec::new(),
-            ),
+            StopReason::Worker(WorkerError::Spawn(error)) => {
+                // 資源の制限で起動できなかったのなら、設定を直しても起動できない
+                let hint = if is_resource_limit(error) {
+                    RESOURCE_LIMIT_HINT
+                } else {
+                    "ptest.toml の php を確認してください。"
+                };
+                (
+                    format!("php ワーカーを起動できません({error})。{hint}"),
+                    Vec::new(),
+                )
+            }
             StopReason::Worker(WorkerError::Thread(error)) => return thread_problem(error),
             StopReason::Worker(WorkerError::Io(error)) => (
                 format!("php ワーカー {worker} と通信できません({error})。{during}"),
@@ -798,8 +806,8 @@ mod tests {
         fn deprecation(&mut self, _deprecation: &Deprecation) {}
     }
 
-    #[test]
-    fn run_stopped_because_a_thread_could_not_be_created_is_the_same_problem() {
+    /// ワーカー 2 が、テストを実行していないときに `reason` で止まったときの問題。
+    fn stopped_problem(reason: StopReason) -> Problem {
         let paths = Paths::new(Path::new("/project"));
         let mut reporter = Silent;
         let state = State {
@@ -821,15 +829,54 @@ mod tests {
         let stopped = Stopped {
             worker: 2,
             running: None,
-            reason: StopReason::Worker(WorkerError::Thread(std::io::Error::from_raw_os_error(11))),
+            reason,
             output: Some(Vec::new()),
         };
+        state.stopped_problem(&[], &stopped)
+    }
 
-        let problem = state.stopped_problem(&[], &stopped);
+    #[test]
+    fn run_stopped_because_a_thread_could_not_be_created_is_the_same_problem() {
+        let problem = stopped_problem(StopReason::Worker(WorkerError::Thread(
+            std::io::Error::from_raw_os_error(11),
+        )));
 
         assert_eq!(
             problem,
             thread_problem(&std::io::Error::from_raw_os_error(11))
+        );
+    }
+
+    #[test]
+    fn worker_that_cannot_start_for_a_resource_limit_points_at_the_limit_not_the_setting() {
+        // EAGAIN(プロセスの数の制限)、EMFILE(開けるファイルの数の制限)
+        for errno in [11, 24] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            let text = error.to_string();
+
+            let problem = stopped_problem(StopReason::Worker(WorkerError::Spawn(error)));
+
+            assert_eq!(problem.kind, ProblemKind::Internal);
+            assert_eq!(
+                problem.message,
+                format!(
+                    "php ワーカーを起動できません({text})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn worker_that_cannot_start_because_php_is_missing_points_at_the_setting() {
+        let error = std::io::Error::from_raw_os_error(2);
+        let text = error.to_string();
+
+        let problem = stopped_problem(StopReason::Worker(WorkerError::Spawn(error)));
+
+        assert_eq!(problem.kind, ProblemKind::Internal);
+        assert_eq!(
+            problem.message,
+            format!("php ワーカーを起動できません({text})。ptest.toml の php を確認してください。")
         );
     }
 
