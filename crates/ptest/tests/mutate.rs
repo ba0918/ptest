@@ -231,10 +231,29 @@ fn filters_by_path_and_id_combine() {
         "src/other.php",
         "<?php\nfunction sub($a, $b) {\n    return $a - $b;\n}\n",
     );
-    // 別のファイルの mutant の ID とパスの組み合わせは、両方を満たす mutant が無い
-    let other = "src/other.php";
-    let run = project.mutate(&[other, "--id", "src/math.php#add#+>-#x#1"]);
-    run.assert_error("filter");
+    let source = fs::read(project.root().join("src/math.php")).expect("読める");
+    let id = ptest_core::mutation::mutations(
+        &source,
+        ptest_core::php_version::SyntaxVersion::Php85,
+        "src/math.php",
+    )
+    .expect("解析できる")
+    .mutants[0]
+        .id
+        .clone();
+    let both = project.mutate(&["src/math.php", "--id", &id]);
+    assert_eq!(both.code, Some(0), "{}{}", both.stdout, both.stderr);
+    assert_eq!(both.summary()["mutants"], 1);
+    let neither = project.mutate(&["src/other.php", "--id", &id]);
+    assert_eq!(
+        neither.code,
+        Some(0),
+        "{}{}",
+        neither.stdout,
+        neither.stderr
+    );
+    assert_eq!(neither.summary()["mutants"], 0);
+    assert_eq!(project.mutate(&["src/other.php"]).summary()["mutants"], 1);
 }
 
 #[test]
