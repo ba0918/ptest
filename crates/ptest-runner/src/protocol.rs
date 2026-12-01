@@ -27,6 +27,18 @@ pub enum Command {
     /// 省いた循環参照の回収が残っていれば、テストの外で行う。このワーカーに配るファイルがもう無いときに
     /// 送る。返事は、組の無い `Result` 1つで、その失敗と出力は、このワーカーの最後のテストの結果に足す。
     Collect,
+    /// `ptest mutate` の親が読み込みの間に通った行の、通過記録を返す。返事は `LoadHits`。
+    LoadHits,
+    /// `ptest mutate` の親に、テスト1件を実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
+    /// 開き、mutant `mutant`(0 なら無し)を有効にしてテストを実行し、その接続に結果と `Done` を返す。親の
+    /// 返事は `Forked` か `ForkFailed`。
+    Fork {
+        token: String,
+        mutant: u64,
+        request: TestRequest,
+    },
+    /// fork した子を回収する(`Forked` の後に1回送る)。返事は `Reaped` か `WaitFailed`。
+    Reap,
     /// 終了する。
     Quit,
 }
@@ -62,6 +74,15 @@ pub enum CasesRequest {
         function: String,
         labels: Vec<Vec<u8>>,
         remaining: Vec<usize>,
+    },
+    /// `ptest mutate` の子で、`#[CasesFrom]` の関数を呼んで組の一覧(`Cases`)だけを返す。テストは実行しない。
+    Provide(String),
+    /// `ptest mutate` の子で、`#[CasesFrom]` の関数をもう1回呼び、組の `[キー]` の中身の並びが `labels` と
+    /// 同じなら `Cases` を返して、組 `case`(`labels` の中での位置)だけを実行する。
+    Pick {
+        function: String,
+        labels: Vec<Vec<u8>>,
+        case: usize,
     },
 }
 
@@ -110,6 +131,30 @@ impl Command {
                 ("cases", cases_value(&request.cases)),
             ]),
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
+            Command::LoadHits => Value::map(vec![("type", Value::str("load_hits"))]),
+            Command::Fork {
+                token,
+                mutant,
+                request,
+            } => Value::map(vec![
+                ("type", Value::str("fork")),
+                ("token", Value::str(token)),
+                (
+                    "mutant",
+                    Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
+                ),
+                ("function", Value::str(&request.function)),
+                (
+                    "before_each",
+                    Value::list(request.before_each.iter().map(Value::str).collect()),
+                ),
+                (
+                    "throws",
+                    request.throws.as_ref().map_or(Value::Null, Value::str),
+                ),
+                ("cases", cases_value(&request.cases)),
+            ]),
+            Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
@@ -152,6 +197,23 @@ fn cases_value(cases: &CasesRequest) -> Value {
             ),
             ("remaining", positions(remaining)),
         ]),
+        CasesRequest::Provide(function) => Value::map(vec![
+            ("kind", Value::str("provide")),
+            ("function", Value::str(function)),
+        ]),
+        CasesRequest::Pick {
+            function,
+            labels,
+            case,
+        } => Value::map(vec![
+            ("kind", Value::str("pick")),
+            ("function", Value::str(function)),
+            (
+                "labels",
+                Value::list(labels.iter().map(Value::str).collect()),
+            ),
+            ("case", Value::Int(i64::try_from(*case).unwrap_or(i64::MAX))),
+        ]),
     }
 }
 
@@ -189,6 +251,19 @@ pub enum Reply {
     /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
     /// 通過記録の置き場が無い)。ワーカーは、この後にテストの結果を返さない。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
+    /// `ptest mutate` の親が、読み込みの間に通った行の通過記録のキー。
+    LoadHits(Vec<u32>),
+    /// `ptest mutate` の親が子を fork した。
+    Forked { pid: i64 },
+    /// fork できなかった。`errno` はその理由。
+    ForkFailed { errno: i64 },
+    /// 親が子を回収した。`exited` は終了コード、`signal` は止めたシグナル(どちらかだけがある)。
+    Reaped {
+        exited: Option<i64>,
+        signal: Option<i64>,
+    },
+    /// 子を回収できなかった。
+    WaitFailed { errno: i64 },
 }
 
 /// テスト1件の結果。
@@ -391,6 +466,35 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
     })
 }
 
+/// 通過記録のキー(1つ4バイト、リトルエンディアン)。無ければ空。
+fn hits(value: &Value) -> Result<Vec<u32>, ProtocolError> {
+    match value.get("hits") {
+        None => Ok(Vec::new()),
+        Some(Value::Str(packed)) if packed.len() % 4 == 0 => Ok(packed
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|key| u32::from_le_bytes(*key))
+            .collect()),
+        Some(_) => Err(invalid("hits")),
+    }
+}
+
+fn int(value: &Value, key: &str) -> Result<i64, ProtocolError> {
+    value
+        .get(key)
+        .and_then(Value::as_int)
+        .ok_or_else(|| invalid(key))
+}
+
+fn optional_int(value: &Value, key: &str) -> Result<Option<i64>, ProtocolError> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Int(n)) => Ok(Some(*n)),
+        Some(_) => Err(invalid(key)),
+    }
+}
+
 impl Reply {
     pub fn from_value(value: &Value) -> Result<Reply, ProtocolError> {
         let kind = bytes(value, "type")?;
@@ -463,19 +567,24 @@ impl Reply {
                         None => false,
                         Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
                     },
-                    hits: match value.get("hits") {
-                        None => Vec::new(),
-                        Some(Value::Str(packed)) if packed.len() % 4 == 0 => packed
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|key| u32::from_le_bytes(*key))
-                            .collect(),
-                        Some(_) => return Err(invalid("hits")),
-                    },
+                    hits: hits(value)?,
                 }))
             }
             b"done" => Ok(Reply::Done),
+            b"load_hits" => Ok(Reply::LoadHits(hits(value)?)),
+            b"forked" => Ok(Reply::Forked {
+                pid: int(value, "pid")?,
+            }),
+            b"fork_failed" => Ok(Reply::ForkFailed {
+                errno: int(value, "errno")?,
+            }),
+            b"wait_failed" => Ok(Reply::WaitFailed {
+                errno: int(value, "errno")?,
+            }),
+            b"reaped" => Ok(Reply::Reaped {
+                exited: optional_int(value, "exited")?,
+                signal: optional_int(value, "signal")?,
+            }),
             b"mismatch" => Ok(Reply::Mismatch {
                 message: bytes(value, "message")?,
             }),

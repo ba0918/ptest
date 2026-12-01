@@ -428,3 +428,64 @@ pub fn mutate_summary_text(summary: &MutateSummary) -> String {
         summary.workers
     )
 }
+
+/// `ptest mutate` の mutant 1件(出力に使う形)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MutantLine {
+    pub id: String,
+    /// JSONL の `status` の値。
+    pub status: &'static str,
+    pub file: String,
+    pub line: u32,
+    pub function: String,
+    pub original: String,
+    pub replacement: String,
+    /// その行を通るテストの ID の、先頭から10件まで。
+    pub tests: Vec<String>,
+    pub tests_total: usize,
+    pub also_in_load: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed_kind: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct MutantJson<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    #[serde(flatten)]
+    mutant: &'a MutantLine,
+}
+
+/// mutant 1件の JSONL の行(改行なし)。
+pub fn mutant_line(mutant: &MutantLine) -> String {
+    let line = MutantJson {
+        line_type: "mutant",
+        mutant,
+    };
+    serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+}
+
+/// mutant 1件の text の行。
+pub fn mutant_text(mutant: &MutantLine) -> String {
+    let mut text = format!(
+        "{} {} ({}:{} {})\n  {} -> {}\n  tests: {}",
+        mutant.status,
+        mutant.id,
+        mutant.file,
+        mutant.line,
+        mutant.function,
+        mutant.original,
+        mutant.replacement,
+        mutant.tests_total
+    );
+    if mutant.also_in_load {
+        text.push_str(", also run while loading");
+    }
+    if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
+        text.push_str(&format!(", killed by {by} ({kind})"));
+    }
+    text.push('\n');
+    text
+}

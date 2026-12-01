@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use args::{Command, Format, ListArgs, MutateArgs, RunArgs};
 use ptest_core::problem::{Problem, ProblemKind};
+use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
 use ptest_runner::worker::OutputSink;
 
@@ -136,17 +137,131 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
-    let summary = output::MutateSummary {
-        mutants: chosen.len(),
-        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        ..output::MutateSummary::default()
+    let mut reporter = MutateOutput {
+        format: args.format,
+        verbose: args.verbose,
+        plan: &plan.coverage,
+        chosen: &chosen,
+        summary: output::MutateSummary {
+            mutants: chosen.len(),
+            ..output::MutateSummary::default()
+        },
     };
+    // 対象の mutant が0件なら、単独での実行もしない
+    if !chosen.is_empty() {
+        let options = MutateOptions {
+            root: &root,
+            config: &plan.config,
+            php: &plan.php,
+            workers: args.workers.unwrap_or(plan.config.workers),
+            output: Arc::new(StderrSink),
+            plan: &plan.coverage,
+            process: prepared.process,
+            chosen: &chosen,
+        };
+        match mutate::run(&options, &plan.files, &mut reporter) {
+            Ok(ran) => {
+                reporter.summary.tests_failed_alone = ran.tests_failed_alone;
+                reporter.summary.workers = ran.workers;
+            }
+            Err(problem) => {
+                report_problems(&[problem], args.format);
+                return ExitCode::from(EXIT_PRE_RUN_ERROR);
+            }
+        }
+    }
+    let mut summary = reporter.summary;
+    summary.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let out = match args.format {
         Format::Jsonl => output::mutate_summary_line(&summary) + "\n",
         Format::Text => output::mutate_summary_text(&summary),
     };
     write_all(&mut std::io::stdout().lock(), &out);
-    ExitCode::SUCCESS
+    if summary.survived > 0 || summary.tests_failed_alone > 0 {
+        ExitCode::from(EXIT_TEST_FAILED)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// `ptest mutate` の結果を、分かった時点で出し、状態ごとに数える。
+struct MutateOutput<'a> {
+    format: Format,
+    verbose: bool,
+    plan: &'a ptest_core::coverage::CoveragePlan,
+    chosen: &'a [ptest_core::mutation::Chosen],
+    summary: output::MutateSummary,
+}
+
+/// 出力の `tests` に入れるテストの ID の数の上限。
+const MUTANT_TESTS_SHOWN: usize = 10;
+
+impl MutateReporter for MutateOutput<'_> {
+    fn failed_alone(&mut self, outcome: &TestOutcome) {
+        let text = match self.format {
+            Format::Jsonl => output::run_test_line(outcome) + "\n",
+            Format::Text => output::failed_test_text(outcome) + "\n",
+        };
+        write_all(&mut std::io::stdout().lock(), &text);
+    }
+
+    fn mutant(&mut self, outcome: &MutantOutcome) {
+        let status = match outcome.status {
+            MutantStatus::Killed => {
+                self.summary.killed += 1;
+                "killed"
+            }
+            MutantStatus::Survived => {
+                self.summary.survived += 1;
+                "survived"
+            }
+            MutantStatus::ExcludedTests => {
+                self.summary.excluded_tests += 1;
+                "excluded_tests"
+            }
+            MutantStatus::LoadOnly => {
+                self.summary.load_only += 1;
+                "load_only"
+            }
+            MutantStatus::NoTests => {
+                self.summary.no_tests += 1;
+                "no_tests"
+            }
+        };
+        if outcome.status == MutantStatus::Killed && !self.verbose {
+            return;
+        }
+        let chosen = self.chosen[outcome.chosen];
+        let target = &self.plan.targets[chosen.target];
+        let Some((mutations, _)) = &target.mutations else {
+            return;
+        };
+        let mutant = &mutations.mutants[chosen.mutant];
+        let line = output::MutantLine {
+            id: mutant.id.clone(),
+            status,
+            file: ptest_core::problem::path_text(&target.path),
+            line: mutant.line,
+            function: mutant.function.clone(),
+            original: mutant.original.clone(),
+            replacement: mutant.replacement.clone(),
+            tests: outcome
+                .tests
+                .iter()
+                .take(MUTANT_TESTS_SHOWN)
+                .cloned()
+                .collect(),
+            tests_total: outcome.tests.len(),
+            also_in_load: outcome.also_in_load,
+            killed_by: outcome.killed_by.as_ref().map(|(id, _)| id.clone()),
+            killed_kind: outcome.killed_by.as_ref().map(|(_, kind)| *kind),
+        };
+        let text = match self.format {
+            Format::Jsonl => output::mutant_line(&line) + "\n",
+            Format::Text => output::mutant_text(&line),
+        };
+        write_all(&mut std::io::stdout().lock(), &text);
+    }
 }
 
 fn run_run(args: &RunArgs) -> ExitCode {

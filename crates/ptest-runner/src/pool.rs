@@ -771,7 +771,12 @@ impl Driver<'_> {
                 | Reply::Done
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
-                | Reply::Notice(_)),
+                | Reply::Notice(_)
+                | Reply::LoadHits(_)
+                | Reply::Forked { .. }
+                | Reply::ForkFailed { .. }
+                | Reply::Reaped { .. }
+                | Reply::WaitFailed { .. }),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -1024,7 +1029,12 @@ impl Driver<'_> {
                     | Reply::Done
                     | Reply::Mismatch { .. }
                     | Reply::Unrecoverable { .. }
-                    | Reply::Notice(_)),
+                    | Reply::Notice(_)
+                    | Reply::LoadHits(_)
+                    | Reply::Forked { .. }
+                    | Reply::ForkFailed { .. }
+                    | Reply::Reaped { .. }
+                    | Reply::WaitFailed { .. }),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1415,7 +1425,12 @@ impl Driver<'_> {
                 | Reply::Ready
                 | Reply::Loaded
                 | Reply::LoadFailed { .. }
-                | Reply::Notice(_)) => {
+                | Reply::Notice(_)
+                | Reply::LoadHits(_)
+                | Reply::Forked { .. }
+                | Reply::ForkFailed { .. }
+                | Reply::Reaped { .. }
+                | Reply::WaitFailed { .. }) => {
                     return Err(self.unexpected(Some(running(progress)), &reply));
                 }
             }
@@ -1600,7 +1615,10 @@ enum Lost {
 impl Progress {
     fn new(cases: &CasesRequest) -> Progress {
         let (source, pending, phase) = match cases {
-            CasesRequest::None => (Source::None, VecDeque::from([None]), Phase::Requested),
+            // `Provide` と `Pick` は `ptest mutate` の子だけに送るもので、ここには来ない
+            CasesRequest::None | CasesRequest::Provide(_) | CasesRequest::Pick { .. } => {
+                (Source::None, VecDeque::from([None]), Phase::Requested)
+            }
             CasesRequest::Listed { labels, selected } => (
                 Source::Listed {
                     labels: labels.clone(),

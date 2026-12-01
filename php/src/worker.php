@@ -502,6 +502,10 @@ final class Worker
     /** `--coverage` の実行か。そうなら、テストごとに通過記録を本体に送る。 */
     public static bool $coverage = false;
 
+    /** 本体の接続先と、スピン待ちするか。`ptest mutate` の子が、自分の接続を開くときに使う。 */
+    private static string $address = '';
+    private static bool $spin = false;
+
     /** 読み込みを止める PHP のエラーの種類。 */
     private const FATAL = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
 
@@ -518,6 +522,8 @@ final class Worker
             unset($_ENV[$name], $_SERVER[$name]);
         }
         self::$channel = Channel::open($address, $token, $spin);
+        self::$address = $address;
+        self::$spin = $spin;
         self::$pid = getmypid();
         // 読み込みの fatal error は捕まえられないので、終わるときに本体に知らせる。準備ファイルとテストが
         // 登録する shutdown 関数より先に動くよう、それらより前に登録する
@@ -611,6 +617,13 @@ final class Worker
                 case 'collect':
                     TestFunction::collectPending(self::$channel);
                     break;
+                case 'load_hits':
+                    // 準備ファイルとテストファイルの読み込みの間に通った行(`ptest mutate` の親)
+                    self::$channel->send(['type' => 'load_hits', 'hits' => true]);
+                    break;
+                case 'fork':
+                    self::fork($message);
+                    break;
                 case 'quit':
                     Cycles::outside('ワーカーが終わる前');
                     return false;
@@ -633,6 +646,58 @@ final class Worker
             return;
         }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
+    }
+
+    /**
+     * `ptest mutate` の親として、テスト1件を実行する子を fork する。親は、子の pid を本体に知らせ、本体が
+     * 回収を指示するまで待ってから回収し、子の終わり方を知らせる(回収するまで子の pid は手放されないので、
+     * 本体が上限時間を過ぎた子を止めるとき、別のプロセスに届かない)。親はテストを実行しない。
+     *
+     * @param array<string, mixed> $message
+     */
+    private static function fork(array $message): void
+    {
+        $pid = fork();
+        if ($pid < 0) {
+            self::$channel->send(['type' => 'fork_failed', 'errno' => -$pid]);
+            return;
+        }
+        if ($pid === 0) {
+            self::child($message);
+        }
+        self::$channel->send(['type' => 'forked', 'pid' => $pid]);
+        $reap = self::$channel->receive();
+        if ($reap['type'] !== 'reap') {
+            fwrite(STDERR, "ptest: 子の回収の指示の代わりに {$reap['type']} が届きました\n");
+            exit(70);
+        }
+        $status = wait($pid);
+        if (is_int($status)) {
+            self::$channel->send(['type' => 'wait_failed', 'errno' => -$status]);
+            return;
+        }
+        self::$channel->send(['type' => 'reaped', 'exited' => $status['exited'], 'signal' => $status['signal']]);
+    }
+
+    /**
+     * fork した子: 本体への自分の接続を開き、指示された mutant を有効にして、テスト1件を実行し、結果を
+     * 返して、PHP の終了処理を通らずに終わる。fatal error と `exit()` でも、最初に登録する shutdown 関数で
+     * 終わる(拡張が、親から受け継いだ shutdown 関数を外してある)。
+     *
+     * @param array<string, mixed> $message
+     */
+    private static function child(array $message): never
+    {
+        register_shutdown_function(static function (): void {
+            exit_now(70);
+        });
+        self::$pid = getmypid();
+        self::$channel = Channel::open(self::$address, (string) $message['token'], self::$spin);
+        Output::rebind(self::$channel);
+        Coverage::mutant((int) $message['mutant']);
+        (new TestFunction($message))->run(self::$channel);
+        self::$channel->send(['type' => 'done']);
+        exit_now(0);
     }
 
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
@@ -1145,6 +1210,10 @@ final class TestFunction
                 return $this->runFrom($channel);
             case 'again':
                 return $this->runAgain($channel);
+            case 'provide':
+                return $this->runProvide($channel);
+            case 'pick':
+                return $this->runPick($channel);
         }
         return true;
     }
@@ -1281,6 +1350,70 @@ final class TestFunction
             self::discardUnused(static function () use (&$rows, $index): void {
                 unset($rows[$index]);
             });
+        }
+        return $this->runRows($channel, $rows);
+    }
+
+    /**
+     * `ptest mutate` の、組の一覧を得るための子: `#[CasesFrom]` の関数を呼び、組の一覧を返す。テストは
+     * 実行しない。呼び出しが失敗したら、`ptest run` と同じくデータの準備の失敗を返す。
+     */
+    private function runProvide(Channel $channel): bool
+    {
+        $start = hrtime(true);
+        Output::received();
+        $cases = $this->provide((string) $this->cases['function']);
+        if (!$this->settled($channel)) {
+            return true;
+        }
+        if (isset($cases['failure'])) {
+            $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start);
+            return true;
+        }
+        $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
+        self::discardUnused(static function () use (&$cases): void {
+            $cases = null;
+        });
+        return true;
+    }
+
+    /**
+     * `ptest mutate` の、組1つを実行する子: `#[CasesFrom]` の関数をもう1回呼び、組 `case` だけを実行する。
+     * 組のキーの並びが、組の一覧を得た子と違うか、呼び出しが失敗したら、その組をデータの準備の失敗にする。
+     */
+    private function runPick(Channel $channel): bool
+    {
+        /** @var list<string> $labels */
+        $labels = array_values(array_map('strval', $this->cases['labels']));
+        $case = (int) $this->cases['case'];
+        $this->labels = $labels;
+        Output::received();
+        $cases = $this->provide((string) $this->cases['function']);
+        if (!$this->settled($channel)) {
+            return true;
+        }
+        if (isset($cases['failure'])) {
+            $this->sendUnrun($channel, $case, $cases['failure'], 0);
+            return true;
+        }
+        if ($cases['labels'] !== $labels) {
+            self::discardUnused(static function () use (&$cases): void {
+                $cases = null;
+            });
+            $this->sendUnrun($channel, $case, [
+                'kind' => 'data',
+                'message' => '#[CasesFrom] の関数が、組の一覧を得たときと違うキーの並びの組を返しました',
+            ] + $cases['place'], 0);
+            return true;
+        }
+        $rows = $cases['rows'];
+        unset($cases);
+        foreach (array_keys($rows) as $index) {
+            if ($index !== $case) {
+                self::discardUnused(static function () use (&$rows, $index): void {
+                    unset($rows[$index]);
+                });
+            }
         }
         return $this->runRows($channel, $rows);
     }
@@ -1838,6 +1971,12 @@ final class Output
     private static int $unread = 0;
 
     private static Channel $channel;
+
+    /** `ptest mutate` の子で、本体に読むよう頼むのを、子の接続にする。 */
+    public static function rebind(Channel $channel): void
+    {
+        self::$channel = $channel;
+    }
 
     /** ワーカーの起動時に1回呼ぶ。`$nonce` は、本体が決めた区切りの乱数。 */
     public static function start(string $nonce, Channel $channel): void
