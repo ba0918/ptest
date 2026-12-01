@@ -535,7 +535,7 @@ impl Worker {
             other => return Err(ForkError::Unexpected(Box::new(other))),
         };
         let mut replies = Vec::new();
-        // 子が接続する前に終わったら、接続は届かない。上限まで待ち、回収した終わり方で見分ける
+        // 子が接続する前に終わったら、接続は届かない。上限まで待ったら、上限を過ぎたものとして扱う
         let talk = match expected.wait(&mut || Ok(Instant::now() >= deadline)) {
             Ok(Some(stream)) => self.talk_to_child(stream, deadline, &mut replies),
             Ok(None) | Err(_) => ChildTalk::TimedOut,
@@ -557,11 +557,11 @@ impl Worker {
         };
         let end = match talk {
             ChildTalk::Done => ChildEnd::Done,
-            // 止める前に自分で終わっていた子は、上限を過ぎたのではなく、異常終了である
-            ChildTalk::TimedOut if signal == Some(KILL_SIGNAL) => ChildEnd::TimedOut {
+            // 上限を過ぎたと決めた後、止めるまでの間に子が自分で終わっても、上限を過ぎたことは変わらない
+            ChildTalk::TimedOut => ChildEnd::TimedOut {
                 output: self.crash_output(),
             },
-            ChildTalk::TimedOut | ChildTalk::Closed | ChildTalk::Unreadable => ChildEnd::Crashed {
+            ChildTalk::Closed | ChildTalk::Unreadable => ChildEnd::Crashed {
                 exited,
                 signal,
                 output: self.crash_output(),
@@ -677,9 +677,6 @@ enum ChildTalk {
     TimedOut,
     Unreadable,
 }
-
-/// 子を止めるシグナル(SIGKILL)の番号。
-const KILL_SIGNAL: i64 = 9;
 
 /// プロセス `pid` に SIGKILL を送る。届かなくても(既に終わっているなど)何もしない。
 fn kill_process(pid: i64) {
