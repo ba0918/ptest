@@ -358,3 +358,202 @@ mutation テストの方式への意味(推測を含む):
 - SQLite の WAL モード。
 - 子が親の接続でクエリの途中(結果を読み切る前)に終わる場合。
 - `exit(0)` の子がソケットで送ったデータ(パケットの取得)。
+
+## fork の手段:pcntl と ptest の拡張
+
+mutation テストのワーカーは ptest の拡張を必ず読み込む。fork、子の終了、回収を ptest の拡張に足した関数で行えば、ptest は pcntl と posix の拡張を要らなくなる。そこで、拡張に関数を足したものを作り、pcntl と posix を使う場合と同じように動くかを比べた。
+
+### 結論
+
+- 拡張に足した関数(手段 B)だけで、pcntl と posix を読み込まない php から、fork、子の終了、親の回収、子を止めることができた。比べた項目の全てで、pcntl と posix を使う場合(手段 A)と同じ結果だった。違いは、子の終わり方が親から見て「シグナル 9」か「終了コード 0」かだけである(A は子が自分に SIGKILL を送り、B は `_exit(0)` で終わるため)。
+- 1回の時間(fork から、子の計算、子からの1行の受け取り、回収まで)の中央値は、5回の中央値で A が 667.0 マイクロ秒、B が 560.4 マイクロ秒だった。B は A より約 16% 短い。
+- この差は、子の終わり方でも読み込む拡張でもなく、fork の関数の違いに対応していた。`pcntl_fork()` は子で `php_child_init()` を呼ぶ(下の「pcntl_fork が fork() の他にすること」)。B の fork に `php_child_init()` を足すと、A と同じ時間になった。
+- 子で Fatal error が起きると、A でも B でも、親が登録した shutdown 関数が子で実行された。捕まえない例外では、デストラクタも実行され、親の出力バッファが子からも出力された。手段によらず、子の終わり方の関数を通らない終わり方では、PHP の終了処理を避けられない。
+
+### 計測の条件
+
+| 項目 | 値 |
+|---|---|
+| OS | WSL2 の Linux 6.18.58.1-microsoft-standard-WSL2(x86_64)。CPU とメモリは上の「計測の条件」と同じ |
+| PHP | 8.5.13(NTS)。OPcache は `opcache.enable_cli=0`(製品の php ワーカーと同じ) |
+| C コンパイラ | cc(Ubuntu 13.3.0-6ubuntu2~24.04.1) |
+| 日時と負荷 | 2026-12-01 21:12:54〜21:12:58(JST)。`/proc/loadavg` の1分平均は開始時 0.74、終了時 0.84 |
+| 親が読み込んだコード | brick/math 1.0.0 の `src/` の全 23 ファイル(全クラスを読み込んでから fork する) |
+
+php のコマンドライン(Nix ストアのパスは `<nix>/`、リポジトリの場所は `<repo>` と省略した):
+
+```
+A、C、D  php -n -d opcache.enable=1 -d opcache.enable_cli=0 -d display_errors=stderr -d memory_limit=128M
+         -d extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so
+         -d extension=<repo>/poc/build/ext-fork/ptest.so
+         -d extension=<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so
+         -d extension=<nix>/php-posix-8.5.13/lib/php/extensions/posix.so
+B、E     A から pcntl と posix の2行を除いたもの
+```
+
+B と E の php で `extension_loaded('pcntl')` と `extension_loaded('posix')` が false であることを、実行のたびに記録した(生データの `extensions`)。A の php にも同じ `ptest.so` を読み込み、読み込む拡張の違いを pcntl と posix だけにした。
+
+### 拡張に足した関数
+
+`ext/` を `poc/build/ext-fork/` に写し(リポジトリには置いていない)、`ptest.c` にモジュールの関数として次を足した。`Ptest\Internal\Coverage` の静的メソッドにしなかったのは、`ptest.map` が無いときはクラスが登録されないためである。
+
+| 関数 | 中身 |
+|---|---|
+| `ptest_fork(): int` | `fork()` をそのまま呼ぶ。親では子の pid、子では 0、失敗で -1 |
+| `ptest_wait(int $pid): array\|int` | `waitpid($pid, &status, 0)`。`EINTR` なら繰り返す。`['pid', 'raw', 'exited', 'code', 'signaled', 'signal']` を返し、失敗で -1 |
+| `ptest_exit_now(int $code): never` | `_exit(code & 0xff)`。PHP の終了処理を通らない |
+| `ptest_kill(int $pid, int $signal): bool` | `kill()`。子を止めるのに要る(B の php には posix が無く、`posix_kill` を使えない) |
+| `ptest_errno(): int` | 上の関数が最後に失敗したときの errno |
+| `ptest_fork_child_init(): int` | 比べるためだけのもの。`fork()` の後、子で `php_child_init()`(`main/php_main.h` の PHPAPI)を呼ぶ |
+
+B の php には `SIGKILL` の定数が無い(pcntl が定義する)ので、シグナルの番号は 9 と書いた。拡張を製品にするときは、定数も拡張で定義することになる。
+
+ビルドのコマンド(`phpize` は PATH に無い。Nix ストアの php-8.5.13-dev の `php-config` でヘッダの場所を得て、`crates/ptest/tests/support/mod.rs` と同じ引数で `cc` を呼ぶ):
+
+```
+cd poc/build/ext-fork
+cc -shared -fPIC -O2 -Wall -Wextra -Werror -DCOMPILE_DL_PTEST=1 -DZEND_COMPILE_DL_EXT=1 \
+   $(<nix>/php-8.5.13-dev/bin/php-config --includes) -o ptest.so ptest.c
+```
+
+足したコードの要点(全体は `poc/build/ext-fork/ptest.c`。ビルドした `ptest.so` の SHA-256 は生データの `ptest_so_sha256`):
+
+```c
+PHP_FUNCTION(ptest_fork)
+{
+	pid_t pid;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	pid = fork();
+	if (pid < 0) {
+		ptest_last_errno = errno;
+	}
+	RETURN_LONG((zend_long) pid);
+}
+
+PHP_FUNCTION(ptest_wait)
+{
+	/* 引数の解析は省略 */
+	do {
+		got = waitpid((pid_t) pid, &status, 0);
+	} while (got < 0 && errno == EINTR);
+	/* 失敗なら -1。成功なら WIFEXITED / WEXITSTATUS / WIFSIGNALED / WTERMSIG を配列にして返す */
+}
+
+PHP_FUNCTION(ptest_exit_now)
+{
+	/* 引数の解析は省略 */
+	_exit((int) (code & 0xff));
+}
+
+PHP_FUNCTION(ptest_kill)
+{
+	/* 引数の解析は省略 */
+	if (kill((pid_t) pid, (int) sig) < 0) {
+		ptest_last_errno = errno;
+		RETURN_FALSE;
+	}
+	RETURN_TRUE;
+}
+
+static const zend_function_entry ptest_functions[] = { /* 上の関数 */ };
+/* ptest_module_entry の関数の表(これまで NULL)に ptest_functions を置く */
+```
+
+### 方法
+
+`poc/php/ext-fork-check.php` で比べた。手段は次の5つ。C、D、E は、A と B の時間の差がどこから来るかを分けるための補助で、時間だけを比べた。
+
+| 手段 | fork | 子の終わり方 | 回収 | php |
+|---|---|---|---|---|
+| A | `pcntl_fork()` | `posix_kill(getmypid(), SIGKILL)` | `pcntl_waitpid()` | pcntl と posix あり |
+| B | `ptest_fork()` | `ptest_exit_now(0)` | `ptest_wait()` | pcntl と posix なし |
+| C | `pcntl_fork()` | `ptest_exit_now(0)` | `pcntl_waitpid()` | A と同じ |
+| D | `ptest_fork()` | `ptest_exit_now(0)` | `ptest_wait()` | A と同じ |
+| E | `ptest_fork_child_init()` | `ptest_exit_now(0)` | `ptest_wait()` | B と同じ |
+
+1回の php の実行(ケース cycles)では、親が brick/math を読み込み、shutdown 関数とデストラクタを持つオブジェクトを登録し、ファイルを開き、`ob_start()` で `BUFFERED-<手段>` をバッファに溜めてから、次を 200回繰り返す。
+
+1. `stream_socket_pair()` を作り、fork する。
+2. 子は `BigInteger::of('123456789012345678901234567890')->multipliedBy($i + 1)` を計算し、結果を1行ソケットに書き、手段の終わり方で終わる。
+3. 親は1行を読み、子を回収し、行の中身を確かめ、カウンタと配列に足し、開いたファイルに1行書く。
+
+1回の時間は、手順 1 の前から手順 3 の回収までを `hrtime()` で測った。200回の後、親はカウンタ、配列、ファイル(先頭から読み直した行の数と、続けて書けること)を確かめ、バッファを出力する。
+
+shutdown 関数とデストラクタは、実行したプロセスの pid の名前でファイルを書く。親の pid 以外の名前のファイルがあれば、子で実行されたことになる。標準出力に `BUFFERED-<手段>` が何回出たかで、子が親のバッファを出力したかを見る。どちらの確かめ方も、子を `exit(0)` で終える対照(ケース exit)で、ファイルができ、2回出力されることを確かめた。
+
+5回それぞれで、A と B の順を入れ替え(1回目は A→B、2回目は B→A …)、その後に C、D、E を順を回して実行した。手段ごとに、200回の中央値と平均(全体の時間 ÷ 200)を回ごとに出し、5回の中央値を取った。
+
+ケース cycles とは別に、手段 A と B で、子が1回だけ次のように終わる場合を見た。
+
+- uncaught: 子で捕まえない例外を投げる(`Fatal error: Uncaught LogicException`)。
+- oom: 子で `memory_limit` を 16M にして超える(`Fatal error: Allowed memory size ... exhausted`)。
+- loop: 子が無限ループし、親が 100 ミリ秒後に SIGKILL を送る(A は `posix_kill`、B は `ptest_kill`)。
+
+再現:
+
+```
+cd poc
+php php/ext-fork-check.php --drive --runs 5 --cycles 200 --out ../docs/notes/poc/ext-fork-check.json
+```
+
+`--drive` を実行する php は、pcntl、posix、filter を読み込む設定のもの(この環境の `php`)で、拡張のパスをその設定から読み取る。生データ: [ext-fork-check.json](ext-fork-check.json)。
+
+### 結果
+
+1回の時間(マイクロ秒。5回の中央値。括弧の中は5回の値の範囲):
+
+| 手段 | 1回の中央値 | 1回の平均 |
+|---|---|---|
+| A(pcntl_fork + SIGKILL) | 667.0(656.4〜724.4) | 738.6(732.3〜819.7) |
+| B(ptest_fork + `_exit`) | 560.4(545.4〜608.8) | 637.6(623.4〜694.8) |
+| C(pcntl_fork + `_exit`) | 660.0(629.6〜680.0) | 741.6(707.0〜773.7) |
+| D(ptest_fork + `_exit`、pcntl と posix あり) | 556.7(534.0〜557.6) | 632.6(620.2〜637.8) |
+| E(ptest_fork + `php_child_init()` + `_exit`) | 652.0(646.6〜696.3) | 736.6(729.3〜777.8) |
+
+B の中央値は A の 0.84 倍。どの回でも、B と D は A、C、E より短かった。
+
+ケース cycles の確かめた項目(A と B の 5回ずつ、補助の C、D、E も含めた全 25回で同じ):
+
+| 項目 | 結果 |
+|---|---|
+| 子から受け取った行 | 200回とも期待どおり |
+| 子の終わり方(親が回収で得たもの) | A は 200回ともシグナル 9。B、C、D、E は 200回とも終了コード 0 |
+| 子で shutdown 関数とデストラクタが実行されたか | 実行されなかった(親の pid 以外のファイルは無い。親が終わった後も増えていない) |
+| 親の状態 | カウンタ 200、配列 200件で中身も正しい。ファイルは読み直して 200行あり、続けて書けた |
+| 親のバッファの出力 | 標準出力に1回だけ出た |
+| 親自身の終了処理 | 親が終わったとき、親の pid の名前で shutdown とデストラクタのファイルができた |
+
+子が1回だけ終わる場合(A と B で同じ結果):
+
+| ケース | 回収で得たもの(A、B とも) | 子で shutdown 関数 | 子でデストラクタ | 親のバッファの出力の回数 |
+|---|---|---|---|---|
+| exit(対照) | 終了コード 0 | 実行された | 実行された | 2 |
+| uncaught | 終了コード 255 | 実行された | 実行された | 2 |
+| oom | 終了コード 255 | 実行された | 実行されなかった | 1 |
+| loop(親が SIGKILL) | シグナル 9 | 実行されなかった | 実行されなかった | 1 |
+
+loop で `ptest_kill` と `posix_kill` はどちらも true を返した。`ptest_wait` の結果は `['raw' => 9, 'exited' => false, 'code' => null, 'signaled' => true, 'signal' => 9]` で、`pcntl_waitpid` と `pcntl_wif*` から作った値と同じだった。
+
+### pcntl_fork が fork() の他にすること
+
+php-src のソースは Nix ストアに無く、読んでいない。代わりに、読み込んでいる `pcntl.so`(`<nix>/php-pcntl-8.5.13`)と php 本体(`<nix>/php-8.5.13/bin/php`)を `objdump -d` で逆アセンブルした。
+
+観察したこと:
+
+- `zif_pcntl_fork` は、引数が無いことを確かめ、`fork()` を呼ぶ。戻り値が 0(子)なら `php_child_init()` を呼ぶ。-1 なら別の場所で errno を pcntl のグローバル変数(`pcntl_get_last_error()` が返すもの)に入れ、errno の値(11、12、38 など)ごとに警告(`php_error_docref`、E_WARNING)を出す。その他は pid を返す。
+- `php_child_init()` は `refresh_memory_manager()` を呼び、続けて `php_clear_stat_cache()` を呼ぶ。`refresh_memory_manager()` は `zend_mm_refresh_key_child()` を呼ぶだけである。
+
+推測(確かめていない):
+
+- `zend_mm_refresh_key_child()` は、名前から、PHP のメモリ管理が使う鍵(解放済みの領域の管理に使う値の保護)を子で作り直すものと考える。中身は逆アセンブルしていない。
+- A と B の時間の差(中央値で約 100 マイクロ秒)は、この `php_child_init()` の分と考える。E(B の fork に `php_child_init()` を足したもの)が A と同じ時間になり、C(A の終わり方を `_exit` にしたもの)と D(B を pcntl と posix ありの php で実行したもの)は差を変えなかったことと合う。ただし、`php_child_init()` の中のどれに時間がかかるかは測っていない。
+- B の子は `php_child_init()` を呼ばないので、親と同じメモリ管理の鍵と、親の stat のキャッシュを持ったままになる。今回の確かめた項目では違いが見えなかった。鍵は、メモリを壊す不具合を突かれにくくするためのものと考えるので、子がすぐ終わるなら影響は小さいと考えるが、確かめていない。製品で ptest の拡張から fork するなら、`php_child_init()` を呼ぶかどうかは、この約 100 マイクロ秒と引き換えに決めることになる。
+
+### 測定していないこと
+
+- `php_child_init()` を呼ばない子で、メモリ管理の鍵と stat のキャッシュを親から受け継ぐことの影響。
+- `ptest.map` を指定した(計装済みのコードに差し替える)状態での B。今回は `ptest.map` を指定しておらず、拡張のファイルの読み込みのフックは入っていない。
+- ZTS の php。fork の失敗(`ptest_fork()` が -1 を返す場合)。
+- 子で Fatal error が起きたときに PHP の終了処理を避ける方法(例えば、子で親の shutdown 関数を外す関数を拡張に足すこと)。
+- DB 接続を持った親(上の節)での B。

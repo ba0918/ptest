@@ -1,0 +1,1424 @@
+{
+    "observation": "ext_fork_check",
+    "php": "8.5.13",
+    "uname": "Linux 6.18.58.1-microsoft-standard-WSL2 x86_64",
+    "loadavg_before": "0.74 0.54 0.42 1/1679 3785955",
+    "loadavg_after": "0.84 0.57 0.43 1/1686 3791042",
+    "ptest_so_sha256": "76e11bea25e0dc7e21c10f1f28260d5257f47cca353cb82c28bf73c64f3a152e",
+    "commands": {
+        "A": [
+            "<nix>/php-with-extensions-8.5.13/bin/php",
+            "-n",
+            "-d",
+            "opcache.enable=1",
+            "-d",
+            "opcache.enable_cli=0",
+            "-d",
+            "display_errors=stderr",
+            "-d",
+            "memory_limit=128M",
+            "-d",
+            "extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so",
+            "-d",
+            "extension=<repo>/poc/build/ext-fork/ptest.so",
+            "-d",
+            "extension=<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so",
+            "-d",
+            "extension=<nix>/php-posix-8.5.13/lib/php/extensions/posix.so"
+        ],
+        "B": [
+            "<nix>/php-with-extensions-8.5.13/bin/php",
+            "-n",
+            "-d",
+            "opcache.enable=1",
+            "-d",
+            "opcache.enable_cli=0",
+            "-d",
+            "display_errors=stderr",
+            "-d",
+            "memory_limit=128M",
+            "-d",
+            "extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so",
+            "-d",
+            "extension=<repo>/poc/build/ext-fork/ptest.so"
+        ],
+        "C": [
+            "<nix>/php-with-extensions-8.5.13/bin/php",
+            "-n",
+            "-d",
+            "opcache.enable=1",
+            "-d",
+            "opcache.enable_cli=0",
+            "-d",
+            "display_errors=stderr",
+            "-d",
+            "memory_limit=128M",
+            "-d",
+            "extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so",
+            "-d",
+            "extension=<repo>/poc/build/ext-fork/ptest.so",
+            "-d",
+            "extension=<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so",
+            "-d",
+            "extension=<nix>/php-posix-8.5.13/lib/php/extensions/posix.so"
+        ],
+        "D": [
+            "<nix>/php-with-extensions-8.5.13/bin/php",
+            "-n",
+            "-d",
+            "opcache.enable=1",
+            "-d",
+            "opcache.enable_cli=0",
+            "-d",
+            "display_errors=stderr",
+            "-d",
+            "memory_limit=128M",
+            "-d",
+            "extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so",
+            "-d",
+            "extension=<repo>/poc/build/ext-fork/ptest.so",
+            "-d",
+            "extension=<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so",
+            "-d",
+            "extension=<nix>/php-posix-8.5.13/lib/php/extensions/posix.so"
+        ],
+        "E": [
+            "<nix>/php-with-extensions-8.5.13/bin/php",
+            "-n",
+            "-d",
+            "opcache.enable=1",
+            "-d",
+            "opcache.enable_cli=0",
+            "-d",
+            "display_errors=stderr",
+            "-d",
+            "memory_limit=128M",
+            "-d",
+            "extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so",
+            "-d",
+            "extension=<repo>/poc/build/ext-fork/ptest.so"
+        ]
+    },
+    "runs": 5,
+    "cycles": 200,
+    "summary": {
+        "A": {
+            "median_of_run_medians_ns": 667020.5,
+            "run_medians_ns": [
+                656416.5,
+                659139.5,
+                667020.5,
+                670414.5,
+                724371.5
+            ],
+            "median_of_run_means_ns": 738615.285,
+            "run_means_ns": [
+                732250.605,
+                737550.325,
+                738615.285,
+                754615.085,
+                819725.53
+            ]
+        },
+        "B": {
+            "median_of_run_medians_ns": 560386.5,
+            "run_medians_ns": [
+                545375.5,
+                553991,
+                560386.5,
+                562251,
+                608841.5
+            ],
+            "median_of_run_means_ns": 637584.33,
+            "run_means_ns": [
+                623361.52,
+                628914.18,
+                637584.33,
+                671070.33,
+                694808.795
+            ]
+        },
+        "C": {
+            "median_of_run_medians_ns": 659962.5,
+            "run_medians_ns": [
+                629575.5,
+                658710,
+                659962.5,
+                679477,
+                680010.5
+            ],
+            "median_of_run_means_ns": 741564.875,
+            "run_means_ns": [
+                707028.27,
+                738304.26,
+                741564.875,
+                766656.795,
+                773711.105
+            ]
+        },
+        "D": {
+            "median_of_run_medians_ns": 556703.5,
+            "run_medians_ns": [
+                534036,
+                547682,
+                556703.5,
+                556991.5,
+                557633.5
+            ],
+            "median_of_run_means_ns": 632639.195,
+            "run_means_ns": [
+                620227.465,
+                622566.7,
+                632639.195,
+                636676,
+                637803.2
+            ]
+        },
+        "E": {
+            "median_of_run_medians_ns": 652015.5,
+            "run_medians_ns": [
+                646628,
+                649781.5,
+                652015.5,
+                666410.5,
+                696296
+            ],
+            "median_of_run_means_ns": 736603.5,
+            "run_means_ns": [
+                729293.11,
+                729570.14,
+                736603.5,
+                746302.47,
+                777788.425
+            ]
+        }
+    },
+    "timing": [
+        {
+            "case": "cycles",
+            "means": "A",
+            "pid": 3785956,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 146450121,
+            "per_cycle_mean_ns": 732250.605,
+            "per_cycle_median_ns": 656416.5,
+            "per_cycle_min_ns": 592732,
+            "per_cycle_max_ns": 1233268,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "signal:9": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 0,
+            "order": "ABCDE"
+        },
+        {
+            "case": "cycles",
+            "means": "B",
+            "pid": 3786164,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 127516866,
+            "per_cycle_mean_ns": 637584.33,
+            "per_cycle_median_ns": 560386.5,
+            "per_cycle_min_ns": 493195,
+            "per_cycle_max_ns": 1090194,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 0,
+            "order": "ABCDE"
+        },
+        {
+            "case": "cycles",
+            "means": "C",
+            "pid": 3786365,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 147660852,
+            "per_cycle_mean_ns": 738304.26,
+            "per_cycle_median_ns": 658710,
+            "per_cycle_min_ns": 596819,
+            "per_cycle_max_ns": 1099662,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 0,
+            "order": "ABCDE"
+        },
+        {
+            "case": "cycles",
+            "means": "D",
+            "pid": 3786566,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 124045493,
+            "per_cycle_mean_ns": 620227.465,
+            "per_cycle_median_ns": 534036,
+            "per_cycle_min_ns": 504627,
+            "per_cycle_max_ns": 931858,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 0,
+            "order": "ABCDE"
+        },
+        {
+            "case": "cycles",
+            "means": "E",
+            "pid": 3786767,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 155557685,
+            "per_cycle_mean_ns": 777788.425,
+            "per_cycle_median_ns": 696296,
+            "per_cycle_min_ns": 612298,
+            "per_cycle_max_ns": 1045992,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 0,
+            "order": "ABCDE"
+        },
+        {
+            "case": "cycles",
+            "means": "B",
+            "pid": 3786968,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 138961759,
+            "per_cycle_mean_ns": 694808.795,
+            "per_cycle_median_ns": 608841.5,
+            "per_cycle_min_ns": 541796,
+            "per_cycle_max_ns": 1077046,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 1,
+            "order": "BADEC"
+        },
+        {
+            "case": "cycles",
+            "means": "A",
+            "pid": 3787169,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 163945106,
+            "per_cycle_mean_ns": 819725.53,
+            "per_cycle_median_ns": 724371.5,
+            "per_cycle_min_ns": 631489,
+            "per_cycle_max_ns": 1452064,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "signal:9": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 1,
+            "order": "BADEC"
+        },
+        {
+            "case": "cycles",
+            "means": "D",
+            "pid": 3787370,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 127335200,
+            "per_cycle_mean_ns": 636676,
+            "per_cycle_median_ns": 556991.5,
+            "per_cycle_min_ns": 503815,
+            "per_cycle_max_ns": 930094,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 1,
+            "order": "BADEC"
+        },
+        {
+            "case": "cycles",
+            "means": "E",
+            "pid": 3787575,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 149260494,
+            "per_cycle_mean_ns": 746302.47,
+            "per_cycle_median_ns": 666410.5,
+            "per_cycle_min_ns": 607051,
+            "per_cycle_max_ns": 1086798,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 1,
+            "order": "BADEC"
+        },
+        {
+            "case": "cycles",
+            "means": "C",
+            "pid": 3787778,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 153331359,
+            "per_cycle_mean_ns": 766656.795,
+            "per_cycle_median_ns": 679477,
+            "per_cycle_min_ns": 598653,
+            "per_cycle_max_ns": 1352967,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 1,
+            "order": "BADEC"
+        },
+        {
+            "case": "cycles",
+            "means": "A",
+            "pid": 3787979,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 147510065,
+            "per_cycle_mean_ns": 737550.325,
+            "per_cycle_median_ns": 667020.5,
+            "per_cycle_min_ns": 588153,
+            "per_cycle_max_ns": 1143104,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "signal:9": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 2,
+            "order": "ABECD"
+        },
+        {
+            "case": "cycles",
+            "means": "B",
+            "pid": 3788183,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 124672304,
+            "per_cycle_mean_ns": 623361.52,
+            "per_cycle_median_ns": 545375.5,
+            "per_cycle_min_ns": 488526,
+            "per_cycle_max_ns": 923212,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 2,
+            "order": "ABECD"
+        },
+        {
+            "case": "cycles",
+            "means": "E",
+            "pid": 3788384,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 145914028,
+            "per_cycle_mean_ns": 729570.14,
+            "per_cycle_median_ns": 652015.5,
+            "per_cycle_min_ns": 591149,
+            "per_cycle_max_ns": 1162368,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 2,
+            "order": "ABECD"
+        },
+        {
+            "case": "cycles",
+            "means": "C",
+            "pid": 3788591,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 141405654,
+            "per_cycle_mean_ns": 707028.27,
+            "per_cycle_median_ns": 629575.5,
+            "per_cycle_min_ns": 585178,
+            "per_cycle_max_ns": 1058565,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 2,
+            "order": "ABECD"
+        },
+        {
+            "case": "cycles",
+            "means": "D",
+            "pid": 3788793,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 127560640,
+            "per_cycle_mean_ns": 637803.2,
+            "per_cycle_median_ns": 557633.5,
+            "per_cycle_min_ns": 497363,
+            "per_cycle_max_ns": 993865,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 2,
+            "order": "ABECD"
+        },
+        {
+            "case": "cycles",
+            "means": "B",
+            "pid": 3789004,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 125782836,
+            "per_cycle_mean_ns": 628914.18,
+            "per_cycle_median_ns": 553991,
+            "per_cycle_min_ns": 494728,
+            "per_cycle_max_ns": 912045,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 3,
+            "order": "BACDE"
+        },
+        {
+            "case": "cycles",
+            "means": "A",
+            "pid": 3789208,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 147723057,
+            "per_cycle_mean_ns": 738615.285,
+            "per_cycle_median_ns": 659139.5,
+            "per_cycle_min_ns": 603652,
+            "per_cycle_max_ns": 1126673,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "signal:9": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 3,
+            "order": "BACDE"
+        },
+        {
+            "case": "cycles",
+            "means": "C",
+            "pid": 3789409,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 148312975,
+            "per_cycle_mean_ns": 741564.875,
+            "per_cycle_median_ns": 659962.5,
+            "per_cycle_min_ns": 598943,
+            "per_cycle_max_ns": 1097609,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 3,
+            "order": "BACDE"
+        },
+        {
+            "case": "cycles",
+            "means": "D",
+            "pid": 3789613,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 126527839,
+            "per_cycle_mean_ns": 632639.195,
+            "per_cycle_median_ns": 556703.5,
+            "per_cycle_min_ns": 508699,
+            "per_cycle_max_ns": 979142,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 3,
+            "order": "BACDE"
+        },
+        {
+            "case": "cycles",
+            "means": "E",
+            "pid": 3789817,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 147320700,
+            "per_cycle_mean_ns": 736603.5,
+            "per_cycle_median_ns": 646628,
+            "per_cycle_min_ns": 590748,
+            "per_cycle_max_ns": 1178059,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 3,
+            "order": "BACDE"
+        },
+        {
+            "case": "cycles",
+            "means": "A",
+            "pid": 3790018,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 150923017,
+            "per_cycle_mean_ns": 754615.085,
+            "per_cycle_median_ns": 670414.5,
+            "per_cycle_min_ns": 602821,
+            "per_cycle_max_ns": 2031826,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "signal:9": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 4,
+            "order": "ABDEC"
+        },
+        {
+            "case": "cycles",
+            "means": "B",
+            "pid": 3790219,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 134214066,
+            "per_cycle_mean_ns": 671070.33,
+            "per_cycle_median_ns": 562251,
+            "per_cycle_min_ns": 485521,
+            "per_cycle_max_ns": 1098821,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 4,
+            "order": "ABDEC"
+        },
+        {
+            "case": "cycles",
+            "means": "D",
+            "pid": 3790420,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 124513340,
+            "per_cycle_mean_ns": 622566.7,
+            "per_cycle_median_ns": 547682,
+            "per_cycle_min_ns": 493565,
+            "per_cycle_max_ns": 989711,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 4,
+            "order": "ABDEC"
+        },
+        {
+            "case": "cycles",
+            "means": "E",
+            "pid": 3790621,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 145858622,
+            "per_cycle_mean_ns": 729293.11,
+            "per_cycle_median_ns": 649781.5,
+            "per_cycle_min_ns": 596689,
+            "per_cycle_max_ns": 1081989,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 4,
+            "order": "ABDEC"
+        },
+        {
+            "case": "cycles",
+            "means": "C",
+            "pid": 3790822,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "cycles": 200,
+            "total_ns": 154742221,
+            "per_cycle_mean_ns": 773711.105,
+            "per_cycle_median_ns": 680010.5,
+            "per_cycle_min_ns": 624872,
+            "per_cycle_max_ns": 3252651,
+            "wrong_lines": 0,
+            "child_statuses": {
+                "exit:0": 200
+            },
+            "counter": 200,
+            "results_count": 200,
+            "results_sum_ok": true,
+            "file_lines_read_back": 200,
+            "file_still_writable": true,
+            "child_markers": [],
+            "counter_after": 200,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": "",
+            "run": 4,
+            "order": "ABDEC"
+        }
+    ],
+    "behaviour": [
+        {
+            "case": "exit",
+            "means": "A",
+            "pid": 3791026,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "child_status": {
+                "pid": 3791027,
+                "raw": 0,
+                "exited": true,
+                "code": 0,
+                "signaled": false,
+                "signal": null
+            },
+            "child_pid": 3791027,
+            "child_markers": [
+                "3791027.destruct",
+                "3791027.shutdown"
+            ],
+            "counter_after": 0,
+            "buffered_marker_count": 2,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [
+                "3791027.destruct",
+                "3791027.shutdown"
+            ],
+            "stderr": ""
+        },
+        {
+            "case": "exit",
+            "means": "B",
+            "pid": 3791028,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "child_status": {
+                "pid": 3791029,
+                "raw": 0,
+                "exited": true,
+                "code": 0,
+                "signaled": false,
+                "signal": null
+            },
+            "child_pid": 3791029,
+            "child_markers": [
+                "3791029.destruct",
+                "3791029.shutdown"
+            ],
+            "counter_after": 0,
+            "buffered_marker_count": 2,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [
+                "3791029.destruct",
+                "3791029.shutdown"
+            ],
+            "stderr": ""
+        },
+        {
+            "case": "uncaught",
+            "means": "A",
+            "pid": 3791030,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "child_status": {
+                "pid": 3791031,
+                "raw": 65280,
+                "exited": true,
+                "code": 255,
+                "signaled": false,
+                "signal": null
+            },
+            "child_pid": 3791031,
+            "child_markers": [
+                "3791031.destruct",
+                "3791031.shutdown"
+            ],
+            "counter_after": 0,
+            "buffered_marker_count": 2,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [
+                "3791031.destruct",
+                "3791031.shutdown"
+            ],
+            "stderr": "Fatal error: Uncaught LogicException: child failed in <repo>/poc/php/ext-fork-check.php:229\nStack trace:\n#0 {main}\n  thrown in <repo>/poc/php/ext-fork-check.php on line 229\n"
+        },
+        {
+            "case": "uncaught",
+            "means": "B",
+            "pid": 3791032,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "child_status": {
+                "pid": 3791033,
+                "raw": 65280,
+                "exited": true,
+                "code": 255,
+                "signaled": false,
+                "signal": null
+            },
+            "child_pid": 3791033,
+            "child_markers": [
+                "3791033.destruct",
+                "3791033.shutdown"
+            ],
+            "counter_after": 0,
+            "buffered_marker_count": 2,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [
+                "3791033.destruct",
+                "3791033.shutdown"
+            ],
+            "stderr": "Fatal error: Uncaught LogicException: child failed in <repo>/poc/php/ext-fork-check.php:229\nStack trace:\n#0 {main}\n  thrown in <repo>/poc/php/ext-fork-check.php on line 229\n"
+        },
+        {
+            "case": "oom",
+            "means": "A",
+            "pid": 3791034,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "child_status": {
+                "pid": 3791035,
+                "raw": 65280,
+                "exited": true,
+                "code": 255,
+                "signaled": false,
+                "signal": null
+            },
+            "child_pid": 3791035,
+            "child_markers": [
+                "3791035.shutdown"
+            ],
+            "counter_after": 0,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [
+                "3791035.shutdown"
+            ],
+            "stderr": "Fatal error: Allowed memory size of 16777216 bytes exhausted (tried to allocate 2097152 bytes) in <repo>/poc/php/ext-fork-check.php on line 234\nStack trace:\n#0 <repo>/poc/php/ext-fork-check.php(234): str_repeat('x', 1048576)\n#1 {main}\n"
+        },
+        {
+            "case": "oom",
+            "means": "B",
+            "pid": 3791036,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "child_status": {
+                "pid": 3791037,
+                "raw": 65280,
+                "exited": true,
+                "code": 255,
+                "signaled": false,
+                "signal": null
+            },
+            "child_pid": 3791037,
+            "child_markers": [
+                "3791037.shutdown"
+            ],
+            "counter_after": 0,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [
+                "3791037.shutdown"
+            ],
+            "stderr": "Fatal error: Allowed memory size of 16777216 bytes exhausted (tried to allocate 2097152 bytes) in <repo>/poc/php/ext-fork-check.php on line 234\nStack trace:\n#0 <repo>/poc/php/ext-fork-check.php(234): str_repeat('x', 1048576)\n#1 {main}\n"
+        },
+        {
+            "case": "loop",
+            "means": "A",
+            "pid": 3791038,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": true,
+                "posix": true,
+                "ptest": true
+            },
+            "kill_returned": true,
+            "child_status": {
+                "pid": 3791039,
+                "raw": 9,
+                "exited": false,
+                "code": null,
+                "signaled": true,
+                "signal": 9
+            },
+            "child_pid": 3791039,
+            "child_markers": [],
+            "counter_after": 0,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": ""
+        },
+        {
+            "case": "loop",
+            "means": "B",
+            "pid": 3791041,
+            "loaded_files": 24,
+            "extensions": {
+                "pcntl": false,
+                "posix": false,
+                "ptest": true
+            },
+            "kill_returned": true,
+            "child_status": {
+                "pid": 3791042,
+                "raw": 9,
+                "exited": false,
+                "code": null,
+                "signaled": true,
+                "signal": 9
+            },
+            "child_pid": 3791042,
+            "child_markers": [],
+            "counter_after": 0,
+            "buffered_marker_count": 1,
+            "parent_exit_code": 0,
+            "parent_markers_after_exit": {
+                "shutdown": true,
+                "destruct": true
+            },
+            "child_markers_after_parent_exit": [],
+            "stderr": ""
+        }
+    ]
+}
