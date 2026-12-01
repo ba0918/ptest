@@ -230,6 +230,17 @@ pub fn run_until(
     jobs: Vec<FileJob>,
     on_event: &mut dyn FnMut(Event) -> Flow,
 ) -> Result<usize, Stopped> {
+    run_until_spawning(config, jobs, on_event, &|_| true)
+}
+
+/// [`run_until`]。`may_spawn(n)` が偽なら、ワーカー n を動かすスレッドを作れなかったものとして扱う
+/// (検査のため)。
+fn run_until_spawning(
+    config: &PoolConfig,
+    jobs: Vec<FileJob>,
+    on_event: &mut dyn FnMut(Event) -> Flow,
+    may_spawn: &dyn Fn(usize) -> bool,
+) -> Result<usize, Stopped> {
     let count = config.workers.get().min(jobs.len());
     if count == 0 {
         return Ok(0);
@@ -263,13 +274,14 @@ pub fn run_until(
     let paths = Paths::new(&config.worker.root);
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
+        let mut first = None;
         for number in 1..=count {
             let sender = sender.clone();
             let listener = Arc::clone(&listener);
             let (queue, stop, halt, paths) = (&queue, &stop, &halt, &paths);
-            let stoppers = Arc::clone(&stoppers);
+            let registry = Arc::clone(&stoppers);
             let shared = isolated.then(|| Arc::clone(&listener));
-            scope.spawn(move || {
+            let drive = move || {
                 let mut driver = Driver {
                     number,
                     sender,
@@ -277,7 +289,7 @@ pub fn run_until(
                     halt,
                     fail_fast: config.fail_fast,
                     paths,
-                    stoppers,
+                    stoppers: registry,
                     listener: shared,
                     timeout: config.timeout,
                     held: RefCell::new(None),
@@ -287,11 +299,30 @@ pub fn run_until(
                 if let Err(stopped) = driver.drive(config, listener, queue) {
                     let _ignored = driver.sender.send(Message::Failed(stopped));
                 }
-            });
+            };
+            let spawned = if may_spawn(number) {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, drive)
+                    .map(drop)
+            } else {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            };
+            // 作れた分のワーカーでは続けず、実行を中止する。この理由を先に決めておき、止めた
+            // ワーカーが返す理由で上書きさせない
+            if let Err(error) = spawned {
+                first = Some(Stopped {
+                    worker: number,
+                    running: None,
+                    reason: StopReason::Worker(WorkerError::Thread(error)),
+                    output: Some(Vec::new()),
+                });
+                stop.store(true, Ordering::SeqCst);
+                stoppers.stop_all();
+                break;
+            }
         }
         drop(listener);
         drop(sender);
-        let mut first = None;
         // 全てのワーカーのスレッドが終わると、受け取りも終わる
         for message in receiver {
             match message {
@@ -2044,5 +2075,139 @@ mod tests {
             "シグナル 9 で終了"
         );
         assert!(exit_status_text(None).contains("止めました"));
+    }
+
+    /// `dir` に、テスト関数 `t`(30 秒眠ってから成功する)を持つテストファイル `name` を書き、その実行の
+    /// 内容を返す。
+    fn sleeping_job(dir: &Path, name: &str) -> FileJob {
+        let file = dir.join(format!("{name}.php"));
+        std::fs::write(
+            &file,
+            format!("<?php\nnamespace {name};\nuse Ptest\\Test;\n#[Test] function t(): void {{ sleep(30); }}\n"),
+        )
+        .expect("ファイルを書ける");
+        FileJob {
+            file,
+            tests: vec![JobTest::Run(TestRequest {
+                function: format!("{name}\\t"),
+                ..base()
+            })],
+        }
+    }
+
+    /// `dir` で、php のコマンド `php` のワーカーを `workers` 個まで起動する設定。
+    fn config_in(dir: &Path, workers: usize, php: &str) -> PoolConfig {
+        let library = crate::library::export(dir).expect("ライブラリを書き出せる");
+        PoolConfig {
+            worker: WorkerConfig {
+                php: php.to_owned(),
+                root: dir.to_path_buf(),
+                library,
+                output: Arc::new(crate::worker::CollectedOutput::default()),
+                // 本体と同じく、develop モードを外して起動する
+                xdebug_mode: ptest_core::php_version::worker_xdebug_mode(
+                    &ptest_core::php_version::inspect("php", dir)
+                        .expect("php に問い合わせられる")
+                        .xdebug_modes,
+                ),
+                ticker: Arc::new(crate::worker::Ticker::start().expect("スレッドを作れる")),
+                spin: false,
+                coverage: None,
+            },
+            bootstrap: None,
+            fail_on_warning: true,
+            workers: NonZeroUsize::new(workers).expect("1 以上"),
+            spin: Spin::Auto,
+            timeout: Duration::from_secs(60),
+            fail_fast: false,
+            files_done: false,
+        }
+    }
+
+    fn stopped_for_a_thread(ran: &Result<usize, Stopped>) -> bool {
+        matches!(
+            ran.as_ref().map_err(|s| &s.reason),
+            Err(StopReason::Worker(WorkerError::Thread(_)))
+        )
+    }
+
+    #[test]
+    fn run_whose_first_worker_thread_the_system_refuses_stops_and_says_so() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let jobs = vec![sleeping_job(dir.path(), "A"), sleeping_job(dir.path(), "B")];
+
+        let started = Instant::now();
+        let ran = run_until_spawning(
+            &config_in(dir.path(), 2, "php"),
+            jobs,
+            &mut |_| Flow::Continue,
+            &|_| false,
+        );
+
+        assert!(stopped_for_a_thread(&ran), "{ran:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_whose_second_worker_thread_the_system_refuses_stops_the_first_worker_without_leaving_processes()
+     {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let pids = dir.path().join("pids");
+        // 起動した php の pid を書いてから、php になる
+        let php = dir.path().join("php.sh");
+        std::fs::write(
+            &php,
+            format!(
+                "#!/bin/sh\necho $$ >> '{}'\nexec php \"$@\"\n",
+                pids.display()
+            ),
+        )
+        .expect("ファイルを書ける");
+        let mut permissions = std::fs::metadata(&php)
+            .expect("ファイルがある")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&php, permissions).expect("実行できるようにできる");
+        let jobs = vec![sleeping_job(dir.path(), "A"), sleeping_job(dir.path(), "B")];
+        // ワーカー 1 の php が起動してから、ワーカー 2 のスレッドを作れなかったことにする
+        let may_spawn = |number: usize| {
+            if number == 1 {
+                return true;
+            }
+            for _ in 0..1000 {
+                if std::fs::read_to_string(&pids).is_ok_and(|text| text.ends_with('\n')) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("ワーカー 1 の php が起動しない");
+        };
+
+        let started = Instant::now();
+        let ran = run_until_spawning(
+            &config_in(dir.path(), 2, php.to_str().expect("UTF-8")),
+            jobs,
+            &mut |_| Flow::Continue,
+            &may_spawn,
+        );
+
+        assert!(stopped_for_a_thread(&ran), "{ran:?}");
+        assert_eq!(ran.as_ref().err().map(|s| s.worker), Some(2));
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            started.elapsed()
+        );
+        let pids = std::fs::read_to_string(&pids).expect("pid が書かれている");
+        for pid in pids.lines() {
+            assert!(
+                !PathBuf::from(format!("/proc/{pid}")).exists(),
+                "php のプロセス {pid} が残っている"
+            );
+        }
     }
 }
