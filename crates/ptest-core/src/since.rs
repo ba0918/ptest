@@ -1,0 +1,221 @@
+//! `ptest mutate --since <コミット>` の差分: 渡したコミットと作業ツリーの間で変わった行。
+//!
+//! 利用者の git の設定で出力の形が変わらないよう、外部の diff、textconv、色、相対パスを使わない引数で
+//! 呼ぶ。パスは、リポジトリのルート(`git rev-parse --show-toplevel`)を基準にして絶対パスにする。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::problem::{Problem, ProblemKind};
+
+/// ファイル1つの変わったところ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Changed {
+    /// ファイル全体(git が追跡していないファイル)。
+    All,
+    /// 今のファイルの行番号。行を削除しただけの位置は、その直後の行(ファイルの終わりなら直前の行)。
+    Lines(Vec<u32>),
+}
+
+fn problem(message: String) -> Problem {
+    Problem::new(ProblemKind::Git, message, Vec::new())
+}
+
+/// `root` で git を実行し、成功したら標準出力を返す。失敗したら、標準エラー出力を添えた問題を返す。
+fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Problem> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|error| {
+            problem(format!(
+                "--since の差分を取るための git を実行できません({error})。git をインストールして PATH に置いてください。"
+            ))
+        })?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(problem(
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ))
+    }
+}
+
+/// コミット `commit` と作業ツリー(コミットしていない変更を含む)の間で変わった、`root` の下のファイル。
+/// キーは絶対パス(正規化したもの)。
+pub fn changes(root: &Path, commit: &str) -> Result<HashMap<PathBuf, Changed>, Problem> {
+    let top = git(root, &["rev-parse", "--show-toplevel"]).map_err(|p| {
+        problem(format!(
+            "プロジェクトのルートが git のリポジトリの中にないので、--since の差分を取れません({})。git のリポジトリの中で実行するか、--since を外してください。",
+            p.message
+        ))
+    })?;
+    let top = PathBuf::from(
+        String::from_utf8_lossy(&top)
+            .trim_end_matches('\n')
+            .to_owned(),
+    );
+    let spec = format!("{commit}^{{commit}}");
+    let hash = git(
+        root,
+        &["rev-parse", "--verify", "--quiet", "--end-of-options", &spec],
+    )
+    .map_err(|_| {
+        problem(format!(
+            "--since のコミット {commit} がありません。コミットのハッシュ、ブランチ、タグを指定してください(浅い取得なら、履歴を取得してください)。"
+        ))
+    })?;
+    let hash = String::from_utf8_lossy(&hash).trim().to_owned();
+    let diff = git(
+        &top,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=0",
+            "-M",
+            &hash,
+            "--",
+        ],
+    )?;
+    let mut changes: HashMap<PathBuf, Changed> = HashMap::new();
+    for (path, positions) in parse_diff(&diff) {
+        let absolute = top.join(&path);
+        let length = std::fs::read(&absolute)
+            .map(|bytes| crate::instrument::line_count(&bytes))
+            .unwrap_or(0);
+        let mut lines: Vec<u32> = positions
+            .into_iter()
+            .flat_map(|position| match position {
+                Position::Lines(start, count) => (start..start + count).collect::<Vec<_>>(),
+                // 削除した位置の直後の行(ファイルの終わりなら直前の行)
+                Position::Deleted(after) if u64::from(after) < length => vec![after + 1],
+                Position::Deleted(after) => vec![after.max(1)],
+            })
+            .collect();
+        lines.sort_unstable();
+        lines.dedup();
+        let key = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        changes.insert(key, Changed::Lines(lines));
+    }
+    let untracked = git(&top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    for path in untracked.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+        let absolute = top.join(String::from_utf8_lossy(path).as_ref());
+        let key = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        changes.insert(key, Changed::All);
+    }
+    Ok(changes)
+}
+
+/// 差分の `@@` の行が示す、今のファイルの位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    /// `start` 行目から `count` 行。
+    Lines(u32, u32),
+    /// `after` 行目の後ろで削除した。
+    Deleted(u32),
+}
+
+/// `git diff --unified=0` の出力から、ファイル(リポジトリのルートからの相対パス)ごとの位置を読む。
+/// 消したファイル(`+++ /dev/null`)は含めない。
+fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
+    let mut files: Vec<(String, Vec<Position>)> = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in diff.split(|&b| b == b'\n') {
+        if let Some(path) = line.strip_prefix(b"+++ ") {
+            current = if path == b"/dev/null" {
+                None
+            } else {
+                let path = unquote(path);
+                let path = path.strip_prefix("b/").map_or(path.clone(), str::to_owned);
+                files.push((path, Vec::new()));
+                Some(files.len() - 1)
+            };
+            continue;
+        }
+        let (Some(index), Some(rest)) = (current, line.strip_prefix(b"@@ ")) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(rest);
+        let Some(new) = text.split(' ').find_map(|part| part.strip_prefix('+')) else {
+            continue;
+        };
+        let mut numbers = new.split(',');
+        let start: u32 = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let count: u32 = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+        files[index].1.push(if count == 0 {
+            Position::Deleted(start)
+        } else {
+            Position::Lines(start, count)
+        });
+    }
+    files
+}
+
+/// git が `"` で囲んで書いたパス(制御文字などを含むもの)を元に戻す。囲んでいなければそのまま。
+fn unquote(path: &[u8]) -> String {
+    let Some(inner) = path.strip_prefix(b"\"").and_then(|p| p.strip_suffix(b"\"")) else {
+        return String::from_utf8_lossy(path).into_owned();
+    };
+    let mut out = Vec::new();
+    let mut iter = inner.iter().copied().peekable();
+    while let Some(byte) = iter.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        match iter.next() {
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            Some(b'"') => out.push(b'"'),
+            Some(b'\\') => out.push(b'\\'),
+            Some(digit @ b'0'..=b'7') => {
+                let mut value = u32::from(digit - b'0');
+                for _ in 0..2 {
+                    if let Some(&next @ b'0'..=b'7') = iter.peek() {
+                        value = value * 8 + u32::from(next - b'0');
+                        iter.next();
+                    }
+                }
+                out.push(u8::try_from(value).unwrap_or(b'?'));
+            }
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunks_give_the_lines_of_the_current_file_and_deletions_give_their_position() {
+        let diff = b"diff --git a/src/a.php b/src/a.php\n--- a/src/a.php\n+++ b/src/a.php\n@@ -3 +3 @@\n-x\n+y\n@@ -8 +7,0 @@\n-z\n@@ -10,0 +10,2 @@\n+p\n+q\ndiff --git a/gone.php b/gone.php\n--- a/gone.php\n+++ /dev/null\n@@ -1 +0,0 @@\n-r\n";
+        assert_eq!(
+            parse_diff(diff),
+            vec![(
+                "src/a.php".to_owned(),
+                vec![
+                    Position::Lines(3, 1),
+                    Position::Deleted(7),
+                    Position::Lines(10, 2)
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn quoted_paths_are_read_back() {
+        assert_eq!(unquote(b"\"b/a\\tb\\303\\251.php\""), "b/a\tbé.php");
+        assert_eq!(unquote(b"b/plain.php"), "b/plain.php");
+    }
+}

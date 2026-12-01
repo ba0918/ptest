@@ -9,7 +9,7 @@ use ptest_core::problem::bytes_text;
 const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
-  ptest mutate [パス...] [--id <mutant の ID>]... [--workers <数>] [--format <text|jsonl>] [--verbose]
+  ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--format <text|jsonl>] [--verbose]
   ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]";
 
 /// 出力の形式(`--format`)。
@@ -49,6 +49,8 @@ pub struct MutateArgs {
     pub paths: Vec<PathBuf>,
     /// `--id` の値(書いた順)。
     pub ids: Vec<String>,
+    /// `--since` の値。
+    pub since: Option<String>,
     /// `--workers` の値。指定が無ければ設定の値を使う。
     pub workers: Option<NonZeroUsize>,
     pub format: Format,
@@ -118,6 +120,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         Ok(Command::Mutate(MutateArgs {
             paths: options.paths,
             ids: options.ids,
+            since: options.since,
             workers: options.workers,
             format: options.format,
             verbose: options.verbose,
@@ -169,6 +172,7 @@ struct Options {
     coverage: bool,
     ids: Vec<String>,
     reason: Option<String>,
+    since: Option<String>,
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
@@ -198,6 +202,16 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     )
                 })?;
                 options.ids.push(id.to_owned());
+            }
+            "--since" if mutate => {
+                let value = value()?;
+                let since = value.to_str().ok_or_else(|| {
+                    format!(
+                        "--since の値 {} は UTF-8 として正しくありません。コミットを指定してください。",
+                        text(value)
+                    )
+                })?;
+                options.since = Some(since.to_owned());
             }
             "--reason" if accept => {
                 let value = value()?;
@@ -423,11 +437,14 @@ mod tests {
                 "2",
                 "--format",
                 "jsonl",
-                "--verbose"
+                "--verbose",
+                "--since",
+                "main"
             ])),
             Ok(Command::Mutate(MutateArgs {
                 paths: vec![PathBuf::from("src/a.php")],
                 ids: vec!["x".to_owned(), "y".to_owned()],
+                since: Some("main".to_owned()),
                 workers: NonZeroUsize::new(2),
                 format: Format::Jsonl,
                 verbose: true,
@@ -435,6 +452,23 @@ mod tests {
         );
         assert!(parse(&args(&["mutate", "--filter", "x"])).is_err());
         assert!(parse(&args(&["run", "--id", "x"])).is_err());
+        assert!(parse(&args(&["run", "--since", "x"])).is_err());
+    }
+
+    #[test]
+    fn reads_ids_and_the_reason_of_accept() {
+        assert_eq!(
+            parse(&args(&[
+                "accept", "a", "b", "--reason", "r", "--format", "jsonl"
+            ])),
+            Ok(Command::Accept(AcceptArgs {
+                ids: vec!["a".to_owned(), "b".to_owned()],
+                reason: Some("r".to_owned()),
+                format: Format::Jsonl,
+            }))
+        );
+        assert!(parse(&args(&["accept", "--reason", "r"])).is_err());
+        assert!(parse(&args(&["accept", "a", "--workers", "2"])).is_err());
     }
 
     #[test]

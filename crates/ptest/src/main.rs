@@ -194,6 +194,28 @@ fn function_hash(
         .unwrap_or_default()
 }
 
+/// 選んだ mutant を含む関数が、`--since` の差分で変わったか。
+fn in_changed_function(
+    plan: &ptest_core::coverage::CoveragePlan,
+    chosen: ptest_core::mutation::Chosen,
+    changes: &std::collections::HashMap<PathBuf, ptest_core::since::Changed>,
+) -> bool {
+    let (mutant, target) = mutant_of(plan, chosen);
+    match changes.get(&target.real) {
+        None => false,
+        Some(ptest_core::since::Changed::All) => true,
+        Some(ptest_core::since::Changed::Lines(lines)) => target
+            .mutations
+            .as_ref()
+            .and_then(|(m, _)| m.functions.iter().find(|f| f.name == mutant.function))
+            .is_some_and(|f| {
+                lines
+                    .iter()
+                    .any(|line| (f.start_line..=f.end_line).contains(line))
+            }),
+    }
+}
+
 /// `ptest mutate`。
 fn run_mutate(args: &MutateArgs) -> ExitCode {
     let started = std::time::Instant::now();
@@ -248,6 +270,19 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
+    let chosen = match &args.since {
+        None => chosen,
+        Some(commit) => match ptest_core::since::changes(&root, commit) {
+            Ok(changes) => chosen
+                .into_iter()
+                .filter(|c| in_changed_function(&plan.coverage, *c, &changes))
+                .collect(),
+            Err(problem) => {
+                report_problems(&[problem], args.format);
+                return ExitCode::from(EXIT_PRE_RUN_ERROR);
+            }
+        },
+    };
     let records = match ptest_core::accepted::load(&root) {
         Ok(records) => records,
         Err(problem) => {
@@ -290,7 +325,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
         }
     }
     // 絞り込みが無い実行と、パスだけの実行では、対象のファイルにあるはずの、もう無い mutant の記録を出す
-    if args.ids.is_empty() {
+    if args.ids.is_empty() && args.since.is_none() {
         let scope: Vec<PathBuf> = args
             .paths
             .iter()
