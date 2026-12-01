@@ -695,7 +695,8 @@ fn kill_process(pid: i64) {
     }
 }
 
-/// 子の返事を、`deadline` まで読む。接続の読み取りの上限時間(`POLL_INTERVAL`)ごとに、過ぎたかを確かめる。
+/// 子の返事を、`deadline` まで読む。読むたびと、接続の読み取りの上限時間(`POLL_INTERVAL`)ごとに、過ぎたかを
+/// 確かめる(出力を書き続ける子からは読むものが届き続け、読み取りが待たずに戻り続けるため)。
 struct Deadlined<'a> {
     reader: &'a mut BufReader<TcpStream>,
     deadline: Instant,
@@ -705,19 +706,18 @@ struct Deadlined<'a> {
 impl Read for Deadlined<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
+            if Instant::now() >= self.deadline {
+                self.timed_out = true;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             match self.reader.read(buf) {
                 Err(error)
                     if matches!(
                         error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if Instant::now() >= self.deadline {
-                        self.timed_out = true;
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        io::ErrorKind::WouldBlock
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::Interrupted
+                    ) => {}
                 result => return result,
             }
         }

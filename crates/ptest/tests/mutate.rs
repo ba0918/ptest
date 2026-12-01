@@ -1423,6 +1423,32 @@ fn a_mutant_that_makes_a_loop_endless_is_killed_by_timeout_well_before_the_confi
 }
 
 #[test]
+fn a_mutant_that_makes_a_loop_endless_while_it_keeps_writing_output_is_killed_by_timeout() {
+    // 止められなかったときに残らないように、ループは 30 秒で終わる
+    let project = source_project(
+        "noisy",
+        "<?php\nfunction count_noisily($n) {\n    $i = 0;\n    $until = microtime(true) + 30;\n    while ($i < $n && microtime(true) < $until) {\n        echo str_repeat('x', 4096);\n        $i = $i + 1;\n    }\n    return $i;\n}\n",
+    )
+    .file(
+        "ptest.toml",
+        "bootstrap = \"tests/bootstrap.php\"\ntimeout = 60\n",
+    )
+    .tests(
+        "Noisy",
+        "#[Test]\nfunction counts(): void { assert_eq(3, \\count_noisily(3)); }\n",
+    );
+    let started = Instant::now();
+    let run = project.mutate(&["--verbose"]);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let timed_out = run
+        .mutants()
+        .into_iter()
+        .filter(|m| m["killed_kind"] == "timeout")
+        .count();
+    assert!(timed_out >= 1, "{}", run.stdout);
+}
+
+#[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
     // 1回目(単独での実行)は速く、2回目(mutant を有効にした最初の実行)は上限より長く眠り、3回目は速い
     let project = source_project(
