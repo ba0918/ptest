@@ -243,12 +243,16 @@ fn shorten(left: &str, operator: &str, right: &str) -> String {
 pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
     // 範囲は、解析したテキスト(UTF-8 として正しくないバイトを同じ長さの文字にしたもの)での位置
     let text = crate::instrument::parsable(source);
+    let newlines: Vec<usize> = source
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'\n')
+        .map(|(at, _)| at)
+        .collect();
+    // 改行の位置を二分探索して数える(関数ごとにファイルの先頭から数えると、ファイルの大きさの2乗の時間がかかる)
     let lines = |offset: u32| -> u32 {
-        source[..(offset as usize).min(source.len())]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count() as u32
-            + 1
+        let end = (offset as usize).min(source.len());
+        newlines.partition_point(|&at| at < end) as u32 + 1
     };
     let functions = found
         .units
@@ -261,7 +265,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
         })
         .collect();
     let mut mutants = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for site in &found.sites {
         let Some((kind, replaced)) = replacements(site.op) else {
             continue;
@@ -279,8 +283,11 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
             let base = format!(
                 "{path}{SEPARATOR}{function}{SEPARATOR}{operator}>{replacement}{SEPARATOR}{code}"
             );
-            let ordinal = seen.iter().filter(|b| **b == base).count() + 1;
-            seen.push(base.clone());
+            let ordinal = {
+                let count = seen.entry(base.clone()).or_insert(0);
+                *count += 1;
+                *count
+            };
             mutants.push(Mutant {
                 id: format!("{base}{SEPARATOR}{ordinal}"),
                 kind,
