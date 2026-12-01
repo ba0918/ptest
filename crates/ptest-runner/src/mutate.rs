@@ -1163,13 +1163,12 @@ fn protocol_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem
     }) {
         return Some(internal(format!("{}。{during}", bytes_text(message))));
     }
-    let answered = ran.replies.iter().any(|reply| {
-        matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. })
-            || matches!(
-                (reply, &unit.cases),
-                (Reply::Cases { .. }, CasesRequest::Provide(_))
-            )
-    });
+    // 組の一覧を得るための子が何も返さなかったことは、`alone_file` がデータの準備の失敗にする
+    let answered = matches!(unit.cases, CasesRequest::Provide(_))
+        || ran
+            .replies
+            .iter()
+            .any(|reply| matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. }));
     if ran.end == ChildEnd::Done && !answered {
         return Some(internal(format!(
             "php ワーカー {number} の子が、テストの結果を返さずに終わりを返しました。{during}"
