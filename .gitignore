@@ -10,3 +10,5 @@
 /target/
 # ptest が作るファイル(サンプルのプロジェクトで実行したときのもの)
 .ptest/
+# 作業用の worktree
+/.agents/worktrees/
