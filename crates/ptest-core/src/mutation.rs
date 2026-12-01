@@ -208,7 +208,8 @@ fn shorten(left: &str, operator: &str, right: &str) -> String {
 }
 
 pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
-    let text = String::from_utf8_lossy(source);
+    // 範囲は、解析したテキスト(UTF-8 として正しくないバイトを同じ長さの文字にしたもの)での位置
+    let text = crate::instrument::parsable(source);
     let lines = |offset: u32| -> u32 {
         source[..(offset as usize).min(source.len())]
             .iter()

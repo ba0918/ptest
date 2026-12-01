@@ -470,3 +470,11 @@ fn switching_does_not_change_the_lines_of_the_records() {
     let plain = instrument(SAMPLE.as_bytes(), SyntaxVersion::Php85, &keys).expect("計装できる");
     assert_eq!(mutating(SAMPLE, 1).instrumented.lines, plain.lines);
 }
+
+#[test]
+fn bytes_that_are_not_utf8_before_an_operator_do_not_shift_it() {
+    let source = b"<?php\nfunction f($a) {\n    $s = '\x80\x81';\n    return $a + 1;\n}\n";
+    let result = mutations(source, SyntaxVersion::Php85, "src/a.php").expect("解析できる");
+    assert_eq!(pairs(&result.mutants), vec![pair("+", "-")]);
+    assert_eq!(result.mutants[0].original, "$a + 1");
+}
