@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod arena;
 mod args;
 mod output;
 
@@ -19,6 +21,9 @@ const EXIT_TEST_FAILED: u8 = 1;
 const EXIT_PRE_RUN_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
+    // スレッドを1つも作らないうちに行う(起動し直すと、このプロセスで行ったことは消える)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    arena::use_one_arena_under_address_space_limit();
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     match args::parse(&raw) {
         Ok(Command::List(list)) => run_list(&list),
