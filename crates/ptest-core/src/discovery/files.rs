@@ -43,7 +43,8 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
     for dir in dirs {
         let top = resolve(&root.join(dir));
         let start = found.len();
-        walk(&root, &top, &mut found, &mut errors);
+        let real_top = fs::canonicalize(&top).ok();
+        walk(&root, &top, real_top.as_deref(), &mut found, &mut errors);
         for file in &mut found[start..] {
             file.utf8_path = file
                 .absolute
@@ -77,7 +78,14 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
     (kept, errors)
 }
 
-fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<WalkError>) {
+/// `dir` 以下を探す。`real_dir` は `dir` のリンクを解決した実体のパス(分からなければ `None`)。
+fn walk(
+    root: &Path,
+    dir: &Path,
+    real_dir: Option<&Path>,
+    found: &mut Vec<SourceFile>,
+    errors: &mut Vec<WalkError>,
+) {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -107,8 +115,23 @@ fn walk(root: &Path, dir: &Path, found: &mut Vec<SourceFile>, errors: &mut Vec<W
                 continue;
             }
         };
+        // リンクでない項目の実体は、ディレクトリの実体の下の同じ名前(ファイルごとにリンクを解決し直すと、
+        // 深いディレクトリの多いプロジェクトで時間がかかった)
+        let real = real_dir.map(|real| real.join(entry.file_name()));
         if file_type.is_dir() {
-            walk(root, &path, found, errors);
+            walk(root, &path, real.as_deref(), found, errors);
+        } else if file_type.is_file()
+            && let Some(real) = real
+            && path.extension().is_some_and(|e| e == "php")
+        {
+            found.push(SourceFile {
+                path: display_path(root, &path),
+                real,
+                absolute: path,
+                unreadable: None,
+                utf8_path: true,
+                aliases: Vec::new(),
+            });
         } else if path.extension().is_some_and(|e| e == "php") {
             // リンクをたどった先で判定する。通常のファイルでないものは、読むと止まりうるので開かない
             match fs::metadata(&path) {
@@ -276,6 +299,33 @@ mod tests {
             .map(|f| f.path.file_name().unwrap().to_owned())
             .collect();
         assert_eq!(names, vec!["intended.php"]);
+    }
+
+    #[test]
+    fn real_path_of_every_file_is_the_one_the_system_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "code/a.php", "");
+        write(dir.path(), "code/deep/er/b.php", "");
+        write(dir.path(), "elsewhere/target.php", "");
+        std::os::unix::fs::symlink(
+            dir.path().join("elsewhere/target.php"),
+            dir.path().join("code/deep/linked.php"),
+        )
+        .unwrap();
+        // 設定のディレクトリそのものが、リンクを通った先にある
+        std::os::unix::fs::symlink(dir.path().join("code"), dir.path().join("tests")).unwrap();
+
+        let (files, errors) = php_files(dir.path(), &[PathBuf::from("tests")]);
+
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(files.len(), 3);
+        for file in files {
+            assert_eq!(
+                file.real,
+                fs::canonicalize(&file.absolute).unwrap(),
+                "{file:?}"
+            );
+        }
     }
 
     #[test]
