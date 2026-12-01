@@ -974,3 +974,491 @@ fn instrumented_code_deleted_during_the_run_stops_the_run() {
     let run = project.mutate(&["--workers", "1"]);
     run.assert_error("internal");
 }
+
+// ---- mutant の実行、状態、タイムアウト ----
+
+/// `src/<name>.php` に `source` を置き、準備ファイルで読み込むプロジェクト。
+fn source_project(name: &str, source: &str) -> Project {
+    marked_project()
+        .file(&format!("src/{name}.php"), source)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/{name}.php';\n"
+            ),
+        )
+}
+
+impl Run {
+    fn mutants(&self) -> Vec<&Value> {
+        self.of_type("mutant")
+    }
+
+    /// mutant の (id, status) を、id の順に並べたもの。
+    fn statuses(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .mutants()
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().expect("文字列").to_owned(),
+                    m["status"].as_str().expect("文字列").to_owned(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+/// `a + b`、`a - b`、`a * b` の3つの関数。
+const ARITH: &str = "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\nfunction sub($a, $b) {\n    return $a - $b;\n}\nfunction mul($a, $b) {\n    return $a * $b;\n}\n";
+
+#[test]
+fn a_project_whose_mutants_are_all_killed_and_whose_tests_all_pass_alone_ends_with_zero() {
+    let project = source_project("arith", ARITH).tests(
+        "All",
+        "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n\
+         #[Test]\nfunction subs(): void { assert_eq(1, \\sub(3, 2)); }\n\
+         #[Test]\nfunction muls(): void { assert_eq(6, \\mul(2, 3)); }\n",
+    );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["killed"], 3);
+}
+
+#[test]
+fn one_survived_mutant_and_two_killed_ones_give_one_mutant_line_and_exit_one() {
+    // mul(2, 2) は * でも / でも… 4 と 1 なので killed。add(0, 0) は + でも - でも 0 なので survived
+    let project = source_project("arith", ARITH).tests(
+        "Some",
+        "#[Test]\nfunction adds(): void { assert_eq(0, \\add(0, 0)); }\n\
+         #[Test]\nfunction subs(): void { assert_eq(1, \\sub(3, 2)); }\n\
+         #[Test]\nfunction muls(): void { assert_eq(4, \\mul(2, 2)); }\n\
+         #[Test]\nfunction warns(): void { trigger_error('old', E_USER_DEPRECATED); assert_true(true); }\n",
+    );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
+    assert_eq!(mutants[0]["status"], "survived");
+    assert_eq!(mutants[0]["function"], "add");
+    let summary = run.summary();
+    assert_eq!(summary["mutants"], 3);
+    assert_eq!(summary["killed"], 2);
+    assert_eq!(summary["survived"], 1);
+    assert!(run.of_type("test").is_empty(), "{}", run.stdout);
+    assert!(run.of_type("deprecation").is_empty(), "{}", run.stdout);
+    let verbose = project.mutate(&["src/arith.php", "--verbose"]);
+    let killed: Vec<&Value> = verbose
+        .mutants()
+        .into_iter()
+        .filter(|m| m["status"] == "killed")
+        .collect();
+    assert_eq!(killed.len(), 2, "{}", verbose.stdout);
+    for mutant in killed {
+        assert!(mutant["killed_by"].is_string(), "{mutant}");
+        assert_eq!(mutant["killed_kind"], "assertion");
+    }
+    assert!(verbose.of_type("test").is_empty(), "{}", verbose.stdout);
+    assert!(
+        verbose.of_type("deprecation").is_empty(),
+        "{}",
+        verbose.stdout
+    );
+}
+
+#[test]
+fn a_mutant_line_shows_the_first_ten_of_eleven_tests_in_id_order_and_where_it_is() {
+    let mut body = String::new();
+    for n in (1..=11).rev() {
+        body.push_str(&format!(
+            "#[Test]\nfunction t{n:02}(): void {{ assert_true(\\add(1, 1) !== -5); }}\n"
+        ));
+    }
+    let project = source_project("arith", ARITH).tests("Many", &body);
+    let run = project.mutate(&["src/arith.php", "--verbose"]);
+    let add = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["function"] == "add")
+        .expect("add の mutant")
+        .clone();
+    assert_eq!(add["tests_total"], 11, "{add}");
+    let expected: Vec<String> = (1..=10).map(|n| format!("T\\Many\\t{n:02}")).collect();
+    assert_eq!(add["tests"], serde_json::json!(expected));
+    assert_eq!(add["file"], "src/arith.php");
+    assert_eq!(add["line"], 3);
+    assert!(add["original"].is_string() && add["replacement"].is_string());
+    assert_eq!(add["also_in_load"], false);
+}
+
+#[test]
+fn the_summary_counts_tests_failed_alone_and_at_most_the_workers_asked_for() {
+    let project = source_project("arith", ARITH).tests(
+        "Mixed",
+        "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n\
+         #[Test]\nfunction broken(): void { fail('no'); }\n\
+         #[Test]\nfunction broken_too(): void { fail('no'); }\n",
+    );
+    let run = project.mutate(&["--workers", "2"]);
+    let summary = run.summary();
+    assert_eq!(summary["tests_failed_alone"], 2);
+    assert!(summary["workers"].as_u64().expect("数") <= 2);
+    let total: u64 = [
+        "killed",
+        "survived",
+        "accepted",
+        "excluded_tests",
+        "load_only",
+        "no_tests",
+    ]
+    .iter()
+    .map(|k| summary[*k].as_u64().expect("数"))
+    .sum();
+    assert_eq!(Some(total), summary["mutants"].as_u64());
+}
+
+#[test]
+fn text_output_shows_the_survived_mutant_the_test_failed_alone_and_the_counts() {
+    let project = source_project("arith", ARITH).tests(
+        "Text",
+        "#[Test]\nfunction adds(): void { assert_eq(0, \\add(0, 0)); }\n\
+         #[Test]\nfunction broken(): void { fail('no'); }\n",
+    );
+    let jsonl = project.mutate(&["src/arith.php"]);
+    let id = jsonl.mutants()[0]["id"]
+        .as_str()
+        .expect("文字列")
+        .to_owned();
+    let text = project.command(&["mutate", "src/arith.php"]);
+    assert_eq!(text.code, Some(1), "{}{}", text.stdout, text.stderr);
+    assert!(text.stdout.contains(&id), "{}", text.stdout);
+    assert!(text.stdout.contains("T\\Text\\broken"), "{}", text.stdout);
+    assert!(text.stdout.contains("survived 1"), "{}", text.stdout);
+}
+
+#[test]
+fn a_mutant_only_a_test_failing_alone_in_the_last_file_passes_is_excluded_tests_with_four_workers()
+{
+    let mut project = source_project("arith", ARITH);
+    for n in 1..=5 {
+        project = project.tests(
+            &format!("F{n}"),
+            "#[Test]\nfunction other(): void { assert_eq(5, \\add(2, 3)); }\n",
+        );
+    }
+    let project = project.tests(
+        "Z",
+        "#[Test]\nfunction last(): void { \\mul(2, 3); fail('always'); }\n",
+    );
+    let run = project.mutate(&["src/arith.php", "--workers", "4"]);
+    let mul = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["function"] == "mul")
+        .expect("mul の mutant")
+        .clone();
+    assert_eq!(mul["status"], "excluded_tests", "{}", run.stdout);
+}
+
+#[test]
+fn a_test_failing_alone_does_not_stop_mutants_from_running_and_survived_ones_are_reported() {
+    let project = source_project("arith", ARITH).tests(
+        "Both",
+        "final class Box { public static int $v = 0; }\n\
+         #[Test]\nfunction a_sets(): void { Box::$v = 1; assert_eq(0, \\add(0, 0)); }\n\
+         #[Test]\nfunction b_reads(): void { assert_eq(1, Box::$v); }\n",
+    );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.failed_alone(), vec!["T\\Both\\b_reads".to_owned()]);
+    assert!(
+        run.mutants().iter().any(|m| m["status"] == "survived"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_test_in_a_file_outside_the_path_filter_kills_the_mutant() {
+    let project = source_project("arith", ARITH).tests(
+        "Outside",
+        "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+    );
+    let run = project.mutate(&["src/arith.php", "--verbose"]);
+    let add = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["function"] == "add")
+        .expect("add の mutant")
+        .clone();
+    assert_eq!(add["status"], "killed", "{}", run.stdout);
+    assert_eq!(add["killed_by"], "T\\Outside\\adds");
+}
+
+#[test]
+fn an_enabled_and_mutant_evaluates_like_or_and_each_replacement_of_less_than_is_judged_alone() {
+    let project = source_project(
+        "logic",
+        "<?php\nfunction both($a, $b) {\n    return $a() && $b();\n}\nfunction below($a, $b) {\n    return $a < $b;\n}\n",
+    )
+    .tests(
+        "Logic",
+        "#[Test]\nfunction short_circuits(): void {\n\
+         $log = [];\n\
+         $t = function () use (&$log) { $log[] = 't'; return true; };\n\
+         $f = function () use (&$log) { $log[] = 'f'; return false; };\n\
+         $r = \\both($t, $f);\n\
+         assert_eq(['t', 'f'], $log);\n\
+         assert_false($r);\n}\n\
+         #[Test]\nfunction boundary(): void { assert_false(\\below(2, 2)); }\n",
+    );
+    let run = project.mutate(&["src/logic.php", "--verbose"]);
+    let by_replacement = |op: &str| -> String {
+        run.mutants()
+            .into_iter()
+            .find(|m| {
+                m["function"] == "below"
+                    && m["replacement"].as_str().is_some_and(|r| r.contains(op))
+            })
+            .map(|m| m["status"].as_str().expect("文字列").to_owned())
+            .expect("mutant")
+    };
+    // 2 <= 2 は true(killed)、2 >= 2 も true(killed)… 境界の検証で <= は killed
+    assert_eq!(by_replacement("<="), "killed", "{}", run.stdout);
+    let and = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["function"] == "both")
+        .expect("both の mutant")
+        .clone();
+    // || にすると、t の後に f を呼ばずに true を返すので、呼び出しの記録と戻り値の検証で killed になる
+    assert_eq!(and["status"], "killed", "{}", run.stdout);
+}
+
+#[test]
+fn the_two_replacements_of_less_than_get_different_states() {
+    let project = source_project(
+        "cmp",
+        "<?php\nfunction below($a, $b) {\n    return $a < $b;\n}\n",
+    )
+    .tests(
+        "Cmp",
+        "#[Test]\nfunction ordered(): void { assert_true(\\below(1, 2)); assert_false(\\below(3, 2)); }\n",
+    );
+    let run = project.mutate(&["src/cmp.php", "--verbose"]);
+    let mut states: Vec<(String, String)> = run
+        .mutants()
+        .iter()
+        .map(|m| {
+            (
+                m["replacement"].as_str().expect("文字列").to_owned(),
+                m["status"].as_str().expect("文字列").to_owned(),
+            )
+        })
+        .collect();
+    states.sort();
+    // 1 <= 2 と 3 <= 2 は元と同じ(survived)、1 >= 2 は false(killed)
+    assert_eq!(
+        states,
+        vec![
+            ("$a <= $b".to_owned(), "survived".to_owned()),
+            ("$a >= $b".to_owned(), "killed".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_mutant_that_makes_the_child_die_is_killed_as_a_crash_without_running_parent_shutdown_functions()
+ {
+    let project = source_project(
+        "deep",
+        "<?php\nfunction depth($n) {\n    return $n <= 0 ? 0 : 1 + depth($n - 1);\n}\n",
+    )
+    .file(
+        "tests/bootstrap.php",
+        "<?php\nrequire __DIR__ . '/../src/deep.php';\n\
+         register_shutdown_function(function () { file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); });\n",
+    )
+    .tests(
+        "Deep",
+        &format!("#[Test]\nfunction depth3(): void {{ {MARK_CHILD} assert_eq(3, \\depth(3)); }}\n"),
+    );
+    let run = project.mutate(&["src/deep.php", "--verbose"]);
+    let crashed = run
+        .mutants()
+        .into_iter()
+        .filter(|m| m["killed_kind"] == "crash")
+        .count();
+    assert!(crashed >= 1, "{}", run.stdout);
+    let children: Vec<String> = marks_named(&project, "child-")
+        .iter()
+        .map(|n| n.trim_start_matches("child-").to_owned())
+        .collect();
+    for name in marks_named(&project, "shutdown-") {
+        let pid = name.trim_start_matches("shutdown-");
+        assert!(!children.iter().any(|c| c == pid), "子で {name}");
+    }
+}
+
+#[test]
+fn the_bootstrap_is_loaded_fewer_times_than_tests_run_with_a_mutant() {
+    let mut body = String::new();
+    for n in 1..=6 {
+        body.push_str(&format!(
+            "#[Test]\nfunction t{n}(): void {{ {MARK_CHILD} assert_eq(5, \\add(2, 3)); assert_eq(1, \\sub(3, 2)); assert_eq(6, \\mul(2, 3)); }}\n"
+        ));
+    }
+    let project = source_project("arith", ARITH).tests("Runs", &body);
+    let run = project.mutate(&["src/arith.php", "--workers", "1"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let children = marks_named(&project, "child-").len();
+    let bootstraps = marks_named(&project, "bootstrap-").len();
+    // 単独での実行で 6件、mutant 3件はそれぞれ最初のテストで killed になる
+    assert!(children > 6, "{children}");
+    assert!(bootstraps < children - 6, "{bootstraps} / {children}");
+}
+
+#[test]
+fn a_mutant_that_makes_a_loop_endless_is_killed_by_timeout_well_before_the_configured_limit() {
+    let project = source_project(
+        "spin",
+        "<?php\nfunction count_up($n) {\n    $i = 0;\n    while ($i < $n) {\n        $i = $i + 1;\n    }\n    return $i;\n}\n",
+    )
+    .file(
+        "ptest.toml",
+        "bootstrap = \"tests/bootstrap.php\"\ntimeout = 60\n",
+    )
+    .tests(
+        "Spin",
+        "#[Test]\nfunction counts(): void { assert_eq(3, \\count_up(3)); }\n",
+    );
+    let started = Instant::now();
+    let run = project.mutate(&["src/spin.php", "--verbose"]);
+    assert!(started.elapsed() < Duration::from_secs(60));
+    let timed_out = run
+        .mutants()
+        .into_iter()
+        .filter(|m| m["killed_kind"] == "timeout")
+        .count();
+    assert!(timed_out >= 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
+    // 1回目(単独での実行)は速く、2回目(mutant を有効にした最初の実行)は上限より長く眠り、3回目は速い
+    let project = source_project(
+        "once",
+        "<?php\nfunction once($n) {\n    return $n + 0;\n}\n",
+    )
+    .file(
+        "ptest.toml",
+        "bootstrap = \"tests/bootstrap.php\"\ntimeout = 2\n",
+    )
+    .tests(
+        "Once",
+        "#[Test]\nfunction slow_second_time(): void {\n\
+         $file = getenv('MARKS') . '/count';\n\
+         $count = (int) @file_get_contents($file) + 1;\n\
+         file_put_contents($file, (string) $count);\n\
+         if ($count === 2) { sleep(3); }\n\
+         assert_eq(4, \\once(4));\n}\n",
+    );
+    let run = project.mutate(&["src/once.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert_eq!(
+        fs::read_to_string(project.marks().join("count")).expect("読める"),
+        "3"
+    );
+}
+
+#[test]
+fn a_mutant_on_a_line_run_while_loading_and_by_tests_is_run_and_marked() {
+    let project = source_project(
+        "twice",
+        "<?php\nfunction twice($n) {\n    return $n * 2;\n}\n",
+    )
+    .file(
+        "tests/bootstrap.php",
+        "<?php\nrequire __DIR__ . '/../src/twice.php';\n$GLOBALS['t'] = twice(1);\n",
+    )
+    .tests(
+        "Twice",
+        "#[Test]\nfunction twice_of_three(): void { assert_eq(6, \\twice(3)); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
+    assert_eq!(mutants[0]["status"], "killed");
+    assert_eq!(mutants[0]["also_in_load"], true);
+}
+
+#[test]
+fn states_do_not_depend_on_the_number_of_workers() {
+    let mut project = source_project("arith", ARITH);
+    for n in 1..=4 {
+        project = project.tests(
+            &format!("W{n}"),
+            "#[Test]\nfunction a(): void { assert_eq(0, \\add(0, 0)); }\n\
+             #[Test]\nfunction s(): void { assert_eq(1, \\sub(3, 2)); }\n",
+        );
+    }
+    let one = project.mutate(&["--workers", "1", "--verbose"]);
+    let four = project.mutate(&["--workers", "4", "--verbose"]);
+    assert_eq!(one.statuses(), four.statuses());
+    assert_eq!(one.statuses().len(), 4, "{}", one.stdout);
+}
+
+#[test]
+fn ids_are_the_same_in_another_directory_and_after_adding_a_function_above() {
+    let make = || {
+        source_project("arith", ARITH).tests(
+            "Ids",
+            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+        )
+    };
+    let first = make().mutate(&["--verbose"]).statuses();
+    let second = make().mutate(&["--verbose"]).statuses();
+    assert_eq!(first, second);
+    let shifted = make()
+        .file(
+            "src/arith.php",
+            &ARITH.replacen(
+                "<?php\n",
+                "<?php\nfunction before($x) {\n    return $x;\n}\n",
+                1,
+            ),
+        )
+        .mutate(&["--verbose"])
+        .statuses();
+    let ids = |s: &[(String, String)]| s.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
+    for id in ids(&first) {
+        assert!(ids(&shifted).contains(&id), "{id} が無い: {shifted:?}");
+    }
+}
+
+#[test]
+fn a_mutant_is_not_enabled_in_a_php_the_test_starts_as_another_process() {
+    let project = source_project("arith", ARITH).tests(
+        "Proc",
+        "#[Test]\nfunction in_another_process(): void {\n\
+         $php = PHP_BINARY;\n\
+         $ext = getenv('PTEST_TEST_EXTENSION');\n\
+         $src = dirname(__DIR__) . '/src/arith.php';\n\
+         $out = shell_exec(escapeshellarg($php) . ' -d extension=' . escapeshellarg($ext) . ' -r ' . escapeshellarg(\"require '$src'; echo add(2, 3);\"));\n\
+         assert_eq('5', $out);\n\
+         assert_eq(0, \\add(0, 0));\n}\n",
+    );
+    let run = project.mutate(&["src/arith.php", "--verbose"]);
+    let add = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["function"] == "add")
+        .expect("add の mutant")
+        .clone();
+    // 別のプロセスで mutant が有効なら、add(2, 3) が -1 になって killed になる
+    assert_eq!(add["status"], "survived", "{}{}", run.stdout, run.stderr);
+}
