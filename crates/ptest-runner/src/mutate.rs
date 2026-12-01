@@ -1353,6 +1353,9 @@ fn fork_problem(number: usize, error: &ForkError) -> Problem {
         ForkError::Unexpected(reply) => internal(format!(
             "php ワーカー {number} が予期しない返事をしました({reply:?})。"
         )),
+        ForkError::Listener(error) => internal(format!(
+            "php ワーカー {number} がテストを実行する子の接続を、待ち受けられませんでした({error})。"
+        )),
         ForkError::Worker(error) => internal(format!(
             "php ワーカー {number} が、起動し直した後も、テストを実行する子の fork の途中で止まりました({error:?})。"
         )),

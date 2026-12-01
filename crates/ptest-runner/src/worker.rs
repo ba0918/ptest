@@ -540,7 +540,11 @@ impl Worker {
         // 子が接続する前に終わったら、接続は届かない。上限まで待ったら、上限を過ぎたものとして扱う
         let talk = match expected.wait(&mut || Ok(Instant::now() >= deadline)) {
             Ok(Some(stream)) => self.talk_to_child(stream, deadline, &mut replies),
-            Ok(None) | Err(_) => ChildTalk::TimedOut,
+            Ok(None) => ChildTalk::TimedOut,
+            Err(error) => {
+                kill_process(pid);
+                return Err(ForkError::Listener(error));
+            }
         };
         let elapsed = started.elapsed();
         // 接続を閉じた子も、動き続けていることがある。親が回収を待ち続けないよう、終わりを返さなかった子は
@@ -677,6 +681,8 @@ pub enum ForkError {
     WaitFailed(i64),
     /// 親が予期しない返事をした。
     Unexpected(Box<Reply>),
+    /// 子の接続を待てなかった(本体の待ち受けの失敗)。子は止めた。
+    Listener(io::Error),
 }
 
 /// 子の接続から読んで、どう終わったか。
