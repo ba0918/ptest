@@ -15,6 +15,7 @@ use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
     FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count, with_instrumenters,
 };
+use crate::parallel;
 use crate::php_version::SyntaxVersion;
 use crate::problem::{Problem, ProblemKind};
 
@@ -132,8 +133,8 @@ pub fn plan(
         .collect();
     let files: Vec<SourceFile> = files.into_iter().filter(|f| !excluded.file(f)).collect();
     let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
-    let contents = on_threads(threads, files.len(), |_, index| read(&files[index]))
-        .map_err(thread_problems)?;
+    // 読むのには、解析のための大きなスタックは要らない
+    let contents = parallel::each(threads.get(), files.len(), |index| read(&files[index]));
     let mut space = KeySpace::new();
     let steps: Vec<Step> = contents
         .into_iter()
