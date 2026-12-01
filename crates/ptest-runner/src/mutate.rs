@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
@@ -583,6 +583,9 @@ fn start_counting(
         isolated: false,
         coverage: Some(shared.options.process.records),
     };
+    // 準備ファイルとテストファイルの読み込みにも、それぞれ設定の上限時間を使う(`ptest run` と同じ)
+    let timeout = Duration::from_secs(config.timeout_secs.get());
+    worker.set_deadline(Instant::now().checked_add(timeout));
     match exchange(&mut worker, &init) {
         Ok(Reply::Ready) => {}
         Ok(Reply::CoverageUnavailable { message }) => {
@@ -609,6 +612,14 @@ fn start_counting(
             shared.abort(problem);
             return None;
         }
+        Err(WorkerError::TimedOut) => {
+            let detail = format!(
+                "上限時間({})を超えたので、php ワーカーを止めました",
+                duration_text(timeout)
+            );
+            shared.abort(bootstrap_problem(shared, detail.as_bytes(), None));
+            return None;
+        }
         Ok(reply) => {
             shared.abort(internal(format!(
                 "php ワーカー {number} が予期しない返事をしました({reply:?})。"
@@ -621,6 +632,7 @@ fn start_counting(
             return None;
         }
     }
+    worker.set_deadline(None);
     let booted = match sockets(&mut worker) {
         Ok(count) => count,
         Err(problem) => {
@@ -631,7 +643,11 @@ fn start_counting(
     };
     let counts = before.zip(booted).map(|(b, a)| [b, a]);
     let path = &shared.files[file].absolute;
-    match exchange(&mut worker, &Command::Load(path.clone())) {
+    worker.set_deadline(Instant::now().checked_add(timeout));
+    let loaded = exchange(&mut worker, &Command::Load(path.clone()));
+    // 子の上限時間は fork_run が持つ。親への後の指示には上限を残さない
+    worker.set_deadline(None);
+    match loaded {
         Ok(Reply::Loaded) => Some(Ok((worker, counts))),
         Ok(Reply::CoverageUnavailable { message }) => {
             shared.abort(unavailable_problem(&shared.paths, &message));
@@ -647,6 +663,13 @@ fn start_counting(
             format!(
                 "テストファイルの読み込み中に、php ワーカーが終わりました({})",
                 status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
+            ),
+        ))),
+        Err(WorkerError::TimedOut) => Some(Err(simple_failure(
+            FailureKind::Load,
+            format!(
+                "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
+                duration_text(timeout)
             ),
         ))),
         Ok(reply) => {

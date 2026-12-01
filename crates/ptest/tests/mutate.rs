@@ -997,6 +997,48 @@ fn a_bootstrap_that_throws_stops_the_run_before_any_test() {
     assert!(marks_named(&project, "child-").is_empty());
 }
 
+/// `timeout` の1秒を超えて動き続ける PHP の文(30 秒で終わる。止められなかったときに残らないように)。
+const BUSY: &str =
+    "$until = microtime(true) + 30; while (microtime(true) < $until) { usleep(1000); }";
+
+#[test]
+fn a_bootstrap_that_does_not_end_stops_the_run_at_the_timeout() {
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .file("tests/bootstrap.php", &format!("<?php\n{BUSY}\n"))
+        .tests(
+            "A",
+            &format!("#[Test]\nfunction a(): void {{ {MARK_CHILD} assert_true(true); }}\n"),
+        );
+    let started = Instant::now();
+    let run = project.mutate(&[]);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    run.assert_error("bootstrap");
+    assert!(marks_named(&project, "child-").is_empty());
+}
+
+#[test]
+fn tests_of_a_file_whose_loading_does_not_end_fail_alone_at_the_timeout() {
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Slow",
+            &format!("{BUSY}\n#[Test]\nfunction a(): void {{ assert_true(true); }}\n"),
+        );
+    let started = Instant::now();
+    let run = project.mutate(&[]);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.failed_alone(), vec!["T\\Slow\\a".to_owned()]);
+    assert_eq!(run.of_type("test")[0]["failures"][0]["kind"], "load");
+}
+
 #[test]
 fn instrumented_code_deleted_during_the_run_stops_the_run() {
     let project = Project::new()
