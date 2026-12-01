@@ -1449,6 +1449,21 @@ fn a_mutant_that_makes_a_loop_endless_while_it_keeps_writing_output_is_killed_by
 }
 
 #[test]
+fn a_mutant_that_makes_cases_from_leave_an_unremovable_output_buffer_is_killed() {
+    let project = source_project("flag", "<?php\nfunction flag() {\n    return 1 + 1;\n}\n").tests(
+        "Rows",
+        "function rows(): array { if (\\flag() !== 2) { ob_start(null, 0, 0); } return ['a' => [1]]; }\n\
+         #[Test]\n#[CasesFrom('rows')]\nfunction uses(int $n): void { \\flag(); assert_eq(1, $n); }\n",
+    );
+    let run = project.mutate(&["src/flag.php", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
+    assert_eq!(mutants[0]["status"], "killed");
+    assert_eq!(mutants[0]["killed_kind"], "data");
+}
+
+#[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
     // 1回目(単独での実行)は速く、2回目(mutant を有効にした最初の実行)は上限より長く眠り、3回目は速い
     let project = source_project(

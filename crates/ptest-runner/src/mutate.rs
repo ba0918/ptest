@@ -1010,12 +1010,31 @@ fn verdict_of(ran: &ForkRun, limit: Duration) -> CaseResult {
         Reply::Result(result) => Some(result.clone()),
         _ => None,
     });
+    // `#[CasesFrom]` の関数が、ptest の仕組みを元どおりにできない状態を残した。子はこの後使わないので、
+    // 実行を中止せずに、データの準備の失敗にする
+    let unrecoverable = ran.replies.iter().find_map(|reply| match reply {
+        Reply::Unrecoverable { message } => Some(message),
+        _ => None,
+    });
     match (&ran.end, result) {
         (ChildEnd::Done, Some(result)) => result,
-        (ChildEnd::Done, None) => CaseResult {
-            // 組の一覧だけを返す子
-            failures: Vec::new(),
-            ..failed_result(simple_failure(FailureKind::Data, String::new()), Vec::new())
+        (ChildEnd::Done, None) => match unrecoverable {
+            Some(message) => failed_result(
+                Failure {
+                    kind: FailureKind::Data,
+                    message: message.clone(),
+                    place: None,
+                    expected: None,
+                    actual: None,
+                    trace: None,
+                },
+                Vec::new(),
+            ),
+            // 組の一覧だけを返す子(結果を返さない子が他に無いことは、`fork` が確かめる)
+            None => CaseResult {
+                failures: Vec::new(),
+                ..failed_result(simple_failure(FailureKind::Data, String::new()), Vec::new())
+            },
         },
         (ChildEnd::TimedOut { output }, _) => failed_result(
             simple_failure(
@@ -1081,7 +1100,14 @@ fn fork(
     let mut retried = false;
     loop {
         match parent.fork_run(&shared.listener, mutant, &request, limit) {
-            Ok(ran) => return Some(ran),
+            Ok(ran) => {
+                if let Some(problem) = protocol_problem(number, unit, &ran) {
+                    shared.abort(problem);
+                    parent.kill();
+                    return None;
+                }
+                return Some(ran);
+            }
             Err(ForkError::Worker(_)) if !retried && !shared.stopping() => {
                 // 親そのものが止まった。mutant が効くのは子の中だけなので、判定には数えずにやり直す
                 retried = true;
@@ -1105,6 +1131,31 @@ fn fork(
             }
         }
     }
+}
+
+/// 子の返事が、テストの結果として扱えないもの(`ptest run` なら実行を中止するもの)なら、その問題。本体と
+/// php ワーカーとで、ソースから読んだテストが食い違ったか、子が結果を返さずに終わりを返した。
+fn protocol_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem> {
+    let during = format!("実行中のテスト: {}。", unit.id);
+    if let Some(message) = ran.replies.iter().find_map(|reply| match reply {
+        Reply::Mismatch { message } => Some(message),
+        _ => None,
+    }) {
+        return Some(internal(format!("{}。{during}", bytes_text(message))));
+    }
+    let answered = ran.replies.iter().any(|reply| {
+        matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. })
+            || matches!(
+                (reply, &unit.cases),
+                (Reply::Cases { .. }, CasesRequest::Provide(_))
+            )
+    });
+    if ran.end == ChildEnd::Done && !answered {
+        return Some(internal(format!(
+            "php ワーカー {number} の子が、テストの結果を返さずに終わりを返しました。{during}"
+        )));
+    }
+    None
 }
 
 /// テストファイル `file` の親で、`mutants`(判定する mutant と、そのファイルの中の通るテスト)を実行する。
