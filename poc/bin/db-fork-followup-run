@@ -26,6 +26,7 @@ if [[ -n "$(docker ps -aq --filter "name=^/${name}$")" ]]; then
     echo "コンテナ $name が既にある。確認して削除してから実行する" >&2
     exit 1
 fi
+mkdir -p "$poc/results" "$poc/build"
 cid="$(docker run -d --name "$name" -e POSTGRES_PASSWORD -p "127.0.0.1:$port:5432" "$image" \
     -c log_connections=on -c log_disconnections=on)"
 cleanup() {
@@ -44,7 +45,6 @@ for _ in $(seq 1 60); do
 done
 [[ -s "$versions" ]] || { echo "PostgreSQL に接続できない" >&2; exit 1; }
 
-mkdir -p "$poc/results" "$poc/build"
 : > "$lines"
 for db in sqlite pgsql; do
     for end in exit sigkill exec; do
