@@ -265,7 +265,7 @@ fn describe(error: &WorkerError) -> String {
         WorkerError::Exited { status, output } => {
             format!("{status:?}: {}", String::from_utf8_lossy(output))
         }
-        WorkerError::Spawn(e) | WorkerError::Io(e) => e.to_string(),
+        WorkerError::Spawn(e) | WorkerError::Thread(e) | WorkerError::Io(e) => e.to_string(),
         WorkerError::Protocol(e) => e.reason.clone(),
         WorkerError::TimedOut => "timed out".to_owned(),
         WorkerError::Unreadable { output } => {

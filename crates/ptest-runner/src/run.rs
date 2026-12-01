@@ -696,6 +696,7 @@ impl State<'_> {
                 ),
                 Vec::new(),
             ),
+            StopReason::Worker(WorkerError::Thread(error)) => return thread_problem(error),
             StopReason::Worker(WorkerError::Io(error)) => (
                 format!("php ワーカー {worker} と通信できません({error})。{during}"),
                 stopped.output.clone().unwrap_or_default(),

@@ -70,6 +70,9 @@ pub struct CoverageProcess {
 pub enum WorkerError {
     /// php を起動できなかった。
     Spawn(io::Error),
+    /// ワーカーを動かすのに使うスレッドを、OS が作らせなかった(プロセスの数の制限など)。ワーカーの
+    /// 不具合ではないので、作り直しても続けられない。
+    Thread(io::Error),
     /// ワーカーが返事をしないまま終わった。`output` は、最後に出した標準出力と標準エラー出力。
     Exited {
         status: Option<ExitStatus>,
@@ -186,6 +189,18 @@ impl Worker {
         number: usize,
         abandon: &dyn Fn() -> bool,
     ) -> Result<Worker, WorkerError> {
+        Worker::start_spawning(listener, config, number, abandon, &|| true)
+    }
+
+    /// [`Worker::start_on`]。`may_spawn` が偽を返したら、標準エラー出力を読むスレッドを作れなかった
+    /// ものとして扱う(検査のため)。
+    fn start_spawning(
+        listener: &Listener,
+        config: &WorkerConfig,
+        number: usize,
+        abandon: &dyn Fn() -> bool,
+        may_spawn: &dyn Fn() -> bool,
+    ) -> Result<Worker, WorkerError> {
         let token = new_token();
         let nonce = new_token();
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
@@ -203,7 +218,15 @@ impl Worker {
         let tail = Arc::new(Mutex::new(Vec::new()));
         let mut forwarders = Vec::new();
         if let Some(stderr) = child.stderr.take() {
-            forwarders.push(forward(stderr, number, config, &tail));
+            match forward(stderr, number, config, &tail, may_spawn) {
+                Ok(forwarder) => forwarders.push(forwarder),
+                // 読まれない標準エラー出力のパイプが満ちると php が止まるので、読まずに続けない
+                Err(error) => {
+                    let _ignored = child.kill();
+                    let _ignored = child.wait();
+                    return Err(WorkerError::Thread(error));
+                }
+            }
         }
         let pipe = match child.stdout.take().map(nonblocking).transpose() {
             Ok(pipe) => pipe.map(|p| Box::new(p) as Box<dyn Read + Send>),
@@ -1337,13 +1360,14 @@ fn forward(
     number: usize,
     config: &WorkerConfig,
     tail: &Arc<Mutex<Vec<u8>>>,
-) -> JoinHandle<()> {
+    may_spawn: &dyn Fn() -> bool,
+) -> io::Result<JoinHandle<()>> {
     let output = Arc::clone(&config.output);
     let tail = Arc::clone(tail);
     let reports = config.coverage.as_ref().map(|c| c.reports.clone());
     // `--coverage` の実行でだけ、拡張が書く行を取り除いて読む(そのままでは利用者に見せない)
     let mut filter = reports.as_ref().map(|_| MarkFilter::default());
-    std::thread::spawn(move || {
+    spawn_thread(may_spawn, move || {
         let mut buffer = [0; 8192];
         loop {
             match stderr.read(&mut buffer) {
@@ -1503,6 +1527,72 @@ mod tests {
         assert!(
             (EXIT_WAIT..EXIT_WAIT + Duration::from_millis(10)).contains(&total),
             "{total:?}"
+        );
+    }
+
+    /// `path` に pid が書かれるまで(長くても 10 秒)待ち、その pid を返す。
+    fn pid_written_in(path: &Path) -> String {
+        for _ in 0..1000 {
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Some(pid) = text.lines().next()
+            {
+                return pid.to_owned();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{} に pid が書かれない", path.display());
+    }
+
+    #[test]
+    fn worker_whose_stderr_thread_the_system_refuses_is_ended_and_the_error_says_so() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let pid_file = dir.path().join("pid");
+        // php の代わりに、自分の pid を書いてから接続せずに待ち続けるプロセス
+        let php = dir.path().join("php.sh");
+        std::fs::write(
+            &php,
+            format!(
+                "#!/bin/sh\necho $$ > '{}.tmp'\nmv '{}.tmp' '{}'\nexec sleep 30\n",
+                pid_file.display(),
+                pid_file.display(),
+                pid_file.display()
+            ),
+        )
+        .expect("ファイルを書ける");
+        let mut permissions = std::fs::metadata(&php)
+            .expect("ファイルがある")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&php, permissions).expect("実行できるようにできる");
+        let config = WorkerConfig {
+            php: php.to_str().expect("UTF-8").to_owned(),
+            root: dir.path().to_path_buf(),
+            library: dir.path().to_path_buf(),
+            output: Arc::new(Discard),
+            xdebug_mode: None,
+            ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
+            spin: false,
+            coverage: None,
+        };
+        let listener = Listener::new().expect("待てる");
+
+        let started = std::time::Instant::now();
+        // プロセスが pid を書いてから、スレッドを作れなかったことにする
+        let refused = Worker::start_spawning(&listener, &config, 1, &|| false, &|| {
+            pid_written_in(&pid_file);
+            false
+        });
+
+        assert!(
+            matches!(refused, Err(WorkerError::Thread(_))),
+            "{:?}",
+            refused.as_ref().err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let pid = pid_written_in(&pid_file);
+        assert!(
+            !PathBuf::from(format!("/proc/{pid}")).exists(),
+            "プロセス {pid} が残っている"
         );
     }
 
