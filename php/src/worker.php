@@ -83,17 +83,20 @@ final class Channel
         // 先に数えないので、送る途中で動いたコードが通った行も、そのまま同じ返事に入る)
         unset($message['hits']);
         $body = serialize($message);
-        $this->write(pack('N', strlen($body) | 0x80000000) . $body);
-        Hits::send($this);
-        $this->write(pack('N', 0));
+        $head = pack('N', strlen($body) | 0x80000000) . $body;
+        unset($body);
+        Hits::send($this, $head);
     }
 
-    public function write(string $bytes): void
+    /** `$bytes` の先頭の `$length` バイト(null なら全て)を書く。 */
+    public function write(string $bytes, ?int $length = null): void
     {
         $written = 0;
-        $length = strlen($bytes);
+        $length ??= strlen($bytes);
         while ($written < $length) {
-            $count = @fwrite($this->socket, $written === 0 ? $bytes : substr($bytes, $written));
+            $count = $written === 0
+                ? @fwrite($this->socket, $bytes, $length)
+                : @fwrite($this->socket, substr($bytes, $written, $length - $written));
             if ($count === false || $count === 0) {
                 // 本体が接続を閉じた。続けても結果を受け取る相手がいない
                 exit(70);
@@ -425,35 +428,53 @@ final class Hits
     private const PIECE = 65536;
 
     /**
-     * 通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて、`PIECE` バイトまでのかたまりごとに長さを
-     * 付けて `$channel` に書き、消す。キーの配列や、全体の大きさの文字列は作らない。
+     * 返事の始まり `$head`(長さと内容)に続けて、通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて、
+     * `PIECE` バイトまでのかたまりごとに長さを付けて `$channel` に書き、長さ 0 で終え、通過記録を消す。
+     * 書くのは、かたまりごとに1回で、`$head` は最初のかたまりと、長さ 0 は最後のかたまりと一緒に書く
+     * (別々に書くと、本体が続きを待って眠り、テスト1件ごとに時間がかかった)。キーの配列や、全体の大きさの
+     * 文字列は作らない。
      */
-    public static function send(Channel $channel): void
+    public static function send(Channel $channel, string $head): void
     {
-        $at = strpos(Coverage::$hits, '1');
-        if ($at === false) {
-            return;
-        }
-        $piece = str_repeat("\0", self::PIECE);
+        // 0 で埋めた置き場に書くので、かたまりの後ろの4バイトは、そのまま長さ 0 になる
+        $buffer = str_pad($head, strlen($head) + 4 + self::PIECE + 4, "\0");
+        $base = strlen($head) + 4;
         $to = 0;
+        $at = strpos(Coverage::$hits, '1');
         while ($at !== false) {
-            $piece[$to] = chr($at & 0xFF);
-            $piece[$to + 1] = chr(($at >> 8) & 0xFF);
-            $piece[$to + 2] = chr(($at >> 16) & 0xFF);
-            $piece[$to + 3] = chr($at >> 24);
+            $buffer[$base + $to] = chr($at & 0xFF);
+            $buffer[$base + $to + 1] = chr(($at >> 8) & 0xFF);
+            $buffer[$base + $to + 2] = chr(($at >> 16) & 0xFF);
+            $buffer[$base + $to + 3] = chr($at >> 24);
             $to += 4;
             Coverage::$hits[$at] = "\0";
-            if ($to === self::PIECE) {
-                $channel->write(pack('N', self::PIECE));
-                $channel->write($piece);
+            $at = strpos(Coverage::$hits, '1', $at + 1);
+            if ($to === self::PIECE && $at !== false) {
+                // 続きがあるので、長さ 0 を付けずに書いて、次のかたまりを始める
+                self::length($buffer, $base - 4, $to);
+                $channel->write($buffer, $base + $to);
+                $buffer = null;
+                $buffer = str_repeat("\0", 4 + self::PIECE + 4);
+                $base = 4;
                 $to = 0;
             }
-            $at = strpos(Coverage::$hits, '1', $at + 1);
         }
-        if ($to > 0) {
-            $channel->write(pack('N', $to));
-            $channel->write(substr($piece, 0, $to));
+        if ($to === 0) {
+            // 通った行が無い: `$head` の後ろの4バイトの 0 が、終わりの長さ 0 になる
+            $channel->write($buffer, $base);
+            return;
         }
+        self::length($buffer, $base - 4, $to);
+        $channel->write($buffer, $base + $to + 4);
+    }
+
+    /** `$buffer` の `$at` から4バイトに、`$length` をビッグエンディアンで書く。 */
+    private static function length(string &$buffer, int $at, int $length): void
+    {
+        $buffer[$at] = chr($length >> 24);
+        $buffer[$at + 1] = chr(($length >> 16) & 0xFF);
+        $buffer[$at + 2] = chr(($length >> 8) & 0xFF);
+        $buffer[$at + 3] = chr($length & 0xFF);
     }
 }
 
