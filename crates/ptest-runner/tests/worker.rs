@@ -91,7 +91,7 @@ impl Project {
                     .expect("php に問い合わせられる")
                     .xdebug_modes,
             ),
-            ticker: Arc::new(Ticker::start()),
+            ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
             spin: self.spin,
             coverage: None,
         }

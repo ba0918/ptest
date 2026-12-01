@@ -801,19 +801,25 @@ struct Watch {
 }
 
 impl Ticker {
-    pub fn start() -> Ticker {
+    /// スレッドを作って始める。OS がスレッドを作らせなければ(プロセスの数の制限など)、そのエラーを返す。
+    pub fn start() -> io::Result<Ticker> {
+        Ticker::start_spawning(&|| true)
+    }
+
+    /// [`Ticker::start`]。`may_spawn` が偽を返したら、スレッドを作れなかったものとして扱う(検査のため)。
+    fn start_spawning(may_spawn: &dyn Fn() -> bool) -> io::Result<Ticker> {
         let registry = Arc::new(Registry::default());
         let shared = Arc::clone(&registry);
-        let thread = std::thread::spawn(move || {
+        let thread = spawn_thread(may_spawn, move || {
             while !shared.stop.load(Ordering::Relaxed) {
                 std::thread::sleep(TICK);
                 shared.tick();
             }
-        });
-        Ticker {
+        })?;
+        Ok(Ticker {
             registry,
             thread: Some(thread),
-        }
+        })
     }
 
     /// `stdout` を読むようにする。返した登録を手放すと、読まなくなる。登録は `ticker` を持つので、
@@ -1312,6 +1318,18 @@ fn new_token() -> String {
         .collect()
 }
 
+/// スレッドを作る。`std::thread::spawn` は作れないと異常終了するので使わない。`may_spawn` が偽を
+/// 返したら、OS がスレッドを作らせなかったものとして扱う(検査のため)。
+fn spawn_thread<T: Send + 'static>(
+    may_spawn: &dyn Fn() -> bool,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<JoinHandle<T>> {
+    if !may_spawn() {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    std::thread::Builder::new().spawn(work)
+}
+
 /// ワーカーの標準エラー出力を読み続け、出た時点で渡し先に渡す。末尾は、終わったときのメッセージの
 /// ために残す。
 fn forward(
@@ -1486,6 +1504,11 @@ mod tests {
             (EXIT_WAIT..EXIT_WAIT + Duration::from_millis(10)).contains(&total),
             "{total:?}"
         );
+    }
+
+    #[test]
+    fn ticker_whose_thread_the_system_refuses_is_an_error() {
+        assert!(Ticker::start_spawning(&|| false).is_err());
     }
 
     #[test]

@@ -61,7 +61,7 @@ fn starting_and_stopping_workers_200_times_does_not_increase_the_descriptors_or_
                 .expect("php に問い合わせられる")
                 .xdebug_modes,
         ),
-        ticker: Arc::new(Ticker::start()),
+        ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
         spin: false,
         coverage: None,
     };
