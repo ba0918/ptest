@@ -633,7 +633,9 @@ fn start_counting(
             return None;
         }
     }
-    worker.set_deadline(None);
+    // 準備ファイルの後の親とのやり取りにも、上限を置く(準備ファイルが登録したシグナルハンドラの中で動き続ける
+    // 親がある)
+    worker.set_deadline(Instant::now().checked_add(timeout));
     let booted = match sockets(&mut worker) {
         Ok(count) => count,
         Err(problem) => {
@@ -724,7 +726,10 @@ fn alone_file(
             return Some((Vec::new(), Vec::new()));
         }
     };
-    let load_hits = match exchange(&mut parent, &Command::LoadHits) {
+    parent.set_deadline(Instant::now().checked_add(timeout));
+    let load_hits = exchange(&mut parent, &Command::LoadHits);
+    parent.set_deadline(None);
+    let load_hits = match load_hits {
         Ok(Reply::LoadHits { hits, sockets }) => {
             let sockets = counts
                 .zip(sockets)
