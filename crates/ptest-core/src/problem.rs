@@ -18,6 +18,10 @@ pub enum ProblemKind {
     Bootstrap,
     /// 本体が続けられなくなった場合。
     Internal,
+    /// `ptest mutate` の `--since` で、git を使えない。
+    Git,
+    /// 確認済みの記録のファイルを読めない、または形が正しくない。
+    Accepted,
 }
 
 impl ProblemKind {
@@ -34,6 +38,8 @@ impl ProblemKind {
             ProblemKind::Usage => "usage",
             ProblemKind::Bootstrap => "bootstrap",
             ProblemKind::Internal => "internal",
+            ProblemKind::Git => "git",
+            ProblemKind::Accepted => "accepted",
         }
     }
 }

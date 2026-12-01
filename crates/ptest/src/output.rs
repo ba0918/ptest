@@ -489,3 +489,23 @@ pub fn mutant_text(mutant: &MutantLine) -> String {
     text.push('\n');
     text
 }
+
+#[derive(Serialize)]
+struct RecordLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    id: &'a str,
+    reason: &'a str,
+    state: &'a str,
+}
+
+/// 確認済みの記録1件の JSONL の行(改行なし)。
+pub fn record_line(id: &str, reason: &str, state: &str) -> String {
+    let line = RecordLine {
+        line_type: "record",
+        id,
+        reason,
+        state,
+    };
+    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+}

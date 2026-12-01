@@ -9,7 +9,8 @@ use ptest_core::problem::bytes_text;
 const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
-  ptest mutate [パス...] [--id <mutant の ID>]... [--workers <数>] [--format <text|jsonl>] [--verbose]";
+  ptest mutate [パス...] [--id <mutant の ID>]... [--workers <数>] [--format <text|jsonl>] [--verbose]
+  ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +61,17 @@ pub enum Command {
     List(ListArgs),
     Run(RunArgs),
     Mutate(MutateArgs),
+    Accept(AcceptArgs),
+}
+
+/// `ptest accept` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptArgs {
+    /// 記録する mutant の ID(書いた順)。
+    pub ids: Vec<String>,
+    /// `--reason` の値。無ければ `None`。
+    pub reason: Option<String>,
+    pub format: Format,
 }
 
 /// 引数の誤り。
@@ -110,6 +122,28 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             format: options.format,
             verbose: options.verbose,
         }))
+    } else if subcommand == "accept" {
+        let options = parse_options(rest, Subcommand::Accept)?;
+        let ids = options
+            .paths
+            .iter()
+            .map(|id| {
+                id.to_str().map(str::to_owned).ok_or_else(|| {
+                    format!(
+                        "mutant の ID {} は UTF-8 として正しくありません。ptest mutate が出した mutant の ID を指定してください。",
+                        text(id.as_os_str())
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Err("記録する mutant の ID がありません。".to_owned());
+        }
+        Ok(Command::Accept(AcceptArgs {
+            ids,
+            reason: options.reason,
+            format: options.format,
+        }))
     } else {
         Err(format!("知らないサブコマンド {} です。", text(subcommand)))
     }
@@ -121,6 +155,7 @@ enum Subcommand {
     List,
     Run,
     Mutate,
+    Accept,
 }
 
 #[derive(Default)]
@@ -133,12 +168,14 @@ struct Options {
     fail_fast: bool,
     coverage: bool,
     ids: Vec<String>,
+    reason: Option<String>,
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
     let mut options = Options::default();
     let run = subcommand == Subcommand::Run;
     let mutate = subcommand == Subcommand::Mutate;
+    let accept = subcommand == Subcommand::Accept;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         // パスは UTF-8 とは限らないので、そのまま使う
@@ -162,7 +199,17 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 })?;
                 options.ids.push(id.to_owned());
             }
-            "--filter" if !mutate => {
+            "--reason" if accept => {
+                let value = value()?;
+                let reason = value.to_str().ok_or_else(|| {
+                    format!(
+                        "--reason の値 {} は UTF-8 として正しくありません。理由を UTF-8 で書いてください。",
+                        text(value)
+                    )
+                })?;
+                options.reason = Some(reason.to_owned());
+            }
+            "--filter" if !mutate && !accept => {
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
                     format!(

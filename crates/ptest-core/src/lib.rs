@@ -2,6 +2,7 @@
 //! カバレッジのための計装。
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+pub mod accepted;
 pub mod check;
 pub mod config;
 pub mod coverage;
@@ -155,4 +156,21 @@ pub fn plan_mutate(
             Err(problems)
         }
     }
+}
+
+/// `ptest accept` で、今のソースの mutant を求めるもの。
+pub struct AcceptPlan {
+    pub config: Config,
+    /// 計装するもの。各 [`coverage::Target`] は mutant の一覧を持つ。
+    pub coverage: CoveragePlan,
+}
+
+/// `ptest accept` の確認と計装。設定、php、`sources` の解析までは `ptest mutate` と同じものを行う
+/// (同じ構文のバージョンで解析しないと、ID が `ptest mutate` と一致しない)。拡張は確かめない。
+pub fn plan_accept(root: &Path, cpu_count: NonZeroUsize) -> Result<AcceptPlan, Vec<Problem>> {
+    let config = config::load_for(root, cpu_count, true)?;
+    let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
+    let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
+    let coverage = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true)?;
+    Ok(AcceptPlan { config, coverage })
 }
