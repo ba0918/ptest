@@ -795,6 +795,25 @@ static bool ptest_reads(uint8_t type, znode_op node, const zend_op *call)
 	return (type & (IS_TMP_VAR | IS_VAR)) && node.var == call->result.var;
 }
 
+static zend_long ptest_jump_mutant(const zend_op_array *op_array, const zend_op *jump);
+
+/* Whether a && or || jump of mutant `first` ends right after `boolean`, so that the jump handler switches it. */
+static bool ptest_has_jump(const zend_op_array *op_array, const zend_op *boolean, zend_long first)
+{
+	for (const zend_op *at = op_array->opcodes; at < boolean; at++) {
+		if ((at->opcode == ZEND_JMPZ_EX || at->opcode == ZEND_JMPNZ_EX) && OP_JMP_ADDR(at, at->op2) == boolean + 1
+			&& ptest_jump_mutant(op_array, at) == first) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static ZEND_COLD ZEND_NORETURN void ptest_not_found(zend_long first)
+{
+	zend_error_noreturn(E_ERROR, "ptest: the operator of mutant " ZEND_LONG_FMT " was not found", first);
+}
+
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_m, 0, 2, IS_MIXED, 0)
 	ZEND_ARG_TYPE_INFO(0, first, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO(0, value, IS_MIXED, 0)
@@ -818,12 +837,23 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		while (next->opcode == ZEND_EXT_FCALL_END) {
 			next++;
 		}
+		/*
+		 * The right operand of a && or ||: the jump before it has already been carried out. Without that jump (php
+		 * compiled the operator away), the mutant cannot be switched, which must not pass for a survived one.
+		 */
 		if (next->opcode == ZEND_BOOL) {
+			if (ptest_active == first && !ptest_has_jump(&caller->func->op_array, next, first)) {
+				ptest_not_found(first);
+			}
 			RETURN_COPY_DEREF(value);
 		}
 		if (call->result_type == IS_UNUSED || !ptest_is_operator(next->opcode)
 			|| !(ptest_reads(next->op1_type, next->op1, call) || ptest_reads(next->op2_type, next->op2, call))) {
-			zend_error_noreturn(E_ERROR, "ptest: the operator of mutant " ZEND_LONG_FMT " was not found", first);
+			ptest_not_found(first);
+		}
+		/* An operator armed earlier that never ran: its handler was not called, and the mutant was not switched. */
+		if (ptest_armed) {
+			ptest_not_found(first);
 		}
 		if (variant <= ptest_variants(next->opcode)) {
 			ptest_armed = next;
