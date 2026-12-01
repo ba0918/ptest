@@ -715,18 +715,35 @@ fn ptest_worker_of_a_child_is_its_parents_and_differs_between_tests_running_at_o
             "tests/bootstrap.php",
             "<?php\nfile_put_contents(getenv('MARKS') . '/parent-' . getenv('PTEST_WORKER') . '-' . getmypid(), '');\n\
              function parent_pid(): int { $stat = (string) file_get_contents('/proc/self/stat'); return (int) explode(' ', substr($stat, strrpos($stat, ')') + 2))[1]; }\n\
-             function mark_worker(): void { file_put_contents(getenv('MARKS') . '/worker-' . getenv('PTEST_WORKER') . '-' . parent_pid(), ''); }\n",
+             function mark_worker(): void { file_put_contents(getenv('MARKS') . '/worker-' . getenv('PTEST_WORKER') . '-' . parent_pid(), ''); }\n\
+             function meet(string $me, string $other): void {\n\
+                 file_put_contents(getenv('MARKS') . '/running-' . $me . '-' . getenv('PTEST_WORKER'), '');\n\
+                 $until = microtime(true) + 10;\n\
+                 while (glob(getenv('MARKS') . '/running-' . $other . '-*') === []) {\n\
+                     if (microtime(true) > $until) { \\Ptest\\fail(\"{$other} が同時に実行されなかった\"); }\n\
+                     usleep(1000);\n\
+                 }\n\
+             }\n",
         )
         .tests(
             "A",
-            "#[Test]\nfunction a(): void { \\mark_worker(); assert_true(true); }\n",
+            "#[Test]\nfunction a(): void { \\mark_worker(); \\meet('a', 'b'); assert_true(true); }\n",
         )
         .tests(
             "B",
-            "#[Test]\nfunction b(): void { \\mark_worker(); assert_true(true); }\n",
+            "#[Test]\nfunction b(): void { \\mark_worker(); \\meet('b', 'a'); assert_true(true); }\n",
         );
     let run = project.mutate(&["--workers", "2"]);
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    // 2件は互いを待つので、同時に実行中だった
+    let running = marks_named(&project, "running-");
+    assert_eq!(running.len(), 2, "{running:?}");
+    let worker_of = |name: &str| name.rsplit('-').next().map(str::to_owned);
+    assert_ne!(
+        worker_of(&running[0]),
+        worker_of(&running[1]),
+        "{running:?}"
+    );
     let parents: Vec<String> = marks_named(&project, "parent-")
         .iter()
         .map(|name| name.trim_start_matches("parent-").to_owned())
