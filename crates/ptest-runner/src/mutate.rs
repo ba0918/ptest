@@ -1099,9 +1099,12 @@ fn fork(
         throws: test.throws.clone(),
         cases: unit.cases.clone(),
     };
+    // 親が返事をしないまま動き続ける(準備ファイルが登録したシグナルハンドラの中など)なら、設定の上限時間で
+    // 止まったものとする
+    let answer = Duration::from_secs(shared.options.config.timeout_secs.get());
     let mut retried = false;
     loop {
-        match parent.fork_run(&shared.listener, mutant, &request, limit) {
+        match parent.fork_run(&shared.listener, mutant, &request, limit, answer) {
             Ok(ran) => {
                 if let Some(message) = unavailable_in_child(shared, &ran) {
                     shared.abort(unavailable_problem(&shared.paths, &message));

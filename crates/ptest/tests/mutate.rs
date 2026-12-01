@@ -1038,6 +1038,30 @@ fn a_bootstrap_that_does_not_end_stops_the_run_at_the_timeout() {
 }
 
 #[test]
+fn a_parent_that_stops_answering_after_a_child_ends_stops_the_run_at_the_timeout() {
+    // 準備ファイルが登録したシグナルハンドラの中で、親が子の終わりの後に動き続ける
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\n$parent = getmypid();\npcntl_async_signals(true);\npcntl_signal(SIGCHLD, function () use ($parent) {{ if (getmypid() === $parent) {{ {BUSY} }} }});\n"
+            ),
+        )
+        .tests(
+            "A",
+            "#[Test]\nfunction a(): void { assert_true(true); }\n",
+        );
+    let started = Instant::now();
+    let run = project.mutate(&[]);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    run.assert_error("internal");
+}
+
+#[test]
 fn tests_of_a_file_whose_loading_does_not_end_fail_alone_at_the_timeout() {
     let project = marked_project()
         .file(

@@ -511,13 +511,15 @@ impl Worker {
     /// `ptest mutate` の親に、テスト1件を実行する子を fork させ、mutant `mutant`(0 なら無し)を有効にして
     /// `request` を実行させる。子の返事は、子が `listener` に開く自分の接続で受け取る。指示を送ってから
     /// `limit` を過ぎても子が終わりを返さなければ、本体が子を止める。子が終わった後に、親に回収させる
-    /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。
+    /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。親が fork と回収の
+    /// 返事をそれぞれ `answer` までに返さなければ、親を止め、親とのやり取りが続けられないものとして扱う。
     pub fn fork_run(
         &mut self,
         listener: &Listener,
         mutant: u64,
         request: &TestRequest,
         limit: Duration,
+        answer: Duration,
     ) -> Result<ForkRun, ForkError> {
         let token = new_token();
         let expected = listener.expect(token.clone().into_bytes());
@@ -529,7 +531,7 @@ impl Worker {
             request: request.clone(),
         })
         .map_err(ForkError::Worker)?;
-        let pid = match self.receive_message().map_err(ForkError::Worker)? {
+        let pid = match self.answer_within(answer).map_err(ForkError::Worker)? {
             Reply::Forked { pid } => pid,
             Reply::ForkFailed { errno } => return Err(ForkError::ForkFailed(errno)),
             other => return Err(ForkError::Unexpected(Box::new(other))),
@@ -548,7 +550,7 @@ impl Worker {
         }
         let status = self
             .send(&Command::Reap)
-            .and_then(|()| self.receive_message());
+            .and_then(|()| self.answer_within(answer));
         let (exited, signal) = match status {
             Ok(Reply::Reaped { exited, signal }) => (exited, signal),
             Ok(Reply::WaitFailed { errno }) => return Err(ForkError::WaitFailed(errno)),
@@ -572,6 +574,14 @@ impl Worker {
             end,
             elapsed,
         })
+    }
+
+    /// 親の次の返事を、今から `bound` の間だけ待つ。過ぎたら親を止める。
+    fn answer_within(&mut self, bound: Duration) -> Result<Reply, WorkerError> {
+        self.set_deadline(Instant::now().checked_add(bound));
+        let reply = self.receive_message();
+        self.set_deadline(None);
+        reply
     }
 
     /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `replies` に足す。
