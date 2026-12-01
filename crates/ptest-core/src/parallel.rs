@@ -2,6 +2,61 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// 新しく作るスレッドのスタックの大きさ(`std::thread::Builder` の既定)。
+const THREAD_STACK: u64 = 2 * 1024 * 1024;
+
+/// glibc の malloc が、スレッドごとに確保するアドレス空間(64 ビットでは 64 MiB)。スレッドが終わっても残る。
+const THREAD_HEAP: u64 = 64 * 1024 * 1024;
+
+/// スレッドのほかに残しておくアドレス空間(読んだソースと計装済みコード、ほかの処理)。
+const OTHER_ADDRESS_SPACE: u64 = 128 * 1024 * 1024;
+
+/// スタックが `stack` バイトのスレッドを、`wanted` 個のうち、アドレス空間の上限(`ulimit -v`)の中で同時に
+/// 作れる数。少なくとも 1。上限が無いか分からなければ `wanted`。スレッドを作れても、その後にメモリを確保
+/// できないと本体が止まる(abort)ので、作る前に減らす。
+pub fn threads_within_address_space(wanted: usize, stack: u64) -> usize {
+    let limit = std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|text| address_space_limit(&text));
+    let used = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| address_space_used(&text))
+        .unwrap_or(0);
+    threads_within(wanted, stack, limit, used)
+}
+
+/// [`threads_within_address_space`]。上限 `limit`(バイト。無ければ `None`)と、今使っている `used` から。
+fn threads_within(wanted: usize, stack: u64, limit: Option<u64>, used: u64) -> usize {
+    let Some(limit) = limit else {
+        return wanted;
+    };
+    let room = limit
+        .saturating_sub(used)
+        .saturating_sub(OTHER_ADDRESS_SPACE);
+    usize::try_from(room / (stack + THREAD_HEAP))
+        .unwrap_or(usize::MAX)
+        .clamp(1, wanted.max(1))
+}
+
+/// `/proc/self/limits` の内容から、アドレス空間の上限(soft limit、バイト)。無制限か読めなければ `None`。
+fn address_space_limit(limits: &str) -> Option<u64> {
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max address space"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|soft| soft.parse().ok())
+}
+
+/// `/proc/self/status` の内容から、今使っているアドレス空間(`VmSize`、バイト)。
+fn address_space_used(status: &str) -> Option<u64> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kib| kib.parse::<u64>().ok())
+        .map(|kib| kib * 1024)
+}
+
 /// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。呼んだスレッドと、新しく作るスレッドの
 /// 合わせて `threads` 個までで、残っている位置を順に取り合う(どのスレッドがどの位置を行っても、結果の
 /// 順は同じ)。OS がスレッドを作らせなければ(プロセスの数の制限など)、作れた分と呼んだスレッドで行う。
@@ -28,10 +83,11 @@ fn each_spawning<R: Send>(
         }
     };
     let shared = &take;
+    let threads = threads_within_address_space(threads.min(count).max(1), THREAD_STACK);
     let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
         let mut helpers = Vec::new();
         // 呼んだスレッドも取り合うので、作るのは1つ少なく
-        for n in 1..threads.min(count) {
+        for n in 1..threads {
             if !may_spawn(n) {
                 break;
             }
@@ -68,5 +124,35 @@ mod tests {
 
             assert_eq!(done, expected, "作れたスレッド {allowed}");
         }
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn threads_fit_in_the_address_space_left_and_there_is_always_one() {
+        // スレッド1つにスタックと malloc の領域 64 MiB、ほかに 128 MiB を残す
+        let stack = 64 * MIB;
+        assert_eq!(threads_within(10, stack, None, 900 * MIB), 10);
+        assert_eq!(threads_within(10, stack, Some(1000 * MIB), 100 * MIB), 6);
+        assert_eq!(threads_within(4, stack, Some(100_000 * MIB), 100 * MIB), 4);
+        assert_eq!(threads_within(10, stack, Some(300 * MIB), 100 * MIB), 1);
+        assert_eq!(threads_within(10, stack, Some(50 * MIB), 100 * MIB), 1);
+        assert_eq!(threads_within(10, 2 * MIB, Some(400 * MIB), 100 * MIB), 2);
+    }
+
+    #[test]
+    fn address_space_limit_and_use_are_read_from_what_linux_shows() {
+        let limits = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                      Max processes             63432                63432                processes \n\
+                      Max address space         512000000            unlimited            bytes     \n";
+        let unlimited =
+            "Max address space         unlimited            unlimited            bytes     \n";
+        let status = "Name:\tptest\nVmPeak:\t  2000 kB\nVmSize:\t  1234 kB\nVmLck:\t       0 kB\n";
+
+        assert_eq!(address_space_limit(limits), Some(512_000_000));
+        assert_eq!(address_space_limit(unlimited), None);
+        assert_eq!(address_space_limit(""), None);
+        assert_eq!(address_space_used(status), Some(1234 * 1024));
+        assert_eq!(address_space_used(""), None);
     }
 }

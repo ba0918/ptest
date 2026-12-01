@@ -162,25 +162,57 @@ pub fn with_instrumenter<T: Send>(work: impl FnOnce(&Instrumenter) -> T + Send) 
     })
 }
 
-/// 解析に十分なスタックを持つスレッドを `count` 個作り、それぞれの上で `work` を同時に実行する。結果は
-/// スレッドを作った順。
+/// 解析に十分なスタックを持つスレッドを `count` 個まで作り、それぞれの上で `work` を同時に実行する。結果は
+/// スレッドを作った順。OS が全てのスレッドを作らせなければ(メモリの制限でスタックを確保できないなど)、
+/// 作れたスレッドだけで行う。1つも作れなければ、そのエラー。
+/// アドレス空間に上限(`ulimit -v`)があれば、スレッドの数をその中に収まるまで減らす
+/// ([`crate::parallel::threads_within_address_space`])。
 pub fn with_instrumenters<T: Send>(
     count: NonZeroUsize,
     work: impl Fn(&Instrumenter) -> T + Sync,
 ) -> io::Result<Vec<T>> {
+    with_instrumenters_spawning(count, &work, |_| true)
+}
+
+/// [`with_instrumenters`]。`may_spawn(n)` が偽なら、n 個目(0 から)のスレッドを作れなかったものとして扱う
+/// (検査のため)。
+pub(crate) fn with_instrumenters_spawning<T: Send>(
+    count: NonZeroUsize,
+    work: &(impl Fn(&Instrumenter) -> T + Sync),
+    may_spawn: impl Fn(usize) -> bool,
+) -> io::Result<Vec<T>> {
+    let count = NonZeroUsize::new(crate::parallel::threads_within_address_space(
+        count.get(),
+        PARSE_STACK_BYTES as u64,
+    ))
+    .unwrap_or(count);
     std::thread::scope(|scope| {
-        let work = &work;
         let mut workers = Vec::with_capacity(count.get());
-        for _ in 0..count.get() {
-            workers.push(
+        let mut refused = None;
+        for n in 0..count.get() {
+            let spawned = if may_spawn(n) {
                 std::thread::Builder::new()
                     .stack_size(PARSE_STACK_BYTES)
                     .spawn_scoped(scope, move || {
                         work(&Instrumenter {
                             on_parse_thread: PhantomData,
                         })
-                    })?,
-            );
+                    })
+            } else {
+                Err(io::Error::other("検査のために、スレッドを作らなかった"))
+            };
+            match spawned {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        if workers.is_empty()
+            && let Some(error) = refused
+        {
+            return Err(error);
         }
         Ok(workers
             .into_iter()

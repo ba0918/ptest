@@ -13,9 +13,9 @@ use crate::config::Config;
 use crate::discovery::files::{SourceFile, php_files, resolve};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
-    FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count, with_instrumenters,
+    FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count,
+    with_instrumenters_spawning,
 };
-use crate::parallel;
 use crate::php_version::SyntaxVersion;
 use crate::problem::{Problem, ProblemKind};
 
@@ -133,8 +133,9 @@ pub fn plan(
         .collect();
     let files: Vec<SourceFile> = files.into_iter().filter(|f| !excluded.file(f)).collect();
     let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
-    // 読むのには、解析のための大きなスタックは要らない
-    let contents = parallel::each(threads.get(), files.len(), |index| read(&files[index]));
+    // 読むのは、このスレッドで順に行う。同時に読んでも速くならず、スレッドごとに malloc がアドレス空間を
+    // 確保するので、上限(`ulimit -v`)があると、計装のスレッドを作る余地が無くなった
+    let contents: Vec<Read> = files.iter().map(read).collect();
     let mut space = KeySpace::new();
     let steps: Vec<Step> = contents
         .into_iter()
@@ -275,23 +276,38 @@ enum Outcome {
 
 /// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。解析に十分なスタックを持つスレッドを
 /// `threads` 個まで作り、残っている位置を順に取り合う(どのスレッドがどの位置を行っても、結果の順は同じ)。
+/// OS が全てのスレッドを作らせなければ、作れたスレッドで行う。1つも作れなければ、そのエラー。
 fn on_threads<R: Send>(
     threads: NonZeroUsize,
     count: usize,
     work: impl Fn(&Instrumenter, usize) -> R + Sync,
 ) -> io::Result<Vec<R>> {
+    on_threads_spawning(threads, count, work, |_| true)
+}
+
+/// [`on_threads`]。`may_spawn(n)` が偽なら、n 個目(0 から)のスレッドを作れなかったものとして扱う(検査のため)。
+fn on_threads_spawning<R: Send>(
+    threads: NonZeroUsize,
+    count: usize,
+    work: impl Fn(&Instrumenter, usize) -> R + Sync,
+    may_spawn: impl Fn(usize) -> bool,
+) -> io::Result<Vec<R>> {
     let next = AtomicUsize::new(0);
     let threads = NonZeroUsize::new(threads.get().min(count)).unwrap_or(NonZeroUsize::MIN);
-    let parts = with_instrumenters(threads, |instrumenter| {
-        let mut done = Vec::new();
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            if index >= count {
-                break done;
+    let parts = with_instrumenters_spawning(
+        threads,
+        &|instrumenter: &Instrumenter| {
+            let mut done = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    break done;
+                }
+                done.push((index, work(instrumenter, index)));
             }
-            done.push((index, work(instrumenter, index)));
-        }
-    })?;
+        },
+        may_spawn,
+    )?;
     let mut all: Vec<(usize, R)> = parts.into_iter().flatten().collect();
     all.sort_unstable_by_key(|(index, _)| *index);
     Ok(all.into_iter().map(|(_, result)| result).collect())
@@ -331,4 +347,38 @@ fn thread_problem(error: &str) -> Problem {
         ),
         Vec::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instrumenting_is_done_whole_and_in_order_with_the_parse_threads_the_system_gives() {
+        let sources: Vec<String> = (0..30)
+            .map(|i| format!("<?php\nfunction f{i}(): int\n{{\n    return {i};\n}}\n"))
+            .collect();
+        let mut space = KeySpace::new();
+        let keys: Vec<FileKeys> = sources
+            .iter()
+            .map(|s| space.reserve(line_count(s.as_bytes())).unwrap())
+            .collect();
+        let work = |instrumenter: &Instrumenter, index: usize| {
+            instrumenter
+                .instrument(
+                    sources[index].as_bytes(),
+                    SyntaxVersion::LATEST,
+                    &keys[index],
+                )
+                .map(|done| done.source)
+        };
+        let eight = NonZeroUsize::new(8).unwrap();
+        let one_thread = on_threads(NonZeroUsize::MIN, sources.len(), work).unwrap();
+
+        for allowed in [1, 3, 8] {
+            let done = on_threads_spawning(eight, sources.len(), work, |n| n < allowed).unwrap();
+            assert_eq!(done, one_thread, "作れたスレッド {allowed}");
+        }
+        assert!(on_threads_spawning(eight, sources.len(), work, |_| false).is_err());
+    }
 }
