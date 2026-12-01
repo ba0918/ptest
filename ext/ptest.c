@@ -766,6 +766,8 @@ static zend_long ptest_active;
 static const zend_op *ptest_armed;
 static const zend_execute_data *ptest_armed_ex;
 static int ptest_armed_variant;
+/* The result of m() is op1 of the armed instruction where the source has it on the right (see m()). */
+static bool ptest_armed_swapped;
 static user_opcode_handler_t ptest_previous[256];
 static const uint8_t ptest_operators[] = {
 	ZEND_ADD, ZEND_SUB, ZEND_MUL, ZEND_DIV, ZEND_MOD, ZEND_POW,
@@ -827,6 +829,14 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			ptest_armed = next;
 			ptest_armed_ex = caller;
 			ptest_armed_variant = variant;
+			/*
+			 * The wrapped operand is the right one of the source. php compiles > and >= as < and <= with the
+			 * operands exchanged, which the replacements below take into account; for the other operators, the
+			 * result of m() in op1 means php exchanged the operands of a commutative instruction (MUL, the
+			 * equality ones) because of their types, and the replacement has to be computed the other way.
+			 */
+			ptest_armed_swapped = next->opcode != ZEND_IS_SMALLER && next->opcode != ZEND_IS_SMALLER_OR_EQUAL
+				&& ptest_reads(next->op1_type, next->op1, call);
 		}
 	}
 	RETURN_COPY_DEREF(value);
@@ -990,6 +1000,12 @@ static int ptest_operator(zend_execute_data *execute_data)
 
 		ZVAL_DEREF(a);
 		ZVAL_DEREF(b);
+		if (ptest_armed_swapped) {
+			zval *right = a;
+
+			a = b;
+			b = right;
+		}
 		switch (opline->opcode) {
 			case ZEND_ADD: sub_function(result, a, b); break;
 			case ZEND_SUB: add_function(result, a, b); break;
