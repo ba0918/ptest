@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# 仮説2の追加の計測。brick/math の mutant を8条件 × 5回実行し、results/h2-followup.json に書く。
+# 条件は rust/src/bin/h2_followup.rs の冒頭を参照(読み込みだけの fork 方式、短い上限、OPcache なし)。
+# bin/instrument-all brick と、テストごとの通過行の対応(results/brick-covmap.json)のあとに実行する。
+#
+#   h2-followup-run [h2_followup に渡す追加の引数...]   例: h2-followup-run --runs 1 --only 160,388,364
+set -euo pipefail
+
+poc="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+(cd "$poc/rust" && cargo build --release --quiet)
+eval "php_on=($("$poc/bin/php-cmd" fork))"
+eval "php_off=($("$poc/bin/php-cmd" fork-noopcache))"
+out="$poc/results/h2-followup.json"
+args=("$@")
+if [[ ${#args[@]} -gt 0 ]]; then
+    out="$poc/results/h2-followup-trial.json"
+fi
+mkdir -p "$poc/results"
+"$poc/rust/target/release/h2_followup" \
+    --covmap "$poc/results/brick-covmap.json" --meta "$poc/build/brick-both/meta.json" \
+    --src "$poc/build/brick-both/src" --out "$out" "${args[@]}" \
+    -- "${php_on[@]}" "$poc/php/worker.php" -- "${php_off[@]}"

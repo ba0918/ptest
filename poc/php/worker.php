@@ -20,6 +20,12 @@ declare(strict_types=1);
 //                                    → {"id":M,"verdict":"killed"|"survived","reason":..,"ran":件数,...}
 //   {"cmd":"quit"}
 //
+// mutant と fork の指示には、省略できる次の項目がある(bin/h2_followup が使う。省略時は上の動作のまま)。
+//   "progress":true   テストごとに、実行する直前に {"progress":"start","pid":実行するプロセス,"k":N,"limit":秒} を、
+//                     終えた直後に {"progress":"end","pid":..,"k":N} を標準出力に書く。fork の子も親と同じ標準出力に書く。
+//                     Rust 側はこれを見て、上限を過ぎたテストのプロセスを kill する。
+//   "alarm_extra":S   pcntl_alarm に S 秒を足す。Rust 側が止めるときの予備として使う。
+//
 // mutant の判定: テストが1件でも失敗したら test_failure、テストの実行時間が limits を超えたら timeout、
 // fatal error で止まったら fatal(シャットダウン関数から報告する)。どれかが起きたら残りのテストは実行しない。
 // テストごとに pcntl_alarm(ceil(上限)) を掛け、止まらないテストはプロセスごと SIGALRM で終わらせる。
@@ -41,6 +47,10 @@ final class Sink
     public static $out = null;
     public static int $mutant = 0;
     public static int $ran = 0;
+    /** @var resource|null 指示に progress があるとき、テストの開始と終了を書く先(Rust への標準出力)。 */
+    public static $progress = null;
+    /** 指示の alarm_extra。pcntl_alarm に足す秒数。 */
+    public static int $alarmExtra = 0;
 }
 
 register_shutdown_function(static function (): void {
@@ -87,11 +97,13 @@ function run_mutant(array $tests, int $id, array $idx, array $limits): array
     foreach ($idx as $k => $i) {
         // 止まらないテストは SIGALRM でプロセスごと終わらせる(秒単位なので、上限より最大1秒遅れる)。
         // 3方式とも、mutant を実行するプロセスがこの同じ仕組みで止まる。
-        pcntl_alarm((int) ceil($limits[$k]));
+        pcntl_alarm((int) ceil($limits[$k]) + Sink::$alarmExtra);
+        progress(['progress' => 'start', 'pid' => getmypid(), 'k' => $k, 'limit' => $limits[$k]]);
         $t0 = hrtime(true);
         [$ok, $msg] = run_test($tests[$i]);
         $dt = (hrtime(true) - $t0) / 1e9;
         pcntl_alarm(0);
+        progress(['progress' => 'end', 'pid' => getmypid(), 'k' => $k]);
         \PtestRt::$c = [];
         $times[] = $dt;
         Sink::$ran++;
@@ -108,6 +120,14 @@ function run_mutant(array $tests, int $id, array $idx, array $limits): array
     return ['id' => $id] + $verdict + ['ran' => Sink::$ran, 'times' => $times];
 }
 
+function progress(array $data): void
+{
+    if (Sink::$progress !== null) {
+        fwrite(Sink::$progress, json_encode($data) . "\n");
+        fflush(Sink::$progress);
+    }
+}
+
 function mb_substr_safe(string $s): string
 {
     return strlen($s) > 200 ? substr($s, 0, 200) : $s;
@@ -118,6 +138,8 @@ $reply(['ready' => true, 'pid' => getmypid()] + (isset($opts['no-test-list']) ? 
 $stdin = fopen('php://stdin', 'r');
 while (($line = fgets($stdin)) !== false) {
     $req = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+    Sink::$progress = ($req['progress'] ?? false) ? $stdout : null;
+    Sink::$alarmExtra = (int) ($req['alarm_extra'] ?? 0);
     switch ($req['cmd']) {
         case 'run':
             [$ok] = run_test($tests[$req['i']]);

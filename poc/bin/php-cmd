@@ -8,6 +8,7 @@
 #   pcov    plain + PCOV(第2引数で対象ディレクトリ。省略時は brick/math の src/)
 #   xdebug  plain + Xdebug(カバレッジのモードだけ。第2引数の対象ディレクトリに auto_prepend_file でフィルタを掛ける)
 #   fork    plain + pcntl
+#   fork-noopcache  fork から OPcache を CLI で無効にしたもの(opcache.enable_cli=0。製品の php ワーカーと同じ)
 #   db      plain + pcntl + PDO + pdo_sqlite + pdo_pgsql
 #
 # 拡張の絶対パスは、この環境の php が読む追加の ini ファイルから実行時に読み取る。
@@ -16,7 +17,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cond="${1:?条件名を指定する: plain | pcov | xdebug | fork | db}"
+cond="${1:?条件名を指定する: plain | pcov | xdebug | fork | fork-noopcache | db}"
 pcov_dir="${2:-$here/vendor/brick/math/src}"
 
 scan_dir="$(php --ini | sed -n 's/^Scan for additional .ini files in: *//p' | tr -d '"')"
@@ -29,7 +30,9 @@ ext_path() {
 }
 
 # filter は測定の道具ではなく、brick/math が filter_var() を呼ぶので全ての条件で読み込む。
-args=(php -n -d opcache.enable=1 -d opcache.enable_cli=1 -d "extension=$(ext_path filter)")
+opcache_cli=1
+[[ "$cond" == fork-noopcache ]] && opcache_cli=0
+args=(php -n -d opcache.enable=1 -d "opcache.enable_cli=$opcache_cli" -d "extension=$(ext_path filter)")
 case "$cond" in
     plain) ;;
     pcov)
@@ -39,7 +42,7 @@ case "$cond" in
         args+=(-d "zend_extension=$(ext_path xdebug)" -d xdebug.mode=coverage
                -d "auto_prepend_file=$here/php/xdebug-filter.php" -d "ptest.cover_dir=$pcov_dir")
         ;;
-    fork)
+    fork | fork-noopcache)
         args+=(-d "extension=$(ext_path pcntl)")
         ;;
     db)
