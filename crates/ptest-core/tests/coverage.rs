@@ -50,7 +50,7 @@ fn cpus() -> NonZeroUsize {
 }
 
 fn targets(root: &Path) -> Vec<Target> {
-    match plan_run(root, cpus(), None, &[], None, true) {
+    match plan_run(root, cpus(), &[], None, true) {
         Ok(plan) => plan.coverage.expect("--coverage の計画がある").targets,
         Err(problems) => panic!("実行前のエラーは無い: {problems:?}"),
     }
@@ -64,7 +64,7 @@ fn target_paths(root: &Path) -> Vec<String> {
 }
 
 fn problems(root: &Path) -> Vec<Problem> {
-    match plan_run(root, cpus(), None, &[], None, true) {
+    match plan_run(root, cpus(), &[], None, true) {
         Ok(_) => panic!("実行前のエラーになる"),
         Err(problems) => problems,
     }
@@ -76,7 +76,7 @@ const FUNCTION: &str = "<?php\nfunction f(): int {\n    return 1;\n}\n";
 fn missing_sources_directory_is_a_config_error_only_with_coverage() {
     let dir = project();
 
-    let without = plan_run(dir.path(), cpus(), None, &[], None, false);
+    let without = plan_run(dir.path(), cpus(), &[], None, false);
     let with = problems(dir.path());
 
     assert!(without.is_ok(), "{:?}", without.err());
@@ -145,7 +145,7 @@ fn extension_that_php_cannot_use_is_reported_with_the_syntax_errors_of_the_sourc
     );
     write(dir.path(), "src/broken.php", "<?php\n$a = ;\n");
 
-    let without = plan_run(dir.path(), cpus(), None, &[], None, false);
+    let without = plan_run(dir.path(), cpus(), &[], None, false);
     let found = problems(dir.path());
 
     assert!(without.is_ok(), "{:?}", without.err());
@@ -365,11 +365,11 @@ fn instrumenting_on_several_threads_gives_the_same_plan_and_problems_as_on_one()
             fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
             Readable(locked)
         });
-        let plans: Vec<_> = [1, 8]
-            .iter()
-            .map(|workers| {
-                config(dir.path(), &format!("workers = {workers}\n"));
-                plan_run(dir.path(), cpus(), None, &[], None, true)
+        // 計装のスレッドの数は、CPU のコアの数(`plan_run` の `cpu_count`)で決まる
+        let plans: Vec<_> = [NonZeroUsize::MIN, NonZeroUsize::new(8).expect("0 でない")]
+            .into_iter()
+            .map(|threads| {
+                plan_run(dir.path(), threads, &[], None, true)
                     .map(|plan| plan.coverage.expect("--coverage の計画がある").targets)
             })
             .collect();

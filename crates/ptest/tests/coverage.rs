@@ -541,6 +541,27 @@ fn run_without_coverage_creates_no_instrumented_code_nor_map_and_adds_nothing_to
     assert_eq!(run.summary().get("coverage"), None, "{}", run.stdout);
 }
 
+#[test]
+fn syntax_check_before_the_tests_uses_the_cores_whatever_the_number_of_workers() {
+    let mut project = Project::new();
+    for i in 0..4 {
+        project = project.file(
+            &format!("src/f{i}.php"),
+            &format!("<?php\nfunction f{i}(): int\n{{\n    return {i};\n}}\n"),
+        );
+    }
+    let project = project.tests("A", "#[Test] function a(): void { assert_true(true); }\n");
+    log_php_arguments(&project);
+
+    project
+        .run(&["--coverage", "--workers", "1"], &[])
+        .assert_passed(1);
+
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let checks = php_runs(&project, "memory_limit=-1 -l");
+    assert_eq!(checks.len(), cores.min(4), "{checks:?}");
+}
+
 /// ワーカーを起動した引数のうち、`-d` で渡した設定。
 fn settings_of(worker: &str) -> Vec<&str> {
     let words: Vec<&str> = worker.split(' ').collect();

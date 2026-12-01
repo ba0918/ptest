@@ -147,6 +147,9 @@ pub struct RunOptions<'a> {
     /// 設定の `php` に問い合わせて分かったこと。
     pub php: &'a PhpFacts,
     pub workers: NonZeroUsize,
+    /// `--coverage` の実行で、テストの前の準備(計装済みコードの片付けと構文の確認)に同時に使うスレッドと
+    /// php の数。ワーカーの数ではなく、CPU のコアの数にする。
+    pub preparation: NonZeroUsize,
     /// 失敗の結果を1件受け取ったら、新しいテストを始めないか(`--fail-fast`)。
     pub fail_fast: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。
@@ -231,7 +234,7 @@ pub fn run(
                 plan,
                 php: &options.config.php,
                 load_extension: options.load_extension,
-                processes: options.workers.get(),
+                processes: options.preparation.get(),
             })?;
             state.saving = Some(
                 Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
