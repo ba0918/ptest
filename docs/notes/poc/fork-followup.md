@@ -402,7 +402,7 @@ B と E の php で `extension_loaded('pcntl')` と `extension_loaded('posix')` 
 | `ptest_fork(): int` | `fork()` をそのまま呼ぶ。親では子の pid、子では 0、失敗で -1 |
 | `ptest_wait(int $pid): array\|int` | `waitpid($pid, &status, 0)`。`EINTR` なら繰り返す。`['pid', 'raw', 'exited', 'code', 'signaled', 'signal']` を返し、失敗で -1 |
 | `ptest_exit_now(int $code): never` | `_exit(code & 0xff)`。PHP の終了処理を通らない |
-| `ptest_kill(int $pid, int $signal): bool` | `kill()`。子を止めるのに要る(B の php には posix が無く、`posix_kill` を使えない) |
+| `ptest_kill(int $pid, int $signal): bool` | `kill()`。PHP の親が子を止める場合に要る(B の php には posix が無く、`posix_kill` を使えない)。上の「短い上限」のように Rust が pid で子を止めるなら要らない |
 | `ptest_errno(): int` | 上の関数が最後に失敗したときの errno |
 | `ptest_fork_child_init(): int` | 比べるためだけのもの。`fork()` の後、子で `php_child_init()`(`main/php_main.h` の PHPAPI)を呼ぶ |
 
@@ -520,7 +520,7 @@ B の中央値は A の 0.84 倍。どの回でも、B と D は A、C、E よ�
 | 子から受け取った行 | 200回とも期待どおり |
 | 子の終わり方(親が回収で得たもの) | A は 200回ともシグナル 9。B、C、D、E は 200回とも終了コード 0 |
 | 子で shutdown 関数とデストラクタが実行されたか | 実行されなかった(親の pid 以外のファイルは無い。親が終わった後も増えていない) |
-| 親の状態 | カウンタ 200、配列 200件で中身も正しい。ファイルは読み直して 200行あり、続けて書けた |
+| 親の状態 | カウンタ 200、配列 200件で中身も正しい。fork の前に開いたファイルに、子を回収するたびに1行ずつ書き、最後に先頭から読み直して 200行あった |
 | 親のバッファの出力 | 標準出力に1回だけ出た |
 | 親自身の終了処理 | 親が終わったとき、親の pid の名前で shutdown とデストラクタのファイルができた |
 
@@ -537,7 +537,7 @@ loop で `ptest_kill` と `posix_kill` はどちらも true を返した。`ptes
 
 ### pcntl_fork が fork() の他にすること
 
-php-src のソースは Nix ストアに無く、読んでいない。代わりに、読み込んでいる `pcntl.so`(`<nix>/php-pcntl-8.5.13`)と php 本体(`<nix>/php-8.5.13/bin/php`)を `objdump -d` で逆アセンブルした。
+php-src のソースは Nix ストアに無く、読んでいない。代わりに、計測で読み込んだ `pcntl.so`(`<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so`)と、計測で動いた php 本体(`php` のラッパーが実行する `.php-wrapped` のリンク先の `<nix>/php-8.5.13/bin/php`)を `objdump -d` で逆アセンブルした。
 
 観察したこと:
 
@@ -554,6 +554,7 @@ php-src のソースは Nix ストアに無く、読んでいない。代わり�
 
 - `php_child_init()` を呼ばない子で、メモリ管理の鍵と stat のキャッシュを親から受け継ぐことの影響。
 - `ptest.map` を指定した(計装済みのコードに差し替える)状態での B。今回は `ptest.map` を指定しておらず、拡張のファイルの読み込みのフックは入っていない。
-- ZTS の php。fork の失敗(`ptest_fork()` が -1 を返す場合)。
+- ZTS の php。
+- 足した関数の失敗の場合: `ptest_fork()` と `ptest_wait()` が -1 を返す場合、`ptest_kill()` が false を返す場合、そのときの `ptest_errno()`。
 - 子で Fatal error が起きたときに PHP の終了処理を避ける方法(例えば、子で親の shutdown 関数を外す関数を拡張に足すこと)。
 - DB 接続を持った親(上の節)での B。
