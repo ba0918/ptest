@@ -18,7 +18,6 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
 - [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
 - [ptest の拡張](spec/extension.md):計装済みのコードを php に読み込ませる拡張
-- [カバレッジ(`--coverage`)の実装計画](plans/coverage.md)
 
 ### PoC
 
