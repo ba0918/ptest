@@ -436,8 +436,9 @@ final class Hits
      */
     public static function send(Channel $channel, string $head): void
     {
-        // 0 で埋めた置き場に書くので、かたまりの後ろの4バイトは、そのまま長さ 0 になる
-        $buffer = str_pad($head, strlen($head) + 4 + self::PIECE + 4, "\0");
+        // 0 で埋めた置き場に書くので、かたまりの後ろの4バイトは、そのまま長さ 0 になる(str_pad() は1バイトずつ
+        // 埋めるので、64 KiB で 90 マイクロ秒ほどかかった)
+        $buffer = $head . str_repeat("\0", 4 + self::PIECE + 4);
         $base = strlen($head) + 4;
         $to = 0;
         $at = strpos(Coverage::$hits, '1');
