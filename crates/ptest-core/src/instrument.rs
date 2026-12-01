@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use php_ast::ast::{
     Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
     Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind,
-    UseKind,
+    UnaryPrefixOp, UseKind,
 };
 use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
@@ -901,7 +901,17 @@ impl Walker<'_> {
                         | BinaryOp::Identical
                         | BinaryOp::NotIdentical
                 );
-                if equality && !matches!(binary.left.kind, ExprKind::Variable(_)) {
+                // 論理の演算子は、左が定数の式なら、php が飛ぶ命令を出さない(右をコンパイルしないこともある)
+                let logical = matches!(
+                    binary.op,
+                    BinaryOp::BooleanAnd
+                        | BinaryOp::BooleanOr
+                        | BinaryOp::LogicalAnd
+                        | BinaryOp::LogicalOr
+                );
+                if (equality && !matches!(binary.left.kind, ExprKind::Variable(_)))
+                    || (logical && folds(binary.left))
+                {
                     self.wrap(binary.left, 0);
                 }
             }
@@ -1087,6 +1097,44 @@ fn attributes_start(attributes: &[Attribute<'_, '_>], start: u32) -> u32 {
         .iter()
         .map(|attribute| attribute.span.start)
         .fold(start, u32::min)
+}
+
+/// `expr` が、php がコンパイルの時点で値を決める式か(リテラル、定数、クラス定数と、それだけからなる
+/// 単項と二項の演算子の式)。mutant のある二項演算子を含む式は、その右を切り替えの呼び出しで包むので、
+/// 含まない。包む呼び出しは入れ子にならない。
+fn folds(expr: &Expr<'_, '_>) -> bool {
+    let mut pending = vec![expr];
+    while let Some(node) = pending.pop() {
+        match &node.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::String(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Null
+            | ExprKind::Nowdoc { .. }
+            | ExprKind::Name(_)
+            | ExprKind::MagicConst(_)
+            | ExprKind::ClassConstAccess(_) => {}
+            ExprKind::Parenthesized(inner) => pending.push(inner),
+            ExprKind::UnaryPrefix(unary)
+                if matches!(
+                    unary.op,
+                    UnaryPrefixOp::Negate
+                        | UnaryPrefixOp::Plus
+                        | UnaryPrefixOp::BooleanNot
+                        | UnaryPrefixOp::BitwiseNot
+                ) =>
+            {
+                pending.push(unary.operand);
+            }
+            ExprKind::Binary(binary) if replacements(binary.op).is_none() => {
+                pending.push(binary.left);
+                pending.push(binary.right);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// `ptest mutate` のための計装の結果。
