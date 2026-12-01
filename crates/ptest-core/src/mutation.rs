@@ -67,6 +67,9 @@ pub struct Mutant {
     pub line: u32,
     /// その演算子を含む関数かメソッドの名前。
     pub function: String,
+    /// その演算子を含む関数かメソッドの宣言([`Mutations::functions`] の番号)。同じ名前の宣言が
+    /// 複数あっても、それぞれ別のものを指す。
+    pub unit: usize,
     /// 出力の `original`: 二項演算子の式のソース。
     pub original: String,
     /// 出力の `replacement`: 演算子だけを置き換えた式。
@@ -255,6 +258,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                 replacement_operator: (*replacement).to_owned(),
                 line: site.line,
                 function: function.clone(),
+                unit: site.unit,
                 original: shorten(&left, &operator, &right),
                 replacement: shorten(&left, replacement, &right),
             });

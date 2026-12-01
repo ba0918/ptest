@@ -2042,6 +2042,37 @@ fn since_reports_a_stale_record_of_an_unchanged_line_in_a_changed_function() {
     assert_eq!(stale.len(), 1, "{}{}", run.stdout, run.stderr);
 }
 
+/// `if` と `else` に同じ名前の `calc()` の宣言を持つソース。`else` の宣言の文 `last` を変えられる。
+fn twice_declared(last: &str) -> String {
+    format!(
+        "<?php\nif (\\PHP_INT_SIZE < 0) {{\n    function calc($a) {{\n        return $a;\n    }}\n}} else {{\n    function calc($a) {{\n        $b = $a + 1;\n        {last}\n    }}\n}}\n"
+    )
+}
+
+#[test]
+fn since_runs_the_mutants_of_a_changed_declaration_of_a_name_declared_twice() {
+    let project = weak_project().file("src/calc.php", &twice_declared("return $b;"));
+    git(project.root(), &["init", "-q"]);
+    git(project.root(), &["add", "src", "tests"]);
+    git(project.root(), &["commit", "-q", "-m", "init"]);
+    let project = project.file("src/calc.php", &twice_declared("return ($b);"));
+    let run = project.mutate(&["--since", "HEAD", "--verbose"]);
+    assert_eq!(run.summary()["mutants"], 1, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_record_of_the_second_declaration_of_a_name_becomes_stale_when_that_declaration_changes() {
+    let project = weak_project().file("src/calc.php", &twice_declared("return $b;"));
+    let id = project.survived_id();
+    assert_eq!(project.accept(&[&id, "--reason", "r"]).code, Some(0));
+    let project = project.file("src/calc.php", &twice_declared("return ($b);"));
+    let run = project.mutate(&["src/calc.php"]);
+    let records = run.of_type("record");
+    assert_eq!(records.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(records[0]["state"], "stale");
+    assert_eq!(run.summary()["survived"], 1);
+}
+
 #[test]
 fn since_counts_a_function_whose_lines_were_only_deleted_as_changed() {
     let project = committed_project().file(

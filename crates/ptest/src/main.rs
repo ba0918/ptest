@@ -189,7 +189,7 @@ fn function_hash(
     target
         .mutations
         .as_ref()
-        .and_then(|(m, _)| m.functions.iter().find(|f| f.name == mutant.function))
+        .and_then(|(m, _)| m.functions.get(mutant.unit))
         .map(|f| f.hash.clone())
         .unwrap_or_default()
 }
@@ -207,7 +207,7 @@ fn in_changed_function(
         Some(ptest_core::since::Changed::Lines(lines)) => target
             .mutations
             .as_ref()
-            .and_then(|(m, _)| m.functions.iter().find(|f| f.name == mutant.function))
+            .and_then(|(m, _)| m.functions.get(mutant.unit))
             .is_some_and(|f| {
                 lines
                     .iter()
