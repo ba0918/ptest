@@ -790,6 +790,49 @@ mod tests {
         assert!(problem.locations.is_empty());
     }
 
+    struct Silent;
+
+    impl Reporter for Silent {
+        fn total(&mut self, _total: usize) {}
+        fn test(&mut self, _outcome: &TestOutcome) {}
+        fn deprecation(&mut self, _deprecation: &Deprecation) {}
+    }
+
+    #[test]
+    fn run_stopped_because_a_thread_could_not_be_created_is_the_same_problem() {
+        let paths = Paths::new(Path::new("/project"));
+        let mut reporter = Silent;
+        let state = State {
+            paths: &paths,
+            reporter: &mut reporter,
+            total: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            deprecations: 0,
+            warnings: 0,
+            cases_from: Vec::new(),
+            skipping_told: false,
+            output: Arc::new(crate::worker::CollectedOutput::default()),
+            bootstrap: None,
+            saving: None,
+            save_failed: None,
+        };
+        let stopped = Stopped {
+            worker: 2,
+            running: None,
+            reason: StopReason::Worker(WorkerError::Thread(std::io::Error::from_raw_os_error(11))),
+            output: Some(Vec::new()),
+        };
+
+        let problem = state.stopped_problem(&[], &stopped);
+
+        assert_eq!(
+            problem,
+            thread_problem(&std::io::Error::from_raw_os_error(11))
+        );
+    }
+
     #[test]
     fn percent_shows_all_or_none_only_when_it_is_exactly_so() {
         assert_eq!(tenths(1999, 2000), Some(999));

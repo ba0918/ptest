@@ -116,7 +116,8 @@ pub enum Flow {
 /// 実行を続けられなくなった。
 #[derive(Debug)]
 pub struct Stopped {
-    /// 続けられなくなったワーカーの `PTEST_WORKER` の値。
+    /// 続けられなくなったワーカーの `PTEST_WORKER` の値。ワーカーを動かすスレッドを作れなかったときは、
+    /// そのワーカーに付けるはずだった値。
     pub worker: usize,
     /// そのとき実行していたテスト。
     pub running: Option<Running>,
@@ -129,7 +130,8 @@ pub struct Stopped {
 
 #[derive(Debug)]
 pub enum StopReason {
-    /// ワーカーを起動できなかった、またはワーカーがテスト関数の外で返事をしないまま終わった。
+    /// ワーカーを起動できなかった(ワーカーを動かすスレッドを作れなかったことを含む)、またはワーカーが
+    /// テスト関数の外で返事をしないまま終わった。
     Worker(WorkerError),
     /// 準備ファイルの読み込みで、例外か fatal error が起きたか、ワーカーが終わった。`detail` はその説明、
     /// `place` は例外か fatal error の場所。
@@ -611,6 +613,10 @@ impl Driver<'_> {
                     ));
                     result.output.extend(worker.crash_output());
                     *live = None;
+                }
+                // スレッドを作れなかったのはテストのせいではないので、テストの失敗にせず実行を中止する
+                Err(error @ WorkerError::Thread(_)) => {
+                    return Err(self.stopped(running, StopReason::Worker(error)));
                 }
                 Err(error) => {
                     result.failures.push(failure(
