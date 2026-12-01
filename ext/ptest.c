@@ -769,6 +769,8 @@ typedef struct {
 	const zend_execute_data *ex;
 	/* The replacement (1 or 2), or 0 for the operator itself. */
 	int variant;
+	/* The mutant of the replacement (with variant 1 or 2). */
+	zend_long mutant;
 	/* The result of m() is op1 of the instruction where the source has it on the right (see m()). */
 	bool swapped;
 	/* php, given the operator written in place as *, would exchange its operands (see m()). */
@@ -925,7 +927,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			 */
 			if (top->ex == caller) {
 				if (top->variant != 0) {
-					ptest_not_found(first);
+					ptest_not_found(top->mutant);
 				}
 				ptest_armed--;
 				continue;
@@ -950,6 +952,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		arm->op = next;
 		arm->ex = caller;
 		arm->variant = variant;
+		arm->mutant = first + variant - 1;
 		/*
 		 * The wrapped operand is the right one of the source. php compiles > and >= as < and <= with the operands
 		 * exchanged, which the replacements below take into account; for the other operators, the result of m() in
@@ -1075,7 +1078,7 @@ static int ptest_operator(zend_execute_data *execute_data)
 	zval *op1;
 	zval *op2 = NULL;
 	zval *result = EX_VAR(opline->result.var);
-	ptest_arm arm = {opline, execute_data, 1, false, false};
+	ptest_arm arm = {opline, execute_data, 1, ptest_active, false, false};
 	bool first;
 
 	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
