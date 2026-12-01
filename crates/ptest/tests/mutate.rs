@@ -1387,19 +1387,20 @@ fn a_logical_mutant_whose_left_operand_php_folds_at_compile_time_is_switched_and
          function yes($x) {\n    return true && $x;\n}\n\
          function no($x) {\n    return false || $x;\n}\n\
          function sized($x) {\n    return \\PHP_INT_SIZE and $x;\n}\n\
-         function negated($x) {\n    return !false && $x;\n}\n",
+         function negated($x) {\n    return !false && $x;\n}\n\
+         function empty_list($x) {\n    return [] || $x;\n}\n",
     )
     .tests(
         "Folded",
         "#[Test]\nfunction follows(): void {\n\
-         foreach (['\\K::on', '\\yes', '\\no', '\\sized', '\\negated'] as $f) {\n\
+         foreach (['\\K::on', '\\yes', '\\no', '\\sized', '\\negated', '\\empty_list'] as $f) {\n\
          assert_true($f(true));\n\
          assert_false($f(false));\n\
          }\n}\n",
     );
     let run = project.mutate(&["src/folded.php"]);
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.summary()["killed"], 5, "{}", run.stdout);
+    assert_eq!(run.summary()["killed"], 6, "{}", run.stdout);
 }
 
 #[test]

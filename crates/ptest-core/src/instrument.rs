@@ -7,9 +7,9 @@ use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
-    Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
-    Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind,
-    UnaryPrefixOp, UseKind,
+    ArrayElementKind, Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember,
+    EnumMemberKind, Expr, ExprKind, Name, NameKind, Param, PropertyHook, PropertyHookBody,
+    PropertyHookKind, Stmt, StmtKind, UnaryPrefixOp, UseKind,
 };
 use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
@@ -1105,7 +1105,7 @@ fn attributes_start(attributes: &[Attribute<'_, '_>], start: u32) -> u32 {
 }
 
 /// `expr` が、php がコンパイルの時点で値を決める式か(リテラル、定数、クラス定数と、それだけからなる
-/// 単項と二項の演算子の式)。mutant のある二項演算子を含む式は、その右を切り替えの呼び出しで包むので、
+/// 単項と二項の演算子の式と配列)。mutant のある二項演算子を含む式は、その右を切り替えの呼び出しで包むので、
 /// 含まない。包む呼び出しは入れ子にならない。
 fn folds(expr: &Expr<'_, '_>) -> bool {
     let mut pending = vec![expr];
@@ -1135,6 +1135,15 @@ fn folds(expr: &Expr<'_, '_>) -> bool {
             ExprKind::Binary(binary) if replacements(binary.op).is_none() => {
                 pending.push(binary.left);
                 pending.push(binary.right);
+            }
+            ExprKind::Array(elements) => {
+                for element in elements.iter() {
+                    let ArrayElementKind::Value(value) = &element.kind else {
+                        return false;
+                    };
+                    pending.push(value);
+                    pending.extend(element.key.as_ref());
+                }
             }
             _ => return false,
         }
