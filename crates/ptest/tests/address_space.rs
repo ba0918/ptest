@@ -4,6 +4,10 @@
 //! glibc の malloc は、スレッドごとにアドレス空間を 64 MiB ずつ確保する(arena)。上限の中で足りなくなると、
 //! スレッドを作れずに実行を中止するか、メモリを確保できずに本体が止まる(abort)。どの上限で起きるかは本体の
 //! 大きさで 64 MiB の周期でずれるので、1つの値ではなく、2周期分の上限を 8 MiB ずつ試す。
+//!
+//! 本体が arena を1つにするのは Linux の glibc だけなので、検査もそこでだけ行う。
+
+#![cfg(all(target_os = "linux", target_env = "gnu"))]
 
 mod support;
 
@@ -82,6 +86,7 @@ fn sweep(root: &Path, args: &[&str], env: &[(&str, &Path)], check: impl Fn(&Valu
             .envs(env.iter().copied())
             // 検査を実行する環境に設定があると、本体が設定しなくても通ってしまう
             .env_remove("MALLOC_ARENA_MAX")
+            .env_remove("PTEST_ARENA_RESTARTED")
             .current_dir(root)
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
