@@ -760,7 +760,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
  *
  * Arithmetic and comparison: m() finds the instruction that reads its result (the next one) and arms it.
  * && and ||: the right operand is wrapped; the jump finds its mutant from the BOOL at its target, which reads the
- * result of m(). The handlers are installed only when ptest.mutate is set.
+ * result of m() (looked up while a mutant is active only). The handlers are installed only when ptest.mutate is set.
  */
 static zend_long ptest_active;
 static const zend_op *ptest_armed;
@@ -870,8 +870,6 @@ static void ptest_free_operand(zval *value, uint8_t type)
 }
 
 
-static HashTable ptest_jumps;
-static bool ptest_jumps_ready;
 
 static bool ptest_is_init(uint8_t opcode)
 {
@@ -949,25 +947,12 @@ static int ptest_operator(zend_execute_data *execute_data)
 	zval *result = EX_VAR(opline->result.var);
 	bool first = ptest_armed_variant == 1;
 
+	/*
+	 * Looked up at every jump, not remembered by address: php frees the op_array of an included file's top level
+	 * after running it, and the same address may later hold another jump.
+	 */
 	if ((opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) && ptest_active > 0) {
-		zval *known;
-		zend_long mutant;
-
-		if (!ptest_jumps_ready) {
-			zend_hash_init(&ptest_jumps, 8, NULL, NULL, 1);
-			ptest_jumps_ready = true;
-		}
-		known = zend_hash_index_find(&ptest_jumps, (zend_ulong) (uintptr_t) opline);
-		if (known) {
-			mutant = Z_LVAL_P(known);
-		} else {
-			zval value;
-
-			mutant = ptest_jump_mutant(&EX(func)->op_array, opline);
-			ZVAL_LONG(&value, mutant);
-			zend_hash_index_add_new(&ptest_jumps, (zend_ulong) (uintptr_t) opline, &value);
-		}
-		if (mutant == ptest_active) {
+		if (ptest_jump_mutant(&EX(func)->op_array, opline) == ptest_active) {
 			ptest_armed = opline;
 			ptest_armed_ex = execute_data;
 		}
