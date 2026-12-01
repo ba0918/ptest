@@ -48,6 +48,27 @@ const POSITIONS: [&str; 9] = [
     "return \"v{$r[E]}\";",
 ];
 
+/// php がコンパイルの時点で値を決める、論理の演算子の左。
+const FOLDED_LEFTS: [&str; 17] = [
+    "strlen('ab')",
+    "defined('PHP_VERSION')",
+    "ord('a')",
+    "chr(65)",
+    "sprintf('a')",
+    "empty(0)",
+    "!empty([1])",
+    "[...[1]]",
+    "<<<EOT\nab\nEOT",
+    "(print '')",
+    "true",
+    "false",
+    "self::ON",
+    "!self::ON",
+    "[]",
+    "PHP_DEBUG",
+    "!PHP_DEBUG",
+];
+
 /// `*` の左で、php が被演算子を入れ替える形。
 const MULTIPLIED_LEFTS: [&str; 3] = ["$a * $b", "2 * 3", "-$a"];
 
@@ -64,6 +85,11 @@ fn rows() -> Vec<String> {
         }
         for position in POSITIONS {
             rows.push(position.replace('E', &format!("$a {op} $b")));
+        }
+    }
+    for op in ["&&", "||", "and", "or"] {
+        for left in FOLDED_LEFTS {
+            rows.push(format!("return {left} {op} $x;"));
         }
     }
     for left in MULTIPLIED_LEFTS {
