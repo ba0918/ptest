@@ -2,6 +2,7 @@
 //!
 //! 式の形の表から作ったソースを計装して、mutant を1件ずつ有効にした結果(値、警告、例外のクラス、メッセージ、行、
 //! 被演算子の呼び出しの記録)を、その演算子だけを置き換え後の演算子に書き換えた元のソースの結果と突き合わせる。
+//! 行は、クラスの先頭からの行で比べる。
 //! mutant が無効の結果は、元のソースの結果と突き合わせる。
 
 mod support;
@@ -48,8 +49,8 @@ const POSITIONS: [&str; 9] = [
     "return \"v{$r[E]}\";",
 ];
 
-/// php がコンパイルの時点で値を決める、論理の演算子の左。
-const FOLDED_LEFTS: [&str; 17] = [
+/// php がコンパイルの時点で値を決める左。
+const FOLDED_LEFTS: [&str; 18] = [
     "strlen('ab')",
     "defined('PHP_VERSION')",
     "ord('a')",
@@ -62,6 +63,7 @@ const FOLDED_LEFTS: [&str; 17] = [
     "(print '')",
     "true",
     "false",
+    "null",
     "self::ON",
     "!self::ON",
     "[]",
@@ -87,13 +89,28 @@ fn rows() -> Vec<String> {
             rows.push(position.replace('E', &format!("$a {op} $b")));
         }
     }
-    for op in ["&&", "||", "and", "or"] {
+    for op in OPERATORS {
         for left in FOLDED_LEFTS {
             rows.push(format!("return {left} {op} $x;"));
         }
     }
     for left in MULTIPLIED_LEFTS {
         rows.push(format!("return {left} * $x;"));
+    }
+    // 演算子自身がエラーを出す、配列の被演算子と、それぞれの種類の被演算子
+    for op in OPERATORS {
+        for operand in OPERANDS.iter().chain(&["[]", "$r", "$this->e", "self::E"]) {
+            for array in ["$r", "$this->e", "self::E", "[]"] {
+                rows.push(format!(
+                    "return {array} {op} {};",
+                    operand.replace("{v}", "$b")
+                ));
+                rows.push(format!(
+                    "return {} {op} {array};",
+                    operand.replace("{v}", "$a")
+                ));
+            }
+        }
     }
     // 比較の結果がそのまま飛ぶ命令に渡るループ
     rows.push("for ($i = 0; $i <= $b; $i++) { if ($i === 5) { break; } } return $i;".to_owned());
@@ -105,7 +122,7 @@ fn rows() -> Vec<String> {
 fn class_lines(index: usize, body: &str) -> Vec<String> {
     let mut lines = vec![
         format!("final class F{index} {{"),
-        "    const ON = true; const OFF = false; const N = 3; public static $s = 4; public $k = 5; public $t = 7; public $log = [];".to_owned(),
+        "    const ON = true; const OFF = false; const N = 3; public static $s = 4; public $k = 5; public $t = 7; public $e = []; const E = []; public $log = [];".to_owned(),
         "    function g($v) { $this->log[] = $v; return $v; }".to_owned(),
         "    function run($a, $b, $x) {".to_owned(),
         "        $r = [3, 0]; $y = $b; $ref = &$y; $o = $a ? $this : null;".to_owned(),
@@ -169,26 +186,28 @@ fn operator_at(original: &str, replacement: &str, operator: &str, replaced: &str
         .expect("置き換えの位置がある")
 }
 
-/// 計装済みコードと元のソースの両方で、表の各クラスを呼ぶスクリプト。`cases` は `[mutant の番号, 名前空間,
-/// クラス]` の並び。
+/// 計装済みコードと元のソースの両方で、表の各クラスを呼ぶスクリプト。`cases` は `[mutant の番号, クラスの名前の
+/// 後ろに付けるもの, クラス]` の並び。
 fn harness(cases: &str, switching: bool) -> String {
     format!(
         r#"
 $errors = [];
-set_error_handler(function ($no, $message, $file, $line) use (&$errors) {{ $errors[] = "$no:$message@$line"; return true; }});
-foreach (json_decode('{cases}', true) as [$n, $namespace, $class]) {{
+$base = 0;
+set_error_handler(function ($no, $message, $file, $line) use (&$errors, &$base) {{ $errors[] = "$no:$message@" . ($line - $base); return true; }});
+foreach (json_decode('{cases}', true) as [$n, $suffix, $class]) {{
     {switch}
     foreach ({INPUTS} as $i => [$a, $b, $x]) {{
         $errors = [];
-        $name = $namespace . $class;
+        $name = $class . $suffix;
         $object = new $name();
+        $base = (new \ReflectionClass($object))->getStartLine();
         try {{
             $out = var_export($object->run($a, $b, $x), true);
         }} catch (\Throwable $e) {{
-            $out = get_class($e) . ':' . $e->getMessage() . '@' . $e->getLine() . ' ' . count($e->getTrace());
+            $out = get_class($e) . ':' . $e->getMessage() . '@' . ($e->getLine() - $base) . ' ' . count($e->getTrace());
         }}
         $line = $out . ' ' . json_encode($object->log) . ' ' . implode(';', $errors);
-        echo $n, ' ', $class, ' ', $i, ' ', preg_replace('/N[0-9]+\\\\/', '', str_replace("\n", '\n', $line)), "\n";
+        echo $n, ' ', $class, ' ', $i, ' ', preg_replace('/(F[0-9]+)_[0-9]+/', '$1', str_replace("\n", '\n', $line)), "\n";
     }}
 }}
 "#,
@@ -221,30 +240,48 @@ fn php(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// 計装済みコード `instrumented`(元のソース `original` の差し替え)を読み込ませる、拡張の設定。
-fn map_settings(dir: &Path, original: &Path, source: &[u8], instrumented: &[u8]) -> Vec<String> {
-    let path = dir.join("lib.instrumented.php");
-    fs::write(&path, instrumented).expect("書ける");
+/// 表の行の一部から作った、計装の対象のファイル1つ。
+struct Chunk {
+    original: std::path::PathBuf,
+    source: String,
+    /// 行の先頭の位置(バイト)。
+    line_starts: Vec<usize>,
+    instrumented: Vec<u8>,
+}
+
+/// 計装の対象のファイル1つの、表の行の数。計装の時間は、ファイルの大きさの2乗で増える。
+const ROWS_PER_FILE: usize = 200;
+
+/// `chunks` の計装済みコードを読み込ませる、拡張の設定。
+fn map_settings(dir: &Path, chunks: &[Chunk]) -> Vec<String> {
     let fingerprint = |bytes: &[u8]| ptest_core::coverage::Fingerprint::of(bytes);
-    let (o, i) = (fingerprint(source), fingerprint(instrumented));
     let mut map = Vec::new();
-    for field in [
-        fs::canonicalize(original)
-            .expect("ある")
-            .display()
-            .to_string(),
-        path.display().to_string(),
-        o.length.to_string(),
-        ptest_core::xxh64::hex(o.hash),
-        i.length.to_string(),
-        ptest_core::xxh64::hex(i.hash),
-    ] {
-        map.extend_from_slice(field.as_bytes());
-        map.push(0);
+    let mut records = 64;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let path = dir.join(format!("lib-{index}.instrumented.php"));
+        fs::write(&path, &chunk.instrumented).expect("書ける");
+        let (o, i) = (
+            fingerprint(chunk.source.as_bytes()),
+            fingerprint(&chunk.instrumented),
+        );
+        for field in [
+            fs::canonicalize(&chunk.original)
+                .expect("ある")
+                .display()
+                .to_string(),
+            path.display().to_string(),
+            o.length.to_string(),
+            ptest_core::xxh64::hex(o.hash),
+            i.length.to_string(),
+            ptest_core::xxh64::hex(i.hash),
+        ] {
+            map.extend_from_slice(field.as_bytes());
+            map.push(0);
+        }
+        records += chunk.line_starts.len();
     }
     let map_file = dir.join("map");
     fs::write(&map_file, map).expect("書ける");
-    let records = source.iter().filter(|&&b| b == b'\n').count() + 64;
     vec![
         "-d".to_owned(),
         format!("ptest.map={}", map_file.display()),
@@ -255,56 +292,85 @@ fn map_settings(dir: &Path, original: &Path, source: &[u8], instrumented: &[u8])
     ]
 }
 
+/// 元のソースを置き換えた写しでは、クラスの名前の後ろに `_<mutant の番号>` を付ける(名前空間に入れると、
+/// php が `strlen('ab')` や `PHP_INT_SIZE` をコンパイルの時点で計算しなくなる)。
+fn rename(text: &str, number: usize) -> String {
+    text.split('\n')
+        .map(|line| match line.strip_prefix("final class ") {
+            Some(rest) => {
+                let name = rest.split(' ').next().unwrap_or_default();
+                format!("final class {name}_{number}{}", &rest[name.len()..])
+            }
+            None => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
 fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives() {
     let rows = rows();
-    let mut lines = vec!["<?php".to_owned()];
-    // クラスごとの行の範囲(0 から数えた、ソースの行の番号)
-    let mut ranges = Vec::new();
-    for (index, body) in rows.iter().enumerate() {
-        let start = lines.len();
-        lines.extend(class_lines(index, body));
-        ranges.push((start, lines.len()));
-    }
-    let source = lines.join("\n") + "\n";
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(source.match_indices('\n').map(|(at, _)| at + 1))
-        .collect();
-
     let dir = tempfile::tempdir().expect("作れる");
-    let original = dir.path().join("lib.php");
-    fs::write(&original, &source).expect("書ける");
-    let keys = ptest_core::instrument::KeySpace::new()
-        .reserve(ptest_core::instrument::line_count(source.as_bytes()))
-        .expect("予約できる");
-    let result = ptest_core::instrument::instrument_mutating(
-        source.as_bytes(),
-        ptest_core::php_version::SyntaxVersion::Php85,
-        &keys,
-        "lib.php",
-        1,
-    )
-    .expect("計装できる");
-    let mutants = &result.mutations.mutants;
+    let mut keys = ptest_core::instrument::KeySpace::new();
+    let mut chunks = Vec::new();
+    // 行ごとの、ファイルとクラスの行の範囲(0 から数えた、ソースの行の番号)
+    let mut ranges = Vec::new();
+    let mut mutants = Vec::new();
+    for (number, part) in rows.chunks(ROWS_PER_FILE).enumerate() {
+        let mut lines = vec!["<?php".to_owned()];
+        for (offset, body) in part.iter().enumerate() {
+            let start = lines.len();
+            lines.extend(class_lines(number * ROWS_PER_FILE + offset, body));
+            ranges.push((number, start, lines.len()));
+        }
+        let source = lines.join("\n") + "\n";
+        let file_keys = keys
+            .reserve(ptest_core::instrument::line_count(source.as_bytes()))
+            .expect("予約できる");
+        let name = format!("lib-{number}.php");
+        let result = ptest_core::instrument::instrument_mutating(
+            source.as_bytes(),
+            ptest_core::php_version::SyntaxVersion::Php85,
+            &file_keys,
+            &name,
+            mutants.len() as u64 + 1,
+        )
+        .expect("計装できる");
+        mutants.extend(result.mutations.mutants);
+        let original = dir.path().join(&name);
+        fs::write(&original, &source).expect("書ける");
+        chunks.push(Chunk {
+            original,
+            line_starts: std::iter::once(0)
+                .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+                .collect(),
+            source,
+            instrumented: result.instrumented.source,
+        });
+    }
 
     // 元のソース(番号 0)と、mutant ごとに、その演算子だけを書き換えたソース(そのクラスだけを残す)
     let mut native_cases = Vec::new();
     let mut switched_cases = Vec::new();
-    let mut native = format!("<?php namespace N0;{}", &source["<?php".len()..]);
-    let native_path = dir.path().join("native-0.php");
-    fs::write(&native_path, &native).expect("書ける");
-    let mut requires = vec![native_path];
+    let mut requires = Vec::new();
+    for (number, chunk) in chunks.iter().enumerate() {
+        let path = dir.path().join(format!("native-0-{number}.php"));
+        fs::write(&path, rename(&chunk.source, 0)).expect("書ける");
+        requires.push(path);
+    }
     for index in 0..rows.len() {
-        native_cases.push(format!("[0, \"N0\\\\\\\\\", \"F{index}\"]"));
+        native_cases.push(format!("[0, \"_0\", \"F{index}\"]"));
         switched_cases.push(format!("[0, \"\", \"F{index}\"]"));
     }
     for (offset, mutant) in mutants.iter().enumerate() {
         let number = offset + 1;
         let class = mutant.function.split("::").next().expect("クラスの名前");
         let index: usize = class[1..].parse().expect("F<番号>");
-        let (first, last) = ranges[index];
-        let (from, to) = (line_starts[first], line_starts[last]);
-        let found = find_squeezed(&source, from, to, &mutant.original);
+        let (file, first, last) = ranges[index];
+        let chunk = &chunks[file];
+        let source = &chunk.source;
+        let (from, to) = (chunk.line_starts[first], chunk.line_starts[last]);
+        let found = find_squeezed(source, from, to, &mutant.original);
         assert_eq!(
             found.len(),
             1,
@@ -324,32 +390,19 @@ fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives()
         let left_end = positions[k - 1];
         let right_start = positions[k + mutant.operator.len() + 1];
         let end = positions[positions.len() - 1] + 1;
-        let mut replaced = source.clone();
-        replaced.replace_range(
-            start..end,
-            &format!(
-                "(({}) {} ({}))",
-                &source[start..left_end],
-                mutant.replacement_operator,
-                &source[right_start..end]
-            ),
+        // そのクラスだけを残す(行は、クラスの先頭からの行で比べる)
+        let class_text = format!(
+            "{}(({}) {} ({})){}",
+            &source[from..start],
+            &source[start..left_end],
+            mutant.replacement_operator,
+            &source[right_start..end],
+            &source[end..to]
         );
-        let kept: Vec<&str> = replaced
-            .split('\n')
-            .enumerate()
-            .map(|(line, text)| {
-                if line >= first && line < last {
-                    text
-                } else {
-                    ""
-                }
-            })
-            .collect();
-        native = format!("<?php namespace N{number};{}", &kept.join("\n")[..]);
         let path = dir.path().join(format!("native-{number}.php"));
-        fs::write(&path, &native).expect("書ける");
+        fs::write(&path, format!("<?php\n{}", rename(&class_text, number))).expect("書ける");
         requires.push(path);
-        native_cases.push(format!("[{number}, \"N{number}\\\\\\\\\", \"{class}\"]"));
+        native_cases.push(format!("[{number}, \"_{number}\", \"{class}\"]"));
         switched_cases.push(format!("[{number}, \"\", \"{class}\"]"));
     }
 
@@ -363,58 +416,54 @@ fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives()
     let expected = php(&[&native_script.display().to_string()]);
 
     let switched_script = dir.path().join("switched.php");
-    fs::write(
-        &switched_script,
-        format!(
-            "<?php\nrequire '{}';\n{}",
-            original.display(),
-            harness(&format!("[{}]", switched_cases.join(",")), true)
-        ),
-    )
-    .expect("書ける");
-    let mut args = map_settings(
-        dir.path(),
-        &original,
-        source.as_bytes(),
-        &result.instrumented.source,
-    );
+    let mut script = "<?php\n".to_owned();
+    for chunk in &chunks {
+        script.push_str(&format!("require '{}';\n", chunk.original.display()));
+    }
+    script.push_str(&harness(&format!("[{}]", switched_cases.join(",")), true));
+    fs::write(&switched_script, script).expect("書ける");
+    let mut args = map_settings(dir.path(), &chunks);
     args.push(switched_script.display().to_string());
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let actual = php(&args);
-
     let expected: Vec<&str> = expected.lines().collect();
     let actual: Vec<&str> = actual.lines().collect();
     assert_eq!(expected.len(), actual.len(), "{}", actual.join("\n"));
-    // mutant ごとに、最初の違い1つ
-    let mut differences: Vec<(usize, String)> = Vec::new();
+    // mutant と表の行の組ごとに、最初の違い1つ
+    let mut differences: Vec<((usize, usize), String)> = Vec::new();
     for (e, a) in expected.iter().zip(&actual) {
         if e == a {
             continue;
         }
-        let number: usize = e
-            .split(' ')
+        let mut fields = e.split(' ');
+        let number: usize = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+        let row: usize = fields
             .next()
-            .and_then(|n| n.parse().ok())
+            .and_then(|class| class[1..].parse().ok())
             .unwrap_or(0);
-        if differences.last().is_some_and(|(n, _)| *n == number) {
+        if differences
+            .last()
+            .is_some_and(|(key, _)| *key == (number, row))
+        {
             continue;
         }
         let what = if number == 0 {
-            "mutant なし".to_owned()
+            format!("mutant なし: {}", rows[row])
         } else {
             let mutant = &mutants[number - 1];
             format!("{} → {}", mutant.original, mutant.replacement)
         };
         differences.push((
-            number,
+            (number, row),
             format!("{what}\n  置き換えを書いた場合: {e}\n  切り替えた場合:     {a}"),
         ));
     }
     assert!(
         differences.is_empty(),
-        "{} 件の mutant({} 件中)で違う:\n{}",
+        "{} 件の mutant か行({} 件の mutant と {} 行の中)で違う:\n{}",
         differences.len(),
         mutants.len(),
+        rows.len(),
         differences
             .iter()
             .map(|(_, text)| text.as_str())
