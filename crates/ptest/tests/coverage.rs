@@ -557,9 +557,11 @@ fn syntax_check_before_the_tests_uses_the_cores_whatever_the_number_of_workers()
         .run(&["--coverage", "--workers", "1"], &[])
         .assert_passed(1);
 
+    // 4 つのファイルを、コアの数までの php に、同じ数ずつ(端数は切り上げ)分ける
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let per = 4_usize.div_ceil(cores.min(4));
     let checks = php_runs(&project, "memory_limit=-1 -l");
-    assert_eq!(checks.len(), cores.min(4), "{checks:?}");
+    assert_eq!(checks.len(), 4_usize.div_ceil(per), "{checks:?}");
 }
 
 /// ワーカーを起動した引数のうち、`-d` で渡した設定。
