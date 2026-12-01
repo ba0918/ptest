@@ -297,6 +297,19 @@ fn ids_are_bounded_and_keep_the_path() {
 }
 
 #[test]
+fn a_change_of_a_byte_that_is_not_utf8_changes_the_id_and_the_function_hash() {
+    let of = |byte: u8| {
+        let mut source = b"<?php\nfunction f($a) {\n    return $a == \"".to_vec();
+        source.push(byte);
+        source.extend_from_slice(b"\";\n}\n");
+        mutations(&source, SyntaxVersion::Php85, "src/a.php").expect("解析できる")
+    };
+    let (before, after) = (of(0xff), of(0xfe));
+    assert_ne!(before.mutants[0].id, after.mutants[0].id);
+    assert_ne!(before.functions[0].hash, after.functions[0].hash);
+}
+
+#[test]
 fn hooks_of_promoted_properties_are_named_after_their_property() {
     let result = list(
         "<?php\nclass P {\n    public function __construct(\n        public int $a { set { $this->a = $value + 1; } },\n        public int $b { set { $this->b = $value - 1; } },\n    ) {}\n}\n",

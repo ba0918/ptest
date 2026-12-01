@@ -162,8 +162,8 @@ pub(crate) struct Found {
     pub units: Vec<Unit>,
 }
 
-/// `source` の `start..end` の、空白とコメントを除いたトークンのテキスト。
-fn tokens(text: &str, start: u32, end: u32) -> Vec<&str> {
+/// 解析したテキスト `text` の `start..end` の、空白とコメントを除いたトークンの範囲(バイト)。
+fn token_spans(text: &str, start: u32, end: u32) -> Vec<(usize, usize)> {
     let mut lexer = Lexer::new_at(text, start as usize);
     let mut out = Vec::new();
     loop {
@@ -180,14 +180,30 @@ fn tokens(text: &str, start: u32, end: u32) -> Vec<&str> {
         ) {
             continue;
         }
-        let end_of_token = (token.span.end).min(end) as usize;
-        out.push(&text[token.span.start as usize..end_of_token]);
+        out.push((token.span.start as usize, token.span.end.min(end) as usize));
     }
     out
 }
 
-fn hash_of(tokens: &[&str]) -> String {
-    hex(xxh64(tokens.join("\u{1f}").as_bytes()))
+/// `text` の `start..end` の、空白とコメントを除いたトークンのテキスト。
+fn tokens(text: &str, start: u32, end: u32) -> Vec<&str> {
+    token_spans(text, start, end)
+        .into_iter()
+        .map(|(from, to)| &text[from..to])
+        .collect()
+}
+
+/// 元のソース `source` の `start..end` の、空白とコメントを除いたトークンのハッシュ。トークンの区切りは解析した
+/// テキスト `text` で決め、中身は元のバイトで比べる(UTF-8 として正しくないバイトの違いも、別のハッシュになる)。
+fn hash_of(source: &[u8], text: &str, start: u32, end: u32) -> String {
+    let mut joined = Vec::new();
+    for (index, (from, to)) in token_spans(text, start, end).into_iter().enumerate() {
+        if index > 0 {
+            joined.push(0x1f);
+        }
+        joined.extend_from_slice(&source[from..to]);
+    }
+    hex(xxh64(&joined))
 }
 
 /// 空白の並び(改行を含む)を空白1つにまとめる。
@@ -241,7 +257,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
             name: unit.name.clone(),
             start_line: lines(unit.start),
             end_line: lines(unit.end.saturating_sub(1).max(unit.start)),
-            hash: hash_of(&tokens(&text, unit.start, unit.end)),
+            hash: hash_of(source, &text, unit.start, unit.end),
         })
         .collect();
     let mut mutants = Vec::new();
@@ -255,7 +271,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
             .find(|t| !t.trim().is_empty() && *t != ")")
             .unwrap_or_default()
             .to_owned();
-        let code = hash_of(&tokens(&text, site.expr.0, site.expr.1));
+        let code = hash_of(source, &text, site.expr.0, site.expr.1);
         let function = &found.units[site.unit].name;
         let left = squeeze(&text[site.left.0 as usize..site.left.1 as usize]);
         let right = squeeze(&text[site.right.0 as usize..site.right.1 as usize]);
