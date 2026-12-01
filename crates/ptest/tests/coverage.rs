@@ -3298,6 +3298,38 @@ fn coverage_saved_by_one_run_survives_the_instrumented_code_made_again_by_the_ne
 }
 
 #[test]
+fn files_behind_links_in_the_place_of_the_instrumented_code_are_not_deleted() {
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        "require __DIR__ . '/../src/lines.php';\n#[Test] function first(): void { assert_eq(1, \\one()); }\n",
+    );
+    // 計装済みコードのディレクトリ(`code`)と、その親(`instrumented`)が、プロジェクトの外へのリンクの場合
+    let outside = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let kept = [
+        outside.path().join("code/0.php"),
+        outside.path().join("instrumented/code/0.php"),
+    ];
+    for file in &kept {
+        fs::create_dir_all(file.parent().expect("親がある")).expect("作れる");
+        fs::write(file, "残す").expect("書ける");
+    }
+    let instrumented = project.root().join(".ptest/instrumented");
+    fs::create_dir_all(&instrumented).expect("作れる");
+    std::os::unix::fs::symlink(outside.path().join("code"), instrumented.join("code"))
+        .expect("リンクを作れる");
+
+    project.coverage().assert_passed(1);
+    fs::remove_dir_all(&instrumented).expect("消せる");
+    std::os::unix::fs::symlink(outside.path().join("instrumented"), &instrumented)
+        .expect("リンクを作れる");
+    project.coverage().assert_passed(1);
+
+    for file in &kept {
+        assert!(file.is_file(), "{} が消えた", file.display());
+    }
+}
+
+#[test]
 fn run_that_cannot_write_the_coverage_before_or_during_the_tests_stops_with_exit_code_2() {
     let before = Project::new()
         .file("src/lines.php", LINES)

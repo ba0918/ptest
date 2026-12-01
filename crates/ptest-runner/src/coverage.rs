@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ptest_core::coverage::{CoveragePlan, Fingerprint};
@@ -354,6 +355,18 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             Vec::new(),
         )
     };
+    // 前の実行の計装済みコードは、ファイルが多いので、まず同時に消してから、残りをまとめて消す。リンクは
+    // たどらない(リンクの先のファイルを消さない。`remove_dir_all` はリンクそのものだけを消す)
+    let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if real_dir(&dir)
+        && real_dir(&code)
+        && let Ok(entries) = fs::read_dir(&code)
+    {
+        let old: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        on_threads(setup.processes, old.len(), |index| {
+            let _ignored = fs::remove_file(&old[index]);
+        });
+    }
     match fs::remove_dir_all(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -362,6 +375,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     fs::create_dir_all(&code).map_err(|e| unwritable(&code, e))?;
     // 検査用: 計装の誤りでコンパイルできなくなった場合を作るため、このファイルの計装済みのコードを壊す
     let broken = std::env::var_os("PTEST_BREAK_INSTRUMENTED").map(PathBuf::from);
+    // ファイルを作る時間が大半で、同じディレクトリに同時に作っても速くならなかったので、順に書く
     let mut written = Vec::new();
     for (index, target) in setup.plan.targets.iter().enumerate() {
         let file = code.join(format!("{index}.php"));
@@ -733,6 +747,40 @@ fn line_of(reason: &[u8]) -> Option<u32> {
         .parse()
         .ok()
         .filter(|l| *l > 0)
+}
+
+/// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。スレッドを `threads` 個まで作り、残っている
+/// 位置を順に取り合う(どのスレッドがどの位置を行っても、結果の順は同じ)。
+fn on_threads<R: Send>(threads: usize, count: usize, work: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let work = &work;
+    let next = &next;
+    let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads.clamp(1, count.max(1)))
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break done;
+                        }
+                        done.push((index, work(index)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let mut all: Vec<(usize, R)> = parts.into_iter().flatten().collect();
+    all.sort_unstable_by_key(|(index, _)| *index);
+    all.into_iter().map(|(_, result)| result).collect()
 }
 
 /// `items` のそれぞれに `work` を、別々のスレッドで同時に行う。結果は `items` の順。
