@@ -632,42 +632,7 @@ impl State<'_> {
         worker: usize,
         result: &CaseResult,
     ) -> TestOutcome {
-        let failed = !result.failures.is_empty();
-        TestOutcome {
-            id,
-            name: test.name.clone(),
-            file: file.path.clone(),
-            line: test.line,
-            status: if failed {
-                Status::Failed
-            } else {
-                Status::Passed
-            },
-            duration_ms: nanos_to_ms(result.duration_ns),
-            worker: Some(worker),
-            failures: result.failures.iter().map(|f| self.failure(f)).collect(),
-            output: (failed && !result.output.is_empty()).then(|| bytes_text(&result.output)),
-            skip_reason: None,
-        }
-    }
-
-    fn failure(&self, failure: &Failure) -> FailureOutcome {
-        FailureOutcome {
-            kind: failure.kind.as_str(),
-            message: bytes_text(&failure.message),
-            location: failure.place.as_ref().map(|p| self.paths.location(p)),
-            expected: failure.expected.as_deref().map(bytes_text),
-            actual: failure.actual.as_deref().map(bytes_text),
-            trace: failure.trace.as_ref().map(|frames| {
-                frames
-                    .iter()
-                    .map(|frame| TraceFrame {
-                        location: self.paths.location(&frame.place),
-                        function: bytes_text(&self.paths.relative_in(&frame.function)),
-                    })
-                    .collect()
-            }),
-        }
+        outcome_of(self.paths, id, (file, test), worker, result)
     }
 
     /// 実行を続けられなくなったときの問題。
@@ -767,6 +732,57 @@ impl State<'_> {
     }
 }
 
+/// ワーカーが返したテスト1件の結果を、出力に使う形にする。
+pub(crate) fn outcome_of(
+    paths: &Paths,
+    id: String,
+    (file, test): (&RunFile, &RunTest),
+    worker: usize,
+    result: &CaseResult,
+) -> TestOutcome {
+    let failed = !result.failures.is_empty();
+    TestOutcome {
+        id,
+        name: test.name.clone(),
+        file: file.path.clone(),
+        line: test.line,
+        status: if failed {
+            Status::Failed
+        } else {
+            Status::Passed
+        },
+        duration_ms: nanos_to_ms(result.duration_ns),
+        worker: Some(worker),
+        failures: result
+            .failures
+            .iter()
+            .map(|f| failure_outcome(paths, f))
+            .collect(),
+        output: (failed && !result.output.is_empty()).then(|| bytes_text(&result.output)),
+        skip_reason: None,
+    }
+}
+
+fn failure_outcome(paths: &Paths, failure: &Failure) -> FailureOutcome {
+    FailureOutcome {
+        kind: failure.kind.as_str(),
+        message: bytes_text(&failure.message),
+        location: failure.place.as_ref().map(|p| paths.location(p)),
+        expected: failure.expected.as_deref().map(bytes_text),
+        actual: failure.actual.as_deref().map(bytes_text),
+        trace: failure.trace.as_ref().map(|frames| {
+            frames
+                .iter()
+                .map(|frame| TraceFrame {
+                    location: paths.location(&frame.place),
+                    function: bytes_text(&paths.relative_in(&frame.function)),
+                })
+                .collect()
+        }),
+    }
+}
+
+/// テストの ID の組の部分(`[キー]` の中身)を足した ID。
 fn nanos_to_ms(nanos: u64) -> f64 {
     // f64 の仮数(53 ビット)を超えるのは約 104 日より長い実行時間だけで、表示の精度は足りる
     nanos as f64 / 1_000_000.0
