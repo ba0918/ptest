@@ -249,6 +249,9 @@ pub enum Reply {
     Mismatch { message: Vec<u8> },
     /// テストの外の処理(`#[CasesFrom]` の関数)が、ワーカーで続けられない状態を残した。
     Unrecoverable { message: Vec<u8> },
+    /// `ptest mutate` の子で、拡張が mutant の演算子を見つけられずに php を止めた。`message` は fatal error の説明。
+    /// 子は、この後に何も返さずに終わる。
+    SwitchFailed { message: Vec<u8> },
     /// deprecation か、失敗にしなかった warning と notice。
     Notice(Notice),
     /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
@@ -604,6 +607,9 @@ impl Reply {
                 message: bytes(value, "message")?,
             }),
             b"unrecoverable" => Ok(Reply::Unrecoverable {
+                message: bytes(value, "message")?,
+            }),
+            b"switch_failed" => Ok(Reply::SwitchFailed {
                 message: bytes(value, "message")?,
             }),
             b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {

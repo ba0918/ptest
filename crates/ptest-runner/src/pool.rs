@@ -777,7 +777,8 @@ impl Driver<'_> {
                 | Reply::Forked { .. }
                 | Reply::ForkFailed { .. }
                 | Reply::Reaped { .. }
-                | Reply::WaitFailed { .. }),
+                | Reply::WaitFailed { .. }
+                | Reply::SwitchFailed { .. }),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -1036,7 +1037,8 @@ impl Driver<'_> {
                     | Reply::Forked { .. }
                     | Reply::ForkFailed { .. }
                     | Reply::Reaped { .. }
-                    | Reply::WaitFailed { .. }),
+                    | Reply::WaitFailed { .. }
+                    | Reply::SwitchFailed { .. }),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1433,7 +1435,8 @@ impl Driver<'_> {
                 | Reply::Forked { .. }
                 | Reply::ForkFailed { .. }
                 | Reply::Reaped { .. }
-                | Reply::WaitFailed { .. }) => {
+                | Reply::WaitFailed { .. }
+                | Reply::SwitchFailed { .. }) => {
                     return Err(self.unexpected(Some(running(progress)), &reply));
                 }
             }

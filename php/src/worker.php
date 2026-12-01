@@ -721,11 +721,20 @@ final class Worker
      */
     private static function child(array $message): never
     {
-        register_shutdown_function(static function (): void {
+        // 親から受け継いだ接続には書かないので、自分の接続を開くまでは知らせない
+        $own = null;
+        register_shutdown_function(static function () use (&$own): void {
+            // 拡張が mutant の演算子を見つけられずに php を止めたことは、display_errors によらずに知らせる
+            $error = error_get_last();
+            if ($own !== null && $error !== null && $error['type'] === E_ERROR
+                && str_starts_with($error['message'], 'ptest: the operator of mutant ')) {
+                $own->send(['type' => 'switch_failed', 'message' => $error['message']]);
+            }
             exit_now(70);
         });
         self::$pid = getmypid();
         self::$channel = Channel::open(self::$address, (string) $message['token'], self::$spin);
+        $own = self::$channel;
         Output::rebind(self::$channel);
         Coverage::mutant((int) $message['mutant']);
         (new TestFunction($message))->run(self::$channel);

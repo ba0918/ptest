@@ -1183,25 +1183,18 @@ fn protocol_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem
     None
 }
 
-/// 拡張が php を止めたときの fatal error の説明の始まり(`<始まり><番号> was not found`)。mutant を有効にした
-/// 子で、計装済みのコードの切り替えの呼び出しの後に、その演算子の命令が無かった。
-const SWITCH_FATAL: &[u8] = b"ptest: the operator of mutant ";
-
-/// 子が、mutant `mutant` を有効にできずに止まったなら、その問題。ptest の計装か拡張の不具合なので、mutant の
-/// 判定に数えずに実行を中止する。
+/// 子が、mutant `mutant` を有効にできずに止まった(拡張がその演算子を見つけられなかった)なら、その問題。ptest の
+/// 計装か拡張の不具合なので、mutant の判定に数えずに実行を中止する。
 fn switching_problem(
     shared: &Shared<'_>,
     unit: &Unit,
     mutant: u64,
     ran: &ForkRun,
 ) -> Option<Problem> {
-    let ChildEnd::Crashed { output, .. } = &ran.end else {
-        return None;
-    };
-    output
-        .windows(SWITCH_FATAL.len())
-        .any(|w| w == SWITCH_FATAL)
-        .then_some(())?;
+    let message = ran.replies.iter().find_map(|reply| match reply {
+        Reply::SwitchFailed { message } => Some(message),
+        _ => None,
+    })?;
     let id = shared
         .options
         .chosen
@@ -1215,7 +1208,8 @@ fn switching_problem(
         })
         .unwrap_or_else(|| mutant.to_string());
     Some(internal(format!(
-        "mutant {id} を有効にした子で、拡張がその演算子を見つけられず、php を止めました(ptest の不具合です)。実行中のテスト: {}。",
+        "mutant {id} を有効にした子で、拡張がその演算子を見つけられず、php を止めました(ptest の不具合です): {}。実行中のテスト: {}。",
+        bytes_text(message),
         unit.id
     )))
 }
