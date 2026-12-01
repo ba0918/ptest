@@ -1430,13 +1430,14 @@ final class TestFunction
             return true;
         }
         if ($cases['labels'] !== $labels) {
+            $failure = [
+                'kind' => 'data',
+                'message' => '#[CasesFrom] の関数が、組の一覧を得たときと違うキーの並びの組を返しました',
+            ] + $cases['place'];
             self::discardUnused(static function () use (&$cases): void {
                 $cases = null;
             });
-            $this->sendUnrun($channel, $case, [
-                'kind' => 'data',
-                'message' => '#[CasesFrom] の関数が、組の一覧を得たときと違うキーの並びの組を返しました',
-            ] + $cases['place'], 0);
+            $this->sendUnrun($channel, $case, $failure, 0);
             return true;
         }
         $rows = $cases['rows'];
