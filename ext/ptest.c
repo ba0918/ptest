@@ -917,9 +917,18 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			const ptest_arm *top = &ptest_arms[ptest_armed - 1];
 			const zend_execute_data *outer = caller->prev_execute_data;
 
-			/* An operator armed earlier in this frame that never ran: its handler was not called. */
+			/*
+			 * An operator armed earlier in this frame (or in a frame since unwound that had the same address) that
+			 * never ran: its handler was not called, as when an asynchronous signal handler threw between m() and the
+			 * operator. For the active mutant, that must not pass for a survived one; an inactive * computes what
+			 * php does without it, so it is dropped.
+			 */
 			if (top->ex == caller) {
-				ptest_not_found(first);
+				if (top->variant != 0) {
+					ptest_not_found(first);
+				}
+				ptest_armed--;
+				continue;
 			}
 			while (outer && outer != top->ex) {
 				outer = outer->prev_execute_data;
@@ -931,6 +940,10 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			ptest_armed--;
 		}
 		if (ptest_armed == PTEST_ARMS) {
+			/* Only arms the stack has kept for frames still running: an inactive * is computed by php instead. */
+			if (variant == 0) {
+				RETURN_COPY_DEREF(value);
+			}
 			ptest_not_found(first);
 		}
 		ptest_arm *arm = &ptest_arms[ptest_armed++];

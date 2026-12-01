@@ -416,8 +416,29 @@ fn the_extension_forks_waits_and_ends_a_child_without_pcntl_or_posix() {
     );
 }
 
+/// php の設定ファイルを読む php(`ptest mutate` がワーカーに使うのと同じ形)で、拡張を足して `args` を実行し、
+/// 標準出力を返す。
+fn php_with_ptest(args: &[&str]) -> String {
+    let output = Command::new(fixture("php-with-ptest"))
+        .env("PTEST_TEST_EXTENSION", support::extension())
+        .args(args)
+        .output()
+        .expect("php を起動できる");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// `source` を計装の対象 `lib.php` にして、`script` を実行する(`ptest.mutate=1`)。
 fn run_switched(source: &str, script: &str) -> String {
+    run_switched_with(php_n, source, script)
+}
+
+fn run_switched_with(php: fn(&[&str]) -> String, source: &str, script: &str) -> String {
     let dir = tempfile::tempdir().expect("作れる");
     let original = dir.path().join("lib.php");
     fs::write(&original, source).expect("書ける");
@@ -457,7 +478,7 @@ fn run_switched(source: &str, script: &str) -> String {
     let map_file = dir.path().join("map");
     fs::write(&map_file, map).expect("書ける");
     let script = format!("require '{}';\n{script}", original.display());
-    php_n(&[
+    php(&[
         "-d",
         &format!("ptest.map={}", map_file.display()),
         "-d",
@@ -548,6 +569,50 @@ function shared() {
          [false,false,true]\n\
          [true,true,true]\n\
          [true,false,false]\n"
+    );
+}
+
+#[test]
+fn a_signal_handler_that_throws_between_an_operand_and_its_operator_leaves_inactive_mutants_as_written()
+ {
+    let source = "<?php
+function caught($a, $b) {
+    try {
+        $x = $a * late($b);
+    } catch (\\RuntimeException $e) {
+        $x = 'caught';
+    }
+    return [$x, $a * $b];
+}
+function escaping($a, $b) {
+    return $a * late($b);
+}
+";
+    // 番号: caught の * が 1 と 2、escaping の * が 3。
+    // late() が送ったシグナルのハンドラは、もう一度シグナルを送る。2つめのハンドラは、late() の結果を
+    // 包む呼び出しの直後(* の命令の前)に実行され、例外を投げる。
+    let script = r#"
+        pcntl_async_signals(true);
+        $handled = 0;
+        pcntl_signal(SIGUSR1, function () use (&$handled) {
+            $handled++;
+            if ($handled % 2 === 1) { posix_kill(getmypid(), SIGUSR1); return; }
+            throw new \RuntimeException('signal');
+        });
+        function late($b) { posix_kill(getmypid(), SIGUSR1); return $b; }
+        $out = [];
+        foreach ([0, 2] as $n) {
+            \Ptest\Internal\Coverage::mutant($n);
+            $row = caught(6, 3);
+            try { escaping(6, 3); } catch (\RuntimeException $e) { $row[] = 'escaped'; }
+            $row[] = caught(6, 3)[1];
+            $out[] = json_encode($row);
+        }
+        echo implode("\n", $out), " ", $handled, "\n";
+    "#;
+    assert_eq!(
+        run_switched_with(php_with_ptest, source, script),
+        "[\"caught\",18,\"escaped\",18]\n[\"caught\",2,\"escaped\",2] 12\n"
     );
 }
 
