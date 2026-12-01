@@ -237,6 +237,7 @@ pub fn run(
                 php: &options.config.php,
                 load_extension: options.load_extension,
                 processes: options.preparation.get(),
+                mutate: false,
             })?;
             state.saving = Some(
                 Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {

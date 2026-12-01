@@ -377,3 +377,54 @@ pub fn summary_text(summary: &Summary) -> String {
         summary.workers
     )
 }
+
+/// `ptest mutate` の集計。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MutateSummary {
+    /// 対象の mutant の件数。
+    pub mutants: usize,
+    pub killed: usize,
+    pub survived: usize,
+    pub accepted: usize,
+    pub excluded_tests: usize,
+    pub load_only: usize,
+    pub no_tests: usize,
+    pub tests_failed_alone: usize,
+    pub duration_ms: u64,
+    /// 同時に動かした親の数の最大。
+    pub workers: usize,
+}
+
+#[derive(Serialize)]
+struct MutateSummaryLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    #[serde(flatten)]
+    summary: &'a MutateSummary,
+}
+
+/// `ptest mutate` の集計の JSONL の行。
+pub fn mutate_summary_line(summary: &MutateSummary) -> String {
+    let line = MutateSummaryLine {
+        line_type: "summary",
+        summary,
+    };
+    serde_json::to_string(&line).expect("数だけを持つ値は、常に JSON にできる")
+}
+
+/// `ptest mutate` の集計の text の行。
+pub fn mutate_summary_text(summary: &MutateSummary) -> String {
+    format!(
+        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed alone: {}, {} ms, workers: {}\n",
+        summary.mutants,
+        summary.killed,
+        summary.survived,
+        summary.accepted,
+        summary.excluded_tests,
+        summary.load_only,
+        summary.no_tests,
+        summary.tests_failed_alone,
+        summary.duration_ms,
+        summary.workers
+    )
+}

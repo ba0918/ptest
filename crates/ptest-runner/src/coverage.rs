@@ -23,6 +23,10 @@ use crate::worker::{CoverageProcess, php_command};
 /// `.ptest/` の下の、計装済みコードと対応表を置くディレクトリ。実行のたびに消して作り直す。
 const DIR: &str = "instrumented";
 
+/// `ptest mutate` の計装済みコードと対応表を置くディレクトリ(`.ptest/` の下)。`--coverage` の実行と同時に
+/// 動いても、互いのファイルを消さないように分ける。
+const MUTATE_DIR: &str = "mutate";
+
 /// ptest の拡張が計装済みのコードに差し替えなかったことの、実行全体の知らせ。全てのワーカーで共有する。
 ///
 /// どちらも、拡張が標準エラー出力に書く行で届く。ワーカーの標準エラー出力を読むスレッドが、その行を取り除いて
@@ -340,12 +344,15 @@ pub struct Setup<'a> {
     pub load_extension: bool,
     /// 計装済みコードの構文を確かめる php を、同時にいくつまで動かすか。
     pub processes: usize,
+    /// `ptest mutate` の準備か(計装済みコードの置き場を分け、拡張に mutant の切り替えを有効にさせる)。
+    pub mutate: bool,
 }
 
 /// 計装済みコードと対応表を書き、計装済みコードを php がコンパイルできるかを確かめる。計装の誤りで
 /// コンパイルできないファイルがあるか、書けなければ、実行を中止する問題を返す。
 pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
-    let dir = setup.root.join(PTEST_DIR).join(DIR);
+    let name = if setup.mutate { MUTATE_DIR } else { DIR };
+    let dir = setup.root.join(PTEST_DIR).join(name);
     let code = dir.join("code");
     let unwritable = |path: &Path, error: io::Error| {
         Problem::new(
@@ -418,8 +425,11 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     }
     // php は `-d` の値を ini として読むので、利用者が決めたディレクトリの名前(`"` や `${...}` を含み得る)を
     // 値に入れない。ワーカーはプロジェクトのルートで起動するので、ルートからの相対パスで渡す
-    settings.push(OsString::from(format!("ptest.map={PTEST_DIR}/{DIR}/map")));
+    settings.push(OsString::from(format!("ptest.map={PTEST_DIR}/{name}/map")));
     settings.push(OsString::from(format!("ptest.records={records}")));
+    if setup.mutate {
+        settings.push(OsString::from("ptest.mutate=1"));
+    }
     Ok(Prepared {
         process: CoverageProcess {
             settings,
@@ -897,6 +907,7 @@ mod tests {
                     code: Vec::new(),
                     lines: (1..=u32::try_from(*lines).unwrap()).collect(),
                     keys: space.reserve(*lines).unwrap(),
+                    mutations: None,
                 })
                 .collect(),
             tests: Default::default(),

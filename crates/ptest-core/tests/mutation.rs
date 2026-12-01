@@ -345,7 +345,7 @@ fn files_with_ticks_or_halt_compiler_have_no_mutant() {
 
 // ---- 切り替えを埋め込む計装 ----
 
-fn mutating(source: &str, first: u32) -> ptest_core::instrument::MutationInstrumented {
+fn mutating(source: &str, first: u64) -> ptest_core::instrument::MutationInstrumented {
     let keys = KeySpace::new()
         .reserve(line_count(source.as_bytes()))
         .expect("予約できる");
@@ -360,7 +360,7 @@ fn mutating(source: &str, first: u32) -> ptest_core::instrument::MutationInstrum
 }
 
 /// `\Ptest\Internal\Coverage::m(<番号>,` の番号を、書かれた順に。
-fn switch_numbers(text: &str) -> Vec<u32> {
+fn switch_numbers(text: &str) -> Vec<u64> {
     let marker = "\\Ptest\\Internal\\Coverage::m(";
     text.match_indices(marker)
         .map(|(at, _)| {
@@ -433,7 +433,7 @@ fn switching_keeps_the_lines_and_compiles() {
 fn every_operator_gets_one_switch_numbered_by_its_first_mutant() {
     let result = mutating(SAMPLE, 10);
     let text = String::from_utf8(result.instrumented.source.clone()).expect("UTF-8");
-    let mut numbers: Vec<u32> = switch_numbers(&text)
+    let mut numbers: Vec<u64> = switch_numbers(&text)
         .into_iter()
         .filter(|&n| n > 0)
         .collect();

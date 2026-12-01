@@ -8,7 +8,8 @@ use ptest_core::problem::bytes_text;
 
 const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--format <text|jsonl>] [--verbose]
-  ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]";
+  ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
+  ptest mutate [パス...] [--id <mutant の ID>]... [--workers <数>] [--format <text|jsonl>] [--verbose]";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,11 +42,24 @@ pub struct RunArgs {
     pub coverage: bool,
 }
 
+/// `ptest mutate` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutateArgs {
+    pub paths: Vec<PathBuf>,
+    /// `--id` の値(書いた順)。
+    pub ids: Vec<String>,
+    /// `--workers` の値。指定が無ければ設定の値を使う。
+    pub workers: Option<NonZeroUsize>,
+    pub format: Format,
+    pub verbose: bool,
+}
+
 /// 読み取ったサブコマンド。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     List(ListArgs),
     Run(RunArgs),
+    Mutate(MutateArgs),
 }
 
 /// 引数の誤り。
@@ -87,6 +101,15 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             fail_fast: options.fail_fast,
             coverage: options.coverage,
         }))
+    } else if subcommand == "mutate" {
+        let options = parse_options(rest, Subcommand::Mutate)?;
+        Ok(Command::Mutate(MutateArgs {
+            paths: options.paths,
+            ids: options.ids,
+            workers: options.workers,
+            format: options.format,
+            verbose: options.verbose,
+        }))
     } else {
         Err(format!("知らないサブコマンド {} です。", text(subcommand)))
     }
@@ -97,6 +120,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
 enum Subcommand {
     List,
     Run,
+    Mutate,
 }
 
 #[derive(Default)]
@@ -108,11 +132,13 @@ struct Options {
     verbose: bool,
     fail_fast: bool,
     coverage: bool,
+    ids: Vec<String>,
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
     let mut options = Options::default();
     let run = subcommand == Subcommand::Run;
+    let mutate = subcommand == Subcommand::Mutate;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         // パスは UTF-8 とは限らないので、そのまま使う
@@ -126,7 +152,17 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 .ok_or_else(|| format!("{option} に値がありません。"))
         };
         match option.as_str() {
-            "--filter" => {
+            "--id" if mutate => {
+                let value = value()?;
+                let id = value.to_str().ok_or_else(|| {
+                    format!(
+                        "--id の値 {} は UTF-8 として正しくありません。ptest mutate が出した mutant の ID を指定してください。",
+                        text(value)
+                    )
+                })?;
+                options.ids.push(id.to_owned());
+            }
+            "--filter" if !mutate => {
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
                     format!(
@@ -145,7 +181,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     )
                 })?;
             }
-            "--workers" if run => {
+            "--workers" if run || mutate => {
                 let value = value()?;
                 let workers = value
                     .to_str()
@@ -158,7 +194,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     })?;
                 options.workers = Some(workers);
             }
-            "--verbose" if run => options.verbose = true,
+            "--verbose" if run || mutate => options.verbose = true,
             "--fail-fast" if run => options.fail_fast = true,
             "--coverage" if run => options.coverage = true,
             _ => return Err(format!("知らないオプション {option} です。")),
@@ -324,6 +360,34 @@ mod tests {
     fn option_without_its_value_is_a_usage_error() {
         assert!(parse(&args(&["list", "--filter"])).is_err());
         assert!(parse(&args(&["list", "--format"])).is_err());
+    }
+
+    #[test]
+    fn reads_the_options_of_mutate() {
+        assert_eq!(
+            parse(&args(&[
+                "mutate",
+                "src/a.php",
+                "--id",
+                "x",
+                "--id",
+                "y",
+                "--workers",
+                "2",
+                "--format",
+                "jsonl",
+                "--verbose"
+            ])),
+            Ok(Command::Mutate(MutateArgs {
+                paths: vec![PathBuf::from("src/a.php")],
+                ids: vec!["x".to_owned(), "y".to_owned()],
+                workers: NonZeroUsize::new(2),
+                format: Format::Jsonl,
+                verbose: true,
+            }))
+        );
+        assert!(parse(&args(&["mutate", "--filter", "x"])).is_err());
+        assert!(parse(&args(&["run", "--id", "x"])).is_err());
     }
 
     #[test]

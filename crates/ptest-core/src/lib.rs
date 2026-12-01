@@ -75,7 +75,7 @@ pub fn plan_run(
         &Selection { paths, filter },
     );
     let planned =
-        coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count));
+        coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, false));
     let extension = coverage.then(|| extension::check(&config.php, root));
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
@@ -98,6 +98,59 @@ pub fn plan_run(
             problems.extend(extension.and_then(Result::err).unwrap_or_default());
             check::sort_problems(&mut problems);
             // テストのディレクトリと sources の両方にあるファイルは、同じ誤りを1回だけ報告する
+            problems.dedup();
+            Err(problems)
+        }
+    }
+}
+
+/// `ptest mutate` で実行するもの。
+pub struct MutatePlan {
+    pub config: Config,
+    /// 全てのテストファイル(テストは絞り込まない)。
+    pub files: Vec<RunFile>,
+    pub php: PhpFacts,
+    /// 計装するもの。各 [`coverage::Target`] は mutant の一覧を持つ。
+    pub coverage: CoveragePlan,
+    pub extension: ExtensionUse,
+}
+
+/// `ptest mutate` の実行前の確認と計装。`ptest run --coverage` の実行前のエラー(絞り込みの誤りを除く)に
+/// 加えて、`paths` が存在しないか `sources` の外にあれば、絞り込みの誤りにする。
+pub fn plan_mutate(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    paths: &[PathBuf],
+) -> Result<MutatePlan, Vec<Problem>> {
+    let config = config::load_for(root, cpu_count, true)?;
+    let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
+    let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
+    let checked = check::check_for_run(
+        root,
+        &config.tests,
+        &discovery,
+        &Selection {
+            paths: &[],
+            filter: None,
+        },
+    );
+    let planned = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true);
+    let extension = extension::check(&config.php, root);
+    let outside = mutation::check_paths(root, &config, paths);
+    match (checked, planned, extension, outside) {
+        (Ok(files), Ok(coverage), Ok(extension), Ok(())) => Ok(MutatePlan {
+            config,
+            files,
+            php,
+            coverage,
+            extension,
+        }),
+        (checked, planned, extension, outside) => {
+            let mut problems = checked.err().unwrap_or_default();
+            problems.extend(planned.err().unwrap_or_default());
+            problems.extend(extension.err().unwrap_or_default());
+            problems.extend(outside.err().unwrap_or_default());
+            check::sort_problems(&mut problems);
             problems.dedup();
             Err(problems)
         }

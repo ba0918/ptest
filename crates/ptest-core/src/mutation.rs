@@ -261,3 +261,102 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
     }
     Mutations { mutants, functions }
 }
+
+/// `ptest mutate` の引数のパスが、存在して `sources` の中にあるか。無いものは、絞り込みの誤り。
+pub fn check_paths(
+    root: &std::path::Path,
+    config: &crate::config::Config,
+    paths: &[std::path::PathBuf],
+) -> Result<(), Vec<crate::problem::Problem>> {
+    use crate::problem::{Problem, ProblemKind, path_text};
+    let sources: Vec<std::path::PathBuf> = config
+        .sources
+        .iter()
+        .filter_map(|source| std::fs::canonicalize(root.join(source)).ok())
+        .collect();
+    let problems: Vec<Problem> = paths
+        .iter()
+        .filter_map(|path| {
+            let message = match std::fs::canonicalize(root.join(path)) {
+                Err(_) => format!(
+                    "パス {} が存在しません。sources の中のファイルかディレクトリを指定してください。",
+                    path_text(path)
+                ),
+                Ok(real) if !sources.iter().any(|source| real.starts_with(source)) => format!(
+                    "パス {} は sources の外にあります。sources の中のファイルかディレクトリを指定してください。",
+                    path_text(path)
+                ),
+                Ok(_) => return None,
+            };
+            Some(Problem::new(ProblemKind::Filter, message, Vec::new()))
+        })
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
+/// 対象に選んだ mutant 1件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen {
+    /// 計装の対象のファイル([`crate::coverage::CoveragePlan::targets`] の番号)。
+    pub target: usize,
+    /// そのファイルの [`Mutations::mutants`] の番号。
+    pub mutant: usize,
+    /// mutant の番号(切り替えで有効にする値)。
+    pub number: u64,
+}
+
+/// 対象の mutant を選ぶ。`left_out` のファイル(php が構文を受け付けず、計装の対象から外したもの)の
+/// mutant は、無いものとして扱う。`paths`(プロジェクトのルートからの相対パス)と `ids` を全て満たす mutant
+/// を選ぶ。`ids` に、今のソースに無い mutant があれば、絞り込みの誤り。
+pub fn select(
+    root: &std::path::Path,
+    targets: &[crate::coverage::Target],
+    left_out: &[usize],
+    paths: &[std::path::PathBuf],
+    ids: &[String],
+) -> Result<Vec<Chosen>, crate::problem::Problem> {
+    use crate::problem::{Problem, ProblemKind};
+    let paths: Vec<std::path::PathBuf> = paths
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(root.join(path)).ok())
+        .collect();
+    let mut chosen = Vec::new();
+    let mut known = std::collections::HashSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        if left_out.contains(&index) {
+            continue;
+        }
+        let Some((mutations, first)) = &target.mutations else {
+            continue;
+        };
+        let in_paths = paths.is_empty() || paths.iter().any(|p| target.real.starts_with(p));
+        for (position, mutant) in mutations.mutants.iter().enumerate() {
+            known.insert(mutant.id.as_str());
+            if in_paths && (ids.is_empty() || ids.contains(&mutant.id)) {
+                chosen.push(Chosen {
+                    target: index,
+                    mutant: position,
+                    number: first + position as u64,
+                });
+            }
+        }
+    }
+    let missing: Vec<&String> = ids
+        .iter()
+        .filter(|id| !known.contains(id.as_str()))
+        .collect();
+    if let Some(id) = missing.first() {
+        return Err(Problem::new(
+            ProblemKind::Filter,
+            format!(
+                "mutant {id} は今のソースにありません。ptest mutate --format jsonl が出した id を指定してください。"
+            ),
+            Vec::new(),
+        ));
+    }
+    Ok(chosen)
+}

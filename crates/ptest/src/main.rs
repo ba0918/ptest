@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use args::{Command, Format, ListArgs, RunArgs};
+use args::{Command, Format, ListArgs, MutateArgs, RunArgs};
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
 use ptest_runner::worker::OutputSink;
@@ -28,6 +28,7 @@ fn main() -> ExitCode {
     match args::parse(&raw) {
         Ok(Command::List(list)) => run_list(&list),
         Ok(Command::Run(run)) => run_run(&run),
+        Ok(Command::Mutate(mutate)) => run_mutate(&mutate),
         Err(error) => {
             let problem = Problem::new(ProblemKind::Usage, error.message, Vec::new());
             report_problems(&[problem], error.format);
@@ -72,6 +73,80 @@ fn run_list(args: &ListArgs) -> ExitCode {
             ExitCode::from(EXIT_PRE_RUN_ERROR)
         }
     }
+}
+
+/// `ptest mutate`。
+fn run_mutate(args: &MutateArgs) -> ExitCode {
+    let started = std::time::Instant::now();
+    if !cfg!(unix) {
+        let problem = Problem::new(
+            ProblemKind::Usage,
+            "ptest mutate は fork ができる OS(Linux、macOS など)でだけ使えます。",
+            Vec::new(),
+        );
+        report_problems(&[problem], args.format);
+        return ExitCode::from(EXIT_PRE_RUN_ERROR);
+    }
+    let root = match project_root() {
+        Ok(root) => root,
+        Err(problem) => {
+            report_problems(&[problem], args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
+    let plan = match ptest_core::plan_mutate(&root, cpu_count(), &args.paths) {
+        Ok(plan) => plan,
+        Err(problems) => {
+            report_problems(&problems, args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
+    let prepared = match ptest_runner::coverage::prepare(&ptest_runner::coverage::Setup {
+        root: &root,
+        plan: &plan.coverage,
+        php: &plan.config.php,
+        load_extension: plan.extension.load,
+        processes: cpu_count().get(),
+        mutate: true,
+    }) {
+        Ok(prepared) => prepared,
+        Err(problem) => {
+            report_problems(&[problem], args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
+    let left_out: Vec<usize> = plan
+        .coverage
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| prepared.left_out.contains(&target.path))
+        .map(|(index, _)| index)
+        .collect();
+    let chosen = match ptest_core::mutation::select(
+        &root,
+        &plan.coverage.targets,
+        &left_out,
+        &args.paths,
+        &args.ids,
+    ) {
+        Ok(chosen) => chosen,
+        Err(problem) => {
+            report_problems(&[problem], args.format);
+            return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        }
+    };
+    let summary = output::MutateSummary {
+        mutants: chosen.len(),
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ..output::MutateSummary::default()
+    };
+    let out = match args.format {
+        Format::Jsonl => output::mutate_summary_line(&summary) + "\n",
+        Format::Text => output::mutate_summary_text(&summary),
+    };
+    write_all(&mut std::io::stdout().lock(), &out);
+    ExitCode::SUCCESS
 }
 
 fn run_run(args: &RunArgs) -> ExitCode {

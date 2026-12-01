@@ -16,6 +16,7 @@ use crate::instrument::{
     FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count,
     with_instrumenters_spawning,
 };
+use crate::mutation::Mutations;
 use crate::php_version::SyntaxVersion;
 use crate::problem::{Problem, ProblemKind};
 
@@ -92,6 +93,8 @@ pub struct Target {
     pub lines: Vec<u32>,
     /// このファイルの通過記録のキーの範囲。
     pub keys: FileKeys,
+    /// `ptest mutate` の計装なら、mutant と関数の一覧と、最初の mutant の番号。
+    pub mutations: Option<(Mutations, u64)>,
 }
 
 /// ファイルの内容の長さと XXH64。
@@ -122,6 +125,7 @@ pub fn plan(
     discovery: &Discovery,
     syntax: SyntaxVersion,
     threads: NonZeroUsize,
+    mutating: bool,
 ) -> Result<CoveragePlan, Vec<Problem>> {
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
@@ -137,6 +141,9 @@ pub fn plan(
     // 確保するので、上限(`ulimit -v`)があると、計装のスレッドを作る余地が無くなった
     let contents: Vec<Read> = files.iter().map(read).collect();
     let mut space = KeySpace::new();
+    // mutant の番号は、ファイルごとに、前のファイルのバイト数の合計 + 1 から振る。二項演算子の mutant は、
+    // 1 バイトに2件を超えないので、ファイルどうしで重ならない
+    let mut numbers: u64 = 1;
     let steps: Vec<Step> = contents
         .into_iter()
         .map(|content| match content {
@@ -144,7 +151,11 @@ pub fn plan(
             // 開始タグが無ければ、ファイル全体が PHP のコードの外の文字で、実行可能な行が無い
             Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip,
             Read::Source(bytes) => match space.reserve(line_count(&bytes)) {
-                Ok(keys) => Step::Instrument(bytes, keys),
+                Ok(keys) => {
+                    let first = numbers;
+                    numbers += bytes.len() as u64;
+                    Step::Instrument(bytes, keys, first)
+                }
                 Err(_) => Step::TooManyLines,
             },
         })
@@ -154,10 +165,26 @@ pub fn plan(
             Step::Skip => Outcome::Skip,
             Step::Failed(content) => Outcome::Failed(content.clone()),
             Step::TooManyLines => Outcome::TooManyLines,
-            Step::Instrument(bytes, keys) => Outcome::Instrumented(
+            Step::Instrument(bytes, keys, first) if mutating => {
+                let path = files[index].path.to_string_lossy();
+                Outcome::Instrumented(
+                    instrumenter
+                        .instrument_mutating(bytes, syntax, keys, &path, *first)
+                        .map(|result| {
+                            let mutations = Some((result.mutations, *first));
+                            (
+                                result.instrumented,
+                                Fingerprint::of(bytes),
+                                *keys,
+                                mutations,
+                            )
+                        }),
+                )
+            }
+            Step::Instrument(bytes, keys, _) => Outcome::Instrumented(
                 instrumenter
                     .instrument(bytes, syntax, keys)
-                    .map(|result| (result, Fingerprint::of(bytes), *keys)),
+                    .map(|result| (result, Fingerprint::of(bytes), *keys, None)),
             ),
         }
     })
@@ -174,14 +201,17 @@ pub fn plan(
             | Outcome::Instrumented(Err(InstrumentError::KeyRange { .. })) => {
                 problems.push(too_many_lines(&file));
             }
-            Outcome::Instrumented(Ok((result, original, keys))) => targets.push(Target {
-                path: file.path,
-                real: file.real,
-                original,
-                code: result.source,
-                lines: result.lines,
-                keys,
-            }),
+            Outcome::Instrumented(Ok((result, original, keys, mutations))) => {
+                targets.push(Target {
+                    path: file.path,
+                    real: file.real,
+                    original,
+                    code: result.source,
+                    lines: result.lines,
+                    keys,
+                    mutations,
+                })
+            }
             Outcome::Instrumented(Err(InstrumentError::Syntax(error))) => {
                 problems.extend(content_problem(&DiscoveredFile {
                     file,
@@ -261,9 +291,17 @@ enum Step {
     Failed(FileContent),
     /// キーの範囲が足りない。
     TooManyLines,
-    /// 元の内容と、予約したキーの範囲。
-    Instrument(Vec<u8>, FileKeys),
+    /// 元の内容と、予約したキーの範囲と、最初の mutant の番号。
+    Instrument(Vec<u8>, FileKeys, u64),
 }
+
+/// 計装の結果と、元の内容の指紋と、キーの範囲と、mutant の一覧と最初の番号。
+type Done = (
+    Instrumented,
+    Fingerprint,
+    FileKeys,
+    Option<(Mutations, u64)>,
+);
 
 /// ファイル1つを計装した結果。
 enum Outcome {
@@ -271,7 +309,7 @@ enum Outcome {
     Failed(FileContent),
     TooManyLines,
     /// 計装の結果と、元の内容の指紋と、キーの範囲。
-    Instrumented(Result<(Instrumented, Fingerprint, FileKeys), InstrumentError>),
+    Instrumented(Result<Done, InstrumentError>),
 }
 
 /// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。解析に十分なスタックを持つスレッドを

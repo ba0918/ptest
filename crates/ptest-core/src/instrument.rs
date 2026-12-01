@@ -260,7 +260,7 @@ impl Instrumenter {
         syntax: SyntaxVersion,
         keys: &FileKeys,
         path: &str,
-        first: u32,
+        first: u64,
     ) -> Result<MutationInstrumented, InstrumentError> {
         let lines = line_count(source);
         if lines > u64::from(keys.lines) {
@@ -303,7 +303,7 @@ fn instrument_walking(
     source: &[u8],
     syntax: SyntaxVersion,
     keys: &FileKeys,
-    switching: Option<u32>,
+    switching: Option<u64>,
 ) -> Result<(Instrumented, Found), SyntaxError> {
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
@@ -424,7 +424,7 @@ enum Insertion {
     /// 波括弧の無い本体の終わり。`terminate` なら、本体が `;` でなく `?>` で終わっているので `;` を足す。
     Close { terminate: bool },
     /// mutant の切り替えで包む被演算子(長さ `length`)の始まり。`number` は mutant の番号(0 はどれでもない)。
-    SwitchOpen { number: u32, length: u32 },
+    SwitchOpen { number: u64, length: u32 },
     /// mutant の切り替えで包む被演算子(長さ `length`)の終わり。
     SwitchClose { length: u32 },
 }
@@ -442,7 +442,7 @@ impl Insertion {
 }
 
 /// mutant の切り替えで被演算子を包む呼び出しの始まり。改行を含まない。
-pub fn switch_call(number: u32) -> String {
+pub fn switch_call(number: u64) -> String {
     format!("\\{RECORD_CLASS}::m({number}, ")
 }
 
@@ -523,7 +523,7 @@ struct Walker<'a> {
     anonymous: [u32; 3],
     found: Found,
     /// mutant の切り替えを埋め込むなら、次の mutant の番号。
-    switching: Option<u32>,
+    switching: Option<u64>,
 }
 
 impl Walker<'_> {
@@ -891,7 +891,7 @@ impl Walker<'_> {
                 continue;
             };
             if let Some(number) = self.switching {
-                self.switching = Some(number + replaced.len() as u32);
+                self.switching = Some(number + replaced.len() as u64);
                 self.wrap(binary.right, number);
                 // php は、左が false、true、null の定数の `==` などを、別の命令にコンパイルする
                 let equality = matches!(
@@ -917,7 +917,7 @@ impl Walker<'_> {
     }
 
     /// 被演算子 `operand` を、番号 `number` の切り替えの呼び出しで包む。
-    fn wrap(&mut self, operand: &Expr<'_, '_>, number: u32) {
+    fn wrap(&mut self, operand: &Expr<'_, '_>, number: u64) {
         let length = operand.span.end - operand.span.start;
         self.insertions
             .push((operand.span.start, Insertion::SwitchOpen { number, length }));
@@ -1104,7 +1104,7 @@ pub fn instrument_mutating(
     syntax: SyntaxVersion,
     keys: &FileKeys,
     path: &str,
-    first: u32,
+    first: u64,
 ) -> Result<MutationInstrumented, InstrumentError> {
     with_instrumenter(|instrumenter| {
         instrumenter.instrument_mutating(source, syntax, keys, path, first)
