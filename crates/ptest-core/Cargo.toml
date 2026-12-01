@@ -16,3 +16,8 @@ toml = { version = "1.2.3", default-features = false, features = ["std", "parse"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+# 開発用の計装の実行ファイル。中の検査も `cargo test` で実行する
+[[example]]
+name = "instrument"
+test = true

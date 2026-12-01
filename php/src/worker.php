@@ -64,11 +64,42 @@ final class Channel
     public function send(array $message): void
     {
         $this->leaveIfForked();
+        if (($message['hits'] ?? null) !== true) {
+            $body = serialize($message);
+            $frame = pack('N', strlen($body)) . $body;
+            $written = 0;
+            while ($written < strlen($frame)) {
+                $count = @fwrite($this->socket, substr($frame, $written));
+                if ($count === false || $count === 0) {
+                    // 本体が接続を閉じた。続けても結果を受け取る相手がいない
+                    exit(70);
+                }
+                $written += $count;
+            }
+            return;
+        }
+        // `hits` が true なら、通過記録を serialize() に含めず、長さの最上位のビットを立てて、内容の後ろに
+        // 長さの付いたかたまりで続け、長さ 0 で終える(通った行の数に比例する php のメモリを使わないため)。
+        // 先に数えないので、送る途中で動いたコード(シグナルのハンドラなど)が通った行は、キーが探している位置より
+        // 後ろなら、同じ返事に入る(途中のかたまりを書いている間に通った行も、後のかたまりに入る)。探し終えた後
+        // (最後のかたまりを書いている間)か、キーが探した位置より前のときは、この返事に入らず、置き場に残って
+        // 次のテストの初めに消されるので、どのテストにも入らない
+        unset($message['hits']);
         $body = serialize($message);
-        $frame = pack('N', strlen($body)) . $body;
+        $head = pack('N', strlen($body) | 0x80000000) . $body;
+        unset($body);
+        Hits::send($this, $head);
+    }
+
+    /** `$bytes` の先頭の `$length` バイト(null なら全て)を書く。 */
+    public function write(string $bytes, ?int $length = null): void
+    {
         $written = 0;
-        while ($written < strlen($frame)) {
-            $count = @fwrite($this->socket, substr($frame, $written));
+        $length ??= strlen($bytes);
+        while ($written < $length) {
+            $count = $written === 0
+                ? @fwrite($this->socket, $bytes, $length)
+                : @fwrite($this->socket, substr($bytes, $written, $length - $written));
             if ($count === false || $count === 0) {
                 // 本体が接続を閉じた。続けても結果を受け取る相手がいない
                 exit(70);
@@ -357,6 +388,100 @@ final class Errors
     }
 }
 
+/**
+ * `--coverage` の実行の、通過記録の取り出し。計装済みのコードを使えないときは、ptest の拡張がその場で php を
+ * 止めるので、ここでは扱わない。
+ *
+ * 通過記録の置き場は、ptest の拡張が用意するクラス `Ptest\Internal\Coverage` の静的プロパティ `$hits` で、
+ * 0 のバイトを並べた文字列である。計装済みのコードは、通った行のキーの位置に `"1"` を書く
+ * (`\Ptest\Internal\Coverage::$hits[キー]=1;`)。置き場はプロセスの初めに1回だけ確保されるので、ここでは
+ * 作り直さず、書かれた位置だけを 0 に戻す。置き場の文字列を変数に写してから書き戻すと、php が文字列全体を
+ * 複製するので、ここでは常にプロパティを直接読み書きする。
+ *
+ * `--coverage` でないワーカーでも同じファイルにあるのは、読み込んだファイルの一覧とリソースの番号を、
+ * `--coverage` の有無で変えないためである。
+ */
+final class Hits
+{
+    /**
+     * 拡張が置き場を用意していて、その長さが `$records` か。違えば、その説明を返す。
+     */
+    public static function check(int $records): ?string
+    {
+        if (!class_exists(Coverage::class, false)) {
+            return 'php ワーカーに、ptest の拡張が通過記録の置き場を用意していません(拡張が読み込まれていないか、対応表を受け取っていません)';
+        }
+        if (strlen(Coverage::$hits) !== $records) {
+            return 'php ワーカーの通過記録の置き場の長さが、本体が渡したものと違います';
+        }
+        return null;
+    }
+
+    /** 通過記録を全て消す。 */
+    public static function clear(): void
+    {
+        $at = strpos(Coverage::$hits, '1');
+        while ($at !== false) {
+            Coverage::$hits[$at] = "\0";
+            $at = strpos(Coverage::$hits, '1', $at + 1);
+        }
+    }
+
+    /** 1回に送る通過記録の大きさ(バイト)。取り出しに使う php のメモリは、通った行の数に関わらず、これで決まる。 */
+    private const PIECE = 65536;
+
+    /**
+     * 返事の始まり `$head`(長さと内容)に続けて、通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて、
+     * `PIECE` バイトまでのかたまりごとに長さを付けて `$channel` に書き、長さ 0 で終え、通過記録を消す。
+     * 書くのは、かたまりごとに1回で、`$head` は最初のかたまりと、長さ 0 は最後のかたまりと一緒に書く
+     * (別々に書くと、本体が続きを待って眠り、テスト1件ごとに時間がかかった)。キーの配列や、全体の大きさの
+     * 文字列は作らない。
+     */
+    public static function send(Channel $channel, string $head): void
+    {
+        // 0 で埋めた置き場に書くので、かたまりの後ろの4バイトは、そのまま長さ 0 になる(str_pad() は1バイトずつ
+        // 埋めるので、64 KiB で 90 マイクロ秒ほどかかった)
+        $buffer = $head . str_repeat("\0", 4 + self::PIECE + 4);
+        $base = strlen($head) + 4;
+        $to = 0;
+        $at = strpos(Coverage::$hits, '1');
+        while ($at !== false) {
+            $buffer[$base + $to] = chr($at & 0xFF);
+            $buffer[$base + $to + 1] = chr(($at >> 8) & 0xFF);
+            $buffer[$base + $to + 2] = chr(($at >> 16) & 0xFF);
+            $buffer[$base + $to + 3] = chr($at >> 24);
+            $to += 4;
+            Coverage::$hits[$at] = "\0";
+            $at = strpos(Coverage::$hits, '1', $at + 1);
+            if ($to === self::PIECE && $at !== false) {
+                // 続きがあるので、長さ 0 を付けずに書いて、次のかたまりを始める
+                self::length($buffer, $base - 4, $to);
+                $channel->write($buffer, $base + $to);
+                $buffer = null;
+                $buffer = str_repeat("\0", 4 + self::PIECE + 4);
+                $base = 4;
+                $to = 0;
+            }
+        }
+        if ($to === 0) {
+            // 通った行が無い: `$head` の後ろの4バイトの 0 が、終わりの長さ 0 になる
+            $channel->write($buffer, $base);
+            return;
+        }
+        self::length($buffer, $base - 4, $to);
+        $channel->write($buffer, $base + $to + 4);
+    }
+
+    /** `$buffer` の `$at` から4バイトに、`$length` をビッグエンディアンで書く。 */
+    private static function length(string &$buffer, int $at, int $length): void
+    {
+        $buffer[$at] = chr($length >> 24);
+        $buffer[$at + 1] = chr(($length >> 16) & 0xFF);
+        $buffer[$at + 2] = chr(($length >> 8) & 0xFF);
+        $buffer[$at + 3] = chr($length & 0xFF);
+    }
+}
+
 /** 本体の指示を受けて実行する。 */
 final class Worker
 {
@@ -373,6 +498,9 @@ final class Worker
 
     /** ワーカーのプロセス ID。テストが fork した子では、shutdown 関数で何もしない。 */
     private static int $pid = 0;
+
+    /** `--coverage` の実行か。そうなら、テストごとに通過記録を本体に送る。 */
+    public static bool $coverage = false;
 
     /** 読み込みを止める PHP のエラーの種類。 */
     private const FATAL = E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR;
@@ -453,6 +581,13 @@ final class Worker
                     if ($message['isolated']) {
                         Cycles::neverSkip();
                     }
+                    if ($message['coverage'] !== null) {
+                        $missing = Hits::check((int) $message['coverage']);
+                        if ($missing !== null) {
+                            self::coverageAbort($missing);
+                        }
+                        self::$coverage = true;
+                    }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
                         break;
@@ -498,6 +633,15 @@ final class Worker
             return;
         }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
+    }
+
+    /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
+    private static function coverageAbort(string $message): never
+    {
+        self::$channel->send(['type' => 'coverage_unavailable', 'message' => $message]);
+        while (self::$channel->receive()['type'] !== 'quit') {
+        }
+        exit(0);
     }
 
     public static function fileFailed(\Throwable $error): void
@@ -1328,7 +1472,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -1344,6 +1488,9 @@ final class TestFunction
         ];
         if (Cycles::pending()) {
             $result['deferred'] = true;
+        }
+        if (isset($outcome['hits'])) {
+            $result['hits'] = $outcome['hits'];
         }
         return $result;
     }
@@ -1367,6 +1514,9 @@ final class TestFunction
      */
     public static function collectPending(Channel $channel): void
     {
+        if (Worker::$coverage) {
+            Hits::clear();
+        }
         Output::begin();
         $test = Runtime::begin();
         $test->phase = Phase::Cleanup;
@@ -1387,6 +1537,8 @@ final class TestFunction
             'duration_ns' => 0,
             'restart' => !$done,
             'handler' => null,
+            // `--coverage` なら、送るときに通過記録を取り出す
+            'hits' => Worker::$coverage ? true : '',
         ]);
     }
 
@@ -1430,10 +1582,14 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true}
      */
     private function execute(array &$arguments, ?int $case): array
     {
+        if (Worker::$coverage) {
+            // テストの外(テストファイルの読み込み、組の値を作る処理など)で通った行は、どのテストにも入れない
+            Hits::clear();
+        }
         Output::begin();
         $start = hrtime(true);
         $test = Runtime::begin();
@@ -1522,7 +1678,12 @@ final class TestFunction
         }
         $duration = hrtime(true) - $start;
         Output::finish();
-        return ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
+        $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
+        if (Worker::$coverage) {
+            // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
+            $outcome['hits'] = true;
+        }
+        return $outcome;
     }
 
     /**

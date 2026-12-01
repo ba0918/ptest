@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub enum ProblemKind {
     Config,
     Php,
+    /// `--coverage` で、ptest の拡張を使えない。
+    Extension,
     Syntax,
     DuplicateName,
     Attribute,
@@ -24,6 +26,7 @@ impl ProblemKind {
         match self {
             ProblemKind::Config => "config",
             ProblemKind::Php => "php",
+            ProblemKind::Extension => "extension",
             ProblemKind::Syntax => "syntax",
             ProblemKind::DuplicateName => "duplicate_name",
             ProblemKind::Attribute => "attribute",

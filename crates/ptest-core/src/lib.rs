@@ -1,17 +1,25 @@
-//! ptest の本体のうち、PHP を実行せずにできる部分: 設定の読み込み、テストの発見、実行前のエラーの判定。
+//! ptest の本体のうち、PHP を実行せずにできる部分: 設定の読み込み、テストの発見、実行前のエラーの判定、
+//! カバレッジのための計装。
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod check;
 pub mod config;
+pub mod coverage;
 pub mod discovery;
+pub mod extension;
+pub mod instrument;
+pub mod parallel;
 pub mod php_version;
 pub mod problem;
+pub mod xxh64;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use check::{RunFile, SelectedTest, Selection};
 use config::Config;
+use coverage::CoveragePlan;
+use extension::ExtensionUse;
 use php_version::PhpFacts;
 use problem::Problem;
 
@@ -39,24 +47,58 @@ pub struct RunPlan {
     pub files: Vec<RunFile>,
     /// 設定の `php` に問い合わせて分かったこと。
     pub php: PhpFacts,
+    /// `--coverage` の実行で計装するもの。`--coverage` でなければ `None`。
+    pub coverage: Option<CoveragePlan>,
+    /// `--coverage` の実行で、ptest の拡張をワーカーにどう読み込ませるか。`--coverage` でなければ `None`。
+    pub extension: Option<ExtensionUse>,
 }
 
 /// `ptest run` の対象のファイルを求める。実行前のエラーは `ptest list` と同じ判定に、`ptest run`
-/// だけの判定を加える。
+/// だけの判定を加える。`coverage`(`--coverage`)なら、`sources` のディレクトリが無いことと、計装の
+/// 対象のファイルが解析できないことと、設定の `php` で ptest の拡張を使えないことも、実行前のエラーにする。
+/// 計装は、`cpu_count`(CPU のコアの数)までのスレッドで行う(ワーカーの数には関わらない)。
 pub fn plan_run(
     root: &Path,
     cpu_count: NonZeroUsize,
     paths: &[PathBuf],
     filter: Option<&str>,
+    coverage: bool,
 ) -> Result<RunPlan, Vec<Problem>> {
-    let config = config::load(root, cpu_count)?;
+    let config = config::load_for(root, cpu_count, coverage)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
-    let files = check::check_for_run(
+    let checked = check::check_for_run(
         root,
         &config.tests,
         &discovery,
         &Selection { paths, filter },
-    )?;
-    Ok(RunPlan { config, files, php })
+    );
+    let planned =
+        coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count));
+    let extension = coverage.then(|| extension::check(&config.php, root));
+    match (checked, planned, extension) {
+        (Ok(files), None, None) => Ok(RunPlan {
+            config,
+            files,
+            php,
+            coverage: None,
+            extension: None,
+        }),
+        (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => Ok(RunPlan {
+            config,
+            files,
+            php,
+            coverage: Some(plan),
+            extension: Some(extension),
+        }),
+        (checked, planned, extension) => {
+            let mut problems = checked.err().unwrap_or_default();
+            problems.extend(planned.and_then(Result::err).unwrap_or_default());
+            problems.extend(extension.and_then(Result::err).unwrap_or_default());
+            check::sort_problems(&mut problems);
+            // テストのディレクトリと sources の両方にあるファイルは、同じ誤りを1回だけ報告する
+            problems.dedup();
+            Err(problems)
+        }
+    }
 }

@@ -1,0 +1,334 @@
+//! `--coverage` の実行の前に、設定の `php` で ptest の拡張を使えるかを確かめる。
+//!
+//! 確かめるのは、拡張が読み込まれているか(読み込まれていなければ、`-d extension=ptest` を足して読み込める
+//! か)、そのバージョン、スレッド対応版(ZTS)か、CLI の php か、CLI で OPcache が有効か。php は拡張の読み込み
+//! の失敗を終了コードで知らせないので、起動した php の中で `extension_loaded()` を見る。
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::problem::{Problem, ProblemKind, bytes_text};
+
+/// 拡張のヘッダ。バージョンを書く場所は、ここだけである。
+const HEADER: &str = include_str!("../../../ext/php_ptest.h");
+
+/// 答えの前に出す印。読み込めなかった拡張の warning が、答えより前に標準出力に出ることがある。
+const MARK: &str = "\0ptest-extension-probe\0";
+
+/// 問い合わせ。印の後に、読み込まれているか、バージョン、ZTS か、SAPI、CLI で OPcache が有効か、拡張の
+/// ディレクトリを、それぞれ NUL で終えて出す。OPcache の判定は拡張と同じく、OPcache が読み込まれていなくても
+/// php の設定の値で見る(`opcache.enable` の既定は有効、`opcache.enable_cli` の既定は無効)。
+const QUERY: &str = r#"$on = static function (string $name, bool $default): bool {
+    $value = ini_get($name);
+    if ($value === false) {
+        $value = get_cfg_var($name);
+    }
+    if ($value === false) {
+        return $default;
+    }
+    $value = strtolower(trim((string) $value));
+    return in_array($value, ['true', 'yes', 'on'], true) || (int) $value !== 0;
+};
+echo "\0ptest-extension-probe\0", implode("\0", [
+    extension_loaded('ptest') ? '1' : '0',
+    (string) phpversion('ptest'),
+    PHP_ZTS ? '1' : '0',
+    PHP_SAPI,
+    $on('opcache.enable', true) && $on('opcache.enable_cli', false) ? '1' : '0',
+    (string) ini_get('extension_dir'),
+]), "\0";"#;
+
+/// 拡張を使えると分かったときの、ワーカーの起動の仕方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtensionUse {
+    /// ワーカーに `-d extension=ptest` を足すか(利用者の設定で読み込まれていなければ足す)。
+    pub load: bool,
+}
+
+/// この ptest が求める拡張のバージョン(`ext/php_ptest.h` の `PHP_PTEST_VERSION`)。
+pub fn required_version() -> Option<&'static str> {
+    HEADER.lines().find_map(|line| {
+        line.strip_prefix("#define PHP_PTEST_VERSION ")?
+            .trim()
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    })
+}
+
+/// 問い合わせの答え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Answer {
+    loaded: bool,
+    version: String,
+    zts: bool,
+    sapi: String,
+    opcache: bool,
+    extension_dir: String,
+}
+
+/// 設定の `php` を `root` で起動して、拡張を使えるかを確かめる。使えなければ、当たった条件ごとの問題を返す。
+pub fn check(php: &str, root: &Path) -> Result<ExtensionUse, Vec<Problem>> {
+    let first = ask(php, root, false)?;
+    // 読み込まれていなければ、拡張のディレクトリにあるかを、読み込みの指定を足して確かめる
+    let loading = if first.loaded {
+        None
+    } else {
+        Some(ask(php, root, true)?)
+    };
+    let found = loading.as_ref().unwrap_or(&first);
+    let mut problems = Vec::new();
+    if first.zts {
+        problems.push(problem(
+            "設定の php は、スレッド対応版(ZTS)です。--coverage は、スレッド対応版の php に対応していません。スレッド対応でない php を ptest.toml の php に指定してください。".to_owned(),
+        ));
+    }
+    if first.sapi != "cli" {
+        problems.push(problem(format!(
+            "設定の php は CLI の php ではありません(PHP_SAPI が {})。CLI 以外の php では、設定に関わらず OPcache が働き、計装済みコードが次の実行に残るので、--coverage に使えません。CLI の php を ptest.toml の php に指定してください。",
+            first.sapi
+        )));
+    }
+    if first.opcache {
+        problems.push(problem(
+            "設定の php は、CLI で OPcache を有効にしています(opcache.enable_cli)。OPcache は、コンパイルした計装済みコードを元のファイルのパスの名前で覚えるので、--coverage では使えません。php の設定で opcache.enable_cli を無効にしてください。".to_owned(),
+        ));
+    }
+    match required_version() {
+        _ if !found.loaded => problems.push(problem(format!(
+            "設定の php に ptest の拡張が入っていません。--coverage には ptest の拡張が要ります。ptest のリポジトリの ext/ をビルドして(phpize、./configure、make)、できた ptest.so を php の拡張のディレクトリ({})に置くか、php の設定で読み込んでください(extension=<ptest.so のパス>)。",
+            found.extension_dir
+        ))),
+        Some(required) if found.version == required => {}
+        required => problems.push(problem(format!(
+            "設定の php に入っている ptest の拡張のバージョン {} が、この ptest が求める {} と違います。この ptest と同じリポジトリの ext/ をビルドし直して、入れ替えてください。",
+            found.version,
+            required.unwrap_or("(不明)")
+        ))),
+    }
+    if problems.is_empty() {
+        Ok(ExtensionUse {
+            load: loading.is_some(),
+        })
+    } else {
+        Err(problems)
+    }
+}
+
+fn problem(message: String) -> Problem {
+    Problem::new(ProblemKind::Extension, message, Vec::new())
+}
+
+/// 設定の `php` に問い合わせる。`load` なら `-d extension=ptest` を足す。
+fn ask(php: &str, root: &Path, load: bool) -> Result<Answer, Vec<Problem>> {
+    let mut command = Command::new(php);
+    if load {
+        command.arg("-d").arg("extension=ptest");
+    }
+    let output = command
+        .arg("-r")
+        .arg(QUERY)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| {
+            vec![problem(format!(
+                "ptest の拡張を確かめるために、設定の php のコマンド {php} を起動できません({error})。"
+            ))]
+        })?;
+    parse(&output.stdout).ok_or_else(|| {
+        let mut text = output.stdout.clone();
+        text.extend_from_slice(&output.stderr);
+        vec![problem(format!(
+            "ptest の拡張を確かめる問い合わせに、設定の php が答えませんでした({}): {}",
+            output.status,
+            bytes_text(text.trim_ascii())
+        ))]
+    })
+}
+
+/// 問い合わせの答えを読む。最後の印の後に、欄が足りていなければ `None`。
+fn parse(stdout: &[u8]) -> Option<Answer> {
+    let mark = MARK.as_bytes();
+    let at = stdout.windows(mark.len()).rposition(|w| w == mark)?;
+    let mut fields = stdout[at + mark.len()..].split(|&b| b == 0).map(bytes_text);
+    let mut next = || fields.next();
+    let flag = |text: String| text == "1";
+    let answer = Answer {
+        loaded: flag(next()?),
+        version: next()?,
+        zts: flag(next()?),
+        sapi: next()?,
+        opcache: flag(next()?),
+        extension_dir: next()?,
+    };
+    // 最後の欄も NUL で終わる
+    next()?;
+    Some(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// 検査のためのコマンド(`tests/fixtures/php/`)。検査の中でスクリプトを書いてすぐ実行すると、同時に動く
+    /// 他の検査が起動したプロセスに書き込みのファイルが引き継がれ、実行に失敗することがある(ETXTBSY)。
+    fn fixture(name: &str) -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/php")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// `dir` を、問い合わせに答えるコマンド(`answering`)の答えの置き場にして、そのコマンドを返す。`plain` は
+    /// 起動されたままの答え、`loading` は `-d extension=ptest` を付けて起動されたときの答え。答えは、問い合わせと
+    /// 同じ欄の並び。
+    fn fake_php(dir: &Path, plain: &[&str], loading: &[&str]) -> String {
+        let answer = |fields: &[&str]| {
+            let mut text = MARK.to_owned();
+            for field in fields {
+                text.push_str(field);
+                text.push('\0');
+            }
+            text
+        };
+        fs::write(dir.join("plain"), answer(plain)).unwrap();
+        fs::write(dir.join("loading"), answer(loading)).unwrap();
+        fixture("answering")
+    }
+
+    fn version() -> &'static str {
+        required_version().unwrap()
+    }
+
+    fn problems(plain: &[&str], loading: &[&str]) -> Vec<Problem> {
+        let dir = tempfile::tempdir().unwrap();
+        let php = fake_php(dir.path(), plain, loading);
+        check(&php, dir.path()).unwrap_err()
+    }
+
+    const NOT_LOADED: [&str; 6] = ["0", "", "0", "cli", "0", "/usr/lib/php/ext"];
+
+    #[test]
+    fn required_version_is_the_one_written_in_the_header_of_the_extension() {
+        let line = HEADER
+            .lines()
+            .find(|l| l.starts_with("#define PHP_PTEST_VERSION "))
+            .unwrap();
+
+        assert_eq!(line, format!("#define PHP_PTEST_VERSION \"{}\"", version()));
+    }
+
+    #[test]
+    fn extension_loaded_by_the_user_is_used_without_loading_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = ["1", version(), "0", "cli", "0", "/x"];
+        let php = fake_php(dir.path(), &loaded, &loaded);
+
+        assert_eq!(check(&php, dir.path()), Ok(ExtensionUse { load: false }));
+    }
+
+    #[test]
+    fn extension_in_the_extension_directory_is_loaded_by_ptest() {
+        let dir = tempfile::tempdir().unwrap();
+        let php = fake_php(
+            dir.path(),
+            &NOT_LOADED,
+            &["1", version(), "0", "cli", "0", "/x"],
+        );
+
+        assert_eq!(check(&php, dir.path()), Ok(ExtensionUse { load: true }));
+    }
+
+    #[test]
+    fn extension_that_cannot_be_loaded_is_an_error_that_tells_how_to_install_it() {
+        let problems = problems(&NOT_LOADED, &NOT_LOADED);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Extension);
+        let message = &problems[0].message;
+        assert!(message.contains("ext/"), "{message}");
+        assert!(message.contains("/usr/lib/php/ext"), "{message}");
+        assert!(message.contains("extension="), "{message}");
+    }
+
+    #[test]
+    fn extension_of_another_version_is_an_error_with_both_versions() {
+        let problems = problems(&["1", "9.9.9", "0", "cli", "0", "/x"], &[]);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Extension);
+        assert!(problems[0].message.contains("9.9.9"), "{problems:?}");
+        assert!(problems[0].message.contains(version()), "{problems:?}");
+    }
+
+    #[test]
+    fn php_that_is_not_the_cli_is_an_error() {
+        let problems = problems(&["1", version(), "0", "cgi-fcgi", "0", "/x"], &[]);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Extension);
+        assert!(problems[0].message.contains("cgi-fcgi"), "{problems:?}");
+    }
+
+    #[test]
+    fn php_with_opcache_enabled_for_the_cli_is_an_error() {
+        let problems = problems(&["1", version(), "0", "cli", "1", "/x"], &[]);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Extension);
+        assert!(
+            problems[0].message.contains("opcache.enable_cli"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn thread_safe_php_is_an_error() {
+        let problems = problems(
+            &["0", "", "1", "cli", "0", "/x"],
+            &["0", "", "1", "cli", "0", "/x"],
+        );
+
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.kind == ProblemKind::Extension && p.message.contains("ZTS")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn every_condition_that_is_met_is_reported() {
+        let problems = problems(&["1", "0.0.1", "1", "cgi-fcgi", "1", "/x"], &[]);
+
+        assert_eq!(problems.len(), 4, "{problems:?}");
+    }
+
+    #[test]
+    fn php_that_does_not_answer_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let problems = check(&fixture("failing"), dir.path()).unwrap_err();
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].kind, ProblemKind::Extension);
+    }
+
+    #[test]
+    fn answer_of_the_real_php_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new("php")
+            .arg("-r")
+            .arg(QUERY)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        let answer = parse(&output.stdout).unwrap();
+
+        assert_eq!(answer.sapi, "cli");
+        assert!(!answer.extension_dir.is_empty());
+    }
+}

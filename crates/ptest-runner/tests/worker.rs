@@ -59,6 +59,7 @@ impl Project {
                 fail_on_warning,
                 fail_fast: false,
                 isolated: false,
+                coverage: None,
             })
             .expect("指示を送れる");
         let deadline = deadline(&worker);
@@ -92,6 +93,7 @@ impl Project {
             ),
             ticker: Arc::new(Ticker::start()),
             spin: self.spin,
+            coverage: None,
         }
     }
 
@@ -266,6 +268,9 @@ fn describe(error: &WorkerError) -> String {
         WorkerError::Spawn(e) | WorkerError::Io(e) => e.to_string(),
         WorkerError::Protocol(e) => e.reason.clone(),
         WorkerError::TimedOut => "timed out".to_owned(),
+        WorkerError::Unreadable { output } => {
+            format!("unreadable: {}", String::from_utf8_lossy(output))
+        }
     }
 }
 
@@ -608,6 +613,7 @@ fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
             fail_on_warning: true,
             fail_fast: false,
             isolated: false,
+            coverage: None,
         })
         .expect("指示を送れる");
     let reply = worker.receive().expect("返事がある");
@@ -1536,6 +1542,7 @@ fn exception_thrown_while_loading_is_reported() {
             fail_on_warning: true,
             fail_fast: false,
             isolated: false,
+            coverage: None,
         })
         .unwrap();
     assert_eq!(worker.receive().unwrap(), Reply::Ready);

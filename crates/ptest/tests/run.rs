@@ -354,18 +354,6 @@ fn nothing_but_json_lines_reach_stdout_when_tests_and_the_bootstrap_print() {
 }
 
 #[test]
-fn coverage_is_a_usage_error_for_now() {
-    let project = Project::new().tests("A", "#[Test] function a(): void { assert_true(true); }\n");
-
-    let (lines, code) = project.jsonl(&["--coverage"]);
-
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["type"], "error");
-    assert_eq!(lines[0]["kind"], "usage");
-    assert_eq!(code, Some(2));
-}
-
-#[test]
 fn isolated_test_that_is_filtered_out_or_skipped_does_not_stop_the_run() {
     let project = Project::new().tests(
         "A",
@@ -4113,4 +4101,57 @@ fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
         );
         assert_no_absolute_root(project, &lines);
     }
+}
+
+#[test]
+fn reply_of_a_worker_that_cannot_be_decoded_fails_the_running_test_at_once_and_the_run_goes_on() {
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    fs::create_dir(dir.path().join("tests")).expect("作れる");
+    fs::write(dir.path().join("ptest.toml"), "timeout = 30\n").expect("書ける");
+    fs::write(
+        dir.path().join("tests/a.php"),
+        "<?php\nnamespace T;\nuse Ptest\\Test;\nuse function Ptest\\assert_true;\n\
+         #[Test] function a_garbles(): void {\n\
+         $channel = (new \\ReflectionProperty(\\Ptest\\Internal\\Worker::class, 'channel'))->getValue();\n\
+         $socket = (new \\ReflectionProperty($channel, 'socket'))->getValue($channel);\n\
+         fwrite($socket, \"\\x00\\x00\\x00\\x05hello\");\n\
+         assert_true(true);\n\
+         }\n\
+         #[Test] function b_after(): void { assert_true(true); }\n",
+    )
+    .expect("書ける");
+
+    let started = std::time::Instant::now();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ptest"))
+        .args(["run", "--format", "jsonl", "--verbose", "--workers", "1"])
+        .current_dir(dir.path())
+        .output()
+        .expect("ptest を起動できる");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stdout}");
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("JSON"))
+        .collect();
+    let garbles = lines
+        .iter()
+        .find(|l| l["id"] == "T\\a_garbles")
+        .expect("a_garbles の結果がある");
+    assert_eq!(garbles["status"], "failed", "{stdout}");
+    assert_eq!(garbles["failures"][0]["kind"], "crash", "{stdout}");
+    assert!(
+        garbles["failures"][0]["message"]
+            .as_str()
+            .expect("文字列")
+            .contains("返事を読めなかった"),
+        "{stdout}"
+    );
+    let summary = lines.last().expect("行がある");
+    assert_eq!(summary["passed"], 1, "{stdout}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
 }

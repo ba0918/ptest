@@ -1,0 +1,11 @@
+#!/bin/sh
+# ptest の拡張が読み込まれている php のふりをするコマンド。拡張の確認の問い合わせにだけ、リポジトリの ext/ と
+# 同じバージョンの拡張があると答え、それ以外は php に渡す
+case "$*" in
+*ptest-extension-probe*)
+    version=$(sed -n 's/^#define PHP_PTEST_VERSION "\(.*\)"$/\1/p' "$(dirname "$0")/../../../../../ext/php_ptest.h")
+    printf '\000ptest-extension-probe\000%s\000%s\000%s\000%s\000%s\000%s\000' 1 "$version" 0 cli 0 /nowhere
+    exit 0
+    ;;
+esac
+exec php "$@"

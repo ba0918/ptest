@@ -1,0 +1,12 @@
+#!/bin/sh
+# ptest の拡張の確認の問い合わせに、カレントディレクトリのファイルの内容を答えるコマンド。そのまま起動されたら
+# plain を、-d extension=ptest を付けて起動されたら(読み込めなかった warning の後に)loading を出す
+case "$*" in
+*extension=ptest*)
+    echo 'PHP Warning:  PHP Startup: Unable to load dynamic library'
+    cat loading
+    ;;
+*)
+    cat plain
+    ;;
+esac

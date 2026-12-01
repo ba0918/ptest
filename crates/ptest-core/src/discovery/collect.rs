@@ -13,7 +13,7 @@ use php_ast::visitor::{
 };
 use php_lexer::{Lexer, TokenKind};
 use php_rs_parser::source_map::SourceMap;
-use php_rs_parser::{ParseOptions, PhpVersion};
+use php_rs_parser::{ArenaParseResult, ParseOptions, PhpVersion};
 
 use super::attribute::{
     ArgError, AttrArgs, AttrKind, CaseFact, CaseKey, in_ptest_namespace, read_args,
@@ -173,7 +173,7 @@ pub struct TestInfo {
     pub cases_from: Option<String>,
 }
 
-fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
+pub(crate) fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
     match syntax {
         SyntaxVersion::Php85 => PhpVersion::Php85,
         SyntaxVersion::Php86 => PhpVersion::Php86,
@@ -183,7 +183,7 @@ fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
 /// 収集で歩く文と式の入れ子の上限。解析器は二項演算やメソッド呼び出しの長いつながりを入れ子の深さに
 /// 数えないので、収集の側でも上限を設けて、スタックが尽きる前に止める。二項演算のつながりで測ると、
 /// 1段に使うスタックはデバッグビルドで 1 KiB 未満で、上限まで歩いても `discover` のスタックに収まる。
-const MAX_WALK_DEPTH: usize = 4096;
+pub(crate) const MAX_WALK_DEPTH: usize = 4096;
 
 /// 収集の入れ子が上限を超えた。`offset` は超えた文か式の始まり。
 struct TooDeep {
@@ -193,19 +193,7 @@ struct TooDeep {
 /// ソースを解析して情報を集める。解析できなければ、最初の誤りの位置を返す。
 pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError> {
     let arena = php_rs_parser::bumpalo::Bump::new();
-    let options = ParseOptions::default().version(parser_version(syntax));
-    let result = php_rs_parser::parse_arena_with(&arena, source, &options);
-    if let Some(error) = result.errors.first() {
-        let cause = match error {
-            php_rs_parser::diagnostics::ParseError::NestingTooDeep { .. } => SyntaxCause::TooDeep,
-            _ => SyntaxCause::Parse,
-        };
-        return Err(SyntaxError {
-            line: line_of(&result.source_map, error.span().start),
-            message: error.to_string(),
-            cause,
-        });
-    }
+    let result = parse(&arena, source, syntax)?;
     let mut collector = Collector {
         source,
         lines: &result.source_map,
@@ -222,19 +210,11 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
     };
     for stmt in result.program.stmts.iter() {
         if let ControlFlow::Break(TooDeep { offset }) = collector.visit_stmt(stmt) {
-            return Err(SyntaxError {
-                line: line_of(&result.source_map, offset),
-                message: "式や文の入れ子、または演算や呼び出しのつながりが深すぎます。式を分けて書いてください".to_owned(),
-                cause: SyntaxCause::TooDeep,
-            });
+            return Err(too_deep(line_of(&result.source_map, offset)));
         }
     }
     if let Some(offset) = collector.short_tag {
-        return Err(SyntaxError {
-            line: line_of(&result.source_map, offset),
-            message: "PHP のコードの外に短い開始タグ <? があります。php の short_open_tag の設定によってはコードとして読まれるので、<?php と書いてください".to_owned(),
-            cause: SyntaxCause::ShortOpenTag,
-        });
+        return Err(short_open_tag(line_of(&result.source_map, offset)));
     }
     // 短い開始タグは上で弾いたので、ここまで来たファイルの `<?` は `<?php` か `<?=` である。1つも無ければ、
     // ファイル全体が PHP のコードの外の文字で、中に書いた関数や属性は php にも ptest にも読まれない。
@@ -428,7 +408,73 @@ fn case_labels(cases: &[CaseFact]) -> Vec<String> {
         .collect()
 }
 
-fn line_of(lines: &SourceMap, offset: u32) -> u32 {
+/// ソースを `syntax` の構文として解析する。誤りがあれば、最初の誤りを返す。
+pub(crate) fn parse<'arena, 'src>(
+    arena: &'arena php_rs_parser::bumpalo::Bump,
+    source: &'src str,
+    syntax: SyntaxVersion,
+) -> Result<ArenaParseResult<'arena, 'src>, SyntaxError> {
+    let options = ParseOptions::default().version(parser_version(syntax));
+    let result = php_rs_parser::parse_arena_with(arena, source, &options);
+    if let Some(error) = result.errors.first() {
+        let cause = match error {
+            php_rs_parser::diagnostics::ParseError::NestingTooDeep { .. } => SyntaxCause::TooDeep,
+            _ => SyntaxCause::Parse,
+        };
+        return Err(SyntaxError {
+            line: line_of(&result.source_map, error.span().start),
+            message: error.to_string(),
+            cause,
+        });
+    }
+    Ok(result)
+}
+
+/// コードの外の文字(`InlineHtml`)の中の、最初の `<?` の位置。字句解析は `<?php` と `<?=` でだけコードに
+/// 入るので、コードの外に残った `<?` は全て短い開始タグになる。
+pub(crate) fn short_tag_in(text: &[u8]) -> Option<usize> {
+    text.windows(2).position(|pair| pair == b"<?")
+}
+
+/// 歩く入れ子が [`MAX_WALK_DEPTH`] を超えたときの誤り。`line` は超えた文か式の行。
+pub(crate) fn too_deep(line: u32) -> SyntaxError {
+    SyntaxError {
+        line,
+        message:
+            "式や文の入れ子、または演算や呼び出しのつながりが深すぎます。式を分けて書いてください"
+                .to_owned(),
+        cause: SyntaxCause::TooDeep,
+    }
+}
+
+/// PHP のコードの外にある短い開始タグの誤り。
+pub(crate) fn short_open_tag(line: u32) -> SyntaxError {
+    SyntaxError {
+        line,
+        message: "PHP のコードの外に短い開始タグ <? があります。php の short_open_tag の設定によってはコードとして読まれるので、<?php と書いてください".to_owned(),
+        cause: SyntaxCause::ShortOpenTag,
+    }
+}
+
+/// 左へ続く二項演算のつながり(`a . b . c` など)を、つながりの長さだけ再帰せずに、書いた順に歩く。
+pub(crate) fn walk_binary_chain<'arena, 'src, V: Visitor<'arena, 'src>>(
+    visitor: &mut V,
+    expr: &Expr<'arena, 'src>,
+) -> ControlFlow<V::Break> {
+    let mut rights = Vec::new();
+    let mut left = expr;
+    while let ExprKind::Binary(binary) = &left.kind {
+        rights.push(binary.right);
+        left = binary.left;
+    }
+    visitor.visit_expr(left)?;
+    for right in rights.into_iter().rev() {
+        visitor.visit_expr(right)?;
+    }
+    ControlFlow::Continue(())
+}
+
+pub(crate) fn line_of(lines: &SourceMap, offset: u32) -> u32 {
     lines.offset_to_line_col(offset).line + 1
 }
 
@@ -620,21 +666,6 @@ impl Collector<'_> {
         }
     }
 
-    /// 左へ続く二項演算のつながり(`a . b . c` など)を、つながりの長さだけ再帰せずに、書いた順に歩く。
-    fn visit_binary_chain(&mut self, expr: &Expr<'_, '_>) -> ControlFlow<TooDeep> {
-        let mut rights = Vec::new();
-        let mut left = expr;
-        while let ExprKind::Binary(binary) = &left.kind {
-            rights.push(binary.right);
-            left = binary.left;
-        }
-        self.visit_expr(left)?;
-        for right in rights.into_iter().rev() {
-            self.visit_expr(right)?;
-        }
-        ControlFlow::Continue(())
-    }
-
     /// `target` の中を、属性の対象を `target` にして歩く。
     fn within<T>(&mut self, target: Target, body: bool, walk: impl FnOnce(&mut Self) -> T) -> T {
         self.targets.push(target);
@@ -667,12 +698,11 @@ impl Collector<'_> {
                 ControlFlow::Continue(())
             }
             StmtKind::InlineHtml(_) => {
-                // 字句解析は <?php と <?= でだけコードに入るので、コードの外に残った <? は全て短い開始タグ
-                // になる。short_open_tag が有効な php は、そこからをコードとして読む
+                // short_open_tag が有効な php は、短い開始タグからをコードとして読む
                 let start = stmt.span.start as usize;
                 let text = &self.source.as_bytes()[start..stmt.span.end as usize];
                 if self.short_tag.is_none()
-                    && let Some(position) = text.windows(2).position(|pair| pair == b"<?")
+                    && let Some(position) = short_tag_in(text)
                 {
                     self.short_tag = u32::try_from(start + position).ok();
                 }
@@ -735,7 +765,7 @@ impl Collector<'_> {
 
     fn visit_expr_kind(&mut self, expr: &Expr<'_, '_>) -> ControlFlow<TooDeep> {
         match &expr.kind {
-            ExprKind::Binary(_) => self.visit_binary_chain(expr),
+            ExprKind::Binary(_) => walk_binary_chain(self, expr),
             ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => {
                 self.within(Target::Closure, true, |this| walk_expr(this, expr))
             }

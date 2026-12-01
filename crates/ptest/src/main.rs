@@ -77,7 +77,13 @@ fn run_run(args: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
-    let plan = match ptest_core::plan_run(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
+    let plan = match ptest_core::plan_run(
+        &root,
+        cpu_count(),
+        &args.paths,
+        args.filter.as_deref(),
+        args.coverage,
+    ) {
         Ok(plan) => plan,
         Err(problems) => {
             report_problems(&problems, args.format);
@@ -89,8 +95,11 @@ fn run_run(args: &RunArgs) -> ExitCode {
         config: &plan.config,
         php: &plan.php,
         workers: args.workers.unwrap_or(plan.config.workers),
+        preparation: cpu_count(),
         fail_fast: args.fail_fast,
         output: Arc::new(StderrSink),
+        coverage: plan.coverage.as_ref(),
+        load_extension: plan.extension.is_some_and(|e| e.load),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,

@@ -210,6 +210,16 @@ struct SummaryLine {
     duration_ms: f64,
     workers: usize,
     collections_skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<CoverageLine>,
+}
+
+#[derive(Serialize)]
+struct CoverageLine {
+    lines_total: u64,
+    lines_covered: u64,
+    /// 小数第1位までの割合。分母が 0 なら null。
+    percent: Option<f64>,
 }
 
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
@@ -226,6 +236,12 @@ pub fn summary_line(summary: &Summary) -> String {
         duration_ms: summary.duration_ms,
         workers: summary.workers,
         collections_skipped: summary.collections_skipped,
+        coverage: summary.coverage.map(|coverage| CoverageLine {
+            lines_total: coverage.lines_total,
+            lines_covered: coverage.lines_covered,
+            // 10 倍の整数から作るので、JSON の数は小数第1位までの短い形になる
+            percent: coverage.percent_tenths().map(|t| t as f64 / 10.0),
+        }),
     };
     serde_json::to_string(&line).expect("数と真偽値だけを持つ値は、常に JSON にできる")
 }
@@ -332,8 +348,22 @@ pub fn deprecation_text(deprecation: &Deprecation) -> String {
 
 /// 集計を text 形式にする(末尾に改行を含む)。
 pub fn summary_text(summary: &Summary) -> String {
+    let coverage = match summary.coverage {
+        None => String::new(),
+        Some(coverage) => match coverage.percent_tenths() {
+            None => "カバレッジ: 対象の行なし\n".to_owned(),
+            Some(tenths) => format!(
+                "カバレッジ: {}.{}% ({}/{} 行)\n",
+                tenths / 10,
+                tenths % 10,
+                coverage.lines_covered,
+                coverage.lines_total
+            ),
+        },
+    };
     format!(
         "対象 {} 件: 成功 {}、失敗 {}、スキップ {}、未実行 {}\n\
+         {coverage}\
          deprecation {} 件、失敗にしなかった warning と notice {} 件\n\
          時間 {:.1} ms、ワーカー {}\n",
         summary.total,

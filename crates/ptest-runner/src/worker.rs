@@ -7,19 +7,21 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::ffi::OsString;
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command as ProcessCommand, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
 use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
@@ -48,6 +50,19 @@ pub struct WorkerConfig {
     /// 返事を待つとき、眠る前に `SPIN_LIMIT` の間スピン待ちするか。本体とワーカーの両方で
     /// スピン待ちする(ワーカーには `PTEST_SPIN` で伝える)。
     pub spin: bool,
+    /// `--coverage` の実行で、php に足すもの。`--coverage` でなければ `None`。
+    pub coverage: Option<CoverageProcess>,
+}
+
+/// `--coverage` の実行で、ワーカーを起動するときに足すもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageProcess {
+    /// ptest の拡張の読み込みの指定と、拡張の設定(`-d` に続ける `名前=値`)。php の他の設定は足さない。
+    pub settings: Vec<OsString>,
+    /// 通過記録の置き場の長さ(拡張に `ptest.records` で渡したもの)。
+    pub records: u32,
+    /// 拡張が差し替えなかったことの、実行全体の知らせ。
+    pub reports: Reports,
 }
 
 /// ワーカーとのやり取りが続けられなくなった。
@@ -66,6 +81,9 @@ pub enum WorkerError {
     Protocol(ProtocolError),
     /// 返事が、`set_deadline` で決めた時刻までに届かなかった。ワーカーは止めた。
     TimedOut,
+    /// ワーカーから届いたものを、返事として読めなかった(テストがワーカーの接続に書いたなど)。ワーカーは
+    /// すぐに止めた。`output` は、最後に出した標準出力と標準エラー出力。
+    Unreadable { output: Vec<u8> },
 }
 
 /// 終わったワーカーの出力のうち、メッセージに含める末尾の長さ(バイト)。
@@ -132,6 +150,8 @@ pub struct Worker {
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
     /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
     check_deadline: bool,
+    /// `--coverage` の実行で、wrapper かフィルタを通して読まれたファイルの知らせを受けるもの。
+    reports: Option<Reports>,
 }
 
 /// ワーカーのプロセスと、その出力。
@@ -170,7 +190,8 @@ impl Worker {
         let nonce = new_token();
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
         let expected = listener.expect(token.clone().into_bytes());
-        let mut child = Process::command(config)
+        let mut command = Process::command(config);
+        let mut child = command
             .env("PTEST_WORKER", number.to_string())
             .env("PTEST_CONNECT", listener.address().to_string())
             .env("PTEST_TOKEN", &token)
@@ -226,6 +247,7 @@ impl Worker {
             spin: config.spin,
             deadline: None,
             check_deadline: false,
+            reports: config.coverage.as_ref().map(|c| c.reports.clone()),
         })
     }
 
@@ -267,8 +289,40 @@ impl Worker {
     }
 
     /// 次の返事を待つ。ワーカーが返事をしないまま終わったら、そのことを返す。テスト1件の結果には、
-    /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。
+    /// 失敗したテストなら、標準出力から読んだそのテストの出力を添える。`--coverage` の実行で、このプロセスが
+    /// 計装済みのコードを読めなかったか、内容が違ったと拡張が報告していたら、受け取ったもの(終わったことや、
+    /// 上限時間で止めたことを含む)の代わりに `CoverageUnavailable` を返す。そのテストの結果は渡さない。
     pub fn receive(&mut self) -> Result<Reply, WorkerError> {
+        let received = self.receive_message();
+        if self.reports.is_none() {
+            return received;
+        }
+        // 読み込みの途中で拡張が php を止めたなら、ワーカーの shutdown 関数が、その fatal error を読み込みの
+        // 失敗として送ってくる
+        if let Ok(Reply::LoadFailed {
+            failure,
+            fatal: true,
+            ..
+        }) = &received
+            && let Some(message) = unavailable_in_fatal(&failure.message)
+        {
+            return Ok(Reply::CoverageUnavailable { message });
+        }
+        // 拡張が php を止める前に標準エラー出力に書いた行(このプロセスか、テストが fork した子のもの)
+        match self.coverage_unavailable() {
+            Some(message) => Ok(Reply::CoverageUnavailable { message }),
+            None => received,
+        }
+    }
+
+    /// `--coverage` の実行で、どれかのワーカー(か、テストが fork した子)の php を、計装済みのコードを使えなかった
+    /// ので拡張が止めていたら、その説明。標準エラー出力を読むスレッドが見つけたものなので、終わったワーカーの
+    /// 分は、全て読み終えてから見る。
+    pub fn coverage_unavailable(&self) -> Option<Vec<u8>> {
+        self.reports.as_ref().and_then(Reports::unavailable)
+    }
+
+    fn receive_message(&mut self) -> Result<Reply, WorkerError> {
         if self.check_deadline && self.past_deadline() {
             return Err(self.time_out());
         }
@@ -290,6 +344,10 @@ impl Worker {
             }
             let value = match read {
                 Ok(Some(value)) => value,
+                // 届いたものを読めないワーカーとは、続けてやり取りできない。終わるのを待たずに止める
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    return Err(self.process.unreadable());
+                }
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             self.process.stdout.active();
@@ -461,18 +519,42 @@ impl Stopper {
     }
 }
 
+/// php のプロセスを起動するコマンド。ワーカー、`#[Isolated]` のテストのプロセス、`--coverage` の実行の前に
+/// 計装済みコードを確かめるプロセスで共通にする。`settings` は `-d` で渡す php の設定。
+pub(crate) fn php_command(
+    php: &str,
+    root: &Path,
+    xdebug_mode: Option<&str>,
+    settings: &[OsString],
+) -> ProcessCommand {
+    let mut command = ProcessCommand::new(php);
+    for setting in settings {
+        command.arg("-d").arg(setting);
+    }
+    command.current_dir(root);
+    if let Some(mode) = xdebug_mode {
+        command.env("XDEBUG_MODE", mode);
+    }
+    command
+}
+
 impl Process {
     fn command(config: &WorkerConfig) -> ProcessCommand {
-        let mut command = ProcessCommand::new(&config.php);
+        let settings = config
+            .coverage
+            .as_ref()
+            .map_or(&[][..], |c| c.settings.as_slice());
+        let mut command = php_command(
+            &config.php,
+            &config.root,
+            config.xdebug_mode.as_deref(),
+            settings,
+        );
         command
             .arg(config.library.join(WORKER))
-            .current_dir(&config.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(mode) = &config.xdebug_mode {
-            command.env("XDEBUG_MODE", mode);
-        }
         command
     }
 
@@ -497,6 +579,14 @@ impl Process {
     }
 
     /// ワーカーが終わったときのエラー。プロセスが終わり、出力を読み終えるまで待つ。
+    fn unreadable(&mut self) -> WorkerError {
+        self.kill();
+        self.read_rest();
+        WorkerError::Unreadable {
+            output: self.tail(),
+        }
+    }
+
     fn exited(&mut self) -> WorkerError {
         // 接続が切れても、終わる途中かもしれないので少し待つ。それでも残っていれば止める
         let status = self.wait_exit(&|| false);
@@ -1232,12 +1322,39 @@ fn forward(
 ) -> JoinHandle<()> {
     let output = Arc::clone(&config.output);
     let tail = Arc::clone(tail);
+    let reports = config.coverage.as_ref().map(|c| c.reports.clone());
+    // `--coverage` の実行でだけ、拡張が書く行を取り除いて読む(そのままでは利用者に見せない)
+    let mut filter = reports.as_ref().map(|_| MarkFilter::default());
     std::thread::spawn(move || {
         let mut buffer = [0; 8192];
         loop {
             match stderr.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
-                Ok(count) => pass_outside(number, &output, &tail, &buffer[..count]),
+                Ok(count) => match filter.as_mut() {
+                    None => pass_outside(number, &output, &tail, &buffer[..count]),
+                    Some(filter) => {
+                        let (bytes, found) = filter.feed(&buffer[..count]);
+                        if let Some(reports) = &reports {
+                            for found in found {
+                                match found {
+                                    Found::Unavailable(message) => {
+                                        reports.unavailable_found(message)
+                                    }
+                                    Found::Wrapper(path) => reports.wrapper_found(path),
+                                }
+                            }
+                        }
+                        if !bytes.is_empty() {
+                            pass_outside(number, &output, &tail, &bytes);
+                        }
+                    }
+                },
+            }
+        }
+        if let Some(filter) = filter.as_mut() {
+            let rest = filter.finish();
+            if !rest.is_empty() {
+                pass_outside(number, &output, &tail, &rest);
             }
         }
     })

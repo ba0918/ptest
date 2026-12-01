@@ -66,6 +66,7 @@ impl Project {
                 ),
                 ticker: Arc::new(Ticker::start()),
                 spin: false,
+                coverage: None,
             },
             bootstrap: None,
             fail_on_warning: true,
@@ -73,6 +74,7 @@ impl Project {
             spin: Spin::Auto,
             timeout: std::time::Duration::from_secs(60),
             fail_fast: false,
+            files_done: false,
         }
     }
 }
@@ -187,6 +189,85 @@ fn no_more_workers_than_files_are_started_and_workers_running_at_once_have_diffe
     for result in &results {
         assert_eq!(result.failures, Vec::new(), "{result:?}");
     }
+}
+
+#[test]
+fn end_of_each_file_is_told_after_its_results_only_when_asked() {
+    let project = Project::new();
+    let wrapper = project.dir.path().join("php-skipping");
+    // 何も回収しない回収が1回あれば、それ以降の境界の回収を省く(A の最後の結果は持っておかれる)
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nPTEST_COLLECT_LIMITS=0:0:1 exec php \"$@\"\n",
+    )
+    .expect("ファイルを書ける");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("実行できる");
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    let jobs = || {
+        vec![
+            project.job(
+                "A",
+                "#[Test] function warm(): void { assert_true(true); }\n\
+                 #[Test] function leaves(): void { $o = new \\stdClass(); $o->self = $o; assert_true(true); }\n\
+                 #[Test] function end(): void { assert_true(true); }\n",
+                &["warm", "leaves", "end"],
+            ),
+            project.job(
+                "B",
+                "throw new \\RuntimeException('読み込めない');\n\
+                 #[Test] function t0(): void { assert_true(true); }\n\
+                 #[Test] function t1(): void { assert_true(true); }\n",
+                &["t0", "t1"],
+            ),
+            project.job("C", &body, &functions),
+        ]
+    };
+    let mut config = project.config(1);
+    config.worker.php = wrapper.to_str().expect("UTF-8").to_owned();
+    let order = |config: &PoolConfig| {
+        let mut order = Vec::new();
+        pool::run(config, jobs(), &mut |event| match event {
+            Event::Result { file, result, .. } => order.push(format!(
+                "result {file}{}",
+                if result.deferred { " held" } else { "" }
+            )),
+            Event::FileDone { file } => order.push(format!("done {file}")),
+            _ => {}
+        })
+        .expect("全て実行できる");
+        order
+    };
+
+    let without = order(&config);
+    config.files_done = true;
+    let with = order(&config);
+
+    assert_eq!(
+        without,
+        [
+            "result 0",
+            "result 0 held",
+            "result 0 held",
+            "result 1",
+            "result 1",
+            "result 2"
+        ]
+    );
+    assert_eq!(
+        with,
+        [
+            "result 0",
+            "result 0 held",
+            "result 0 held",
+            "done 0",
+            "result 1",
+            "result 1",
+            "done 1",
+            "result 2",
+            "done 2"
+        ]
+    );
 }
 
 #[test]

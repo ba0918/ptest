@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
+use ptest_core::coverage::CoveragePlan;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{Location, Problem, ProblemKind, bytes_text, path_text};
 
-use crate::library;
+use crate::coverage::{self, Reports, Setup};
+use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
-use crate::pool::{self, Event, FileJob, JobTest, PoolConfig, Running, StopReason, Stopped};
+use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
 use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
+use crate::saving::Saving;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -98,6 +101,35 @@ pub struct Summary {
     pub workers: usize,
     /// テストの境界の循環参照の回収を、一度でも省いたか。
     pub collections_skipped: bool,
+    /// `--coverage` の実行の行カバレッジ。`--coverage` でなければ `None`。
+    pub coverage: Option<CoverageSummary>,
+}
+
+/// 行カバレッジ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverageSummary {
+    /// `sources` の計装の対象のファイルの、通過記録を置いた行の数。
+    pub lines_total: u64,
+    /// そのうち、テストの実行中に通った行の数。
+    pub lines_covered: u64,
+}
+
+impl CoverageSummary {
+    /// 割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、小数第1位
+    /// までを整数で表したもの)。全ての行か、1行も通っていないときだけ 100.0 と 0.0 にし、そうでなければ
+    /// 99.9 と 0.1 に留める。分母が 0 なら `None`。
+    pub fn percent_tenths(&self) -> Option<u64> {
+        let total = u128::from(self.lines_total);
+        if total == 0 {
+            return None;
+        }
+        let covered = u128::from(self.lines_covered);
+        let tenths = ((covered * 2000 + total) / (2 * total)).clamp(
+            u128::from(covered > 0),
+            if covered < total { 999 } else { 1000 },
+        );
+        u64::try_from(tenths).ok()
+    }
 }
 
 /// 結果の受け取り手。起きた順に呼ばれる。
@@ -115,10 +147,17 @@ pub struct RunOptions<'a> {
     /// 設定の `php` に問い合わせて分かったこと。
     pub php: &'a PhpFacts,
     pub workers: NonZeroUsize,
+    /// `--coverage` の実行で、テストの前の準備(計装済みコードの片付けと構文の確認)に同時に使うスレッドと
+    /// php の数。ワーカーの数ではなく、CPU のコアの数にする。
+    pub preparation: NonZeroUsize,
     /// 失敗の結果を1件受け取ったら、新しいテストを始めないか(`--fail-fast`)。
     pub fail_fast: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。
     pub output: Arc<dyn OutputSink>,
+    /// `--coverage` の実行で計装するもの。`--coverage` でなければ `None`。
+    pub coverage: Option<&'a CoveragePlan>,
+    /// `--coverage` の実行で、ワーカーに ptest の拡張の読み込みの指定(`-d extension=ptest`)を足すか。
+    pub load_extension: bool,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -141,6 +180,8 @@ pub fn run(
         cases_from: Vec::new(),
         skipping_told: false,
         output: Arc::clone(&options.output),
+        saving: None,
+        save_failed: None,
         bootstrap: options
             .config
             .bootstrap
@@ -185,21 +226,49 @@ pub fn run(
             tests: tests.into_iter().map(|(_, t)| t).collect(),
         });
     }
+    // 実行するテストが無くても、集計に出す分母のために準備する
+    let coverage = match options.coverage {
+        Some(plan) => {
+            let prepared = coverage::prepare(&Setup {
+                root: options.root,
+                plan,
+                php: &options.config.php,
+                load_extension: options.load_extension,
+                processes: options.preparation.get(),
+            })?;
+            state.saving = Some(
+                Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
+                    Problem::new(
+                        ProblemKind::Internal,
+                        format!(
+                            "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                        ),
+                        Vec::new(),
+                    )
+                })?,
+            );
+            Some(prepared.process)
+        }
+        None => None,
+    };
     let workers = if jobs.is_empty() {
         0
     } else {
         let library = library::export(options.root).map_err(|e| e.problem())?;
+        // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
+        let xdebug_mode = worker_xdebug_mode(&options.php.xdebug_modes);
+        let reports = coverage.as_ref().map(|c| c.reports.clone());
         let config = PoolConfig {
             worker: WorkerConfig {
                 php: options.config.php.clone(),
                 root: options.root.to_path_buf(),
                 library,
                 output: Arc::clone(&options.output),
-                // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
-                xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
+                xdebug_mode,
                 ticker: Arc::new(Ticker::start()),
                 // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
                 spin: false,
+                coverage,
             },
             bootstrap: options
                 .config
@@ -211,11 +280,53 @@ pub fn run(
             spin: options.config.spin,
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
+            files_done: options.coverage.is_some(),
         };
-        pool::run(&config, jobs, &mut |event| {
+        let ran = pool::run_until(&config, jobs, &mut |event| {
             state.on_event(&job_files, event)
         })
-        .map_err(|stopped| state.stopped_problem(&job_files, &stopped))?
+        .map_err(|stopped| match stopped.reason {
+            StopReason::Requested => state
+                .save_failed
+                .take()
+                .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
+            _ => state.stopped_problem(&job_files, &stopped),
+        });
+        // 実行を中止するときも、それまでに結果が出たテストの分は保存する
+        let saved = match state.saving.as_mut() {
+            Some(saving) => match saving.finish() {
+                Err((test_file, error)) => Err(save_problem(&test_file, &error)),
+                Ok(()) => saving.forget_removed().map_err(|error| {
+                    Problem::new(
+                        ProblemKind::Internal,
+                        format!(
+                            "無くなったテストファイルのカバレッジを消せません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                        ),
+                        Vec::new(),
+                    )
+                }),
+            },
+            None => Ok(()),
+        };
+        if let Some(reports) = &reports {
+            tell_skipped(reports, &paths, options.output.as_ref());
+            // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
+            if ran.is_ok()
+                && let Some(message) = reports.unavailable()
+            {
+                return Err(Problem::new(
+                    ProblemKind::Internal,
+                    format!(
+                        "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。",
+                        bytes_text(&paths.relative_in(&message))
+                    ),
+                    Vec::new(),
+                ));
+            }
+        }
+        let workers = ran?;
+        saved?;
+        workers
     };
     // `--fail-fast` では、失敗を受け取ったら止まる
     if state.failed == 0 {
@@ -240,10 +351,30 @@ pub fn run(
         },
         deprecations: state.deprecations,
         warnings: state.warnings,
-        duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+        // `--coverage` では、テストの前に行った計装の時間も含める(計装済みコードの確認は、この中で行う)
+        duration_ms: match options.coverage {
+            Some(plan) => (started.elapsed() + plan.took).as_secs_f64() * 1000.0,
+            None => started.elapsed().as_secs_f64() * 1000.0,
+        },
         workers,
         collections_skipped: state.skipping_told,
+        coverage: state.saving.as_ref().map(Saving::summary),
     })
+}
+
+/// 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれて、計装されないまま実行されていたら、
+/// そのことを標準エラー出力に1行出す(実行ごとに1回)。
+fn tell_skipped(reports: &Reports, paths: &Paths, output: &dyn OutputSink) {
+    let Some(file) = reports.wrapper() else {
+        return;
+    };
+    let line = format!(
+        "ptest: 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読み込まれたので、\
+         計装されないまま実行されました(最初に見つけたファイル: {})。そのファイルで通った行は、\
+         カバレッジに入りません\n",
+        path_text(&paths.display(&file))
+    );
+    output.write(0, line.as_bytes());
 }
 
 fn absolute(root: &Path, path: &Path) -> PathBuf {
@@ -295,9 +426,35 @@ struct State<'a> {
     output: Arc<dyn OutputSink>,
     /// 準備ファイル(出力に使う形)。
     bootstrap: Option<PathBuf>,
+    /// `--coverage` の実行で、テスト単位のカバレッジを保存するもの。
+    saving: Option<Saving<'a>>,
+    /// カバレッジを保存できずに実行を中止するときの問題。
+    save_failed: Option<Problem>,
+}
+
+/// テストファイル `test_file` のカバレッジを保存できなかったので、実行を中止する問題。
+fn save_problem(test_file: &Path, error: &std::io::Error) -> Problem {
+    Problem::new(
+        ProblemKind::Internal,
+        format!(
+            "テストファイル {} のカバレッジを保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。",
+            path_text(test_file)
+        ),
+        Vec::new(),
+    )
 }
 
 type JobFiles<'a> = [(&'a RunFile, Vec<usize>)];
+
+/// ワーカーに渡したファイルとテストの位置から、元のファイルとテスト。
+fn job_target<'b>(
+    job_files: &'b JobFiles<'_>,
+    file: usize,
+    test: usize,
+) -> (&'b RunFile, &'b RunTest) {
+    let (run_file, indexes) = &job_files[file];
+    (run_file, &run_file.tests[indexes[test]])
+}
 
 impl State<'_> {
     fn report_skipped(&mut self, file: &RunFile, test: &RunTest) {
@@ -333,8 +490,7 @@ impl State<'_> {
         file: usize,
         test: usize,
     ) -> (&'b RunFile, &'b RunTest) {
-        let (run_file, indexes) = &job_files[file];
-        (run_file, &run_file.tests[indexes[test]])
+        job_target(job_files, file, test)
     }
 
     /// 実行中のテストの、組を含む ID。
@@ -363,7 +519,7 @@ impl State<'_> {
         }
     }
 
-    fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) {
+    fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) -> Flow {
         match event {
             Event::Skipped { file, test } => {
                 let (run_file, run_test) = self.target(job_files, file, test);
@@ -371,6 +527,10 @@ impl State<'_> {
             }
             Event::Cases { file, test, labels } => {
                 let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
+                if let Some(saving) = self.saving.as_mut() {
+                    let (run_file, run_test) = job_target(job_files, file, test);
+                    saving.cases(file, &run_file.path, &run_test.id, &labels);
+                }
                 // 1件と数えていたテストを、組の数で数え直す
                 self.total = self.total - 1 + labels.len();
                 self.cases_from.push((file, test, labels));
@@ -407,7 +567,10 @@ impl State<'_> {
                     );
                     self.output.write(worker, line.as_bytes());
                 }
-                let (run_file, run_test) = self.target(job_files, file, test);
+                let (run_file, run_test) = job_target(job_files, file, test);
+                if let Some(saving) = self.saving.as_mut() {
+                    saving.result(file, &run_file.path, run_test, id.clone(), &result);
+                }
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
                 match outcome.status {
                     Status::Passed => self.passed += 1,
@@ -433,7 +596,16 @@ impl State<'_> {
                     self.reporter.deprecation(&deprecation);
                 }
             },
+            Event::FileDone { file } => {
+                if let Some(saving) = self.saving.as_mut()
+                    && let Err((test_file, error)) = saving.file_done(file)
+                {
+                    self.save_failed = Some(save_problem(&test_file, &error));
+                    return Flow::Stop;
+                }
+            }
         }
+        Flow::Continue
     }
 
     fn outcome(
@@ -501,6 +673,10 @@ impl State<'_> {
                     output.clone(),
                 )
             }
+            StopReason::Worker(WorkerError::Unreadable { output }) => (
+                format!("php ワーカー {worker} の返事を読めなかったので、止めました。{during}"),
+                output.clone(),
+            ),
             StopReason::Worker(WorkerError::Spawn(error)) => (
                 format!(
                     "php ワーカーを起動できません({error})。ptest.toml の php を確認してください。"
@@ -546,9 +722,20 @@ impl State<'_> {
                 format!("{}。{during}", bytes_text(message)),
                 stopped.output.clone().unwrap_or_default(),
             ),
+            // 中止を求めたときは、その理由を先に覚えているので、ここには来ない
+            StopReason::Requested => ("実行を中止しました。".to_owned(), Vec::new()),
             StopReason::Unexpected(reply) => (
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
                 stopped.output.clone().unwrap_or_default(),
+            ),
+            StopReason::Coverage(message) => (
+                format!(
+                    "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",
+                    bytes_text(&self.paths.relative_in(message))
+                ),
+                // 拡張が php を止めたときの fatal error の内容は、説明に書いたこと(元のファイル)と同じで、出力に
+                // 使う形にしていないパスを含むので添えない(標準エラー出力には出ている)
+                Vec::new(),
             ),
         };
         let mut problem = Problem::new(kind, reason, locations);
@@ -560,4 +747,25 @@ impl State<'_> {
 fn nanos_to_ms(nanos: u64) -> f64 {
     // f64 の仮数(53 ビット)を超えるのは約 104 日より長い実行時間だけで、表示の精度は足りる
     nanos as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tenths(lines_covered: u64, lines_total: u64) -> Option<u64> {
+        CoverageSummary {
+            lines_total,
+            lines_covered,
+        }
+        .percent_tenths()
+    }
+
+    #[test]
+    fn percent_shows_all_or_none_only_when_it_is_exactly_so() {
+        assert_eq!(tenths(1999, 2000), Some(999));
+        assert_eq!(tenths(1, 2001), Some(1));
+        assert_eq!(tenths(2000, 2000), Some(1000));
+        assert_eq!(tenths(0, 5), Some(0));
+    }
 }
