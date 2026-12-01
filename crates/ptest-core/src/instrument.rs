@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::io;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
@@ -161,7 +162,38 @@ pub fn with_instrumenter<T: Send>(work: impl FnOnce(&Instrumenter) -> T + Send) 
     })
 }
 
-/// 計装するもの。[`with_instrumenter`] のスレッドの上でだけ作られ、ほかのスレッドには渡せないので、
+/// 解析に十分なスタックを持つスレッドを `count` 個作り、それぞれの上で `work` を同時に実行する。結果は
+/// スレッドを作った順。
+pub fn with_instrumenters<T: Send>(
+    count: NonZeroUsize,
+    work: impl Fn(&Instrumenter) -> T + Sync,
+) -> io::Result<Vec<T>> {
+    std::thread::scope(|scope| {
+        let work = &work;
+        let mut workers = Vec::with_capacity(count.get());
+        for _ in 0..count.get() {
+            workers.push(
+                std::thread::Builder::new()
+                    .stack_size(PARSE_STACK_BYTES)
+                    .spawn_scoped(scope, move || {
+                        work(&Instrumenter {
+                            on_parse_thread: PhantomData,
+                        })
+                    })?,
+            );
+        }
+        Ok(workers
+            .into_iter()
+            .map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect())
+    })
+}
+
+/// 計装するもの。[`with_instrumenter`] か [`with_instrumenters`] のスレッドの上でだけ作られ、ほかのスレッドには渡せないので、
 /// 解析のスタックが足りることが型で保証される。
 pub struct Instrumenter {
     on_parse_thread: PhantomData<*const ()>,

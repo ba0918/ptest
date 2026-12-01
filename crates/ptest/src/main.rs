@@ -80,6 +80,7 @@ fn run_run(args: &RunArgs) -> ExitCode {
     let plan = match ptest_core::plan_run(
         &root,
         cpu_count(),
+        args.workers,
         &args.paths,
         args.filter.as_deref(),
         args.coverage,

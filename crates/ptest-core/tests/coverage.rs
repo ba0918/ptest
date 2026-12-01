@@ -50,7 +50,7 @@ fn cpus() -> NonZeroUsize {
 }
 
 fn targets(root: &Path) -> Vec<Target> {
-    match plan_run(root, cpus(), &[], None, true) {
+    match plan_run(root, cpus(), None, &[], None, true) {
         Ok(plan) => plan.coverage.expect("--coverage の計画がある").targets,
         Err(problems) => panic!("実行前のエラーは無い: {problems:?}"),
     }
@@ -64,7 +64,7 @@ fn target_paths(root: &Path) -> Vec<String> {
 }
 
 fn problems(root: &Path) -> Vec<Problem> {
-    match plan_run(root, cpus(), &[], None, true) {
+    match plan_run(root, cpus(), None, &[], None, true) {
         Ok(_) => panic!("実行前のエラーになる"),
         Err(problems) => problems,
     }
@@ -76,7 +76,7 @@ const FUNCTION: &str = "<?php\nfunction f(): int {\n    return 1;\n}\n";
 fn missing_sources_directory_is_a_config_error_only_with_coverage() {
     let dir = project();
 
-    let without = plan_run(dir.path(), cpus(), &[], None, false);
+    let without = plan_run(dir.path(), cpus(), None, &[], None, false);
     let with = problems(dir.path());
 
     assert!(without.is_ok(), "{:?}", without.err());
@@ -145,7 +145,7 @@ fn extension_that_php_cannot_use_is_reported_with_the_syntax_errors_of_the_sourc
     );
     write(dir.path(), "src/broken.php", "<?php\n$a = ;\n");
 
-    let without = plan_run(dir.path(), cpus(), &[], None, false);
+    let without = plan_run(dir.path(), cpus(), None, &[], None, false);
     let found = problems(dir.path());
 
     assert!(without.is_ok(), "{:?}", without.err());
@@ -337,6 +337,57 @@ fn syntax_errors_of_the_sources_are_reported_with_the_other_errors_of_the_tests(
             PathBuf::from("tests/broken.php")
         ]
     );
+}
+
+/// `src/` の下に、行数と書き方の違うソースを `count` 個書く。`broken` なら、解析できないファイルと、読めない
+/// ファイルと、開始タグの無いファイルを混ぜる。
+fn many_sources(root: &Path, count: usize, broken: bool) {
+    for i in 0..count {
+        let statements: String = (0..i % 37).map(|n| format!("    $x{n} = {n};\n")).collect();
+        let text = match i % 50 {
+            7 if broken => "<?php\nfunction f( {\n".to_owned(),
+            13 => "テンプレートだけ\n".to_owned(),
+            _ => format!(
+                "<?php\nnamespace N{i};\n\nfunction f(): int\n{{\n{statements}    return {i};\n}}\n\nfinal class C\n{{\n    public function m(): int\n    {{\n        return \\array_sum([{i}, 1]);\n    }}\n}}\n"
+            ),
+        };
+        write(root, &format!("src/d{}/f{i}.php", i % 9), text);
+    }
+}
+
+#[test]
+fn instrumenting_on_several_threads_gives_the_same_plan_and_problems_as_on_one() {
+    for broken in [false, true] {
+        let dir = project();
+        many_sources(dir.path(), 400, broken);
+        let _unlock = broken.then(|| {
+            let locked = dir.path().join("src/d1/f100.php");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            Readable(locked)
+        });
+        let plans: Vec<_> = [1, 8]
+            .iter()
+            .map(|workers| {
+                config(dir.path(), &format!("workers = {workers}\n"));
+                plan_run(dir.path(), cpus(), None, &[], None, true)
+                    .map(|plan| plan.coverage.expect("--coverage の計画がある").targets)
+            })
+            .collect();
+
+        match (&plans[0], &plans[1]) {
+            (Ok(one), Ok(several)) => {
+                assert!(!broken);
+                assert_eq!(one.len(), 392);
+                assert!(one == several, "計装の結果が違う");
+            }
+            (Err(one), Err(several)) => {
+                assert!(broken);
+                assert_eq!(one.len(), 9, "{one:?}");
+                assert_eq!(one, several);
+            }
+            _ => panic!("1つと複数のスレッドで、計画の成否が違う"),
+        }
+    }
 }
 
 #[test]

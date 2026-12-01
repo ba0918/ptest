@@ -2,14 +2,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::files::{SourceFile, php_files, resolve};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
-use crate::instrument::{FileKeys, InstrumentError, KeySpace, line_count, with_instrumenter};
+use crate::instrument::{
+    FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count, with_instrumenters,
+};
 use crate::php_version::SyntaxVersion;
 use crate::problem::{Problem, ProblemKind};
 
@@ -107,11 +112,15 @@ impl Fingerprint {
 /// `config.sources` 以下の `.php` ファイルのうち、テストファイル(`discovery` で見つけたもの)、準備ファイル、
 /// ルートの `vendor/` と `.ptest/` 以下を除いたものを、`syntax` の構文で計装する。開始タグが1つも無い
 /// ファイルは除く。解析できないファイルと読めないディレクトリは、構文エラーとして返す。
+///
+/// 読むのと計装は、`threads` 個までのスレッドで分け合う。キーの範囲はファイルの順に予約し、結果も問題も
+/// ファイルの順に並べるので、スレッドの数によらず同じ計画になる。
 pub fn plan(
     root: &Path,
     config: &Config,
     discovery: &Discovery,
     syntax: SyntaxVersion,
+    threads: NonZeroUsize,
 ) -> Result<CoveragePlan, Vec<Problem>> {
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
@@ -122,57 +131,66 @@ pub fn plan(
         .map(walk_problem)
         .collect();
     let files: Vec<SourceFile> = files.into_iter().filter(|f| !excluded.file(f)).collect();
-    let instrumented = with_instrumenter(|instrumenter| {
-        let mut space = KeySpace::new();
-        let mut targets = Vec::new();
-        let mut problems = Vec::new();
-        for file in files {
-            match read(&file) {
-                Read::Source(bytes) => {
-                    // 開始タグが無ければ、ファイル全体が PHP のコードの外の文字で、実行可能な行が無い
-                    if !bytes.windows(2).any(|w| w == b"<?") {
-                        continue;
-                    }
-                    let keys = match space.reserve(line_count(&bytes)) {
-                        Ok(keys) => keys,
-                        Err(_) => {
-                            problems.push(too_many_lines(&file));
-                            continue;
-                        }
-                    };
-                    match instrumenter.instrument(&bytes, syntax, &keys) {
-                        Ok(result) => targets.push(Target {
-                            path: file.path,
-                            real: file.real,
-                            original: Fingerprint::of(&bytes),
-                            code: result.source,
-                            lines: result.lines,
-                            keys,
-                        }),
-                        Err(InstrumentError::Syntax(error)) => {
-                            problems.extend(content_problem(&DiscoveredFile {
-                                file,
-                                content: FileContent::Syntax(error),
-                            }));
-                        }
-                        Err(InstrumentError::KeyRange { .. }) => {
-                            problems.push(too_many_lines(&file));
-                        }
-                        Err(InstrumentError::Thread(error)) => {
-                            problems.push(thread_problem(&error));
-                        }
-                    }
-                }
-                Read::Failed(content) => {
-                    problems.extend(content_problem(&DiscoveredFile { file, content }));
-                }
+    let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
+    let contents = on_threads(threads, files.len(), |_, index| read(&files[index]))
+        .map_err(thread_problems)?;
+    let mut space = KeySpace::new();
+    let steps: Vec<Step> = contents
+        .into_iter()
+        .map(|content| match content {
+            Read::Failed(content) => Step::Failed(content),
+            // 開始タグが無ければ、ファイル全体が PHP のコードの外の文字で、実行可能な行が無い
+            Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip,
+            Read::Source(bytes) => match space.reserve(line_count(&bytes)) {
+                Ok(keys) => Step::Instrument(bytes, keys),
+                Err(_) => Step::TooManyLines,
+            },
+        })
+        .collect();
+    let outcomes = on_threads(threads, steps.len(), |instrumenter, index| {
+        match &steps[index] {
+            Step::Skip => Outcome::Skip,
+            Step::Failed(content) => Outcome::Failed(content.clone()),
+            Step::TooManyLines => Outcome::TooManyLines,
+            Step::Instrument(bytes, keys) => Outcome::Instrumented(
+                instrumenter
+                    .instrument(bytes, syntax, keys)
+                    .map(|result| (result, Fingerprint::of(bytes), *keys)),
+            ),
+        }
+    })
+    .map_err(thread_problems)?;
+    drop(steps);
+    let mut targets = Vec::new();
+    for (file, outcome) in files.into_iter().zip(outcomes) {
+        match outcome {
+            Outcome::Skip => {}
+            Outcome::Failed(content) => {
+                problems.extend(content_problem(&DiscoveredFile { file, content }));
+            }
+            Outcome::TooManyLines
+            | Outcome::Instrumented(Err(InstrumentError::KeyRange { .. })) => {
+                problems.push(too_many_lines(&file));
+            }
+            Outcome::Instrumented(Ok((result, original, keys))) => targets.push(Target {
+                path: file.path,
+                real: file.real,
+                original,
+                code: result.source,
+                lines: result.lines,
+                keys,
+            }),
+            Outcome::Instrumented(Err(InstrumentError::Syntax(error))) => {
+                problems.extend(content_problem(&DiscoveredFile {
+                    file,
+                    content: FileContent::Syntax(error),
+                }));
+            }
+            Outcome::Instrumented(Err(InstrumentError::Thread(error))) => {
+                problems.push(thread_problem(&error));
             }
         }
-        (targets, problems)
-    });
-    let (targets, found) =
-        instrumented.map_err(|error| vec![thread_problem(&error.to_string())])?;
-    problems.extend(found);
+    }
     if problems.is_empty() {
         Ok(CoveragePlan {
             targets,
@@ -232,6 +250,50 @@ enum Read {
     Source(Vec<u8>),
     /// 読めないか、パスが UTF-8 として正しくない。
     Failed(FileContent),
+}
+
+/// 読んだファイル1つを、どう扱うか(キーの範囲を予約した後)。
+enum Step {
+    /// 開始タグが無い。
+    Skip,
+    Failed(FileContent),
+    /// キーの範囲が足りない。
+    TooManyLines,
+    /// 元の内容と、予約したキーの範囲。
+    Instrument(Vec<u8>, FileKeys),
+}
+
+/// ファイル1つを計装した結果。
+enum Outcome {
+    Skip,
+    Failed(FileContent),
+    TooManyLines,
+    /// 計装の結果と、元の内容の指紋と、キーの範囲。
+    Instrumented(Result<(Instrumented, Fingerprint, FileKeys), InstrumentError>),
+}
+
+/// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。解析に十分なスタックを持つスレッドを
+/// `threads` 個まで作り、残っている位置を順に取り合う(どのスレッドがどの位置を行っても、結果の順は同じ)。
+fn on_threads<R: Send>(
+    threads: NonZeroUsize,
+    count: usize,
+    work: impl Fn(&Instrumenter, usize) -> R + Sync,
+) -> io::Result<Vec<R>> {
+    let next = AtomicUsize::new(0);
+    let threads = NonZeroUsize::new(threads.get().min(count)).unwrap_or(NonZeroUsize::MIN);
+    let parts = with_instrumenters(threads, |instrumenter| {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= count {
+                break done;
+            }
+            done.push((index, work(instrumenter, index)));
+        }
+    })?;
+    let mut all: Vec<(usize, R)> = parts.into_iter().flatten().collect();
+    all.sort_unstable_by_key(|(index, _)| *index);
+    Ok(all.into_iter().map(|(_, result)| result).collect())
 }
 
 /// ファイルの中身を読む。

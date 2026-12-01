@@ -55,14 +55,17 @@ pub struct RunPlan {
 /// `ptest run` の対象のファイルを求める。実行前のエラーは `ptest list` と同じ判定に、`ptest run`
 /// だけの判定を加える。`coverage`(`--coverage`)なら、`sources` のディレクトリが無いことと、計装の
 /// 対象のファイルが解析できないことと、設定の `php` で ptest の拡張を使えないことも、実行前のエラーにする。
+/// 計装は、ワーカーの数(`workers` は `--workers`、無ければ設定の `workers`)までのスレッドで行う。
 pub fn plan_run(
     root: &Path,
     cpu_count: NonZeroUsize,
+    workers: Option<NonZeroUsize>,
     paths: &[PathBuf],
     filter: Option<&str>,
     coverage: bool,
 ) -> Result<RunPlan, Vec<Problem>> {
     let config = config::load_for(root, cpu_count, coverage)?;
+    let threads = workers.unwrap_or(config.workers);
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
     let checked = check::check_for_run(
@@ -71,7 +74,7 @@ pub fn plan_run(
         &discovery,
         &Selection { paths, filter },
     );
-    let planned = coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax));
+    let planned = coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, threads));
     let extension = coverage.then(|| extension::check(&config.php, root));
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
