@@ -480,6 +480,14 @@ pub fn mutant_text(mutant: &MutantLine) -> String {
         mutant.replacement,
         mutant.tests_total
     );
+    if !mutant.tests.is_empty() {
+        let more = if mutant.tests_total > mutant.tests.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        text.push_str(&format!(" ({}{more})", mutant.tests.join(", ")));
+    }
     if mutant.also_in_load {
         text.push_str(", also run while loading");
     }

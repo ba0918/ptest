@@ -1233,6 +1233,8 @@ fn text_output_shows_the_survived_mutant_the_test_failed_alone_and_the_counts() 
     assert_eq!(text.code, Some(1), "{}{}", text.stdout, text.stderr);
     assert!(text.stdout.contains(&id), "{}", text.stdout);
     assert!(text.stdout.contains("T\\Text\\broken"), "{}", text.stdout);
+    // その行を通るテストの ID(JSONL の `tests` と同じ内容)
+    assert!(text.stdout.contains("T\\Text\\adds"), "{}", text.stdout);
     assert!(text.stdout.contains("survived 1"), "{}", text.stdout);
 }
 
