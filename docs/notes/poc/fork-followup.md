@@ -8,9 +8,10 @@
 
 ## 結論
 
-- 読み込みだけの fork 方式は、新プロセス方式と、5回とも 394件全部で判定(killed / survived と、その内訳)が一致した。不一致は 0件。ウォームアップ済みの fork 方式は、これまでと同じ 4件(160、161、162、563)が5回とも一致しなかった。
+- 読み込みだけの fork 方式は、新プロセス方式と、5回とも 394件全部で判定(killed / survived と、その内訳)が一致した。不一致は 0件。上限と OPcache の3つの組み合わせの全てで同じだった。ウォームアップ済みの fork 方式は、これまでと同じ 4件(160、161、162、563)が5回とも一致しなかった。
 - 上限を短くしても、判定が変わった mutant は無かった(3方式とも、5回とも、内訳まで同じ)。タイムアウトは同じ 8件のまま。
-- 読み込みだけの fork 方式の時間は、新プロセス方式に対して、全件の合計で 0.627 倍(短い上限)、0.826 倍(元の上限)。タイムアウトの 8件を除くと 0.449 倍。仕様の閾値(半分以下)は、全件の合計では満たさず、タイムアウトを除いた値では満たした。
+- 読み込みだけの fork 方式の時間は、OPcache ありの新プロセス方式に対して、全件の合計で 0.627 倍(短い上限)、0.826 倍(元の上限)。タイムアウトの 8件を除くと 0.449 倍(短い上限)。
+- 仕様の閾値(新プロセス方式の半分以下)を満たしたのは、OPcache ありで、タイムアウトを除いた値だけだった。製品の php ワーカーと同じ OPcache なしの条件では、全件の合計で 0.766 倍、タイムアウトを除いて 0.619 倍で、どちらも満たさない。
 - OPcache を無効にすると、新プロセス方式は速くなり(全件の合計で 0.836 倍、タイムアウトを除いて 0.758 倍)、読み込みだけの fork 方式はほぼ変わらなかった。そのため、OPcache なしどうしで比べた倍率は 0.766 倍(タイムアウトを除いて 0.619 倍)に縮まる。
 
 ## 計測の条件
@@ -31,9 +32,11 @@ OPcache あり  php -n -d opcache.enable=1 -d opcache.enable_cli=1 -d extension=
 OPcache なし  php -n -d opcache.enable=1 -d opcache.enable_cli=0 -d extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so -d extension=<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so
 ```
 
-それぞれ `poc/bin/php-cmd fork` と `poc/bin/php-cmd fork-noopcache` が出力する。OPcache なしの php で `opcache_get_status()` が false を返す(OPcache が動いていない)ことを確かめた。
+それぞれ `poc/bin/php-cmd fork` と `poc/bin/php-cmd fork-noopcache` が出力する。OPcache なしの php で `var_dump(opcache_get_status(false))` が `bool(false)`(OPcache が動いていない)を出力することを確かめた。
 
 ### 方式と上限
+
+この文書と生データでは、条件を「上限/方式」の名前で呼ぶ。long は元の上限、short は短い上限、short_noopcache は短い上限で OPcache なし。new_process は新プロセス方式、fork_warm はウォームアップ済み(テスト一式を1回実行し終えた状態)の fork 方式、fork_loadonly は読み込みだけの fork 方式を指す。
 
 | 条件の名前 | 方式 | 上限 | 止め方 | php |
 |---|---|---|---|---|
@@ -101,6 +104,13 @@ bin/h2-followup-run --runs 1 --only 160,388,364      # 一部の mutant だけ(r
 | long/new_process と short/new_process | 0件 |
 | long/fork_warm と short/fork_warm | 0件 |
 | long/fork_loadonly と short/fork_loadonly | 0件 |
+
+### OPcache を無効にしたことによる判定の変化
+
+同じく、短い上限の OPcache ありと OPcache なしを比べた。
+
+| 比べたもの | 判定が変わった mutant |
+|---|---|
 | short/new_process と short_noopcache/new_process | 0件 |
 | short/fork_loadonly と short_noopcache/fork_loadonly | 0件 |
 
@@ -148,6 +158,7 @@ fork 方式の親の起動と読み込み(5回の中央値。親は回ごとに1
 
 - 不一致の 4件で、新プロセス方式と読み込みだけの fork 方式は同じメッセージで失敗した。160 は `BigInteger::zero(): Return value must be of type Brick\Math\BigInteger, null returned`、563 は `CalculatorRegistry::get(): Return value must be of type ...`。ウォームアップ済みの fork 方式では survived だった。
 - 読み込みだけの fork 方式の親は、全ての対象ファイルを `require` したが、テストは実行していない。
+- OPcache なしの基準時間を参考として別に測ると、テスト一式の合計が 0.109 秒から 0.130 秒になった(重いテストが 0.108 秒から 0.129 秒)。上限には OPcache ありの基準時間を使ったので、OPcache なしの条件では上限に対する余裕が少し減っているが、判定は変わらなかった。
 
 これは、レポートの「不一致の原因として観察できたこと」(4件はどれも、一度作った値を覚えておく処理の `=== null` を `!==` に置き換えた mutant で、関数内の static 変数と静的プロパティにウォームアップで値が入る)と合う。ファイルを読み込むだけでは static 変数と静的プロパティに値が入らないので、読み込みだけの親から fork した子は、新しいプロセスと同じ状態でテストを始める。
 
@@ -155,7 +166,6 @@ fork 方式の親の起動と読み込み(5回の中央値。親は回ごとに1
 
 - 読み込みだけの fork 方式が判定を新プロセス方式と揃えられるのは、対象コードがファイルの読み込みだけで状態を作らない場合に限られると考える。ファイルの最上位で関数を呼んだり静的プロパティに代入したりするコードがあると、読み込みの時点で状態ができうる。brick/math 以外のコードでは確かめていない。
 - OPcache なしで新プロセス方式が速くなったのは、プロセスごとに OPcache の共有メモリを用意する費用が、394回の起動で積み重なったためと考える。OPcache の初期化の時間を、単独では測っていない。読み込みだけの fork 方式の親の読み込みが OPcache なしで速かった(0.0169 秒 → 0.0090 秒)ことも、同じ理由と考える。
-- OPcache なしの基準時間は参考として別に測り、テスト一式の合計が 0.109 秒から 0.130 秒になった(重いテストが 0.108 秒から 0.129 秒)。上限には OPcache ありの基準時間を使ったので、OPcache なしの条件では上限に対する余裕が少し減っている。それでも判定は変わらなかった。
 - 短い上限でも判定が変わらなかったのは、brick/math のテストが、重いテスト1件を除いて 1ミリ秒未満で終わり、0.1 秒の余裕に対して十分短いためと考える。テストが上限の近くまでかかるコードでは、短い上限で判定が変わりうる。
 
 ## 仮の答え
