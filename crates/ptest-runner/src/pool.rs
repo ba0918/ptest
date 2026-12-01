@@ -1788,6 +1788,7 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn listed(selected: &[usize]) -> CasesRequest {
         CasesRequest::Listed {
@@ -2083,13 +2084,15 @@ mod tests {
         assert!(exit_status_text(None).contains("止めました"));
     }
 
-    /// `dir` に、テスト関数 `t`(30 秒眠ってから成功する)を持つテストファイル `name` を書き、その実行の
-    /// 内容を返す。
+    /// `dir` に、テスト関数 `t`(`dir` にファイル `{name}.started` を書き、30 秒眠ってから成功する)を
+    /// 持つテストファイル `name` を書き、その実行の内容を返す。
     fn sleeping_job(dir: &Path, name: &str) -> FileJob {
         let file = dir.join(format!("{name}.php"));
         std::fs::write(
             &file,
-            format!("<?php\nnamespace {name};\nuse Ptest\\Test;\n#[Test] function t(): void {{ sleep(30); }}\n"),
+            format!(
+                "<?php\nnamespace {name};\nuse Ptest\\Test;\n#[Test] function t(): void {{ file_put_contents(__DIR__ . '/{name}.started', ''); sleep(30); }}\n"
+            ),
         )
         .expect("ファイルを書ける");
         FileJob {
@@ -2179,18 +2182,24 @@ mod tests {
         std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
         std::fs::set_permissions(&php, permissions).expect("実行できるようにできる");
         let jobs = vec![sleeping_job(dir.path(), "A"), sleeping_job(dir.path(), "B")];
-        // ワーカー 1 の php が起動してから、ワーカー 2 のスレッドを作れなかったことにする
+        // ワーカー 1 がテスト A を実行している途中で、ワーカー 2 のスレッドを作れなかったことにする。
+        // php の起動を待つだけでは、ワーカー 1 はまだ接続を待っていて、実行中のテストを止める処理を
+        // 通らない。ここで panic すると、ワーカー 1 がテストを眠り終えるまで終わらないので、待ちきれ
+        // なくてもスレッドを作れなかったことにし、後で失敗にする
+        let marker = dir.path().join("A.started");
+        let running = Cell::new(false);
         let may_spawn = |number: usize| {
             if number == 1 {
                 return true;
             }
             for _ in 0..1000 {
-                if std::fs::read_to_string(&pids).is_ok_and(|text| text.ends_with('\n')) {
-                    return false;
+                if marker.exists() {
+                    running.set(true);
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            panic!("ワーカー 1 の php が起動しない");
+            false
         };
 
         let started = Instant::now();
@@ -2201,6 +2210,7 @@ mod tests {
             &may_spawn,
         );
 
+        assert!(running.get(), "ワーカー 1 がテスト A を始めない");
         assert!(stopped_for_a_thread(&ran), "{ran:?}");
         assert_eq!(ran.as_ref().err().map(|s| s.worker), Some(2));
         assert!(
@@ -2209,6 +2219,13 @@ mod tests {
             started.elapsed()
         );
         let pids = std::fs::read_to_string(&pids).expect("pid が書かれている");
+        // 中止したことをワーカーに知らせないと、止められた php をテストの異常終了とみなし、php を
+        // 起動し直して次のファイル B に進む
+        assert_eq!(
+            pids.lines().count(),
+            1,
+            "中止した後に php を起動し直した: {pids:?}"
+        );
         for pid in pids.lines() {
             assert!(
                 !PathBuf::from(format!("/proc/{pid}")).exists(),
