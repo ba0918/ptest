@@ -77,6 +77,7 @@ static zend_result (*ptest_next_stream_open)(zend_file_handle *handle);
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.map", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.records", "0", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("ptest.mutate", "0", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptest_entry_free(zval *zv)
@@ -750,7 +751,316 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
 	add_assoc_zval(return_value, "skipped", &skipped);
 }
 
+/*
+ * Mutant switching for ptest mutate (docs/notes/mutation-measurements.md). The instrumented code wraps one operand of
+ * each operator that has mutants in Coverage::m(N, operand), which returns the operand. The operator itself stays where
+ * it was written; when mutant N (or N + 1, the second replacement of a comparison) is the active one, the operator's
+ * instruction is carried out as the replacement operator by a user opcode handler, in the user's frame at the
+ * operator's instruction, so that errors, their lines and traces are those of the replacement written in place.
+ *
+ * Arithmetic and comparison: m() finds the instruction that reads its result (the next one) and arms it.
+ * && and ||: the right operand is wrapped; the jump finds its mutant from the BOOL at its target, which reads the
+ * result of m(). The handlers are installed only when ptest.mutate is set.
+ */
+static zend_long ptest_active;
+static const zend_op *ptest_armed;
+static const zend_execute_data *ptest_armed_ex;
+static int ptest_armed_variant;
+static user_opcode_handler_t ptest_previous[256];
+static const uint8_t ptest_operators[] = {
+	ZEND_ADD, ZEND_SUB, ZEND_MUL, ZEND_DIV, ZEND_MOD, ZEND_POW,
+	ZEND_IS_EQUAL, ZEND_IS_NOT_EQUAL, ZEND_IS_IDENTICAL, ZEND_IS_NOT_IDENTICAL,
+	ZEND_IS_SMALLER, ZEND_IS_SMALLER_OR_EQUAL, ZEND_JMPZ_EX, ZEND_JMPNZ_EX,
+};
+
+static int ptest_variants(uint8_t opcode)
+{
+	return opcode == ZEND_IS_SMALLER || opcode == ZEND_IS_SMALLER_OR_EQUAL ? 2 : 1;
+}
+
+static bool ptest_is_operator(uint8_t opcode)
+{
+	for (size_t i = 0; i < sizeof(ptest_operators); i++) {
+		if (ptest_operators[i] == opcode) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool ptest_reads(uint8_t type, znode_op node, const zend_op *call)
+{
+	return (type & (IS_TMP_VAR | IS_VAR)) && node.var == call->result.var;
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_m, 0, 2, IS_MIXED, 0)
+	ZEND_ARG_TYPE_INFO(0, first, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, value, IS_MIXED, 0)
+ZEND_END_ARG_INFO()
+
+static ZEND_METHOD(Ptest_Internal_Coverage, m)
+{
+	zend_long first;
+	zval *value;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_LONG(first)
+		Z_PARAM_ZVAL(value)
+	ZEND_PARSE_PARAMETERS_END();
+	if (first > 0 && ptest_active >= first && ptest_active - first < 2) {
+		const zend_execute_data *caller = EX(prev_execute_data);
+		const zend_op *call = caller->opline;
+		const zend_op *next = call + 1;
+		int variant = (int) (ptest_active - first) + 1;
+
+		while (next->opcode == ZEND_EXT_FCALL_END) {
+			next++;
+		}
+		if (next->opcode == ZEND_BOOL) {
+			RETURN_COPY_DEREF(value);
+		}
+		if (call->result_type == IS_UNUSED || !ptest_is_operator(next->opcode)
+			|| !(ptest_reads(next->op1_type, next->op1, call) || ptest_reads(next->op2_type, next->op2, call))) {
+			zend_error_noreturn(E_ERROR, "ptest: the operator of mutant " ZEND_LONG_FMT " was not found", first);
+		}
+		if (variant <= ptest_variants(next->opcode)) {
+			ptest_armed = next;
+			ptest_armed_ex = caller;
+			ptest_armed_variant = variant;
+		}
+	}
+	RETURN_COPY_DEREF(value);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_mutant, 0, 1, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, mutant, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+static ZEND_METHOD(Ptest_Internal_Coverage, mutant)
+{
+	zend_long mutant;
+
+	(void) return_value;
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG(mutant)
+	ZEND_PARSE_PARAMETERS_END();
+	ptest_active = mutant;
+}
+
+static zval *ptest_operand(zend_execute_data *execute_data, const zend_op *opline, uint8_t type, znode_op node)
+{
+	zval *value;
+
+	if (type == IS_CONST) {
+		return RT_CONSTANT(opline, node);
+	}
+	value = EX_VAR(node.var);
+	if (type == IS_CV && Z_TYPE_P(value) == IS_UNDEF) {
+		zend_error(E_WARNING, "Undefined variable $%s", ZSTR_VAL(EX(func)->op_array.vars[EX_VAR_TO_NUM(node.var)]));
+		return &EG(uninitialized_zval);
+	}
+	return value;
+}
+
+static void ptest_free_operand(zval *value, uint8_t type)
+{
+	if (type & (IS_TMP_VAR | IS_VAR)) {
+		zval_ptr_dtor_nogc(value);
+	}
+}
+
+
+static HashTable ptest_jumps;
+static bool ptest_jumps_ready;
+
+static bool ptest_is_init(uint8_t opcode)
+{
+	switch (opcode) {
+		case ZEND_INIT_FCALL: case ZEND_INIT_FCALL_BY_NAME: case ZEND_INIT_NS_FCALL_BY_NAME:
+		case ZEND_INIT_METHOD_CALL: case ZEND_INIT_STATIC_METHOD_CALL: case ZEND_INIT_DYNAMIC_CALL:
+		case ZEND_INIT_USER_CALL: case ZEND_NEW: case ZEND_INIT_PARENT_PROPERTY_HOOK_CALL:
+			return true;
+	}
+	return false;
+}
+
+static bool ptest_is_call(uint8_t opcode)
+{
+	switch (opcode) {
+		case ZEND_DO_FCALL: case ZEND_DO_ICALL: case ZEND_DO_UCALL: case ZEND_DO_FCALL_BY_NAME: case ZEND_CALLABLE_CONVERT:
+			return true;
+	}
+	return false;
+}
+
+/*
+ * The mutant of a && or || that the instrumented code wrote as "L && Coverage::m(N, R)": the operand of the BOOL at
+ * the end of the jump is the result of that call. 0 when the jump is not one of these.
+ */
+static zend_long ptest_jump_mutant(const zend_op_array *op_array, const zend_op *jump)
+{
+	const zend_op *boolean = OP_JMP_ADDR(jump, jump->op2) - 1;
+	const zend_op *call;
+	const zend_op *at;
+	const zend_op *send = NULL;
+	int depth = 0;
+
+	if (boolean <= jump || boolean->opcode != ZEND_BOOL || boolean->result.var != jump->result.var
+		|| !(boolean->op1_type & (IS_VAR | IS_TMP_VAR))) {
+		return 0;
+	}
+	call = boolean - 1;
+	while (call > jump && call->opcode == ZEND_EXT_FCALL_END) {
+		call--;
+	}
+	if (call <= jump || !ptest_is_call(call->opcode) || call->opcode == ZEND_CALLABLE_CONVERT
+		|| call->result.var != boolean->op1.var) {
+		return 0;
+	}
+	for (at = call - 1; at > jump; at--) {
+		if (ptest_is_call(at->opcode)) {
+			depth++;
+		} else if (ptest_is_init(at->opcode)) {
+			if (depth > 0) {
+				depth--;
+				continue;
+			}
+			if (at->opcode != ZEND_INIT_STATIC_METHOD_CALL || at->op1_type != IS_CONST || at->op2_type != IS_CONST
+				|| !zend_string_equals_literal(Z_STR_P(RT_CONSTANT(at, at->op1)), "Ptest\\Internal\\Coverage")
+				|| !zend_string_equals_literal(Z_STR_P(RT_CONSTANT(at, at->op2)), "m")
+				|| !send) {
+				return 0;
+			}
+			return Z_LVAL_P(RT_CONSTANT(send, send->op1));
+		} else if (depth == 0 && at->opcode == ZEND_SEND_VAL && at->op2.num == 1 && at->op1_type == IS_CONST
+			&& Z_TYPE_P(RT_CONSTANT(at, at->op1)) == IS_LONG) {
+			send = at;
+		}
+	}
+	(void) op_array;
+	return 0;
+}
+
+static int ptest_operator(zend_execute_data *execute_data)
+{
+	const zend_op *opline = EX(opline);
+	zval *op1;
+	zval *op2 = NULL;
+	zval *result = EX_VAR(opline->result.var);
+	bool first = ptest_armed_variant == 1;
+
+	if ((opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) && ptest_active > 0) {
+		zval *known;
+		zend_long mutant;
+
+		if (!ptest_jumps_ready) {
+			zend_hash_init(&ptest_jumps, 8, NULL, NULL, 1);
+			ptest_jumps_ready = true;
+		}
+		known = zend_hash_index_find(&ptest_jumps, (zend_ulong) (uintptr_t) opline);
+		if (known) {
+			mutant = Z_LVAL_P(known);
+		} else {
+			zval value;
+
+			mutant = ptest_jump_mutant(&EX(func)->op_array, opline);
+			ZVAL_LONG(&value, mutant);
+			zend_hash_index_add_new(&ptest_jumps, (zend_ulong) (uintptr_t) opline, &value);
+		}
+		if (mutant == ptest_active) {
+			ptest_armed = opline;
+			ptest_armed_ex = execute_data;
+		}
+	}
+	if (EXPECTED(opline != ptest_armed || execute_data != ptest_armed_ex)) {
+		user_opcode_handler_t previous = ptest_previous[opline->opcode];
+		return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
+	}
+	ptest_armed = NULL;
+	op1 = ptest_operand(execute_data, opline, opline->op1_type, opline->op1);
+	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
+		bool truth = EG(exception) ? false : zend_is_true(op1);
+
+		ptest_free_operand(op1, opline->op1_type);
+		if (EG(exception)) {
+			return ZEND_USER_OPCODE_CONTINUE;
+		}
+		ZVAL_BOOL(result, truth);
+		/* && jumps to the end on false; as || it does on true, and the reverse. */
+		if (truth == (opline->opcode == ZEND_JMPZ_EX)) {
+			EX(opline) = OP_JMP_ADDR(opline, opline->op2);
+		} else {
+			EX(opline) = opline + 1;
+		}
+		return ZEND_USER_OPCODE_CONTINUE;
+	}
+	if (!EG(exception)) {
+		op2 = ptest_operand(execute_data, opline, opline->op2_type, opline->op2);
+	}
+	ZVAL_UNDEF(result);
+	if (!EG(exception)) {
+		switch (opline->opcode) {
+			case ZEND_ADD: sub_function(result, op1, op2); break;
+			case ZEND_SUB: add_function(result, op1, op2); break;
+			case ZEND_MUL: div_function(result, op1, op2); break;
+			case ZEND_DIV:
+			case ZEND_MOD:
+			case ZEND_POW: mul_function(result, op1, op2); break;
+			case ZEND_IS_EQUAL: is_not_equal_function(result, op1, op2); break;
+			case ZEND_IS_NOT_EQUAL: is_equal_function(result, op1, op2); break;
+			case ZEND_IS_IDENTICAL: is_not_identical_function(result, op1, op2); break;
+			case ZEND_IS_NOT_IDENTICAL: is_identical_function(result, op1, op2); break;
+			case ZEND_IS_SMALLER:
+				if (first) { is_smaller_or_equal_function(result, op1, op2); } else { is_smaller_or_equal_function(result, op2, op1); }
+				break;
+			case ZEND_IS_SMALLER_OR_EQUAL:
+				if (first) { is_smaller_function(result, op1, op2); } else { is_smaller_function(result, op2, op1); }
+				break;
+		}
+	}
+	ptest_free_operand(op1, opline->op1_type);
+	if (op2) {
+		ptest_free_operand(op2, opline->op2_type);
+	} else if (opline->op2_type & (IS_TMP_VAR | IS_VAR)) {
+		zval_ptr_dtor_nogc(EX_VAR(opline->op2.var));
+	}
+	if (EG(exception)) {
+		zval_ptr_dtor_nogc(result);
+		ZVAL_UNDEF(result);
+		return ZEND_USER_OPCODE_CONTINUE;
+	}
+	EX(opline) = opline + 1;
+	return ZEND_USER_OPCODE_CONTINUE;
+}
+
+static bool ptest_operators_installed;
+
+static void ptest_install_operators(void)
+{
+	for (size_t i = 0; i < sizeof(ptest_operators); i++) {
+		ptest_previous[ptest_operators[i]] = zend_get_user_opcode_handler(ptest_operators[i]);
+		zend_set_user_opcode_handler(ptest_operators[i], ptest_operator);
+	}
+	ptest_operators_installed = true;
+}
+
+/* Only the handlers that are still ours go back to what was there before. */
+static void ptest_remove_operators(void)
+{
+	if (!ptest_operators_installed) {
+		return;
+	}
+	for (size_t i = 0; i < sizeof(ptest_operators); i++) {
+		if (zend_get_user_opcode_handler(ptest_operators[i]) == ptest_operator) {
+			zend_set_user_opcode_handler(ptest_operators[i], ptest_previous[ptest_operators[i]]);
+		}
+	}
+	ptest_operators_installed = false;
+}
+
 static const zend_function_entry ptest_coverage_methods[] = {
+	ZEND_ME(Ptest_Internal_Coverage, m, arginfo_ptest_m, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, mutant, arginfo_ptest_mutant, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_FE_END
 };
@@ -818,6 +1128,9 @@ static PHP_MINIT_FUNCTION(ptest)
 		return FAILURE;
 	}
 	ptest_register_coverage_class();
+	if (INI_INT("ptest.mutate")) {
+		ptest_install_operators();
+	}
 	/*
 	 * Installed last, so that this hook runs before the ones of the modules started earlier (phar) and hands them
 	 * the handle untouched for every file that is not in the map.
@@ -839,6 +1152,7 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 	if (ptest_next_stream_open && zend_stream_open_function == ptest_stream_open) {
 		zend_stream_open_function = ptest_next_stream_open;
 	}
+	ptest_remove_operators();
 	if (ptest_map_ready) {
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
@@ -870,10 +1184,95 @@ static PHP_RINIT_FUNCTION(ptest)
 	return SUCCESS;
 }
 
+/* The functions of the fork of ptest mutate (docs/spec/extension.md, 役割): called only by ptest's PHP library. */
+#include "main/php_main.h"
+#include "ext/standard/basic_functions.h"
+#include <sys/wait.h>
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_fork, 0, 0, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+/*
+ * Ptest\Internal\fork(): the child's pid in the parent, 0 in the child, -errno when fork() fails. The child is set up
+ * as pcntl_fork() sets it up (php_child_init()), and starts with no shutdown function: the table the parent
+ * registered is left untouched (not freed, so that nothing it holds is destroyed in the child).
+ */
+PHP_FUNCTION(fork)
+{
+	pid_t pid;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	pid = fork();
+	if (pid < 0) {
+		RETURN_LONG(-(zend_long) errno);
+	}
+	if (pid == 0) {
+		php_child_init();
+		BG(user_shutdown_function_names) = NULL;
+	}
+	RETURN_LONG((zend_long) pid);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_MASK_EX(arginfo_ptest_wait, 0, 1, MAY_BE_ARRAY | MAY_BE_LONG)
+	ZEND_ARG_TYPE_INFO(0, pid, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+/* Ptest\Internal\wait(int $pid): waits for the child; ['exited' => code|null, 'signal' => number|null], or -errno. */
+PHP_FUNCTION(wait)
+{
+	zend_long pid;
+	int status = 0;
+	pid_t got;
+
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG(pid)
+	ZEND_PARSE_PARAMETERS_END();
+	do {
+		got = waitpid((pid_t) pid, &status, 0);
+	} while (got < 0 && errno == EINTR);
+	if (got < 0) {
+		RETURN_LONG(-(zend_long) errno);
+	}
+	array_init(return_value);
+	if (WIFEXITED(status)) {
+		add_assoc_long(return_value, "exited", WEXITSTATUS(status));
+	} else {
+		add_assoc_null(return_value, "exited");
+	}
+	if (WIFSIGNALED(status)) {
+		add_assoc_long(return_value, "signal", WTERMSIG(status));
+	} else {
+		add_assoc_null(return_value, "signal");
+	}
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_exit_now, 0, 1, IS_NEVER, 0)
+	ZEND_ARG_TYPE_INFO(0, code, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+/* Ptest\Internal\exit_now(int $code): _exit(), past PHP's shutdown (shutdown functions, destructors, buffers). */
+PHP_FUNCTION(exit_now)
+{
+	zend_long code;
+
+	(void) return_value;
+	ZEND_PARSE_PARAMETERS_START(1, 1)
+		Z_PARAM_LONG(code)
+	ZEND_PARSE_PARAMETERS_END();
+	_exit((int) (code & 0xff));
+}
+
+static const zend_function_entry ptest_functions[] = {
+	ZEND_NS_FE("Ptest\\Internal", fork, arginfo_ptest_fork)
+	ZEND_NS_FE("Ptest\\Internal", wait, arginfo_ptest_wait)
+	ZEND_NS_FE("Ptest\\Internal", exit_now, arginfo_ptest_exit_now)
+	ZEND_FE_END
+};
+
 zend_module_entry ptest_module_entry = {
 	STANDARD_MODULE_HEADER,
 	"ptest",
-	NULL,
+	ptest_functions,
 	PHP_MINIT(ptest),
 	PHP_MSHUTDOWN(ptest),
 	PHP_RINIT(ptest),

@@ -269,3 +269,144 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out.sort();
     out
 }
+
+// ---- ptest の拡張の、fork の関数と mutant の切り替え ----
+
+/// 拡張だけを読み込んだ `php -n` で `args` を実行し、標準出力を返す。
+fn php_n(args: &[&str]) -> String {
+    let output = Command::new("php")
+        .arg("-n")
+        .arg("-d")
+        .arg(format!("extension={}", support::extension().display()))
+        .args(args)
+        .output()
+        .expect("php を起動できる");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn the_extension_forks_waits_and_ends_a_child_without_pcntl_or_posix() {
+    let out = php_n(&[
+        "-d",
+        "display_errors=0",
+        "-r",
+        r#"
+        echo json_encode([extension_loaded('pcntl'), extension_loaded('posix')]), "\n";
+        register_shutdown_function(function () { echo "shutdown ", getmypid() === $GLOBALS['parent'] ? 'parent' : 'child', "\n"; });
+        $GLOBALS['parent'] = getmypid();
+        $pid = \Ptest\Internal\fork();
+        if ($pid === 0) { register_shutdown_function(fn() => \Ptest\Internal\exit_now(5)); throw new Exception('x'); }
+        echo json_encode(\Ptest\Internal\wait($pid)), "\n";
+        "#,
+    ]);
+    assert_eq!(
+        out,
+        "[false,false]\n{\"exited\":5,\"signal\":null}\nshutdown parent\n"
+    );
+}
+
+/// `source` を計装の対象 `lib.php` にして、`script` を実行する(`ptest.mutate=1`)。
+fn run_switched(source: &str, script: &str) -> String {
+    let dir = tempfile::tempdir().expect("作れる");
+    let original = dir.path().join("lib.php");
+    fs::write(&original, source).expect("書ける");
+    let keys = ptest_core::instrument::KeySpace::new()
+        .reserve(ptest_core::instrument::line_count(source.as_bytes()))
+        .expect("予約できる");
+    let result = ptest_core::instrument::instrument_mutating(
+        source.as_bytes(),
+        ptest_core::php_version::SyntaxVersion::Php85,
+        &keys,
+        "lib.php",
+        1,
+    )
+    .expect("計装できる");
+    let instrumented = dir.path().join("lib.instrumented.php");
+    fs::write(&instrumented, &result.instrumented.source).expect("書ける");
+    let fingerprint = |bytes: &[u8]| ptest_core::coverage::Fingerprint::of(bytes);
+    let (o, i) = (
+        fingerprint(source.as_bytes()),
+        fingerprint(&result.instrumented.source),
+    );
+    let mut map = Vec::new();
+    for field in [
+        fs::canonicalize(&original)
+            .expect("ある")
+            .display()
+            .to_string(),
+        instrumented.display().to_string(),
+        o.length.to_string(),
+        ptest_core::xxh64::hex(o.hash),
+        i.length.to_string(),
+        ptest_core::xxh64::hex(i.hash),
+    ] {
+        map.extend_from_slice(field.as_bytes());
+        map.push(0);
+    }
+    let map_file = dir.path().join("map");
+    fs::write(&map_file, map).expect("書ける");
+    let script = format!("require '{}';\n{script}", original.display());
+    php_n(&[
+        "-d",
+        &format!("ptest.map={}", map_file.display()),
+        "-d",
+        "ptest.records=64",
+        "-d",
+        "ptest.mutate=1",
+        "-r",
+        &script,
+    ])
+}
+
+#[test]
+fn an_enabled_mutant_makes_its_operator_work_as_the_replacement() {
+    let source = "<?php
+function add($a, $b) {
+    return $a + $b;
+}
+function less($a, $b) {
+    return $a < $b;
+}
+function both($a, $b) {
+    return $a && $b;
+}
+";
+    // 番号: + が 1、< が 2 と 3(<= と >=)、&& が 4
+    let script = r#"
+        $show = fn() => json_encode([add(2, 3), less(2, 2), less(3, 2), both(true, false), both(false, true)]);
+        $out = [];
+        foreach ([0, 1, 2, 3, 4] as $n) { \Ptest\Internal\Coverage::mutant($n); $out[] = $show(); }
+        echo implode("\n", $out), "\n";
+    "#;
+    assert_eq!(
+        run_switched(source, script),
+        "[5,false,false,false,false]\n\
+         [-1,false,false,false,false]\n\
+         [5,true,false,false,false]\n\
+         [5,true,true,false,false]\n\
+         [5,false,false,true,true]\n"
+    );
+}
+
+#[test]
+fn an_error_of_the_replacement_operator_is_reported_where_the_operator_is() {
+    let source = "<?php
+function times($a, $b) {
+    return $a
+        * $b;
+}
+";
+    let script = r#"
+        \Ptest\Internal\Coverage::mutant(1);
+        try { times(1, 0); } catch (\DivisionByZeroError $e) {
+            echo basename($e->getFile()), ':', $e->getLine(), ' ', count($e->getTrace()), ' ', $e->getTrace()[0]['function'], "\n";
+        }
+    "#;
+    assert_eq!(run_switched(source, script), "lib.php:4 1 times\n");
+}
