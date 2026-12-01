@@ -187,3 +187,174 @@ fork 方式の親の起動と読み込み(5回の中央値。親は回ごとに1
 - OPcache なしで、ウォームアップ済みの fork 方式と元の上限。
 - OPcache の初期化の時間を単独で測ること。
 - 測定中のマシンの負荷の内訳(他のコンテナの負荷)。
+
+## DB 接続を持った親からの fork: 子の終わり方ごとの観察
+
+[レポート](report.md)の「DB 接続を持った状態での fork(観察)」では、PostgreSQL で、親が PDO の接続を開いた状態で fork すると、子で接続し直しても、子が `exit(0)` で終わると親の接続が切れた。原因は「子の終了時に受け継いだ PDO オブジェクトが破棄され、共有しているソケットで接続が閉じられた」と推測していたが、確かめていなかった。
+
+ここでは、準備ファイルで DB 接続を開いたワーカーから mutant ごとに fork し、子でテストを実行して終わる方式を採ったときに、親の接続が生き残る終わり方があるかを調べた。合否はつけない。
+
+### 結論
+
+- **PostgreSQL で親の接続が生き残る終わり方はあった。** 子が自分に SIGKILL を送る終わり方と、`pcntl_exec('/bin/true')` で別のプログラムに置き換わる終わり方では、子の使い方 4通りの全てで、100回続けて fork しても親の接続でクエリが成功した。`exit(0)` では、子の使い方にかかわらず、1回目の子が終わった時点で親の接続が切れた。
+- **生き残っても安全とは限らない。** SIGKILL と `pcntl_exec` で、記録した項目に問題が見えなかったのは、子が DB に触らない場合、子が新しい接続だけを使う場合、親がトランザクションを使っていないときに子が親の接続で SELECT と自動コミットの INSERT をする場合だった。次の2つでは、子の操作が親のセッションに残った。
+  - 子が親の接続でトランザクションを始めてコミットせずに終わると、サーバー側の接続はトランザクションの途中のまま残った。親のその後の INSERT は成功を返したが、1件もコミットされなかった(親がトランザクションを使っていない場合)。
+  - 親がトランザクションの途中で fork し、子が親の接続で INSERT すると、子の行が親のトランザクションに入り、親の COMMIT でコミットされた(子がトランザクションを始めようとした場合も、PDO がそれを拒んで同じことになった)。
+- **SQLite(ファイル)では、どの終わり方でも親の接続は使えた。** ただし `exit(0)` で、親がトランザクションの途中だった場合、親の COMMIT が `disk I/O error` で失敗した(行はコミットされていた)。SIGKILL と `pcntl_exec` では、この失敗は起きなかった。
+- PostgreSQL のサーバー側の接続の数は、どの組み合わせでも増えていかなかった。
+
+### 条件
+
+| 項目 | 値 |
+|---|---|
+| PHP | 8.5.13(NTS)。pcntl、posix、PDO、pdo_sqlite、pdo_pgsql |
+| SQLite | 3.54.0(ファイル。ジャーナルは既定の DELETE) |
+| PostgreSQL | Docker の公式イメージ `postgres:17`(サーバー 17.11、`postgres@sha256:67f41722b7a8cbdb868a44a4995c846eddfdc2973bccb291ce937dce88ad5675`)。ポートは 127.0.0.1 にだけ公開し、接続と切断をログに書く設定(`log_connections`、`log_disconnections`)で起動した |
+| 日時と負荷 | 2026-12-01 18:05〜18:18(JST)に2回続けて実行した。`/proc/loadavg` の1分平均は、開始時 0.45、終了時 0.50 |
+
+php のコマンドライン(Nix ストアのパスは `<nix>/` と省略した。`poc/bin/php-cmd db-posix` が出力する):
+
+```
+php -n -d opcache.enable=1 -d opcache.enable_cli=1 -d extension=<nix>/php-filter-8.5.13/lib/php/extensions/filter.so \
+    -d extension=<nix>/php-pcntl-8.5.13/lib/php/extensions/pcntl.so -d extension=<nix>/php-pdo-8.5.13/lib/php/extensions/pdo.so \
+    -d extension=<nix>/php-pdo_sqlite-8.5.13/lib/php/extensions/pdo_sqlite.so \
+    -d extension=<nix>/php-pdo_pgsql-8.5.13/lib/php/extensions/pdo_pgsql.so -d extension=<nix>/php-posix-8.5.13/lib/php/extensions/posix.so
+```
+
+posix は、子が自分に SIGKILL を送るのに使った。仕様の拡張の一覧には無い。
+
+### 試したこと
+
+組み合わせごとに新しい php を起動し、親で PDO の接続を開いて(エラーは例外にする設定)、テーブルを作って1行入れた状態から fork した。fork の時点で開いている PDO の接続は、観察する親の接続1つだけにした。確認用の接続(行の数、`pg_stat_activity`)は、子の終了を待った後に開いて、次の fork の前に閉じた。
+
+子の終わり方:
+
+| 名前 | 終わり方 |
+|---|---|
+| exit | `exit(0)`。PHP の終了処理(オブジェクトの破棄、shutdown 関数)を通る |
+| sigkill | `posix_kill(posix_getpid(), SIGKILL)`。PHP の終了処理を通らない |
+| exec | `pcntl_exec('/bin/true')`。`/bin/true` に置き換わり、それが終了コード 0 で終わる。posix 拡張を使わない終わり方として試した。全ての回で置き換わりに成功した(失敗したら SIGKILL で終わるようにしてあり、親からはシグナルで区別できる) |
+
+PHP の終了処理を通るかどうかは、DB を使わない別のスクリプト(`poc/php/fork-end-check.php`)で確かめた。子で shutdown 関数とデストラクタを登録し、実行されたらファイルを書く。exit では両方が実行され、sigkill と exec ではどちらも実行されなかった。
+
+子での接続の使い方:
+
+| 名前 | 使い方 |
+|---|---|
+| none | DB に触らない |
+| parent | 親の接続をそのまま使って、SELECT と INSERT を実行する |
+| new | 新しい接続を開いて、そちらだけで SELECT と INSERT を実行する |
+| parent_tx | 親の接続で `beginTransaction()` と INSERT を実行し、コミットせずに終わる |
+
+これに、親のトランザクションの有無と fork の回数(1回、100回)を組み合わせた(2 DB × 3 × 4 × 2 × 2 = 96通り)。
+
+- 親は、子が終わるたびに、同じ接続で SELECT と INSERT を実行する。親がトランザクションを使う場合は、fork の前に `beginTransaction()` と INSERT を実行し、最後の子の後に `commit()` する。使わない場合、親の INSERT は自動コミットである。
+- 最後に、別の新しい接続から、行の種類ごとの数(コミットされた行)を数える。親の接続を閉じた後にも数える。
+- PostgreSQL では、子が終わるたびに、親の接続のサーバー側の状態(`pg_stat_activity.state`。fork の前に親で `pg_backend_pid()` を取っておく)を記録する。サーバー側の接続の数(`backend_type = 'client backend'` で、確認用の接続自身を除く)は、fork の前、全ての子の後、親の接続を閉じて 0.5秒後に数える。
+- SQLite では、ジャーナルのファイル(`-journal`)の有無を、子が終わった直後(親がクエリを実行する前)と、親のクエリの後に記録する。最後に `PRAGMA integrity_check` を実行する。
+- SQLite の接続のロック待ちの上限(`PDO::ATTR_TIMEOUT`)は 1秒にした(既定は 60秒)。
+
+### 再現
+
+```
+cd poc
+POSTGRES_PASSWORD=<PoC 用の値> bin/db-fork-followup-run        # results/db-fork-followup.json
+POSTGRES_PASSWORD=<PoC 用の値> bin/db-fork-followup-run -2      # 2回目(results/db-fork-followup-2.json)
+bin/php-run db-posix -- php/fork-end-check.php                 # 終わり方ごとの shutdown 関数とデストラクタ
+```
+
+コンテナ `ptest-poc-pg-followup` を起動し、終わると削除する。ポートは `PTEST_PG_PORT`(既定 55433)で変えられる。1回に約 6分半かかる。その大半は、SQLite で親がトランザクションの途中のときに、子の新しい接続がロック待ちの上限(1秒)まで待つ時間である。
+
+[db-fork-followup.json](db-fork-followup.json) は1回目の `results/db-fork-followup.json` そのものである。組み合わせごとに、1回目と最後の回の全ての記録、100回の集計(成功の数、最初の失敗、子のエラーの種類と数、サーバー側の状態の種類と数、ジャーナルが残っていた回数)、最後の確認を持つ。
+
+### 結果
+
+2回の実行で、全ての組み合わせの結果(成否、エラーの種類と数、行の数、サーバー側の状態、接続の数、ジャーナルの有無)が同じだった。fork が 1回と 100回でも、回数を除いて同じだった。以下の表は 100回の結果である。
+
+#### PostgreSQL
+
+| 子の終わり方 | 子の使い方 | 親の トランザクション | 子のクエリ | 子の後の親のクエリ | 親の COMMIT | コミットされた行 | サーバー側の状態(子の後) |
+|---|---|---|---|---|---|---|---|
+| exit | 4通りとも | なし・あり | parent と parent_tx は 1回目だけ成功(2回目以降は失敗)。new は 100回とも成功 | **1回目から失敗**(100回とも) | 失敗 | fork の後の親の行は 1件も残らない。子の行は、parent で親がトランザクションを使わない場合に 1回目の 1行、new で 100行が残った | 親の接続が無くなっている |
+| sigkill・exec | none | なし | ― | 成功 | ― | 親の 100行 | idle |
+| sigkill・exec | none | あり | ― | 成功 | 成功 | 親の 100行 + トランザクションの行 | idle in transaction(親のもの) |
+| sigkill・exec | parent | なし | 成功 | 成功 | ― | 親の 100行、子の 100行 | idle |
+| sigkill・exec | parent | あり | 成功 | 成功 | 成功 | 親の行に加えて、**子の 100行も親の COMMIT でコミットされた** | idle in transaction |
+| sigkill・exec | new | なし | 成功 | 成功 | ― | 親の 100行、子の 100行 | idle |
+| sigkill・exec | new | あり | 成功 | 成功 | 成功 | 親の行、子の 100行 | idle in transaction |
+| sigkill・exec | parent_tx | なし | 1回目は成功。2回目以降は `beginTransaction()` が失敗し、INSERT は成功 | 成功 | ― | **親の 100行が 1件も残らない**(子の行も残らない) | idle in transaction(100回とも) |
+| sigkill・exec | parent_tx | あり | `beginTransaction()` が失敗し、INSERT は成功 | 成功 | 成功 | 親の行に加えて、**子の 100行もコミットされた** | idle in transaction |
+
+エラーの内容:
+
+- exit の後の親の最初のクエリ: `SQLSTATE[HY000]: General error: 7 server closed the connection unexpectedly`。以降のクエリと COMMIT は `General error: 7 no connection to the server`。2回目以降の子が親の接続で実行したクエリも、同じ `no connection to the server` で失敗した。
+- 子の `beginTransaction()`: `There is already an active transaction`。PDO が返したエラーで、サーバーには何も送られていない(と PDO のメッセージから考える)。
+
+親の `inTransaction()`:
+
+- sigkill・exec の parent_tx で親がトランザクションを使わない場合、親の最初のクエリの後から `true` を返し、最後まで `true` だった。2回目以降の子の `beginTransaction()` の失敗は、これを受け継いだためと考える。
+- exit の後、接続が切れた親でも `true` を返した。
+
+サーバー側の接続の数(確認用の接続を除く):
+
+| 子の終わり方 | fork の前 | 全ての子の後 | 親の接続を閉じた後 |
+|---|---|---|---|
+| exit | 1 | 0 | 0 |
+| sigkill・exec | 1 | 1 | 0 |
+
+子の使い方が new の場合も、子が開いた接続は残らなかった(全ての子の後で 1)。
+
+#### SQLite(ファイル)
+
+| 子の終わり方 | 子の使い方 | 親の トランザクション | 子のクエリ | 子の後の親のクエリ | 親の COMMIT | コミットされた行 |
+|---|---|---|---|---|---|---|
+| 3通りとも | none | なし | ― | 成功 | ― | 親の 100行 |
+| exit | none・parent・new・parent_tx | あり | parent は成功。new は INSERT が失敗、parent_tx は `beginTransaction()` が失敗 | 成功 | **失敗**(`disk I/O error`) | 親の行とトランザクションの行。子の行は無い |
+| sigkill・exec | none・parent・new・parent_tx | あり | exit と同じ | 成功 | 成功 | 親の行とトランザクションの行。子の行は無い |
+| 3通りとも | parent | なし | 成功 | 成功 | ― | 親の 100行、子の 100行 |
+| 3通りとも | new | なし | 成功 | 成功 | ― | 親の 100行、子の 100行 |
+| 3通りとも | parent_tx | なし | 成功 | 成功 | ― | 親の 100行。子の行は無い |
+
+- 親がトランザクションの途中のとき、子の新しい接続の INSERT は `SQLSTATE[HY000]: General error: 5 database is locked`(ロック待ちの上限 1秒)、子の `beginTransaction()` は `There is already an active transaction` で失敗した。
+- exit で親がトランザクションを使った場合、COMMIT は `SQLSTATE[HY000]: General error: 10 disk I/O error` で失敗した。それでも、別の接続からは親のトランザクションの行が見え、親の接続を閉じた後も残っていた。`integrity_check` は `ok` だった。
+- ジャーナルのファイル:
+  - exit で親がトランザクションの途中のとき、子が終わった直後にジャーナルのファイルが無かった(100回とも)。sigkill と exec では、親のトランザクションのジャーナルが残っていた(100回とも)。
+  - sigkill と exec の parent_tx で親がトランザクションを使わない場合、子が終わった直後にジャーナルのファイルが残っていて(100回とも)、親のクエリの後には無くなっていた。子の行はコミットされなかった。
+- `integrity_check` は、全ての組み合わせで `ok` だった。
+
+### 分かったこと
+
+観察した事実:
+
+- PostgreSQL で親の接続が切れるかどうかは、子の接続の使い方ではなく、子の終わり方で決まった。PHP の終了処理を通る `exit(0)` では 4通りの使い方の全てで切れ、通らない SIGKILL と `pcntl_exec` では 4通りの全てで切れなかった。子が DB に触らない場合も、`exit(0)` で切れた。
+- SIGKILL と `pcntl_exec` の結果は、全ての組み合わせで同じだった。
+- 子が親の接続を使う場合、子の操作はサーバー側の同じセッションの操作として扱われた。子が始めたトランザクションは子が終わっても続き、親がトランザクションの途中なら、子の書き込みは親のトランザクションに入った。
+- SQLite でも、`exit(0)` は親に影響した。親のトランザクションの途中で子が `exit(0)` すると、子が終わった直後に親のジャーナルのファイルが無くなり、親の COMMIT がエラーを返した。
+
+推測(確かめていない):
+
+- PostgreSQL の親の接続が切れるのは、子の終了処理で受け継いだ PDO オブジェクトが破棄され、libpq が接続を閉じる処理(サーバーへの終了の通知)を共有しているソケットで送るためと考える。終了処理を通るかどうかで結果が分かれたことはこれと合うが、子が何を送ったかは観察していない。サーバーのログ(`results/db-fork-followup-pg.log`。リポジトリには置いていない)の切断の行は、セッションの時間と接続元だけを記録していて、通知の有無は区別できなかった。
+- SQLite の `disk I/O error` は、子の終了処理で受け継いだ接続が閉じられるときに、親のトランザクションを巻き戻すつもりでジャーナルのファイルを消し、親の COMMIT がそのジャーナルを消そうとして失敗したためと考える。巻き戻しの間に親が異常終了していたら、親のトランザクションの途中の書き込みを戻せなかったはずである。
+- `pcntl_exec` の後、`/bin/true` が受け継いだソケットをどう扱ったか(close-on-exec で閉じられたかどうか)は確かめていない。どちらでも、ソケットはカーネルが閉じるだけで、サーバーへの通知は送られないと考える。
+
+mutation テストの方式への意味(推測を含む):
+
+- 準備ファイルで DB 接続を開いたワーカーから mutant ごとに fork するなら、子は PHP の終了処理を通らずに終わる(SIGKILL か `pcntl_exec`)必要がある。shutdown 関数も実行されないので、テストの後始末を shutdown 関数に頼るコードは動かない。
+- 子の操作は親のセッションに残りうる。子が親の接続を使わない場合(DB に触らない、または子で接続し直す)は、記録した項目に問題が見えなかった。子が親の接続を使う場合、問題が見えなかったのは、親がトランザクションを使わず、子もトランザクションを使わない場合だけだった。テストを1件ずつトランザクションで囲んで巻き戻す書き方では、子がトランザクションを残したまま終わると、親のその後の書き込みがコミットされない。子が自分でトランザクションを巻き戻してから終わる場合と、子がクエリの途中で終わる場合は試していない。
+
+### 仮の答え
+
+1. **posix 拡張を読み込む条件 `db-posix` を足した。** 子が自分に SIGKILL を送るのに要るため。既存の `db` 条件は変えていない。場所: `poc/bin/php-cmd`。(「仕様の拡張だけで観察する」と言われたら、sigkill の組み合わせを外し、exec だけにする)
+2. **posix を使わない終わり方は `pcntl_exec('/bin/true')` にした。** 終了処理を通らない方法として、pcntl だけで書けるのはこれだった。
+3. **子の使い方 parent_tx は、PDO の `beginTransaction()` を使う。** 親がトランザクションの途中だと PDO が失敗を返すが、そのまま INSERT を実行して記録した。SQL の `BEGIN` を直接送る場合は試していない。
+4. **SQLite のロック待ちの上限を 1秒にした。** 既定の 60秒では、親がトランザクションの途中で子が新しい接続から書き込む組み合わせが、100回で 100分かかるため。
+5. **fork は 1回と 100回を別の親で実行した。** 1回の場合で COMMIT まで確かめ、100回の場合で繰り返しの影響を見るため。結果は回数を除いて同じだった。
+6. **観察は2回実行し、全ての組み合わせで結果が同じことを確かめた。** 生データとして置いたのは1回目。
+
+### 測定していないこと
+
+- 子が親の接続でトランザクションを巻き戻してから(またはコミットしてから)SIGKILL で終わる場合。
+- MySQL など、他の DB。PDO の永続的な接続(`PDO::ATTR_PERSISTENT`)。
+- SQLite の WAL モード。
+- 子が親の接続でクエリの途中(結果を読み切る前)に終わる場合。
+- `exit(0)` の子がソケットで送ったデータ(パケットの取得)。
