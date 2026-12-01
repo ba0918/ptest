@@ -37,7 +37,7 @@ const OPERANDS: [&str; 15] = [
 ];
 
 /// 式 `E` を置く場所。
-const POSITIONS: [&str; 9] = [
+const POSITIONS: [&str; 12] = [
     "if (E) { return 1; } return 0;",
     "while (E) { return 1; } return 0;",
     "for (; E;) { return 1; } return 0;",
@@ -47,6 +47,9 @@ const POSITIONS: [&str; 9] = [
     "return $this->g(E);",
     "return [E];",
     "return \"v{$r[E]}\";",
+    "return (fn() => E)();",
+    "return (function () use ($a, $b) { return E; })();",
+    "$g = (function () use ($a, $b) { yield E; })(); return $g->current();",
 ];
 
 /// php がコンパイルの時点で値を決める左。
