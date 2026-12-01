@@ -84,8 +84,9 @@ impl<'a> Saving<'a> {
         result: &CaseResult,
     ) {
         let mut positions = Vec::with_capacity(result.hits.len());
+        let mut places = self.keys.places();
         for &key in &result.hits {
-            if let Some(position) = self.keys.place(key) {
+            if let Some(position) = places.place(key) {
                 positions.push(position);
                 let word = (key / 64) as usize;
                 if self.covered.len() <= word {

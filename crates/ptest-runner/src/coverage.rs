@@ -808,6 +808,49 @@ pub struct KeyMap {
     files: Vec<KeyedFile>,
 }
 
+/// [`KeyMap::places`]。前に引いたキーのファイルと、その行の一覧の位置を覚えておく。
+pub struct Places<'a> {
+    files: &'a [KeyedFile],
+    file: usize,
+    line: usize,
+}
+
+impl Places<'_> {
+    /// [`KeyMap::place`] と同じ結果を返す。キーが前のキーより小さくても正しく引ける(そのときは探し直す)。
+    pub fn place(&mut self, key: u32) -> Option<(usize, u32)> {
+        let files = self.files;
+        let here = |index: usize| {
+            files.get(index).is_some_and(|file| file.base < key)
+                && files.get(index + 1).is_none_or(|next| key <= next.base)
+        };
+        if !here(self.file) {
+            let from = if files.get(self.file).is_some_and(|file| file.base < key) {
+                self.file
+            } else {
+                0
+            };
+            self.file =
+                (from + files[from..].partition_point(|file| file.base < key)).checked_sub(1)?;
+            self.line = 0;
+        }
+        let file = &files[self.file];
+        let line = key - file.base;
+        let lines = &file.lines;
+        // 多くは、前の行の次の行。そうでなければ、前の行より後ろ(前のキーより小さければ初め)から探す
+        if lines.get(self.line + 1) == Some(&line) {
+            self.line += 1;
+        } else {
+            let from = if lines.get(self.line).is_some_and(|&l| l <= line) {
+                self.line
+            } else {
+                0
+            };
+            self.line = from + lines[from..].partition_point(|&l| l < line);
+        }
+        (lines.get(self.line) == Some(&line)).then_some((self.file, line))
+    }
+}
+
 #[derive(Debug, Clone)]
 struct KeyedFile {
     /// キーの基準の番号。
@@ -846,6 +889,16 @@ impl KeyMap {
             .binary_search(&line)
             .is_ok()
             .then_some((index, line))
+    }
+
+    /// キーを続けて引くためのもの。テスト1件の通過記録のキーは昇順に届くので、前のキーの位置から引く
+    /// (キーごとに表全体を探すと、通った行の多い実行で、本体が結果を読む合間に時間がかかった)。
+    pub fn places(&self) -> Places<'_> {
+        Places {
+            files: &self.files,
+            file: 0,
+            line: 0,
+        }
     }
 
     /// 表の全てのファイルの、通過記録を置いた行の数。
@@ -899,6 +952,70 @@ mod tests {
         assert_eq!(read(key(1, 1)), Some((PathBuf::from("b.php"), 1)));
         assert_eq!(read(0), None);
         assert_eq!(read(99), None);
+    }
+
+    #[test]
+    fn keys_read_in_a_row_give_the_same_places_as_keys_read_one_by_one() {
+        // 通過記録を置いた行: a(基準 0)は 2、5、6 行、b(基準 10)は 1、3 行、c(基準 20)は 4 行
+        let keyed = |base: u32, path: &str, lines: &[u32]| KeyedFile {
+            base,
+            path: PathBuf::from(path),
+            lines: lines.to_vec(),
+        };
+        let keys = KeyMap {
+            files: vec![
+                keyed(0, "a.php", &[2, 5, 6]),
+                keyed(10, "b.php", &[1, 3]),
+                keyed(20, "c.php", &[4]),
+            ],
+        };
+        let ascending = [0, 1, 2, 3, 5, 6, 7, 10, 11, 12, 13, 15, 24, 25, 99];
+        let out_of_order = [24, 2, 13, 13, 5, 0, 11];
+
+        let mut in_a_row = keys.places();
+        let ascending_places: Vec<_> = ascending.iter().map(|&k| in_a_row.place(k)).collect();
+        let mut in_a_row = keys.places();
+        let out_of_order_places: Vec<_> = out_of_order.iter().map(|&k| in_a_row.place(k)).collect();
+
+        assert_eq!(
+            ascending_places,
+            vec![
+                None,
+                None,
+                Some((0, 2)),
+                None,
+                Some((0, 5)),
+                Some((0, 6)),
+                None,
+                None,
+                Some((1, 1)),
+                None,
+                Some((1, 3)),
+                None,
+                Some((2, 4)),
+                None,
+                None
+            ]
+        );
+        assert_eq!(
+            out_of_order_places,
+            vec![
+                Some((2, 4)),
+                Some((0, 2)),
+                Some((1, 3)),
+                Some((1, 3)),
+                Some((0, 5)),
+                None,
+                Some((1, 1))
+            ]
+        );
+        for (keys_read, places) in [
+            (&ascending[..], &ascending_places),
+            (&out_of_order[..], &out_of_order_places),
+        ] {
+            let one_by_one: Vec<_> = keys_read.iter().map(|&k| keys.place(k)).collect();
+            assert_eq!(&one_by_one, places);
+        }
     }
 
     /// `files`(名前と内容)を一時ディレクトリに書いて、`php -n -l` で一度に確かめた終了コードと出力を返す。
