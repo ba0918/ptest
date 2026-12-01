@@ -984,22 +984,28 @@ static int ptest_operator(zend_execute_data *execute_data)
 	}
 	ZVAL_UNDEF(result);
 	if (!EG(exception)) {
+		/* A variable bound by reference holds an IS_REFERENCE; === and !== compare its type before its value. */
+		zval *a = op1;
+		zval *b = op2;
+
+		ZVAL_DEREF(a);
+		ZVAL_DEREF(b);
 		switch (opline->opcode) {
-			case ZEND_ADD: sub_function(result, op1, op2); break;
-			case ZEND_SUB: add_function(result, op1, op2); break;
-			case ZEND_MUL: div_function(result, op1, op2); break;
+			case ZEND_ADD: sub_function(result, a, b); break;
+			case ZEND_SUB: add_function(result, a, b); break;
+			case ZEND_MUL: div_function(result, a, b); break;
 			case ZEND_DIV:
 			case ZEND_MOD:
-			case ZEND_POW: mul_function(result, op1, op2); break;
-			case ZEND_IS_EQUAL: is_not_equal_function(result, op1, op2); break;
-			case ZEND_IS_NOT_EQUAL: is_equal_function(result, op1, op2); break;
-			case ZEND_IS_IDENTICAL: is_not_identical_function(result, op1, op2); break;
-			case ZEND_IS_NOT_IDENTICAL: is_identical_function(result, op1, op2); break;
+			case ZEND_POW: mul_function(result, a, b); break;
+			case ZEND_IS_EQUAL: is_not_equal_function(result, a, b); break;
+			case ZEND_IS_NOT_EQUAL: is_equal_function(result, a, b); break;
+			case ZEND_IS_IDENTICAL: is_not_identical_function(result, a, b); break;
+			case ZEND_IS_NOT_IDENTICAL: is_identical_function(result, a, b); break;
 			case ZEND_IS_SMALLER:
-				if (first) { is_smaller_or_equal_function(result, op1, op2); } else { is_smaller_or_equal_function(result, op2, op1); }
+				if (first) { is_smaller_or_equal_function(result, a, b); } else { is_smaller_or_equal_function(result, b, a); }
 				break;
 			case ZEND_IS_SMALLER_OR_EQUAL:
-				if (first) { is_smaller_function(result, op1, op2); } else { is_smaller_function(result, op2, op1); }
+				if (first) { is_smaller_function(result, a, b); } else { is_smaller_function(result, b, a); }
 				break;
 		}
 	}

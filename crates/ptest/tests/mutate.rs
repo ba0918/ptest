@@ -516,6 +516,41 @@ function times($a, $b) {
     assert_eq!(run_switched(source, script), "lib.php:4 1 times\n");
 }
 
+#[test]
+fn an_enabled_mutant_compares_the_value_of_a_variable_that_holds_a_reference() {
+    let source = "<?php
+function by_reference(&$a) {
+    return $a === null;
+}
+function kept() {
+    static $x = 1;
+    return $x !== 1;
+}
+function shared() {
+    $y = 2;
+    $f = function () use (&$y) { return $y === 2; };
+    return $f();
+}
+";
+    // 番号: by_reference の === が 1、kept の !== が 2、shared の === が 3
+    let script = r#"
+        $out = [];
+        foreach ([0, 1, 2, 3] as $n) {
+            \Ptest\Internal\Coverage::mutant($n);
+            $v = null;
+            $out[] = json_encode([by_reference($v), kept(), shared()]);
+        }
+        echo implode("\n", $out), "\n";
+    "#;
+    assert_eq!(
+        run_switched(source, script),
+        "[true,false,true]\n\
+         [false,false,true]\n\
+         [true,true,true]\n\
+         [true,false,false]\n"
+    );
+}
+
 // ---- fork での実行と、単独での実行 ----
 
 /// 準備ファイルと `auto_prepend_file` が、shutdown 関数と、終わりまで残るオブジェクトのデストラクタで、
