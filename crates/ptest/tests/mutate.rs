@@ -2227,6 +2227,34 @@ fn a_parent_with_inherited_connections_is_started_again_after_a_child_times_out(
 }
 
 #[test]
+fn a_parent_with_inherited_connections_is_started_again_after_a_child_listing_cases_times_out() {
+    let server = Server::new();
+    let project = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
+        .tests(
+            "Hang",
+            "function rows(): array { while (true) { usleep(1000); } }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction a_hangs(int $n): void { assert_true(true); }\n\
+             #[Test]\nfunction b_next(): void { assert_true(true); }\n",
+        );
+    let plain = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
+        .tests(
+            "Hang",
+            "function rows(): array { return ['a' => [1]]; }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction a_quick(int $n): void { assert_true(true); }\n\
+             #[Test]\nfunction b_next(): void { assert_true(true); }\n",
+        );
+    let _ = plain.mutate(&["src/arith.php"]);
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.failed_alone(), vec!["T\\Hang\\a_hangs".to_owned()]);
+    assert!(
+        marks_named(&project, "bootstrap-").len() > marks_named(&plain, "bootstrap-").len(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
 fn allow_inherited_connections_that_is_not_a_boolean_is_a_config_error() {
     weak_project()
         .file(

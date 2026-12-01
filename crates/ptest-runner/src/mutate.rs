@@ -761,6 +761,7 @@ fn alone_file(
                     cases: CasesRequest::Provide(function.clone()),
                 };
                 let ran = fork(shared, &mut parent, number, file, &unit, 0, timeout)?;
+                restart_if_connected(shared, &mut parent, number, file, &ran)?;
                 let labels = ran.replies.iter().find_map(|reply| match reply {
                     Reply::Cases { labels } => Some(labels.clone()),
                     _ => None,
