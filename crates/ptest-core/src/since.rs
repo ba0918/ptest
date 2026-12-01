@@ -124,11 +124,26 @@ enum Position {
 }
 
 /// `git diff --unified=0` の出力から、ファイル(リポジトリのルートからの相対パス)ごとの位置を読む。
-/// 消したファイル(`+++ /dev/null`)は含めない。
+/// 消したファイル(`+++ /dev/null`)は含めない。`@@` の行の後ろの、消した行と足した行は、その行が示す行数だけ
+/// 読み飛ばす(`++` や `--` で始まる行を足すか消すと、ファイルの見出しと同じ形になるため)。
 fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
     let mut files: Vec<(String, Vec<Position>)> = Vec::new();
     let mut current: Option<usize> = None;
+    // 読み残している、消した行と足した行の数
+    let (mut old_left, mut new_left) = (0u32, 0u32);
     for line in diff.split(|&b| b == b'\n') {
+        if old_left > 0 || new_left > 0 {
+            match line.first() {
+                Some(b'-') => old_left = old_left.saturating_sub(1),
+                Some(b'+') => new_left = new_left.saturating_sub(1),
+                Some(b' ') => {
+                    old_left = old_left.saturating_sub(1);
+                    new_left = new_left.saturating_sub(1);
+                }
+                _ => {}
+            }
+            continue;
+        }
         if let Some(path) = line.strip_prefix(b"+++ ") {
             current = if path == b"/dev/null" {
                 None
@@ -140,16 +155,24 @@ fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
             };
             continue;
         }
-        let (Some(index), Some(rest)) = (current, line.strip_prefix(b"@@ ")) else {
+        let Some(rest) = line.strip_prefix(b"@@ ") else {
             continue;
         };
         let text = String::from_utf8_lossy(rest);
-        let Some(new) = text.split(' ').find_map(|part| part.strip_prefix('+')) else {
+        let range = |sign: char| {
+            let part = text.split(' ').find_map(|part| part.strip_prefix(sign))?;
+            let mut numbers = part.split(',');
+            let start: u32 = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let count: u32 = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+            Some((start, count))
+        };
+        let (Some((_, old_count)), Some((start, count))) = (range('-'), range('+')) else {
             continue;
         };
-        let mut numbers = new.split(',');
-        let start: u32 = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        let count: u32 = numbers.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+        (old_left, new_left) = (old_count, count);
+        let Some(index) = current else {
+            continue;
+        };
         files[index].1.push(if count == 0 {
             Position::Deleted(start)
         } else {
@@ -208,6 +231,23 @@ mod tests {
                     Position::Lines(3, 1),
                     Position::Deleted(7),
                     Position::Lines(10, 2)
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn added_or_removed_lines_that_look_like_file_headers_are_read_as_lines() {
+        // 足した行 `++ $i;` と、消した行 `-- $j;`
+        let diff = b"diff --git a/src/a.php b/src/a.php\n--- a/src/a.php\n+++ b/src/a.php\n@@ -3,0 +4 @@\n+++ $i;\n@@ -6 +7 @@\n--- $j;\n+$j = 1;\n@@ -20 +21 @@\n-x\n+y\n";
+        assert_eq!(
+            parse_diff(diff),
+            vec![(
+                "src/a.php".to_owned(),
+                vec![
+                    Position::Lines(4, 1),
+                    Position::Lines(7, 1),
+                    Position::Lines(21, 1)
                 ]
             )]
         );
