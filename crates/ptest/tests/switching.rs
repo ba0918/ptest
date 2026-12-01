@@ -36,6 +36,26 @@ const OPERANDS: [&str; 15] = [
     "{v}",
 ];
 
+/// 配列と組み合わせる、ほかの種類の被演算子(`*` の被演算子の型の順が、元のコードと同じか)。
+const MORE_OPERANDS: [&str; 16] = [
+    "[]",
+    "$r",
+    "$this->e",
+    "self::E",
+    "$this",
+    "{v}++",
+    "++{v}",
+    "({v} = 2)",
+    "self::id({v})",
+    "new \\ArrayObject([])",
+    "clone $this",
+    "\"s{v}\"",
+    "[{v}]",
+    "{v} ?: 1",
+    "static::$s",
+    "$$n",
+];
+
 /// 式 `E` を置く場所。
 const POSITIONS: [&str; 12] = [
     "if (E) { return 1; } return 0;",
@@ -102,7 +122,7 @@ fn rows() -> Vec<String> {
     }
     // 演算子自身がエラーを出す、配列の被演算子と、それぞれの種類の被演算子
     for op in OPERATORS {
-        for operand in OPERANDS.iter().chain(&["[]", "$r", "$this->e", "self::E"]) {
+        for operand in OPERANDS.iter().chain(&MORE_OPERANDS) {
             for array in ["$r", "$this->e", "self::E", "[]"] {
                 rows.push(format!(
                     "return {array} {op} {};",
@@ -126,9 +146,9 @@ fn class_lines(index: usize, body: &str) -> Vec<String> {
     let mut lines = vec![
         format!("final class F{index} {{"),
         "    const ON = true; const OFF = false; const N = 3; public static $s = 4; public $k = 5; public $t = 7; public $e = []; const E = []; public $log = [];".to_owned(),
-        "    function g($v) { $this->log[] = $v; return $v; }".to_owned(),
+        "    function g($v) { $this->log[] = $v; return $v; } static function id($v) { return $v; }".to_owned(),
         "    function run($a, $b, $x) {".to_owned(),
-        "        $r = [3, 0]; $y = $b; $ref = &$y; $o = $a ? $this : null;".to_owned(),
+        "        $r = [3, 0]; $y = $b; $ref = &$y; $o = $a ? $this : null; $n = 'b';".to_owned(),
     ];
     lines.extend(body.lines().map(|line| format!("        {line}")));
     lines.push("    }".to_owned());
@@ -252,7 +272,8 @@ struct Chunk {
     instrumented: Vec<u8>,
 }
 
-/// 計装の対象のファイル1つの、表の行の数。計装の時間は、ファイルの大きさの2乗で増える。
+/// 計装の対象のファイル1つの、表の行の数。表の全ての行を1つのファイルにすると、計装に 40 秒ほどかかった
+/// (デバッグビルド)。
 const ROWS_PER_FILE: usize = 200;
 
 /// `chunks` の計装済みコードを読み込ませる、拡張の設定。
