@@ -541,7 +541,9 @@ impl Worker {
             Ok(None) | Err(_) => ChildTalk::TimedOut,
         };
         let elapsed = started.elapsed();
-        if matches!(talk, ChildTalk::TimedOut | ChildTalk::Unreadable) {
+        // 接続を閉じた子も、動き続けていることがある。親が回収を待ち続けないよう、終わりを返さなかった子は
+        // 全て止める(既に終わっていた子の終わり方は、止めても変わらない)
+        if talk != ChildTalk::Done {
             kill_process(pid);
         }
         let status = self
@@ -551,13 +553,7 @@ impl Worker {
             Ok(Reply::Reaped { exited, signal }) => (exited, signal),
             Ok(Reply::WaitFailed { errno }) => return Err(ForkError::WaitFailed(errno)),
             Ok(other) => return Err(ForkError::Unexpected(Box::new(other))),
-            Err(error) => {
-                // 親が止まった。子が残っていれば止める
-                if !matches!(talk, ChildTalk::Done) {
-                    kill_process(pid);
-                }
-                return Err(ForkError::Worker(error));
-            }
+            Err(error) => return Err(ForkError::Worker(error)),
         };
         let end = match talk {
             ChildTalk::Done => ChildEnd::Done,

@@ -1040,6 +1040,27 @@ fn tests_of_a_file_whose_loading_does_not_end_fail_alone_at_the_timeout() {
 }
 
 #[test]
+fn a_test_that_closes_its_connection_and_keeps_running_fails_alone_without_waiting_for_it() {
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 2\n",
+        )
+        .tests(
+            "Closing",
+            &format!(
+                "#[Test]\nfunction a_closes(): void {{ foreach (get_resources('stream') as $r) {{ if (str_contains(stream_get_meta_data($r)['stream_type'], 'socket')) {{ fclose($r); }} }} {BUSY} }}\n\
+                 #[Test]\nfunction b_next(): void {{ assert_true(true); }}\n"
+            ),
+        );
+    let started = Instant::now();
+    let run = project.mutate(&[]);
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.failed_alone(), vec!["T\\Closing\\a_closes".to_owned()]);
+}
+
+#[test]
 fn instrumented_code_deleted_during_the_run_stops_the_run() {
     let project = Project::new()
         .file("src/twice.php", "<?php\nfunction twice($n) {\n    return $n * 2;\n}\n")
