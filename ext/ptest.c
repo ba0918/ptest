@@ -763,13 +763,24 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
  * result of m() (looked up while a mutant is active only). The handlers are installed only when ptest.mutate is set.
  */
 static zend_long ptest_active;
-static const zend_op *ptest_armed;
-static const zend_execute_data *ptest_armed_ex;
-static int ptest_armed_variant;
-/* The result of m() is op1 of the armed instruction where the source has it on the right (see m()). */
-static bool ptest_armed_swapped;
-/* php, given the operator written in place as *, would exchange its operands (see m()). */
-static bool ptest_armed_native_swap;
+/* An operator instruction m() armed, to be carried out by ptest_operator(). */
+typedef struct {
+	const zend_op *op;
+	const zend_execute_data *ex;
+	/* The replacement (1 or 2), or 0 for the operator itself. */
+	int variant;
+	/* The result of m() is op1 of the instruction where the source has it on the right (see m()). */
+	bool swapped;
+	/* php, given the operator written in place as *, would exchange its operands (see m()). */
+	bool native_swap;
+} ptest_arm;
+/*
+ * The instruction armed by m() runs right after it, but php may run user code in between (a VM interrupt after the
+ * call, such as an asynchronous signal handler), which may arm another: hence a stack.
+ */
+#define PTEST_ARMS 64
+static ptest_arm ptest_arms[PTEST_ARMS];
+static int ptest_armed;
 static bool ptest_operators_installed;
 static user_opcode_handler_t ptest_previous[256];
 static const uint8_t ptest_operators[] = {
@@ -836,9 +847,9 @@ static uint8_t ptest_native_type(const zend_op *call)
 	return IS_VAR;
 }
 
-static void ptest_native_mul(zval *result, zval *left, zval *right)
+static void ptest_native_mul(const ptest_arm *arm, zval *result, zval *left, zval *right)
 {
-	if (ptest_armed_native_swap) {
+	if (arm->native_swap) {
 		mul_function(result, right, left);
 	} else {
 		mul_function(result, left, right);
@@ -902,21 +913,38 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		if (!ptest_is_operator(next->opcode) || !(in_op1 || in_op2)) {
 			ptest_not_found(first);
 		}
-		/* An operator armed earlier that never ran: its handler was not called, and the mutant was not switched. */
-		if (ptest_armed) {
+		while (ptest_armed > 0) {
+			const ptest_arm *top = &ptest_arms[ptest_armed - 1];
+			const zend_execute_data *outer = caller->prev_execute_data;
+
+			/* An operator armed earlier in this frame that never ran: its handler was not called. */
+			if (top->ex == caller) {
+				ptest_not_found(first);
+			}
+			while (outer && outer != top->ex) {
+				outer = outer->prev_execute_data;
+			}
+			if (outer) {
+				break;
+			}
+			/* Its frame is gone: an exception thrown in between unwound it. */
+			ptest_armed--;
+		}
+		if (ptest_armed == PTEST_ARMS) {
 			ptest_not_found(first);
 		}
-		ptest_armed = next;
-		ptest_armed_ex = caller;
-		ptest_armed_variant = variant;
+		ptest_arm *arm = &ptest_arms[ptest_armed++];
+		arm->op = next;
+		arm->ex = caller;
+		arm->variant = variant;
 		/*
 		 * The wrapped operand is the right one of the source. php compiles > and >= as < and <= with the operands
 		 * exchanged, which the replacements below take into account; for the other operators, the result of m() in
 		 * op1 means php exchanged the operands of a commutative instruction (MUL, the equality ones) because of
 		 * their types, and the replacement has to be computed the other way.
 		 */
-		ptest_armed_swapped = next->opcode != ZEND_IS_SMALLER && next->opcode != ZEND_IS_SMALLER_OR_EQUAL && in_op1;
-		ptest_armed_native_swap = (in_op1 ? next->op2_type : next->op1_type) < ptest_native_type(call);
+		arm->swapped = next->opcode != ZEND_IS_SMALLER && next->opcode != ZEND_IS_SMALLER_OR_EQUAL && in_op1;
+		arm->native_swap = (in_op1 ? next->op2_type : next->op1_type) < ptest_native_type(call);
 	}
 	RETURN_COPY_DEREF(value);
 }
@@ -1034,23 +1062,26 @@ static int ptest_operator(zend_execute_data *execute_data)
 	zval *op1;
 	zval *op2 = NULL;
 	zval *result = EX_VAR(opline->result.var);
-	bool first = ptest_armed_variant == 1;
+	ptest_arm arm = {opline, execute_data, 1, false, false};
+	bool first;
 
-	/*
-	 * Looked up at every jump, not remembered by address: php frees the op_array of an included file's top level
-	 * after running it, and the same address may later hold another jump.
-	 */
-	if ((opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) && ptest_active > 0) {
-		if (ptest_jump_mutant(&EX(func)->op_array, opline) == ptest_active) {
-			ptest_armed = opline;
-			ptest_armed_ex = execute_data;
+	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
+		/*
+		 * Looked up at every jump, not remembered by address: php frees the op_array of an included file's top
+		 * level after running it, and the same address may later hold another jump.
+		 */
+		if (EXPECTED(ptest_active <= 0 || ptest_jump_mutant(&EX(func)->op_array, opline) != ptest_active)) {
+			user_opcode_handler_t previous = ptest_previous[opline->opcode];
+			return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
 		}
-	}
-	if (EXPECTED(opline != ptest_armed || execute_data != ptest_armed_ex)) {
+	} else if (EXPECTED(ptest_armed == 0 || ptest_arms[ptest_armed - 1].op != opline
+		|| ptest_arms[ptest_armed - 1].ex != execute_data)) {
 		user_opcode_handler_t previous = ptest_previous[opline->opcode];
 		return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
+	} else {
+		arm = ptest_arms[--ptest_armed];
 	}
-	ptest_armed = NULL;
+	first = arm.variant == 1;
 	op1 = ptest_operand(execute_data, opline, opline->op1_type, opline->op1);
 	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
 		bool truth = EG(exception) ? false : zend_is_true(op1);
@@ -1079,7 +1110,7 @@ static int ptest_operator(zend_execute_data *execute_data)
 
 		ZVAL_DEREF(a);
 		ZVAL_DEREF(b);
-		if (ptest_armed_swapped) {
+		if (arm.swapped) {
 			zval *right = a;
 
 			a = b;
@@ -1089,11 +1120,11 @@ static int ptest_operator(zend_execute_data *execute_data)
 			case ZEND_ADD: sub_function(result, a, b); break;
 			case ZEND_SUB: add_function(result, a, b); break;
 			case ZEND_MUL:
-				if (ptest_armed_variant == 0) { ptest_native_mul(result, a, b); } else { div_function(result, a, b); }
+				if (arm.variant == 0) { ptest_native_mul(&arm, result, a, b); } else { div_function(result, a, b); }
 				break;
 			case ZEND_DIV:
 			case ZEND_MOD:
-			case ZEND_POW: ptest_native_mul(result, a, b); break;
+			case ZEND_POW: ptest_native_mul(&arm, result, a, b); break;
 			case ZEND_IS_EQUAL: is_not_equal_function(result, a, b); break;
 			case ZEND_IS_NOT_EQUAL: is_equal_function(result, a, b); break;
 			case ZEND_IS_IDENTICAL: is_not_identical_function(result, a, b); break;
