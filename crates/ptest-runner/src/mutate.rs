@@ -83,6 +83,8 @@ pub trait MutateReporter {
     fn failed_alone(&mut self, outcome: &TestOutcome);
     /// 状態が決まった mutant 1件。
     fn mutant(&mut self, outcome: &MutantOutcome);
+    /// 実行の通知1件。
+    fn notice(&mut self, notice: &Notice);
 }
 
 /// 実行の集計(状態ごとの件数は、受け取り手が数える)。
@@ -117,6 +119,7 @@ struct Alone {
 enum Event {
     FailedAlone(Box<TestOutcome>),
     Mutant(MutantOutcome),
+    Notice(Notice),
 }
 
 /// スレッドの間で共有する、実行の状態。
@@ -130,6 +133,23 @@ struct Shared<'a> {
     /// 実行を中止する問題。最初のものだけを持つ。
     problem: Mutex<Option<Problem>>,
     stop: AtomicBool,
+    /// 開いた接続を持つ親のテストファイル。
+    connected: Mutex<HashSet<usize>>,
+    /// 開いた接続を知らせたファイル。
+    told: Mutex<HashSet<PathBuf>>,
+    /// 開いた接続を調べられないことを知らせたか。
+    unchecked: AtomicBool,
+    /// 通知を、本体のスレッドに届ける。
+    notices: Mutex<Vec<Notice>>,
+}
+
+/// 実行の通知1件(開いた接続について)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// JSONL の `kind` の値。
+    pub kind: &'static str,
+    pub message: String,
+    pub locations: Vec<Location>,
 }
 
 impl Shared<'_> {
@@ -139,6 +159,17 @@ impl Shared<'_> {
             *slot = Some(problem);
         }
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn notify(&self, kind: &'static str, message: String, locations: Vec<Location>) {
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Notice {
+                kind,
+                message,
+                locations,
+            });
     }
 
     fn stopping(&self) -> bool {
@@ -194,6 +225,10 @@ pub fn run(
         }),
         problem: Mutex::new(None),
         stop: AtomicBool::new(false),
+        connected: Mutex::new(HashSet::new()),
+        told: Mutex::new(HashSet::new()),
+        unchecked: AtomicBool::new(false),
+        notices: Mutex::new(Vec::new()),
     };
     let mut failed_alone = 0;
     let mut report = |event: Event| match event {
@@ -202,6 +237,7 @@ pub fn run(
             reporter.failed_alone(&outcome);
         }
         Event::Mutant(outcome) => reporter.mutant(&outcome),
+        Event::Notice(notice) => reporter.notice(&notice),
     };
 
     // 単独での実行: 全てのテストファイルについて終えてから、mutant を実行する
@@ -228,6 +264,15 @@ pub fn run(
         let (units, hits) = results.into_inner().unwrap_or_else(PoisonError::into_inner);
         alone.extend(units);
         load_hits.extend(hits);
+    }
+    let notices = std::mem::take(
+        &mut *shared
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for notice in notices {
+        report(Event::Notice(notice));
     }
     finish_phase(&shared)?;
     // 結果の順を、並列の数と順番によらないものにする
@@ -492,6 +537,19 @@ fn start_parent(
     number: usize,
     file: usize,
 ) -> Option<Result<Worker, Failure>> {
+    Some(start_counting(shared, number, file)?.map(|(worker, _)| worker))
+}
+
+/// 起動した親と、準備ファイルの読み込みの前と後に開いていたソケットの数(調べられなければ `None`)。
+type Started = (Worker, Option<[i64; 2]>);
+
+/// [`start_parent`]。準備ファイルの読み込みの前と後に親が開いていたソケットの数も返す(調べられなければ
+/// `None`)。
+fn start_counting(
+    shared: &Shared<'_>,
+    number: usize,
+    file: usize,
+) -> Option<Result<Started, Failure>> {
     let config = shared.options.config;
     let abandon = || shared.stopping();
     let mut worker = match Worker::start_on(&shared.listener, &shared.worker, number, &abandon) {
@@ -500,6 +558,21 @@ fn start_parent(
             if !shared.stopping() {
                 shared.abort(worker_problem(number, &error));
             }
+            return None;
+        }
+    };
+    let sockets = |worker: &mut Worker| match exchange(worker, &Command::Sockets) {
+        Ok(Reply::Sockets { count }) => Ok(count),
+        Ok(reply) => Err(internal(format!(
+            "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+        ))),
+        Err(error) => Err(worker_problem(number, &error)),
+    };
+    let before = match sockets(&mut worker) {
+        Ok(count) => count,
+        Err(problem) => {
+            shared.abort(problem);
+            worker.kill();
             return None;
         }
     };
@@ -548,9 +621,18 @@ fn start_parent(
             return None;
         }
     }
+    let booted = match sockets(&mut worker) {
+        Ok(count) => count,
+        Err(problem) => {
+            shared.abort(problem);
+            worker.kill();
+            return None;
+        }
+    };
+    let counts = before.zip(booted).map(|(b, a)| [b, a]);
     let path = &shared.files[file].absolute;
     match exchange(&mut worker, &Command::Load(path.clone())) {
-        Ok(Reply::Loaded) => Some(Ok(worker)),
+        Ok(Reply::Loaded) => Some(Ok((worker, counts))),
         Ok(Reply::CoverageUnavailable { message }) => {
             shared.abort(unavailable_problem(&shared.paths, &message));
             worker.kill();
@@ -602,8 +684,8 @@ fn alone_file(
 ) -> Option<(Vec<Alone>, Vec<u32>)> {
     let run_file = &shared.files[file];
     let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let mut parent = match start_parent(shared, number, file)? {
-        Ok(worker) => worker,
+    let (mut parent, counts) = match start_counting(shared, number, file)? {
+        Ok(started) => started,
         Err(failure) => {
             // 読み込みに失敗したファイルのテストは、全て単独で失敗する
             for (index, test) in run_file.tests.iter().enumerate() {
@@ -619,7 +701,16 @@ fn alone_file(
         }
     };
     let load_hits = match exchange(&mut parent, &Command::LoadHits) {
-        Ok(Reply::LoadHits(hits)) => hits,
+        Ok(Reply::LoadHits { hits, sockets }) => {
+            let sockets = counts
+                .zip(sockets)
+                .map(|([before, booted], loaded)| [before, booted, loaded]);
+            if !check_connections(shared, file, sockets) {
+                parent.kill();
+                return None;
+            }
+            hits
+        }
         Ok(reply) => {
             shared.abort(internal(format!(
                 "php ワーカー {number} が予期しない返事をしました({reply:?})。"
@@ -692,6 +783,7 @@ fn alone_file(
                 return None;
             }
             let ran = fork(shared, &mut parent, number, file, &unit, 0, timeout)?;
+            restart_if_connected(shared, &mut parent, number, file, &ran)?;
             let result = verdict_of(&ran, timeout);
             let passed = result.failures.is_empty();
             let hits = matches!(ran.end, ChildEnd::Done).then(|| {
@@ -712,6 +804,118 @@ fn alone_file(
     }
     let _ignored = parent.quit_unless(&|| shared.stopping());
     Some((done, load_hits))
+}
+
+/// 親が準備ファイルとテストファイル `file` の読み込みの間に開いたまま残したソケットを調べる。残していて、
+/// 設定で許可していなければ、実行を中止して false を返す。許可していれば、そのことを知らせて、その親を
+/// 覚える。調べられなければ、そのことを1回だけ知らせる。
+fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>) -> bool {
+    let Some([before, booted, loaded]) = sockets else {
+        if !shared.unchecked.swap(true, Ordering::Relaxed) {
+            shared.notify(
+                "connection_check_unavailable",
+                "開いた接続を調べられない環境なので(/proc/self/fd を読めない)、fork の前に開いたままの接続を調べずに実行しました。"
+                    .to_owned(),
+                Vec::new(),
+            );
+        }
+        return true;
+    };
+    let bootstrap = shared
+        .bootstrap
+        .as_ref()
+        .map(|b| shared.paths.display(b.as_os_str().as_encoded_bytes()))
+        .unwrap_or_default();
+    let test_file = shared.files[file].path.clone();
+    let mut found = Vec::new();
+    if booted > before {
+        found.push((
+            format!("準備ファイル {}", path_text(&bootstrap)),
+            bootstrap,
+            booted - before,
+        ));
+    }
+    if loaded > booted {
+        found.push((
+            format!("テストファイル {}", path_text(&test_file)),
+            test_file,
+            loaded - booted,
+        ));
+    }
+    if found.is_empty() {
+        return true;
+    }
+    let allow = shared.options.config.allow_inherited_connections;
+    let mut connected = shared
+        .connected
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    connected.insert(file);
+    for (what, path, count) in found {
+        let location = Location {
+            file: path.clone(),
+            line: 1,
+        };
+        if !allow {
+            shared.abort(Problem::new(
+                ProblemKind::Connection,
+                format!(
+                    "{what} の読み込みが、ネットワークの接続を {count} 個開いたまま残しました。fork した子が接続を共有して mutant の判定を誤らせるので、実行を中止しました。接続は、テストか前準備の中で開き、片付けで閉じてください(止めずに実行するには、ptest.toml で allow_inherited_connections = true にします)。"
+                ),
+                vec![location],
+            ));
+            return false;
+        }
+        // 準備ファイルは全ての親が読み込むので、知らせるのは1回にする
+        let first = shared
+            .told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path);
+        if first {
+            shared.notify(
+                "inherited_connections",
+                format!(
+                    "{what} の読み込みが、ネットワークの接続を {count} 個開いたまま残しました。全ての子がこの接続を共有するので、子が接続に残した状態が、後の判定に影響することがあります。"
+                ),
+                vec![location],
+            );
+        }
+    }
+    true
+}
+
+/// 開いた接続を持つ親で、子がタイムアウトか異常終了で止まったら、親を止めて起動し直す(子が接続に残した
+/// 状態を、後の子に持ち越さないため)。続けられなければ `None`。
+fn restart_if_connected(
+    shared: &Shared<'_>,
+    parent: &mut Worker,
+    number: usize,
+    file: usize,
+    ran: &ForkRun,
+) -> Option<()> {
+    let connected = shared
+        .connected
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&file);
+    if !connected || matches!(ran.end, ChildEnd::Done) {
+        return Some(());
+    }
+    parent.kill();
+    match start_parent(shared, number, file)? {
+        Ok(worker) => {
+            *parent = worker;
+            Some(())
+        }
+        Err(_) => {
+            shared.abort(internal(format!(
+                "php ワーカー {number} を起動し直した後に、テストファイル {} を読み込めませんでした。",
+                path_text(&shared.files[file].path)
+            )));
+            None
+        }
+    }
 }
 
 /// 組の一覧がソースで分かっているテストの、組ごとのテスト(組の無いテストは1件)。
@@ -927,6 +1131,9 @@ fn run_mutants(
             ) else {
                 return;
             };
+            if restart_if_connected(shared, worker, number, file, &ran).is_none() {
+                return;
+            }
             let result = verdict_of(&ran, limit);
             let Some(first) = result.failures.first() else {
                 continue;

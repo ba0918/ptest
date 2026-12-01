@@ -1910,3 +1910,159 @@ fn since_without_changes_targets_nothing_and_runs_no_test() {
     assert_eq!(run.summary()["mutants"], 0);
     assert!(marks_named(&project, "bootstrap-").is_empty());
 }
+
+// ---- fork の前に開いた接続 ----
+
+/// 検査の中で開く TCP のサーバー。接続を受け付けるだけで、何も読み書きしない。
+struct Server {
+    listener: std::net::TcpListener,
+}
+
+impl Server {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("待てる");
+        Server { listener }
+    }
+
+    fn address(&self) -> String {
+        self.listener.local_addr().expect("ある").to_string()
+    }
+}
+
+/// `add()` の mutant が killed になり、準備ファイルが `server` への接続を開いたままにするプロジェクト。
+fn connecting_project(server: &Server, config: &str) -> Project {
+    source_project("arith", ARITH)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/arith.php';\n$GLOBALS['conn'] = stream_socket_client('tcp://{}');\n",
+                server.address()
+            ),
+        )
+        .file(
+            "ptest.toml",
+            &format!("bootstrap = \"tests/bootstrap.php\"\n{config}"),
+        )
+        .tests(
+            "Conn",
+            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+        )
+}
+
+#[test]
+fn a_connection_the_bootstrap_leaves_open_stops_the_run_before_any_mutant() {
+    let server = Server::new();
+    let project = connecting_project(&server, "");
+    let run = project.mutate(&["src/arith.php", "--verbose"]);
+    run.assert_error("connection");
+    let error = run.of_type("error")[0];
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("tests/bootstrap.php"), "{message}");
+    assert!(message.contains('1'), "{message}");
+    assert!(
+        !run.mutants()
+            .iter()
+            .any(|m| m["status"] == "killed" || m["status"] == "survived"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn allowing_inherited_connections_runs_to_the_end_and_tells_about_them() {
+    let server = Server::new();
+    let project = connecting_project(&server, "allow_inherited_connections = true\n");
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let notices = run.of_type("notice");
+    assert!(
+        notices.iter().any(|n| n["kind"] == "inherited_connections"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.summary()["killed"], 1);
+}
+
+#[test]
+fn a_connection_opened_in_setup_and_closed_in_cleanup_does_not_stop_the_run() {
+    let server = Server::new();
+    let project = source_project("arith", ARITH).tests(
+        "Conn",
+        &format!(
+            "#[BeforeEach]\nfunction open(): void {{ $c = stream_socket_client('tcp://{}'); \\Ptest\\cleanup(function () use ($c) {{ fclose($c); }}); }}\n\
+             #[Test]\nfunction adds(): void {{ assert_eq(5, \\add(2, 3)); }}\n",
+            server.address()
+        ),
+    );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_connection_a_test_file_leaves_open_stops_the_run_naming_that_file() {
+    let server = Server::new();
+    let project = source_project("arith", ARITH).tests(
+        "Conn",
+        &format!(
+            "$GLOBALS['conn'] = stream_socket_client('tcp://{}');\n#[Test]\nfunction adds(): void {{ assert_eq(5, \\add(2, 3)); }}\n",
+            server.address()
+        ),
+    );
+    let run = project.mutate(&["src/arith.php"]);
+    run.assert_error("connection");
+    let message = run.of_type("error")[0]["message"]
+        .as_str()
+        .expect("文字列")
+        .to_owned();
+    assert!(message.contains("tests/Conn.php"), "{message}");
+}
+
+#[test]
+fn a_file_the_bootstrap_leaves_open_does_not_stop_the_run() {
+    let project = source_project("arith", ARITH)
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/arith.php';\n$GLOBALS['db'] = new \\PDO('sqlite:' . getenv('MARKS') . '/db.sqlite');\n$GLOBALS['log'] = fopen(getenv('MARKS') . '/log', 'a');\n",
+        )
+        .tests(
+            "Files",
+            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+        );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_parent_with_inherited_connections_is_started_again_after_a_child_times_out() {
+    let server = Server::new();
+    let project = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
+        .tests(
+            "Hang",
+            "#[Test]\nfunction a_hangs(): void { while (true) { usleep(1000); } }\n#[Test]\nfunction b_next(): void { assert_true(true); }\n",
+        );
+    let plain = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
+        .tests(
+            "Hang",
+            "#[Test]\nfunction a_quick(): void { assert_true(true); }\n#[Test]\nfunction b_next(): void { assert_true(true); }\n",
+        );
+    let _ = plain.mutate(&["src/arith.php"]);
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.failed_alone(), vec!["T\\Hang\\a_hangs".to_owned()]);
+    assert!(
+        marks_named(&project, "bootstrap-").len() > marks_named(&plain, "bootstrap-").len(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn allow_inherited_connections_that_is_not_a_boolean_is_a_config_error() {
+    weak_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\nallow_inherited_connections = \"yes\"\n",
+        )
+        .mutate(&[])
+        .assert_error("config");
+}

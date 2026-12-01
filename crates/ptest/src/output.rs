@@ -509,3 +509,23 @@ pub fn record_line(id: &str, reason: &str, state: &str) -> String {
     };
     serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
 }
+
+#[derive(Serialize)]
+struct NoticeLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    kind: &'static str,
+    message: &'a str,
+    locations: Vec<LocationLine>,
+}
+
+/// `ptest mutate` の通知1件の JSONL の行(改行なし)。
+pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
+    let line = NoticeLine {
+        line_type: "notice",
+        kind: notice.kind,
+        message: &notice.message,
+        locations: notice.locations.iter().map(location_line).collect(),
+    };
+    serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+}

@@ -29,6 +29,8 @@ pub enum Command {
     Collect,
     /// `ptest mutate` の親が読み込みの間に通った行の、通過記録を返す。返事は `LoadHits`。
     LoadHits,
+    /// `ptest mutate` の親が開いているソケットの数を返す。返事は `Sockets`。
+    Sockets,
     /// `ptest mutate` の親に、テスト1件を実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
     /// 開き、mutant `mutant`(0 なら無し)を有効にしてテストを実行し、その接続に結果と `Done` を返す。親の
     /// 返事は `Forked` か `ForkFailed`。
@@ -132,6 +134,7 @@ impl Command {
             ]),
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
             Command::LoadHits => Value::map(vec![("type", Value::str("load_hits"))]),
+            Command::Sockets => Value::map(vec![("type", Value::str("sockets"))]),
             Command::Fork {
                 token,
                 mutant,
@@ -251,8 +254,14 @@ pub enum Reply {
     /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
     /// 通過記録の置き場が無い)。ワーカーは、この後にテストの結果を返さない。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
-    /// `ptest mutate` の親が、読み込みの間に通った行の通過記録のキー。
-    LoadHits(Vec<u32>),
+    /// `ptest mutate` の親が、読み込みの間に通った行の通過記録のキーと、今開いているソケットの数(調べられ
+    /// なければ `None`)。
+    LoadHits {
+        hits: Vec<u32>,
+        sockets: Option<i64>,
+    },
+    /// `ptest mutate` の親が開いているソケットの数。調べられなければ `None`。
+    Sockets { count: Option<i64> },
     /// `ptest mutate` の親が子を fork した。
     Forked { pid: i64 },
     /// fork できなかった。`errno` はその理由。
@@ -571,7 +580,13 @@ impl Reply {
                 }))
             }
             b"done" => Ok(Reply::Done),
-            b"load_hits" => Ok(Reply::LoadHits(hits(value)?)),
+            b"load_hits" => Ok(Reply::LoadHits {
+                hits: hits(value)?,
+                sockets: optional_int(value, "sockets")?,
+            }),
+            b"sockets" => Ok(Reply::Sockets {
+                count: optional_int(value, "count")?,
+            }),
             b"forked" => Ok(Reply::Forked {
                 pid: int(value, "pid")?,
             }),

@@ -618,8 +618,12 @@ final class Worker
                     TestFunction::collectPending(self::$channel);
                     break;
                 case 'load_hits':
-                    // 準備ファイルとテストファイルの読み込みの間に通った行(`ptest mutate` の親)
-                    self::$channel->send(['type' => 'load_hits', 'hits' => true]);
+                    // 準備ファイルとテストファイルの読み込みの間に通った行と、読み込みの前後の開いたソケットの
+                    // 数(`ptest mutate` の親)
+                    self::$channel->send(['type' => 'load_hits', 'sockets' => self::sockets(), 'hits' => true]);
+                    break;
+                case 'sockets':
+                    self::$channel->send(['type' => 'sockets', 'count' => self::sockets()]);
                     break;
                 case 'fork':
                     self::fork($message);
@@ -646,6 +650,35 @@ final class Worker
             return;
         }
         self::$channel->send(['type' => self::$loadingBootstrap ? 'ready' : 'loaded']);
+    }
+
+    /**
+     * 開いているソケットの数(`ptest mutate` の親が、fork の前に開いたまま残された接続を見つけるのに使う)。
+     * `/proc/self/fd` を読めなければ null。読む間に出る warning(読んでいる間に閉じた項目など)は、利用者の
+     * エラーハンドラに渡さない。
+     */
+    private static function sockets(): ?int
+    {
+        set_error_handler(static fn (): bool => true);
+        try {
+            $entries = scandir('/proc/self/fd');
+            if ($entries === false) {
+                return null;
+            }
+            $count = 0;
+            foreach ($entries as $entry) {
+                if ($entry === '.' || $entry === '..') {
+                    continue;
+                }
+                $target = readlink("/proc/self/fd/{$entry}");
+                if ($target !== false && str_starts_with($target, 'socket:')) {
+                    $count++;
+                }
+            }
+            return $count;
+        } finally {
+            restore_error_handler();
+        }
     }
 
     /**

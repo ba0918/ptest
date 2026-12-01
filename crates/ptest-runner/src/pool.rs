@@ -772,7 +772,8 @@ impl Driver<'_> {
                 | Reply::Mismatch { .. }
                 | Reply::Unrecoverable { .. }
                 | Reply::Notice(_)
-                | Reply::LoadHits(_)
+                | Reply::LoadHits { .. }
+                | Reply::Sockets { .. }
                 | Reply::Forked { .. }
                 | Reply::ForkFailed { .. }
                 | Reply::Reaped { .. }
@@ -1030,7 +1031,8 @@ impl Driver<'_> {
                     | Reply::Mismatch { .. }
                     | Reply::Unrecoverable { .. }
                     | Reply::Notice(_)
-                    | Reply::LoadHits(_)
+                    | Reply::LoadHits { .. }
+                    | Reply::Sockets { .. }
                     | Reply::Forked { .. }
                     | Reply::ForkFailed { .. }
                     | Reply::Reaped { .. }
@@ -1426,7 +1428,8 @@ impl Driver<'_> {
                 | Reply::Loaded
                 | Reply::LoadFailed { .. }
                 | Reply::Notice(_)
-                | Reply::LoadHits(_)
+                | Reply::LoadHits { .. }
+                | Reply::Sockets { .. }
                 | Reply::Forked { .. }
                 | Reply::ForkFailed { .. }
                 | Reply::Reaped { .. }
