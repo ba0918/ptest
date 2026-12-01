@@ -3775,24 +3775,21 @@ fn coverage_of_a_test_whose_carried_over_collection_exceeds_the_time_limit_is_de
 
 #[test]
 fn covered_lines_of_a_run_without_destructors_are_the_same_for_one_worker_and_several() {
-    // テストファイルごとに通る行が重なる。どのファイルも、他のワーカーが起動するまで1つのワーカーを占める
+    // `f*` の行は、テストファイルごとに重なる。`g*` の行は、1つのテストだけが通る。どのファイルも、他の
+    // ワーカーが起動するまで1つのワーカーを占める
+    let source: String = (0..4)
+        .map(|i| statements(&format!("f{i}"), 2) + &statements(&format!("g{i}"), 2))
+        .collect();
     let mut project = Project::new().file(
         "src/calc.php",
-        &format!(
-            "<?php\n{}{}{}{}{}",
-            statements("f0", 2),
-            statements("f1", 2),
-            statements("f2", 2),
-            statements("f3", 2),
-            statements("unused", 2)
-        ),
+        &format!("<?php\n{source}{}", statements("unused", 2)),
     );
     for file in 0..4 {
         project = project.tests(
             &format!("F{file}"),
             &format!(
                 "require_once __DIR__ . '/../src/calc.php';\n\
-                 #[Test] function first(): void {{ \\f{file}(); usleep(200000); assert_true(true); }}\n\
+                 #[Test] function first(): void {{ \\f{file}(); \\g{file}(); usleep(200000); assert_true(true); }}\n\
                  #[Test] function second(): void {{ \\f{}(); assert_true(true); }}\n",
                 (file + 1) % 4
             ),
@@ -3812,11 +3809,11 @@ fn covered_lines_of_a_run_without_destructors_are_the_same_for_one_worker_and_se
         .map(|l| l["worker"].to_string())
         .collect();
     assert!(workers.len() > 1, "{}", several.stdout);
+    assert_eq!(coverage_of(&several), coverage_of(&one));
     assert_eq!(
         coverage_of(&one),
-        &serde_json::json!({"lines_total": 10, "lines_covered": 8, "percent": 80.0})
+        &serde_json::json!({"lines_total": 18, "lines_covered": 16, "percent": 88.9})
     );
-    assert_eq!(coverage_of(&several), coverage_of(&one));
     assert_eq!(several.covered, one_saved);
 }
 
