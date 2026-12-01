@@ -255,6 +255,7 @@ pub fn run(
         0
     } else {
         let library = library::export(options.root).map_err(|e| e.problem())?;
+        let ticker = Ticker::start().map_err(|error| thread_problem(&error))?;
         // develop モードは、投げられた例外に関わるオブジェクトを解放しないので外す
         let xdebug_mode = worker_xdebug_mode(&options.php.xdebug_modes);
         let reports = coverage.as_ref().map(|c| c.reports.clone());
@@ -265,7 +266,7 @@ pub fn run(
                 library,
                 output: Arc::clone(&options.output),
                 xdebug_mode,
-                ticker: Arc::new(Ticker::start()),
+                ticker: Arc::new(ticker),
                 // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
                 spin: false,
                 coverage,
@@ -430,6 +431,18 @@ struct State<'a> {
     saving: Option<Saving<'a>>,
     /// カバレッジを保存できずに実行を中止するときの問題。
     save_failed: Option<Problem>,
+}
+
+/// テストの実行に使うスレッドを OS が作らせなかった(プロセスの数の制限など)ので、実行を中止する問題。
+/// ワーカーの不具合ではないので、作れた分のスレッドで続けたり、ワーカーを作り直したりはしない。
+fn thread_problem(error: &std::io::Error) -> Problem {
+    Problem::new(
+        ProblemKind::Internal,
+        format!(
+            "テストの実行に使うスレッドを作れませんでした({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+        ),
+        Vec::new(),
+    )
 }
 
 /// テストファイル `test_file` のカバレッジを保存できなかったので、実行を中止する問題。
@@ -683,6 +696,7 @@ impl State<'_> {
                 ),
                 Vec::new(),
             ),
+            StopReason::Worker(WorkerError::Thread(error)) => return thread_problem(error),
             StopReason::Worker(WorkerError::Io(error)) => (
                 format!("php ワーカー {worker} と通信できません({error})。{during}"),
                 stopped.output.clone().unwrap_or_default(),
@@ -759,6 +773,64 @@ mod tests {
             lines_covered,
         }
         .percent_tenths()
+    }
+
+    #[test]
+    fn thread_the_system_refuses_is_an_internal_problem_that_points_at_resource_limits() {
+        let problem = thread_problem(&std::io::Error::from_raw_os_error(11));
+
+        assert_eq!(problem.kind, ProblemKind::Internal);
+        assert_eq!(
+            problem.message,
+            format!(
+                "テストの実行に使うスレッドを作れませんでした({})。メモリやプロセスの資源の制限(ulimit など)を確認してください。",
+                std::io::Error::from_raw_os_error(11)
+            )
+        );
+        assert!(problem.locations.is_empty());
+    }
+
+    struct Silent;
+
+    impl Reporter for Silent {
+        fn total(&mut self, _total: usize) {}
+        fn test(&mut self, _outcome: &TestOutcome) {}
+        fn deprecation(&mut self, _deprecation: &Deprecation) {}
+    }
+
+    #[test]
+    fn run_stopped_because_a_thread_could_not_be_created_is_the_same_problem() {
+        let paths = Paths::new(Path::new("/project"));
+        let mut reporter = Silent;
+        let state = State {
+            paths: &paths,
+            reporter: &mut reporter,
+            total: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            deprecations: 0,
+            warnings: 0,
+            cases_from: Vec::new(),
+            skipping_told: false,
+            output: Arc::new(crate::worker::CollectedOutput::default()),
+            bootstrap: None,
+            saving: None,
+            save_failed: None,
+        };
+        let stopped = Stopped {
+            worker: 2,
+            running: None,
+            reason: StopReason::Worker(WorkerError::Thread(std::io::Error::from_raw_os_error(11))),
+            output: Some(Vec::new()),
+        };
+
+        let problem = state.stopped_problem(&[], &stopped);
+
+        assert_eq!(
+            problem,
+            thread_problem(&std::io::Error::from_raw_os_error(11))
+        );
     }
 
     #[test]
