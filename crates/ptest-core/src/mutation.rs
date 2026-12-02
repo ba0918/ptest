@@ -28,29 +28,101 @@ impl MutantKind {
 }
 
 /// 置き換えの表の1行: 元の演算子の種類と、置き換え後の演算子(書く順)。表に無い演算子なら `None`。
-pub(crate) fn replacements(op: BinaryOp) -> Option<(MutantKind, &'static [&'static str])> {
+pub(crate) fn replacements(op: BinaryOp) -> Option<(MutantKind, &'static [BinaryOp])> {
+    use BinaryOp::*;
     use MutantKind::{Arithmetic, Comparison, Logical};
     Some(match op {
-        BinaryOp::Add => (Arithmetic, &["-"]),
-        BinaryOp::Sub => (Arithmetic, &["+"]),
-        BinaryOp::Mul => (Arithmetic, &["/"]),
-        BinaryOp::Div => (Arithmetic, &["*"]),
-        BinaryOp::Mod => (Arithmetic, &["*"]),
-        BinaryOp::Pow => (Arithmetic, &["*"]),
-        BinaryOp::Equal => (Comparison, &["!="]),
-        BinaryOp::NotEqual => (Comparison, &["=="]),
-        BinaryOp::Identical => (Comparison, &["!=="]),
-        BinaryOp::NotIdentical => (Comparison, &["==="]),
-        BinaryOp::Less => (Comparison, &["<=", ">="]),
-        BinaryOp::LessOrEqual => (Comparison, &["<", ">"]),
-        BinaryOp::Greater => (Comparison, &[">=", "<="]),
-        BinaryOp::GreaterOrEqual => (Comparison, &[">", "<"]),
-        BinaryOp::BooleanAnd => (Logical, &["||"]),
-        BinaryOp::BooleanOr => (Logical, &["&&"]),
-        BinaryOp::LogicalAnd => (Logical, &["or"]),
-        BinaryOp::LogicalOr => (Logical, &["and"]),
+        Add => (Arithmetic, &[Sub]),
+        Sub => (Arithmetic, &[Add]),
+        Mul => (Arithmetic, &[Div]),
+        Div => (Arithmetic, &[Mul]),
+        Mod => (Arithmetic, &[Mul]),
+        Pow => (Arithmetic, &[Mul]),
+        Equal => (Comparison, &[NotEqual]),
+        NotEqual => (Comparison, &[Equal]),
+        Identical => (Comparison, &[NotIdentical]),
+        NotIdentical => (Comparison, &[Identical]),
+        Less => (Comparison, &[LessOrEqual, GreaterOrEqual]),
+        LessOrEqual => (Comparison, &[Less, Greater]),
+        Greater => (Comparison, &[GreaterOrEqual, LessOrEqual]),
+        GreaterOrEqual => (Comparison, &[Greater, Less]),
+        BooleanAnd => (Logical, &[BooleanOr]),
+        BooleanOr => (Logical, &[BooleanAnd]),
+        LogicalAnd => (Logical, &[LogicalOr]),
+        LogicalOr => (Logical, &[LogicalAnd]),
         _ => return None,
     })
+}
+
+/// 置き換え後の演算子の書き方。
+fn symbol(op: BinaryOp) -> &'static str {
+    use BinaryOp::*;
+    match op {
+        Add => "+",
+        Sub => "-",
+        Mul => "*",
+        Div => "/",
+        Equal => "==",
+        NotEqual => "!=",
+        Identical => "===",
+        NotIdentical => "!==",
+        Less => "<",
+        LessOrEqual => "<=",
+        Greater => ">",
+        GreaterOrEqual => ">=",
+        BooleanAnd => "&&",
+        BooleanOr => "||",
+        LogicalAnd => "and",
+        LogicalOr => "or",
+        _ => unreachable!("置き換えの表に無い演算子: {op:?}"),
+    }
+}
+
+/// 二項演算子の、左と右の結合の強さ(大きいほど強い)。php の演算子の優先順位を、php-rs-parser の表と同じ値で
+/// 表す。右の被演算子を読む途中で、左の強さがその演算子の右の強さ以上の演算子が来れば、右の被演算子に取り込む。
+fn binding(op: BinaryOp) -> (u8, u8) {
+    use BinaryOp::*;
+    match op {
+        LogicalOr => (1, 2),
+        LogicalXor => (3, 4),
+        LogicalAnd => (5, 6),
+        BooleanOr => (15, 16),
+        BooleanAnd => (17, 18),
+        BitwiseOr => (19, 20),
+        BitwiseXor => (21, 22),
+        BitwiseAnd => (23, 24),
+        Equal | NotEqual | Identical | NotIdentical | Spaceship => (25, 26),
+        Less | Greater | LessOrEqual | GreaterOrEqual => (27, 28),
+        Pipe => (29, 30),
+        Concat => (31, 32),
+        ShiftLeft | ShiftRight => (33, 34),
+        Add | Sub => (35, 36),
+        Mul | Div | Mod => (37, 38),
+        Instanceof => (45, 61),
+        Pow => (60, 59),
+        // 知らない演算子は、一番弱いものとして扱い、被演算子にあれば括弧で包む
+        _ => (0, 0),
+    }
+}
+
+/// 置き換え後の演算子 `replacement` の被演算子のテキスト。元の木で被演算子だった式が、置き換えた式を php として
+/// 読んだときに隣の演算子に取られるなら、括弧で包む。`top` は、その被演算子が括弧の無い二項演算子の式なら、その
+/// 一番外側の演算子。
+fn operand_text(text: &str, top: Option<BinaryOp>, replacement: BinaryOp, left: bool) -> String {
+    let (to_left, to_right) = binding(replacement);
+    let taken = top.is_some_and(|op| {
+        let (op_left, op_right) = binding(op);
+        if left {
+            op_right <= to_left
+        } else {
+            op_left < to_right
+        }
+    });
+    if taken {
+        format!("({text})")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// mutant 1件。
@@ -145,6 +217,12 @@ pub(crate) struct Site {
     pub expr: (u32, u32),
     pub left: (u32, u32),
     pub right: (u32, u32),
+    /// 左と右の被演算子が、括弧の無い二項演算子の式なら、その一番外側の演算子。被演算子の外側の二項演算子
+    /// だけを見れば足りる: 内側の二項演算子は外側より強く結び付き、二項演算子でない式(代入、三項演算子、
+    /// `!`、キャストなど)は、元の演算子と置き換え後の演算子の強さの間に結合の強さを持たないので、置き換えで
+    /// 取られ方が変わらない。
+    pub left_top: Option<BinaryOp>,
+    pub right_top: Option<BinaryOp>,
 }
 
 /// 歩いて見つけた関数1つ。
@@ -279,7 +357,8 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
         let function = &found.units[site.unit].name;
         let left = squeeze(&text[site.left.0 as usize..site.left.1 as usize]);
         let right = squeeze(&text[site.right.0 as usize..site.right.1 as usize]);
-        for replacement in replaced.iter() {
+        for &replacement_op in replaced.iter() {
+            let replacement = symbol(replacement_op);
             let base = format!(
                 "{path}{SEPARATOR}{function}{SEPARATOR}{operator}>{replacement}{SEPARATOR}{code}"
             );
@@ -292,12 +371,16 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                 id: format!("{base}{SEPARATOR}{ordinal}"),
                 kind,
                 operator: operator.clone(),
-                replacement_operator: (*replacement).to_owned(),
+                replacement_operator: replacement.to_owned(),
                 line: site.line,
                 function: function.clone(),
                 unit: site.unit,
                 original: shorten(&left, &operator, &right),
-                replacement: shorten(&left, replacement, &right),
+                replacement: shorten(
+                    &operand_text(&left, site.left_top, replacement_op, true),
+                    replacement,
+                    &operand_text(&right, site.right_top, replacement_op, false),
+                ),
             });
         }
     }

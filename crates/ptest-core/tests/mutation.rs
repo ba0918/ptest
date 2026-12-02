@@ -521,3 +521,313 @@ fn bytes_that_are_not_utf8_before_an_operator_do_not_shift_it() {
     assert_eq!(pairs(&result.mutants), vec![pair("+", "-")]);
     assert_eq!(result.mutants[0].original, "$a + 1");
 }
+
+/// `return <expr>;` だけの関数の mutant の `(original, 置き換え後の演算子, replacement)`。
+fn texts(expr: &str) -> Vec<(String, String, String)> {
+    list(&format!(
+        "<?php\nfunction f($a, $b, $c, $d) {{\n    return {expr};\n}}\n"
+    ))
+    .mutants
+    .into_iter()
+    .map(|m| (m.original, m.replacement_operator, m.replacement))
+    .collect()
+}
+
+/// `original` の式を `operator` に置き換えた mutant の `replacement`。
+fn replacement_of(expr: &str, original: &str, operator: &str) -> String {
+    texts(expr)
+        .into_iter()
+        .find(|(o, r, _)| o == original && r == operator)
+        .map(|(_, _, replacement)| replacement)
+        .unwrap_or_else(|| panic!("{original} を {operator} にする mutant が {expr} に無い"))
+}
+
+#[test]
+fn replacing_the_outer_or_of_a_chain_keeps_the_inner_or_together_in_parentheses() {
+    let expr = "$a || $b || $c";
+    assert_eq!(replacement_of(expr, expr, "&&"), "($a || $b) && $c");
+    assert_eq!(replacement_of(expr, "$a || $b", "&&"), "$a && $b");
+    let expr = "$a || !$b || $c";
+    assert_eq!(replacement_of(expr, expr, "&&"), "($a || !$b) && $c");
+}
+
+#[test]
+fn replacing_an_or_whose_right_is_an_and_keeps_the_and_together_in_parentheses() {
+    let expr = "$a || $b && $c";
+    assert_eq!(replacement_of(expr, expr, "&&"), "$a && ($b && $c)");
+    assert_eq!(replacement_of(expr, "$b && $c", "||"), "$b || $c");
+}
+
+#[test]
+fn replacing_a_keyword_or_parenthesizes_the_xor_or_and_beside_it_that_and_would_split() {
+    for (expr, expected) in [
+        ("$a or $b or $c", "($a or $b) and $c"),
+        ("$a xor $b or $c", "($a xor $b) and $c"),
+        ("$a or $b and $c", "$a and ($b and $c)"),
+        ("$a or $b xor $c", "$a and ($b xor $c)"),
+    ] {
+        assert_eq!(replacement_of(expr, expr, "and"), expected, "{expr}");
+    }
+}
+
+#[test]
+fn replacements_that_bind_no_tighter_than_the_operator_keep_the_operands_as_written() {
+    for (expr, operator, expected) in [
+        ("$a ** $b ** $c", "*", "$a * $b ** $c"),
+        ("-$a ** $b * $c", "/", "-$a ** $b / $c"),
+        ("$a - $b + $c", "-", "$a - $b - $c"),
+        ("$a % $b * $c", "/", "$a % $b / $c"),
+        ("$a * $b % $c", "*", "$a * $b * $c"),
+        ("$a + $b < $c", ">=", "$a + $b >= $c"),
+        ("$a && $b || $c", "&&", "$a && $b && $c"),
+        ("$a && $b && $c", "||", "$a && $b || $c"),
+        ("$a and $b or $c", "and", "$a and $b and $c"),
+        ("$a and $b and $c", "or", "$a and $b or $c"),
+    ] {
+        assert_eq!(replacement_of(expr, expr, operator), expected, "{expr}");
+    }
+}
+
+#[test]
+fn an_operand_already_in_parentheses_gets_no_more_parentheses() {
+    for (expr, operator, expected) in [
+        ("($a || $b) || $c", "&&", "($a || $b) && $c"),
+        ("$a || ($b && $c)", "&&", "$a && ($b && $c)"),
+        (
+            "($a or $b) or ($c and $d)",
+            "and",
+            "($a or $b) and ($c and $d)",
+        ),
+    ] {
+        assert_eq!(replacement_of(expr, expr, operator), expected, "{expr}");
+    }
+}
+
+#[test]
+fn the_original_stays_the_source_text_when_the_replacement_gains_parentheses() {
+    let expr = "$a || $b && $c";
+    let originals: Vec<String> = texts(expr).into_iter().map(|(o, _, _)| o).collect();
+    assert_eq!(originals, vec![expr, "$b && $c"]);
+}
+
+#[test]
+fn a_long_operand_in_parentheses_is_shortened_with_its_closing_parenthesis() {
+    let long = format!("$a{} || $b", "x".repeat(200));
+    let expr = format!("{long} || $c");
+    // 外側の `||` は、演算子の位置の順で後ろにある
+    let (_, _, replacement) = texts(&expr)
+        .into_iter()
+        .rfind(|(_, r, _)| r == "&&")
+        .expect("外側の || の mutant がある");
+    assert!(replacement.starts_with('…'), "{replacement}");
+    assert!(replacement.ends_with("x || $b) && $c"), "{replacement}");
+    assert_eq!(
+        replacement.len(),
+        "…".len() + 80 + " && $c".len(),
+        "{replacement}"
+    );
+}
+
+#[test]
+fn ids_of_mutants_whose_replacement_gains_parentheses_are_the_same_as_before() {
+    let ids: Vec<String> =
+        list("<?php\nfunction f($a, $b, $c) {\n    return $a || $b && $c or $c;\n}\n")
+            .mutants
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "src/a.php#f#||>&&#8897e85374c18ef8#1",
+            "src/a.php#f#or>and#b9286d51288dc0c6#1",
+            "src/a.php#f#&&>||#500348ca93f8b3a1#1",
+        ]
+    );
+}
+
+/// 式 `text` を php として読んだ木の、二項演算子の並び方(括弧は木に含めない)。二項演算子でない
+/// 被演算子は、そのテキスト(空白をまとめたもの)で書く。
+fn tree(text: &str) -> String {
+    use php_ast::ast::{Expr, ExprKind, StmtKind};
+    fn shape(source: &str, expr: &Expr<'_, '_>) -> String {
+        match &expr.kind {
+            ExprKind::Parenthesized(inner) => shape(source, inner),
+            ExprKind::Binary(binary) => format!(
+                "({} {:?} {})",
+                shape(source, binary.left),
+                binary.op,
+                shape(source, binary.right)
+            ),
+            _ => source[expr.span.start as usize..expr.span.end as usize]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+    let source = format!("<?php\n{text};\n");
+    let arena = php_rs_parser::bumpalo::Bump::new();
+    let result = php_rs_parser::parse_arena(&arena, &source);
+    assert!(result.errors.is_empty(), "{text}: {:?}", result.errors);
+    match &result.program.stmts[..] {
+        [stmt] => match &stmt.kind {
+            StmtKind::Expression(expr) => shape(&source, expr),
+            other => panic!("{text}: 式の文でない: {other:?}"),
+        },
+        other => panic!("{text}: 文が1つでない: {}", other.len()),
+    }
+}
+
+/// `text` の一番外側の二項演算子の、左と右の被演算子のテキスト。
+fn operands(text: &str) -> (String, String) {
+    use php_ast::ast::{ExprKind, StmtKind};
+    let source = format!("<?php\n{text};\n");
+    let arena = php_rs_parser::bumpalo::Bump::new();
+    let result = php_rs_parser::parse_arena(&arena, &source);
+    let StmtKind::Expression(expr) = &result.program.stmts[0].kind else {
+        panic!("{text}: 式の文でない");
+    };
+    let ExprKind::Binary(binary) = &expr.kind else {
+        panic!("{text}: 二項演算子の式でない");
+    };
+    let slice = |e: &php_ast::ast::Expr<'_, '_>| {
+        source[e.span.start as usize..e.span.end as usize].to_owned()
+    };
+    (slice(binary.left), slice(binary.right))
+}
+
+/// `text` を php として読めるか。
+fn parses(text: &str) -> bool {
+    let source = format!("<?php\nf({text});\n");
+    let arena = php_rs_parser::bumpalo::Bump::new();
+    php_rs_parser::parse_arena(&arena, &source)
+        .errors
+        .is_empty()
+}
+
+/// 二項演算子を組み合わせた式。表の演算子と、それより強いか弱い演算子を、被演算子のいろいろな形と組む。
+fn combined_expressions() -> Vec<String> {
+    const OPERATORS: [&str; 26] = [
+        "+", "-", "*", "/", "%", "**", "==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||",
+        "and", "or", "xor", ".", "??", "|", "&", "^", "<<", "<=>",
+    ];
+    const OPERANDS: [&str; 6] = ["{v}", "!{v}", "-{v}", "(int) {v}", "({v} || 1)", "{v} = 1"];
+    let mut out = Vec::new();
+    for first in OPERATORS {
+        for second in OPERATORS {
+            for operand in OPERANDS {
+                for position in 0..3 {
+                    let mut vars = ["$a", "$b", "$c"].map(str::to_owned);
+                    vars[position] = operand.replace("{v}", &vars[position]);
+                    out.push(format!(
+                        "{} {first} {} {second} {}",
+                        vars[0], vars[1], vars[2]
+                    ));
+                }
+            }
+            for third in ["||", "&&", "or", "and", "xor", "**", "*", "+", "??"] {
+                out.push(format!("$a {first} $b {second} $c {third} $d"));
+            }
+        }
+    }
+    for extra in [
+        "$a ? $b : $c || $d",
+        "$a ?: $b or $c or $d",
+        "$a = $b || $c || $d",
+        "$a || $b = $c && $d",
+        "$a or $b = $c and $d",
+        "!$a || $b || $c",
+        "($a || $b) || ($c && $d)",
+        "$a instanceof $b || $c && $d",
+        "$a ** -$b ** $c",
+        "(-$a) ** $b ** $c",
+    ] {
+        out.push(extra.to_owned());
+    }
+    out.retain(|expr| parses(expr));
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[test]
+fn every_replacement_reads_as_the_tree_with_only_the_operator_replaced() {
+    let expressions = combined_expressions();
+    let body: String = expressions
+        .iter()
+        .map(|expr| format!("    f({expr});\n"))
+        .collect();
+    let result = list(&format!("<?php\nfunction g($a, $b, $c, $d) {{\n{body}}}\n"));
+    assert!(
+        result.mutants.len() > expressions.len(),
+        "{}",
+        result.mutants.len()
+    );
+    let mut wrong = Vec::new();
+    for mutant in &result.mutants {
+        let (left, right) = operands(&mutant.original);
+        let switched = format!("({left}) {} ({right})", mutant.replacement_operator);
+        if tree(&mutant.replacement) != tree(&switched) {
+            wrong.push(format!("{} → {}", mutant.original, mutant.replacement));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} 件(全 {} 件):\n{}",
+        wrong.len(),
+        result.mutants.len(),
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn php_evaluates_every_replacement_like_the_operands_in_parentheses_with_the_operator_replaced() {
+    let expressions = combined_expressions();
+    let body: String = expressions
+        .iter()
+        .map(|expr| format!("    f({expr});\n"))
+        .collect();
+    let mutants = list(&format!("<?php\nfunction g($a, $b, $c, $d) {{\n{body}}}\n")).mutants;
+    let mut script = String::from(
+        "<?php\nfunction t($f) { try { return var_export($f(), true); } catch (\\Throwable $e) { return get_class($e); } }\n\
+         $inputs = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 2, 0, 1], [3, 1, 1, 0], [1, 1, 1, 1], [0, 0, 0, 0], [2, 3, -1, 5]];\n\
+         foreach ($inputs as [$a, $b, $c, $d]) {\n",
+    );
+    for (index, mutant) in mutants.iter().enumerate() {
+        let (left, right) = operands(&mutant.original);
+        script.push_str(&format!(
+            "    if (t(fn() => ({})) !== t(fn() => (({left}) {} ({right})))) {{ echo \"{index}\\n\"; }}\n",
+            mutant.replacement, mutant.replacement_operator
+        ));
+    }
+    script.push_str("}\n");
+    let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let path = dir.path().join("evaluate.php");
+    std::fs::write(&path, &script).expect("書ける");
+    let output = std::process::Command::new("php")
+        .args(["-n", "-d", "error_reporting=0", "-d", "memory_limit=1G"])
+        .arg(&path)
+        .output()
+        .expect("php を起動できる");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut wrong: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|index| {
+            let mutant = &mutants[index.parse::<usize>().expect("番号")];
+            format!("{} → {}", mutant.original, mutant.replacement)
+        })
+        .collect();
+    wrong.sort();
+    wrong.dedup();
+    assert!(
+        wrong.is_empty(),
+        "{} 件(全 {} 件):\n{}",
+        wrong.len(),
+        mutants.len(),
+        wrong.join("\n")
+    );
+}

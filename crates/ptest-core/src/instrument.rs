@@ -924,6 +924,8 @@ impl Walker<'_> {
                 expr: (node.span.start, node.span.end),
                 left: (binary.left.span.start, binary.left.span.end),
                 right: (binary.right.span.start, binary.right.span.end),
+                left_top: top_binary(binary.left),
+                right_top: top_binary(binary.right),
             });
         }
     }
@@ -1104,6 +1106,14 @@ fn attributes_start(attributes: &[Attribute<'_, '_>], start: u32) -> u32 {
         .iter()
         .map(|attribute| attribute.span.start)
         .fold(start, u32::min)
+}
+
+/// 被演算子 `expr` が括弧の無い二項演算子の式なら、その演算子。
+fn top_binary(expr: &Expr<'_, '_>) -> Option<BinaryOp> {
+    match &expr.kind {
+        ExprKind::Binary(binary) => Some(binary.op),
+        _ => None,
+    }
 }
 
 /// 論理の演算子の左 `expr` を包まなくても、php が飛ぶ命令を出すか。変数1つと、mutant のある論理の演算子の式
