@@ -11,8 +11,8 @@ workspace = true
 [dependencies]
 ptest-core = { version = "0.1.0", path = "../ptest-core" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe"] }
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "pipe", "process"] }
 
 [dev-dependencies]
 serde_json = "1.0.154"

@@ -377,3 +377,163 @@ pub fn summary_text(summary: &Summary) -> String {
         summary.workers
     )
 }
+
+/// `ptest mutate` の集計。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MutateSummary {
+    /// 対象の mutant の件数。
+    pub mutants: usize,
+    pub killed: usize,
+    pub survived: usize,
+    pub accepted: usize,
+    pub excluded_tests: usize,
+    pub load_only: usize,
+    pub no_tests: usize,
+    pub tests_failed_alone: usize,
+    pub duration_ms: u64,
+    /// 同時に動かした親の数の最大。
+    pub workers: usize,
+}
+
+#[derive(Serialize)]
+struct MutateSummaryLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    #[serde(flatten)]
+    summary: &'a MutateSummary,
+}
+
+/// `ptest mutate` の集計の JSONL の行。
+pub fn mutate_summary_line(summary: &MutateSummary) -> String {
+    let line = MutateSummaryLine {
+        line_type: "summary",
+        summary,
+    };
+    serde_json::to_string(&line).expect("数だけを持つ値は、常に JSON にできる")
+}
+
+/// `ptest mutate` の集計の text の行。
+pub fn mutate_summary_text(summary: &MutateSummary) -> String {
+    format!(
+        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed alone: {}, {} ms, workers: {}\n",
+        summary.mutants,
+        summary.killed,
+        summary.survived,
+        summary.accepted,
+        summary.excluded_tests,
+        summary.load_only,
+        summary.no_tests,
+        summary.tests_failed_alone,
+        summary.duration_ms,
+        summary.workers
+    )
+}
+
+/// `ptest mutate` の mutant 1件(出力に使う形)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MutantLine {
+    pub id: String,
+    /// JSONL の `status` の値。
+    pub status: &'static str,
+    pub file: String,
+    pub line: u32,
+    pub function: String,
+    pub original: String,
+    pub replacement: String,
+    /// その行を通るテストの ID の、先頭から10件まで。
+    pub tests: Vec<String>,
+    pub tests_total: usize,
+    pub also_in_load: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub killed_kind: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct MutantJson<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    #[serde(flatten)]
+    mutant: &'a MutantLine,
+}
+
+/// mutant 1件の JSONL の行(改行なし)。
+pub fn mutant_line(mutant: &MutantLine) -> String {
+    let line = MutantJson {
+        line_type: "mutant",
+        mutant,
+    };
+    serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+}
+
+/// mutant 1件の text の行。
+pub fn mutant_text(mutant: &MutantLine) -> String {
+    let mut text = format!(
+        "{} {} ({}:{} {})\n  {} -> {}\n  tests: {}",
+        mutant.status,
+        mutant.id,
+        mutant.file,
+        mutant.line,
+        mutant.function,
+        mutant.original,
+        mutant.replacement,
+        mutant.tests_total
+    );
+    if !mutant.tests.is_empty() {
+        let more = if mutant.tests_total > mutant.tests.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        text.push_str(&format!(" ({}{more})", mutant.tests.join(", ")));
+    }
+    if mutant.also_in_load {
+        text.push_str(", also run while loading");
+    }
+    if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
+        text.push_str(&format!(", killed by {by} ({kind})"));
+    }
+    text.push('\n');
+    text
+}
+
+#[derive(Serialize)]
+struct RecordLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    id: &'a str,
+    reason: &'a str,
+    state: &'a str,
+}
+
+/// 確認済みの記録1件の JSONL の行(改行なし)。
+pub fn record_line(id: &str, reason: &str, state: &str) -> String {
+    let line = RecordLine {
+        line_type: "record",
+        id,
+        reason,
+        state,
+    };
+    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+}
+
+#[derive(Serialize)]
+struct NoticeLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    kind: &'static str,
+    message: &'a str,
+    locations: Vec<LocationLine>,
+}
+
+/// `ptest mutate` の通知1件の JSONL の行(改行なし)。
+pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
+    let line = NoticeLine {
+        line_type: "notice",
+        kind: notice.kind,
+        message: &notice.message,
+        locations: notice.locations.iter().map(location_line).collect(),
+    };
+    serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+}

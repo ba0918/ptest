@@ -8,7 +8,9 @@ use ptest_core::problem::bytes_text;
 
 const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--format <text|jsonl>] [--verbose]
-  ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]";
+  ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
+  ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--format <text|jsonl>] [--verbose]
+  ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,11 +43,37 @@ pub struct RunArgs {
     pub coverage: bool,
 }
 
+/// `ptest mutate` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutateArgs {
+    pub paths: Vec<PathBuf>,
+    /// `--id` の値(書いた順)。
+    pub ids: Vec<String>,
+    /// `--since` の値。
+    pub since: Option<String>,
+    /// `--workers` の値。指定が無ければ設定の値を使う。
+    pub workers: Option<NonZeroUsize>,
+    pub format: Format,
+    pub verbose: bool,
+}
+
 /// 読み取ったサブコマンド。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     List(ListArgs),
     Run(RunArgs),
+    Mutate(MutateArgs),
+    Accept(AcceptArgs),
+}
+
+/// `ptest accept` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptArgs {
+    /// 記録する mutant の ID(書いた順)。
+    pub ids: Vec<String>,
+    /// `--reason` の値。無ければ `None`。
+    pub reason: Option<String>,
+    pub format: Format,
 }
 
 /// 引数の誤り。
@@ -87,6 +115,38 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             fail_fast: options.fail_fast,
             coverage: options.coverage,
         }))
+    } else if subcommand == "mutate" {
+        let options = parse_options(rest, Subcommand::Mutate)?;
+        Ok(Command::Mutate(MutateArgs {
+            paths: options.paths,
+            ids: options.ids,
+            since: options.since,
+            workers: options.workers,
+            format: options.format,
+            verbose: options.verbose,
+        }))
+    } else if subcommand == "accept" {
+        let options = parse_options(rest, Subcommand::Accept)?;
+        let ids = options
+            .paths
+            .iter()
+            .map(|id| {
+                id.to_str().map(str::to_owned).ok_or_else(|| {
+                    format!(
+                        "mutant の ID {} は UTF-8 として正しくありません。ptest mutate が出した mutant の ID を指定してください。",
+                        text(id.as_os_str())
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            return Err("記録する mutant の ID がありません。".to_owned());
+        }
+        Ok(Command::Accept(AcceptArgs {
+            ids,
+            reason: options.reason,
+            format: options.format,
+        }))
     } else {
         Err(format!("知らないサブコマンド {} です。", text(subcommand)))
     }
@@ -97,6 +157,8 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
 enum Subcommand {
     List,
     Run,
+    Mutate,
+    Accept,
 }
 
 #[derive(Default)]
@@ -108,11 +170,16 @@ struct Options {
     verbose: bool,
     fail_fast: bool,
     coverage: bool,
+    ids: Vec<String>,
+    reason: Option<String>,
+    since: Option<String>,
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
     let mut options = Options::default();
     let run = subcommand == Subcommand::Run;
+    let mutate = subcommand == Subcommand::Mutate;
+    let accept = subcommand == Subcommand::Accept;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         // パスは UTF-8 とは限らないので、そのまま使う
@@ -126,7 +193,37 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 .ok_or_else(|| format!("{option} に値がありません。"))
         };
         match option.as_str() {
-            "--filter" => {
+            "--id" if mutate => {
+                let value = value()?;
+                let id = value.to_str().ok_or_else(|| {
+                    format!(
+                        "--id の値 {} は UTF-8 として正しくありません。ptest mutate が出した mutant の ID を指定してください。",
+                        text(value)
+                    )
+                })?;
+                options.ids.push(id.to_owned());
+            }
+            "--since" if mutate => {
+                let value = value()?;
+                let since = value.to_str().ok_or_else(|| {
+                    format!(
+                        "--since の値 {} は UTF-8 として正しくありません。コミットを指定してください。",
+                        text(value)
+                    )
+                })?;
+                options.since = Some(since.to_owned());
+            }
+            "--reason" if accept => {
+                let value = value()?;
+                let reason = value.to_str().ok_or_else(|| {
+                    format!(
+                        "--reason の値 {} は UTF-8 として正しくありません。理由を UTF-8 で書いてください。",
+                        text(value)
+                    )
+                })?;
+                options.reason = Some(reason.to_owned());
+            }
+            "--filter" if !mutate && !accept => {
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
                     format!(
@@ -145,7 +242,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     )
                 })?;
             }
-            "--workers" if run => {
+            "--workers" if run || mutate => {
                 let value = value()?;
                 let workers = value
                     .to_str()
@@ -158,7 +255,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     })?;
                 options.workers = Some(workers);
             }
-            "--verbose" if run => options.verbose = true,
+            "--verbose" if run || mutate => options.verbose = true,
             "--fail-fast" if run => options.fail_fast = true,
             "--coverage" if run => options.coverage = true,
             _ => return Err(format!("知らないオプション {option} です。")),
@@ -324,6 +421,54 @@ mod tests {
     fn option_without_its_value_is_a_usage_error() {
         assert!(parse(&args(&["list", "--filter"])).is_err());
         assert!(parse(&args(&["list", "--format"])).is_err());
+    }
+
+    #[test]
+    fn reads_the_options_of_mutate() {
+        assert_eq!(
+            parse(&args(&[
+                "mutate",
+                "src/a.php",
+                "--id",
+                "x",
+                "--id",
+                "y",
+                "--workers",
+                "2",
+                "--format",
+                "jsonl",
+                "--verbose",
+                "--since",
+                "main"
+            ])),
+            Ok(Command::Mutate(MutateArgs {
+                paths: vec![PathBuf::from("src/a.php")],
+                ids: vec!["x".to_owned(), "y".to_owned()],
+                since: Some("main".to_owned()),
+                workers: NonZeroUsize::new(2),
+                format: Format::Jsonl,
+                verbose: true,
+            }))
+        );
+        assert!(parse(&args(&["mutate", "--filter", "x"])).is_err());
+        assert!(parse(&args(&["run", "--id", "x"])).is_err());
+        assert!(parse(&args(&["run", "--since", "x"])).is_err());
+    }
+
+    #[test]
+    fn reads_ids_and_the_reason_of_accept() {
+        assert_eq!(
+            parse(&args(&[
+                "accept", "a", "b", "--reason", "r", "--format", "jsonl"
+            ])),
+            Ok(Command::Accept(AcceptArgs {
+                ids: vec!["a".to_owned(), "b".to_owned()],
+                reason: Some("r".to_owned()),
+                format: Format::Jsonl,
+            }))
+        );
+        assert!(parse(&args(&["accept", "--reason", "r"])).is_err());
+        assert!(parse(&args(&["accept", "a", "--workers", "2"])).is_err());
     }
 
     #[test]
