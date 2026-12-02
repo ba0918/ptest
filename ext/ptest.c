@@ -913,7 +913,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			RETURN_COPY_DEREF(value);
 		}
 		if (!ptest_is_operator(next->opcode) || !(in_op1 || in_op2)) {
-			ptest_not_found(first);
+			ptest_not_found(ptest_active);
 		}
 		while (ptest_armed > 0) {
 			const ptest_arm *top = &ptest_arms[ptest_armed - 1];
@@ -946,7 +946,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			if (variant == 0) {
 				RETURN_COPY_DEREF(value);
 			}
-			ptest_not_found(first);
+			ptest_not_found(ptest_active);
 		}
 		ptest_arm *arm = &ptest_arms[ptest_armed++];
 		arm->op = next;
