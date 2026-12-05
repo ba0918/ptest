@@ -1816,6 +1816,17 @@ impl Parents {
                 Err(_) => shared.mark_unpreloadable(file),
             }
         }
+        // 先読みする親の代わりに起動した、先読みしない親([`restart_parent`])は、先読みしない親として使う
+        // (先読みしない親が既にあれば、止める)。そのままでは、使われない php が残る
+        if shared.unpreloadable(file)
+            && let Some(fallback) = self.preloaded.take()
+        {
+            if self.plain.is_none() {
+                self.plain = Some(fallback);
+            } else {
+                let _ignored = fallback.quit_unless(&|| shared.stopping());
+            }
+        }
         let preload = preload && !shared.unpreloadable(file);
         if preload && let Some(worker) = self.preloaded.as_mut() {
             return Some((worker, true));
