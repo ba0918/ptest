@@ -2682,3 +2682,45 @@ fn a_connection_the_bootstrap_leaves_open_only_in_a_parent_running_mutants_stops
     run.assert_error("connection");
     assert!(run.mutants().is_empty(), "{}", run.stdout);
 }
+
+/// mutant ごとの (id, status)、`changed` の行の (test, change)、集計の件数。
+type Outcome = (Vec<(String, String)>, Vec<(String, String)>, Value);
+
+impl Run {
+    /// mutant ごとの (id, status)、`changed` の行の (test, change)、集計の件数(時間を除く)。
+    fn outcome(&self) -> Outcome {
+        let mut summary = self.summary().clone();
+        summary
+            .as_object_mut()
+            .expect("集計は JSON のオブジェクト")
+            .remove("duration_ms");
+        (self.statuses(), self.changes(), summary)
+    }
+}
+
+#[test]
+fn a_run_without_preload_is_the_same_as_one_with_preload_set_to_false() {
+    let project = source_project(
+        "add",
+        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\n",
+    )
+    .tests("Flag", &flag_tests("\\add(1, 2)"));
+    let unset = project.mutate(&["src/add.php", "--verbose"]);
+    let project = project.file(
+        "ptest.toml",
+        "bootstrap = \"tests/bootstrap.php\"\npreload = false\n",
+    );
+    let off = project.mutate(&["src/add.php", "--verbose"]);
+    assert_eq!(off.code, unset.code, "{}{}", off.stdout, off.stderr);
+    assert_eq!(off.outcome(), unset.outcome());
+    assert!(!unset.changes().is_empty(), "{}", unset.stdout);
+    for run in [&unset, &off] {
+        assert!(
+            run.of_type("changed")
+                .iter()
+                .all(|c| c["change"] != "differs_with_preload"),
+            "{}",
+            run.stdout
+        );
+    }
+}

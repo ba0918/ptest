@@ -32,6 +32,8 @@ pub struct Config {
     pub spin: Spin,
     /// `ptest mutate` で、親が fork の前に開いたままにした接続があっても、止めずに実行するか。
     pub allow_inherited_connections: bool,
+    /// `ptest mutate` で、mutant の実行の親が、fork の前に宣言だけのファイルを読み込んでおく(先読み)か。
+    pub preload: bool,
 }
 
 /// 返事を待つとき、眠る前に短い間だけスピン待ちするか(`spin`)。眠ったプロセスを起こすには時間が
@@ -77,10 +79,11 @@ enum Key {
     FailOnWarning,
     Spin,
     AllowInheritedConnections,
+    Preload,
 }
 
 impl Key {
-    const ALL: [Key; 9] = [
+    const ALL: [Key; 10] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -90,6 +93,7 @@ impl Key {
         Key::FailOnWarning,
         Key::Spin,
         Key::AllowInheritedConnections,
+        Key::Preload,
     ];
 
     fn name(self) -> &'static str {
@@ -103,6 +107,7 @@ impl Key {
             Key::FailOnWarning => "fail_on_warning",
             Key::Spin => "spin",
             Key::AllowInheritedConnections => "allow_inherited_connections",
+            Key::Preload => "preload",
         }
     }
 
@@ -123,6 +128,7 @@ impl Config {
             fail_on_warning: true,
             spin: Spin::Auto,
             allow_inherited_connections: false,
+            preload: false,
         }
     }
 }
@@ -318,6 +324,10 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
             DeValue::Boolean(b) => config.allow_inherited_connections = *b,
             _ => return Err("真偽値(true か false)"),
         },
+        Key::Preload => match value {
+            DeValue::Boolean(b) => config.preload = *b,
+            _ => return Err("真偽値(true か false)"),
+        },
         Key::Spin => {
             config.spin = string(value)
                 .and_then(Spin::from_name)
@@ -394,6 +404,7 @@ mod tests {
                 fail_on_warning: true,
                 spin: Spin::Auto,
                 allow_inherited_connections: false,
+                preload: false,
             }
         );
     }
@@ -404,6 +415,15 @@ mod tests {
         write_config(&dir, "allow_inherited_connections = true\n");
         assert!(load(dir.path(), CPUS).unwrap().allow_inherited_connections);
         write_config(&dir, "allow_inherited_connections = 1\n");
+        assert!(load(dir.path(), CPUS).is_err());
+    }
+
+    #[test]
+    fn preload_takes_a_boolean() {
+        let dir = project();
+        write_config(&dir, "preload = true\n");
+        assert!(load(dir.path(), CPUS).unwrap().preload);
+        write_config(&dir, "preload = 1\n");
         assert!(load(dir.path(), CPUS).is_err());
     }
 
