@@ -778,7 +778,11 @@ impl Driver<'_> {
                 | Reply::ForkFailed { .. }
                 | Reply::Reaped { .. }
                 | Reply::WaitFailed { .. }
-                | Reply::SwitchFailed { .. }),
+                | Reply::SwitchFailed { .. }
+                | Reply::Collected(_)
+                | Reply::Included { .. }
+                | Reply::Preloaded
+                | Reply::PreloadFailed { .. }),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
                 reason: StopReason::Worker(WorkerError::Exited { status, output }),
@@ -915,6 +919,8 @@ impl Driver<'_> {
                         handler: None,
                         deferred: false,
                         hits: Vec::new(),
+                        operators: None,
+                        executed: None,
                     },
                 );
             }
@@ -1038,7 +1044,11 @@ impl Driver<'_> {
                     | Reply::ForkFailed { .. }
                     | Reply::Reaped { .. }
                     | Reply::WaitFailed { .. }
-                    | Reply::SwitchFailed { .. }),
+                    | Reply::SwitchFailed { .. }
+                    | Reply::Collected(_)
+                    | Reply::Included { .. }
+                    | Reply::Preloaded
+                    | Reply::PreloadFailed { .. }),
                 ) => {
                     self.release();
                     *live = Some(current);
@@ -1232,6 +1242,8 @@ impl Driver<'_> {
                         handler: None,
                         deferred: false,
                         hits: Vec::new(),
+                        operators: None,
+                        executed: None,
                     },
                 );
             }
@@ -1436,7 +1448,11 @@ impl Driver<'_> {
                 | Reply::ForkFailed { .. }
                 | Reply::Reaped { .. }
                 | Reply::WaitFailed { .. }
-                | Reply::SwitchFailed { .. }) => {
+                | Reply::SwitchFailed { .. }
+                | Reply::Collected(_)
+                | Reply::Included { .. }
+                | Reply::Preloaded
+                | Reply::PreloadFailed { .. }) => {
                     return Err(self.unexpected(Some(running(progress)), &reply));
                 }
             }

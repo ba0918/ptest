@@ -12,6 +12,7 @@ pub mod instrument;
 pub mod mutation;
 pub mod parallel;
 pub mod php_version;
+pub mod preload;
 pub mod problem;
 pub mod since;
 pub mod xxh64;

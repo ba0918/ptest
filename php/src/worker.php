@@ -628,6 +628,9 @@ final class Worker
                 case 'fork':
                     self::fork($message);
                     break;
+                case 'preload':
+                    self::preload($message['files']);
+                    break;
                 case 'quit':
                     Cycles::outside('ワーカーが終わる前');
                     return false;
@@ -713,9 +716,11 @@ final class Worker
     }
 
     /**
-     * fork した子: 本体への自分の接続を開き、指示された mutant を有効にして、テスト1件を実行し、結果を
-     * 返して、PHP の終了処理を通らずに終わる。fatal error と `exit()` でも、最初に登録する shutdown 関数で
-     * 終わる(拡張が、親から受け継いだ shutdown 関数を外してある)。
+     * fork した子: 本体への自分の接続を開き、指示された mutant を有効にして、テストを実行し、結果を返して、
+     * PHP の終了処理を通らずに終わる。fatal error と `exit()` でも、最初に登録する shutdown 関数で終わる
+     * (拡張が、親から受け継いだ shutdown 関数を外してある)。テスト1件の子は `tests` の1件を実行する。
+     * ファイル単位の子(`unit`)は `tests` を順に実行し、成功した結果を返して続けられるテストの後だけ、次の
+     * テストに進む。
      *
      * @param array<string, mixed> $message
      */
@@ -736,10 +741,93 @@ final class Worker
         self::$channel = Channel::open(self::$address, (string) $message['token'], self::$spin);
         $own = self::$channel;
         Output::rebind(self::$channel);
+        // 親が読み込み済みのファイル(子が読み込んだファイルを返すときに除く)
+        $inherited = $message['included'] ? get_included_files() : [];
         Coverage::mutant((int) $message['mutant']);
-        (new TestFunction($message))->run(self::$channel);
+        if ($message['record']) {
+            // 単独での実行の子: テストごとに、実行した mutant の演算子を結果に入れる
+            Coverage::record();
+            TestFunction::$operators = true;
+        }
+        if ($message['unit']) {
+            // ファイル単位の子: テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
+            TestFunction::$executed = true;
+        }
+        if ($message['isolated']) {
+            // `#[Isolated]` のテスト関数だけの子は、`ptest run` の `#[Isolated]` のプロセスと同じく回収を省かない
+            Cycles::neverSkip();
+        }
+        foreach ($message['tests'] as $request) {
+            $test = new TestFunction($request);
+            if (!$test->run(self::$channel) || !$message['unit'] || !$test->passed()) {
+                break;
+            }
+        }
+        if ($message['unit'] && Cycles::pending()) {
+            // 子の終わりにデストラクタが動かないので、省いた回収を、最後に実行したテストの後に行う
+            TestFunction::collectPending(self::$channel, 'collected');
+        }
+        if ($message['included']) {
+            self::$channel->send(['type' => 'included', 'files' => array_values(array_diff(get_included_files(), $inherited))]);
+        }
         self::$channel->send(['type' => 'done']);
         exit_now(0);
+    }
+
+    /**
+     * `ptest mutate` の先読み: テストファイルを読み込んだ親が、`$files`(パスと、読み込む前に宣言済みになって
+     * いる必要がある名前)のうち、まだ読み込んでいないものを、必要な名前が全て宣言済みになったものから順に
+     * 読み込む。宣言済みかどうかは、オートローダーを起こさずに調べる。進まなくなったら、残りは読み込まない。
+     * 例外を受け取ったら、そこでやめて `preload_failed` を返す(同じ名前の宣言などの fatal error では、php が
+     * 終わる)。warning、notice、deprecation は失敗にせず、出力もしない。fatal error の文も出力しない(本体は
+     * その親を使わずに続けるので、利用者に見せる失敗ではない)。
+     *
+     * @param list<array{path: string, needs: list<string>}> $files
+     */
+    private static function preload(array $files): void
+    {
+        $loaded = array_flip(get_included_files());
+        $pending = [];
+        foreach ($files as $file) {
+            if (!isset($loaded[$file['path']])) {
+                $pending[] = $file;
+            }
+        }
+        set_error_handler(static fn (): bool => true);
+        // fatal error は set_error_handler() に届かず、php が表示と記録をしてから終わる
+        $display = ini_set('display_errors', '0');
+        $log = ini_set('log_errors', '0');
+        try {
+            do {
+                $progress = false;
+                foreach ($pending as $index => $file) {
+                    foreach ($file['needs'] as $name) {
+                        if (!class_exists($name, false) && !interface_exists($name, false) && !trait_exists($name, false)) {
+                            continue 2;
+                        }
+                    }
+                    unset($pending[$index]);
+                    $progress = true;
+                    try {
+                        (static function (string $path): void {
+                            include_once $path;
+                        })($file['path']);
+                    } catch (\Throwable $error) {
+                        self::$channel->send(['type' => 'preload_failed', 'message' => "{$file['path']}: " . get_class($error) . ': ' . $error->getMessage()]);
+                        return;
+                    }
+                }
+            } while ($progress);
+        } finally {
+            if ($display !== false) {
+                ini_set('display_errors', $display);
+            }
+            if ($log !== false) {
+                ini_set('log_errors', $log);
+            }
+            restore_error_handler();
+        }
+        self::$channel->send(['type' => 'preloaded']);
     }
 
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
@@ -1211,8 +1299,24 @@ final class TestFunction
      */
     public static bool $failFast = false;
 
+    /**
+     * 結果に、そのテスト(前準備、本体、片付け)が実行した mutant の演算子の番号を入れるか(`ptest mutate` の
+     * 単独での実行の子)。区間は通過記録と同じにする。
+     */
+    public static bool $operators = false;
+
+    /**
+     * 結果に、そのテスト(前準備、本体、片付け)の間に、有効な mutant の演算子が実行された回数を入れるか
+     * (`ptest mutate` のファイル単位の子)。区間は通過記録と同じにする。
+     */
+    public static bool $executed = false;
+
     /** 最後に送った組の結果が、失敗だったか。 */
     private bool $failed = false;
+
+    /** 送った結果の数と、そのどれかが失敗だったか。 */
+    private int $sent = 0;
+    private bool $anyFailed = false;
 
     private string $function;
     /** @var list<string> */
@@ -1270,8 +1374,16 @@ final class TestFunction
         $outcome = $this->execute($arguments, $case);
         $result = $this->result($case, $outcome);
         $this->failed = $result['failures'] !== [];
+        $this->sent++;
+        $this->anyFailed = $this->anyFailed || $this->failed;
         $channel->send($result);
         return !$outcome['restart'];
+    }
+
+    /** 結果を1つ以上返し、どれも成功だったか(テストの外の失敗で、結果を返さずに終わったものを除く)。 */
+    public function passed(): bool
+    {
+        return $this->sent > 0 && !$this->anyFailed;
     }
 
     /** `--fail-fast` で、失敗した組の後の組を始めないところか。 */
@@ -1648,7 +1760,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -1665,6 +1777,12 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
+        if (isset($outcome['operators'])) {
+            $result['operators'] = $outcome['operators'];
+        }
+        if (isset($outcome['executed'])) {
+            $result['executed'] = $outcome['executed'];
+        }
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
         }
@@ -1680,15 +1798,18 @@ final class TestFunction
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
         Output::none();
+        $this->sent++;
+        $this->anyFailed = true;
         $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
     }
 
     /**
      * 本体の `collect` の指示: ワーカーに次のファイルが無いので、回収を省いたテストがあれば回収する。
      * 本体は、この結果の失敗と出力を、そのワーカーの最後のテストの結果に足す。デストラクタは、テストの
-     * 片付けの区間と同じく扱う。
+     * 片付けの区間と同じく扱う。`ptest mutate` のファイル単位の子は、最後のテストの後に、返事の種類
+     * `collected` で使う。
      */
-    public static function collectPending(Channel $channel): void
+    public static function collectPending(Channel $channel, string $type = 'result'): void
     {
         if (Worker::$coverage) {
             Hits::clear();
@@ -1707,7 +1828,7 @@ final class TestFunction
         }
         Output::finish();
         $channel->send([
-            'type' => 'result',
+            'type' => $type,
             'case' => null,
             'failures' => [...Cycles::takeSunk(), ...$test->failures],
             'duration_ns' => 0,
@@ -1758,13 +1879,20 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int}
      */
     private function execute(array &$arguments, ?int $case): array
     {
         if (Worker::$coverage) {
             // テストの外(テストファイルの読み込み、組の値を作る処理など)で通った行は、どのテストにも入れない
             Hits::clear();
+        }
+        if (self::$operators) {
+            // テストの外で実行した演算子は、どのテストにも入れない
+            Coverage::operators();
+        }
+        if (self::$executed) {
+            Coverage::executed();
         }
         Output::begin();
         $start = hrtime(true);
@@ -1858,6 +1986,12 @@ final class TestFunction
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;
+        }
+        if (self::$operators) {
+            $outcome['operators'] = Coverage::operators();
+        }
+        if (self::$executed) {
+            $outcome['executed'] = Coverage::executed();
         }
         return $outcome;
     }

@@ -390,6 +390,8 @@ pub struct MutateSummary {
     pub load_only: usize,
     pub no_tests: usize,
     pub tests_failed_alone: usize,
+    /// `changed` の行の数。
+    pub tests_changed: usize,
     pub duration_ms: u64,
     /// 同時に動かした親の数の最大。
     pub workers: usize,
@@ -415,7 +417,7 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
 /// `ptest mutate` の集計の text の行。
 pub fn mutate_summary_text(summary: &MutateSummary) -> String {
     format!(
-        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed alone: {}, {} ms, workers: {}\n",
+        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed alone: {}, tests changed: {}, {} ms, workers: {}\n",
         summary.mutants,
         summary.killed,
         summary.survived,
@@ -424,6 +426,7 @@ pub fn mutate_summary_text(summary: &MutateSummary) -> String {
         summary.load_only,
         summary.no_tests,
         summary.tests_failed_alone,
+        summary.tests_changed,
         summary.duration_ms,
         summary.workers
     )
@@ -444,6 +447,8 @@ pub struct MutantLine {
     pub tests: Vec<String>,
     pub tests_total: usize,
     pub also_in_load: bool,
+    /// mutant のテストが1件も無いので、実行せずに survived にしたか。
+    pub unexecuted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -491,6 +496,9 @@ pub fn mutant_text(mutant: &MutantLine) -> String {
     if mutant.also_in_load {
         text.push_str(", also run while loading");
     }
+    if mutant.unexecuted {
+        text.push_str(", not run (no test ran its operator alone)");
+    }
     if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
         text.push_str(&format!(", killed by {by} ({kind})"));
     }
@@ -516,6 +524,35 @@ pub fn record_line(id: &str, reason: &str, state: &str) -> String {
         state,
     };
     serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+}
+
+#[derive(Serialize)]
+struct ChangedLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    test: &'a str,
+    change: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mutant: Option<&'a str>,
+}
+
+/// 結果が変わったテスト1件の JSONL の行(改行なし)。`mutant` は、起きた mutant のうち1件の ID。
+pub fn changed_line(test: &str, change: &'static str, mutant: Option<&str>) -> String {
+    let line = ChangedLine {
+        line_type: "changed",
+        test,
+        change,
+        mutant,
+    };
+    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+}
+
+/// 結果が変わったテスト1件の text の行。
+pub fn changed_text(test: &str, change: &'static str, mutant: Option<&str>) -> String {
+    match mutant {
+        Some(mutant) => format!("changed {test}: {change} (mutant {mutant})\n"),
+        None => format!("changed {test}: {change}\n"),
+    }
 }
 
 #[derive(Serialize)]

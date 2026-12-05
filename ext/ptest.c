@@ -763,6 +763,20 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
  * result of m() (looked up while a mutant is active only). The handlers are installed only when ptest.mutate is set.
  */
 static zend_long ptest_active;
+/*
+ * While recording (Coverage::record()), the mutants whose operator ran, for Coverage::operators(). An arithmetic or
+ * comparison operator is recorded by m() (both numbers of a comparison with two replacements), as it runs right
+ * after m(); a && or || by its jump, as m() wraps its right operand, which may not run.
+ */
+static bool ptest_recording;
+static HashTable ptest_ran;
+/* How many times the active mutant's operator ran since the last Coverage::executed(). */
+static zend_long ptest_executed;
+
+static void ptest_record(zend_long mutant)
+{
+	zend_hash_index_add_empty_element(&ptest_ran, (zend_ulong) mutant);
+}
 /* An operator instruction m() armed, to be carried out by ptest_operator(). */
 typedef struct {
 	const zend_op *op;
@@ -889,6 +903,12 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		while (next->opcode == ZEND_EXT_FCALL_END) {
 			next++;
 		}
+		if (UNEXPECTED(ptest_recording) && next->opcode != ZEND_BOOL) {
+			ptest_record(first);
+			if (ptest_variants(next->opcode) == 2) {
+				ptest_record(first + 1);
+			}
+		}
 		/*
 		 * The right operand of a && or ||: the jump before it has already been carried out. Without that jump (php
 		 * compiled the operator away), the mutant cannot be switched, which must not pass for a survived one.
@@ -904,6 +924,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		if (active && variant > ptest_variants(next->opcode)) {
 			active = false;
 			variant = 0;
+		}
+		if (active) {
+			ptest_executed++;
 		}
 		/*
 		 * A * whose mutant is not active is armed as well, to be carried out with its operands in the order php
@@ -978,6 +1001,52 @@ static ZEND_METHOD(Ptest_Internal_Coverage, mutant)
 		Z_PARAM_LONG(mutant)
 	ZEND_PARSE_PARAMETERS_END();
 	ptest_active = mutant;
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_record, 0, 0, IS_VOID, 0)
+ZEND_END_ARG_INFO()
+
+/* Starts recording the mutants whose operator runs (see ptest_record()). */
+static ZEND_METHOD(Ptest_Internal_Coverage, record)
+{
+	(void) return_value;
+	ZEND_PARSE_PARAMETERS_NONE();
+	if (!ptest_recording) {
+		zend_hash_init(&ptest_ran, 64, NULL, NULL, 0);
+		ptest_recording = true;
+	}
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_operators, 0, 0, IS_ARRAY, 0)
+ZEND_END_ARG_INFO()
+
+/* The mutants whose operator ran since the last call, while recording; the record is then cleared. */
+static ZEND_METHOD(Ptest_Internal_Coverage, operators)
+{
+	zend_ulong mutant;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	array_init(return_value);
+	if (!ptest_recording) {
+		return;
+	}
+	ZEND_HASH_FOREACH_NUM_KEY(&ptest_ran, mutant) {
+		add_next_index_long(return_value, (zend_long) mutant);
+	} ZEND_HASH_FOREACH_END();
+	zend_hash_clean(&ptest_ran);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_executed, 0, 0, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+/* How many times the active mutant's operator ran since the last call. */
+static ZEND_METHOD(Ptest_Internal_Coverage, executed)
+{
+	zend_long count = ptest_executed;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	ptest_executed = 0;
+	RETURN_LONG(count);
 }
 
 static zval *ptest_operand(zend_execute_data *execute_data, const zend_op *opline, uint8_t type, znode_op node)
@@ -1082,6 +1151,13 @@ static int ptest_operator(zend_execute_data *execute_data)
 	bool first;
 
 	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
+		if (UNEXPECTED(ptest_recording)) {
+			zend_long mutant = ptest_jump_mutant(&EX(func)->op_array, opline);
+
+			if (mutant > 0) {
+				ptest_record(mutant);
+			}
+		}
 		/*
 		 * Looked up at every jump, not remembered by address: php frees the op_array of an included file's top
 		 * level after running it, and the same address may later hold another jump.
@@ -1090,6 +1166,7 @@ static int ptest_operator(zend_execute_data *execute_data)
 			user_opcode_handler_t previous = ptest_previous[opline->opcode];
 			return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
 		}
+		ptest_executed++;
 	} else if (EXPECTED(ptest_armed == 0 || ptest_arms[ptest_armed - 1].op != opline
 		|| ptest_arms[ptest_armed - 1].ex != execute_data)) {
 		user_opcode_handler_t previous = ptest_previous[opline->opcode];
@@ -1192,8 +1269,11 @@ static void ptest_remove_operators(void)
 }
 
 static const zend_function_entry ptest_coverage_methods[] = {
+	ZEND_ME(Ptest_Internal_Coverage, executed, arginfo_ptest_executed, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, m, arginfo_ptest_m, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, mutant, arginfo_ptest_mutant, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, operators, arginfo_ptest_operators, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, record, arginfo_ptest_record, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_FE_END
 };

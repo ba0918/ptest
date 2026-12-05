@@ -31,18 +31,51 @@ pub enum Command {
     LoadHits,
     /// `ptest mutate` の親が開いているソケットの数を返す。返事は `Sockets`。
     Sockets,
-    /// `ptest mutate` の親に、テスト1件を実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
-    /// 開き、mutant `mutant`(0 なら無し)を有効にしてテストを実行し、その接続に結果と `Done` を返す。親の
-    /// 返事は `Forked` か `ForkFailed`。
+    /// `ptest mutate` の親に、テストを実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
+    /// 開き、mutant `mutant`(0 なら無し)を有効にして `child` のテストを実行し、その接続に結果と `Done` を
+    /// 返す。親の返事は `Forked` か `ForkFailed`。
     Fork {
         token: String,
         mutant: u64,
-        request: TestRequest,
+        child: ChildRequest,
     },
     /// fork した子を回収する(`Forked` の後に1回送る)。返事は `Reaped` か `WaitFailed`。
     Reap,
+    /// `ptest mutate` の親(テストファイルを読み込んだ後)に、宣言だけのファイルを先読みさせる。返事は
+    /// `Preloaded` か `PreloadFailed`。
+    Preload(Vec<PreloadFile>),
     /// 終了する。
     Quit,
+}
+
+/// `ptest mutate` の子に実行させるテスト。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildRequest {
+    /// テスト1件の子。`record` なら、結果に、そのテストが実行した mutant の演算子を入れる
+    /// ([`CaseResult::operators`]。単独での実行の子)。`included` なら、`Done` の前に、子が読み込んだ
+    /// ファイル(fork した時点で親が読み込み済みだったものを除く)を `Included` で返す(先読みを有効にした
+    /// 実行の、単独での実行の子)。
+    Single {
+        request: TestRequest,
+        record: bool,
+        included: bool,
+    },
+    /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
+    /// 求める結果を返したら、残りを実行しない。省いた循環参照の回収が残っていれば、最後のテストの後に行い、
+    /// その結果を `Collected` で返してから `Done` を返す。`isolated` なら、`#[Isolated]` のテスト関数だけの
+    /// 子で、テストの境界の回収を省かない。
+    FileUnit {
+        requests: Vec<TestRequest>,
+        isolated: bool,
+    },
+}
+
+/// 先読みするファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreloadFile {
+    pub path: PathBuf,
+    /// 読み込む前に宣言済みになっている必要がある、クラス・インターフェース・トレイトの完全修飾名。
+    pub needs: Vec<String>,
 }
 
 /// 実行するテスト関数1つ。
@@ -119,48 +152,97 @@ impl Command {
                 ("type", Value::str("load")),
                 ("file", path_value(file)),
             ]),
-            Command::Run(request) => Value::map(vec![
-                ("type", Value::str("run")),
-                ("function", Value::str(&request.function)),
-                (
-                    "before_each",
-                    Value::list(request.before_each.iter().map(Value::str).collect()),
-                ),
-                (
-                    "throws",
-                    request.throws.as_ref().map_or(Value::Null, Value::str),
-                ),
-                ("cases", cases_value(&request.cases)),
-            ]),
+            Command::Run(request) => {
+                let mut entries = vec![("type", Value::str("run"))];
+                entries.extend(request_entries(request));
+                Value::map(entries)
+            }
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
             Command::LoadHits => Value::map(vec![("type", Value::str("load_hits"))]),
             Command::Sockets => Value::map(vec![("type", Value::str("sockets"))]),
             Command::Fork {
                 token,
                 mutant,
-                request,
-            } => Value::map(vec![
-                ("type", Value::str("fork")),
-                ("token", Value::str(token)),
-                (
-                    "mutant",
-                    Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
-                ),
-                ("function", Value::str(&request.function)),
-                (
-                    "before_each",
-                    Value::list(request.before_each.iter().map(Value::str).collect()),
-                ),
-                (
-                    "throws",
-                    request.throws.as_ref().map_or(Value::Null, Value::str),
-                ),
-                ("cases", cases_value(&request.cases)),
-            ]),
+                child,
+            } => {
+                let (requests, unit, record, included, isolated) = match child {
+                    ChildRequest::Single {
+                        request,
+                        record,
+                        included,
+                    } => (
+                        std::slice::from_ref(request),
+                        false,
+                        *record,
+                        *included,
+                        false,
+                    ),
+                    ChildRequest::FileUnit { requests, isolated } => {
+                        (requests.as_slice(), true, false, false, *isolated)
+                    }
+                };
+                Value::map(vec![
+                    ("type", Value::str("fork")),
+                    ("token", Value::str(token)),
+                    (
+                        "mutant",
+                        Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
+                    ),
+                    (
+                        "tests",
+                        Value::list(
+                            requests
+                                .iter()
+                                .map(|r| Value::map(request_entries(r)))
+                                .collect(),
+                        ),
+                    ),
+                    ("unit", Value::Bool(unit)),
+                    ("record", Value::Bool(record)),
+                    ("included", Value::Bool(included)),
+                    ("isolated", Value::Bool(isolated)),
+                ])
+            }
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
+            Command::Preload(files) => Value::map(vec![
+                ("type", Value::str("preload")),
+                (
+                    "files",
+                    Value::list(
+                        files
+                            .iter()
+                            .map(|file| {
+                                Value::map(vec![
+                                    ("path", path_value(&file.path)),
+                                    (
+                                        "needs",
+                                        Value::list(file.needs.iter().map(Value::str).collect()),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
+}
+
+/// テスト関数1つを表す項目(`run` の指示と、`fork` の指示の `tests` の要素)。
+fn request_entries(request: &TestRequest) -> Vec<(&'static str, Value)> {
+    vec![
+        ("function", Value::str(&request.function)),
+        (
+            "before_each",
+            Value::list(request.before_each.iter().map(Value::str).collect()),
+        ),
+        (
+            "throws",
+            request.throws.as_ref().map_or(Value::Null, Value::str),
+        ),
+        ("cases", cases_value(&request.cases)),
+    ]
 }
 
 fn positions(items: &[usize]) -> Value {
@@ -243,6 +325,9 @@ pub enum Reply {
     Cases { labels: Vec<Vec<u8>> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
+    /// `ptest mutate` のファイル単位の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
+    /// 出力は、最後のテストの結果に足す。
+    Collected(CaseResult),
     /// 指示されたテスト関数の全ての結果を返した。
     Done,
     /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
@@ -276,6 +361,13 @@ pub enum Reply {
     },
     /// 子を回収できなかった。
     WaitFailed { errno: i64 },
+    /// `ptest mutate` の単独での実行の子が読み込んだファイル(fork した時点で親が読み込み済みだったものを
+    /// 除く)。
+    Included { files: Vec<Vec<u8>> },
+    /// 親が先読みを終えた。
+    Preloaded,
+    /// 親が先読みの途中で例外を受け取った。`message` はその説明。親は、この後に fork しない。
+    PreloadFailed { message: Vec<u8> },
 }
 
 /// テスト1件の結果。
@@ -300,6 +392,12 @@ pub struct CaseResult {
     pub deferred: bool,
     /// `--coverage` の実行で、テスト1件の間に通った行の、通過記録のキー。
     pub hits: Vec<u32>,
+    /// `ptest mutate` の単独での実行の子で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
+    /// 記録していない結果では `None`。
+    pub operators: Option<Vec<u64>>,
+    /// `ptest mutate` のファイル単位の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
+    /// 数えていない結果では `None`。
+    pub executed: Option<u64>,
 }
 
 /// 失敗の種別。
@@ -507,6 +605,70 @@ fn optional_int(value: &Value, key: &str) -> Result<Option<i64>, ProtocolError> 
     }
 }
 
+/// テスト1件の結果(`result` と `collected` の返事)。
+fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
+    let case = match value.get("case") {
+        None | Some(Value::Null) => None,
+        Some(index) => Some(
+            index
+                .as_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid("case"))?,
+        ),
+    };
+    let failures = value
+        .get("failures")
+        .and_then(Value::items)
+        .ok_or_else(|| invalid("failures"))?
+        .map(failure)
+        .collect::<Result<_, _>>()?;
+    let duration_ns = value
+        .get("duration_ns")
+        .and_then(Value::as_int)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| invalid("duration_ns"))?;
+    // 出力は、ワーカーの標準出力から読んで、受け取った側が添える
+    Ok(CaseResult {
+        case,
+        failures,
+        duration_ns,
+        output: Vec::new(),
+        restart: value
+            .get("restart")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid("restart"))?,
+        handler: optional_bytes(value, "handler")?,
+        deferred: match value.get("deferred") {
+            None => false,
+            Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
+        },
+        hits: hits(value)?,
+        operators: match value.get("operators") {
+            None => None,
+            Some(numbers) => Some(
+                numbers
+                    .items()
+                    .ok_or_else(|| invalid("operators"))?
+                    .map(|n| {
+                        n.as_int()
+                            .and_then(|n| u64::try_from(n).ok())
+                            .ok_or_else(|| invalid("operators"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+        },
+        executed: match value.get("executed") {
+            None => None,
+            Some(count) => Some(
+                count
+                    .as_int()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| invalid("executed"))?,
+            ),
+        },
+    })
+}
+
 impl Reply {
     pub fn from_value(value: &Value) -> Result<Reply, ProtocolError> {
         let kind = bytes(value, "type")?;
@@ -543,45 +705,8 @@ impl Reply {
                     })
                     .collect::<Result<_, _>>()?,
             }),
-            b"result" => {
-                let case = match value.get("case") {
-                    None | Some(Value::Null) => None,
-                    Some(index) => Some(
-                        index
-                            .as_int()
-                            .and_then(|n| usize::try_from(n).ok())
-                            .ok_or_else(|| invalid("case"))?,
-                    ),
-                };
-                let failures = value
-                    .get("failures")
-                    .and_then(Value::items)
-                    .ok_or_else(|| invalid("failures"))?
-                    .map(failure)
-                    .collect::<Result<_, _>>()?;
-                let duration_ns = value
-                    .get("duration_ns")
-                    .and_then(Value::as_int)
-                    .and_then(|n| u64::try_from(n).ok())
-                    .ok_or_else(|| invalid("duration_ns"))?;
-                // 出力は、ワーカーの標準出力から読んで、受け取った側が添える
-                Ok(Reply::Result(CaseResult {
-                    case,
-                    failures,
-                    duration_ns,
-                    output: Vec::new(),
-                    restart: value
-                        .get("restart")
-                        .and_then(Value::as_bool)
-                        .ok_or_else(|| invalid("restart"))?,
-                    handler: optional_bytes(value, "handler")?,
-                    deferred: match value.get("deferred") {
-                        None => false,
-                        Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
-                    },
-                    hits: hits(value)?,
-                }))
-            }
+            b"result" => Ok(Reply::Result(case_result(value)?)),
+            b"collected" => Ok(Reply::Collected(case_result(value)?)),
             b"done" => Ok(Reply::Done),
             b"load_hits" => Ok(Reply::LoadHits {
                 hits: hits(value)?,
@@ -607,6 +732,22 @@ impl Reply {
                 message: bytes(value, "message")?,
             }),
             b"unrecoverable" => Ok(Reply::Unrecoverable {
+                message: bytes(value, "message")?,
+            }),
+            b"included" => Ok(Reply::Included {
+                files: value
+                    .get("files")
+                    .and_then(Value::items)
+                    .ok_or_else(|| invalid("files"))?
+                    .map(|file| {
+                        file.as_bytes()
+                            .map(<[u8]>::to_vec)
+                            .ok_or_else(|| invalid("files"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            }),
+            b"preloaded" => Ok(Reply::Preloaded),
+            b"preload_failed" => Ok(Reply::PreloadFailed {
                 message: bytes(value, "message")?,
             }),
             b"switch_failed" => Ok(Reply::SwitchFailed {
@@ -959,6 +1100,37 @@ mod tests {
         assert_eq!(with.hits, vec![1, 300, 70_000, u32::MAX]);
         assert!(without.hits.is_empty());
         assert!(Reply::from_value(&broken).is_err());
+    }
+
+    #[test]
+    fn operators_of_a_result_are_read_when_recorded() {
+        let with = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("operators", Value::list(vec![Value::Int(3), Value::Int(1)])),
+            ],
+        );
+        let without = result_value(Vec::new(), vec![("restart", Value::Bool(false))]);
+        let empty = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("operators", Value::list(Vec::new())),
+            ],
+        );
+
+        let (Reply::Result(with), Reply::Result(without), Reply::Result(empty)) = (
+            Reply::from_value(&with).unwrap(),
+            Reply::from_value(&without).unwrap(),
+            Reply::from_value(&empty).unwrap(),
+        ) else {
+            panic!();
+        };
+
+        assert_eq!(with.operators, Some(vec![3, 1]));
+        assert_eq!(without.operators, None);
+        assert_eq!(empty.operators, Some(Vec::new()));
     }
 
     #[test]

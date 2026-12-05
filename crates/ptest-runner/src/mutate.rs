@@ -1,15 +1,16 @@
 //! `ptest mutate` の実行: 単独での実行、mutant の実行、タイムアウトになった mutant の実行し直し。
 //!
-//! テストは全て、テストファイル1つを読み込んだ php ワーカー(親)から、テスト1件ごとに fork した子で
-//! 実行する([`Worker::fork_run`])。親は、テストファイルごとに起動し、そのファイルのテストを実行し終えたら
-//! 終わらせる。
+//! テストは全て、テストファイル1つを読み込んだ php ワーカー(親)から fork した子で実行する
+//! ([`Worker::fork_run`])。単独での実行と実行し直しはテスト1件の子で、mutant の実行は、mutant と
+//! テストファイルの組ごとのファイル単位の子で行う。親は、テストファイルごとに起動し、そのファイルの
+//! テストを実行し終えたら終わらせる。
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ptest_core::check::{RunCases, RunFile, RunTest};
@@ -25,7 +26,8 @@ use crate::coverage::unavailable_in_fatal;
 use crate::library;
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, CasesRequest, Command, Failure, FailureKind, Reply, TestRequest,
+    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, PreloadFile, Reply,
+    TestRequest,
 };
 use crate::run::{TestOutcome, outcome_of};
 use crate::worker::{
@@ -76,6 +78,8 @@ pub struct MutantOutcome {
     pub also_in_load: bool,
     /// killed のとき、失敗したテストの ID と失敗の種別。
     pub killed_by: Option<(String, &'static str)>,
+    /// mutant のテストが1件も無いので、実行せずに survived にしたか。
+    pub unexecuted: bool,
 }
 
 /// 結果の受け取り手。分かった順に呼ばれる。
@@ -86,6 +90,40 @@ pub trait MutateReporter {
     fn mutant(&mut self, outcome: &MutantOutcome);
     /// 実行の通知1件。
     fn notice(&mut self, notice: &Notice);
+    /// 結果が変わったテスト1件(同じテストの同じ変わり方は1回だけ)。
+    fn changed(&mut self, changed: &Changed);
+}
+
+/// 結果が変わったテストの変わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// ファイル単位の子の中で失敗し、テスト1件の子で実行し直すと成功した。
+    FailedAfterOthers,
+    /// ファイル単位の子の中で、mutant の演算子を実行せずに成功し、テスト1件の子で実行し直すと失敗した。
+    PassedAfterOthers,
+    /// 先読みを使わないテスト(先読みした親での事前の実行で、成功か失敗かが単独での実行と違った)。
+    DiffersWithPreload,
+}
+
+impl Change {
+    /// JSONL の `change` の値。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Change::FailedAfterOthers => "failed_after_others",
+            Change::PassedAfterOthers => "passed_after_others",
+            Change::DiffersWithPreload => "differs_with_preload",
+        }
+    }
+}
+
+/// 結果が変わったテスト1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changed {
+    /// テストの ID。
+    pub test: String,
+    pub change: Change,
+    /// 起きた mutant のうち1件の、[`MutateOptions::chosen`] の位置。
+    pub mutant: Option<usize>,
 }
 
 /// 実行の集計(状態ごとの件数は、受け取り手が数える)。
@@ -114,6 +152,10 @@ struct Alone {
     hits: Option<Vec<u32>>,
     /// fork を指示してから結果を受け取るまでの時間。
     elapsed: Duration,
+    /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
+    operators: Option<Vec<u64>>,
+    /// 先読みを使わないテストか(先読みを有効にした実行の、事前の実行で決まる)。
+    without_preload: bool,
 }
 
 /// 作業のスレッドから、本体のスレッドへ届けるもの。
@@ -121,6 +163,7 @@ enum Event {
     FailedAlone(Box<TestOutcome>),
     Mutant(MutantOutcome),
     Notice(Notice),
+    Changed(Changed),
 }
 
 /// スレッドの間で共有する、実行の状態。
@@ -136,12 +179,20 @@ struct Shared<'a> {
     stop: AtomicBool,
     /// 開いた接続を持つ親のテストファイル。
     connected: Mutex<HashSet<usize>>,
-    /// 開いた接続を知らせたファイル。
-    told: Mutex<HashSet<PathBuf>>,
+    /// 開いた接続を知らせた読み込みか先読み(知らせの文の主語)。
+    told: Mutex<HashSet<String>>,
     /// 開いた接続を調べられないことを知らせたか。
     unchecked: AtomicBool,
     /// 通知を、本体のスレッドに届ける。
     notices: Mutex<Vec<Notice>>,
+    /// 結果が変わったテスト(同じテストの同じ変わり方は1つだけ)。
+    changes: Mutex<Vec<Changed>>,
+    /// 先読みを有効にした実行で、単独での実行の子が読み込んだファイル。
+    included: Mutex<BTreeSet<Vec<u8>>>,
+    /// 先読みするファイル(単独での実行の後に決まる)。
+    preload: OnceLock<Vec<PreloadFile>>,
+    /// 起動し直した親か、mutant の実行の親が先読みできなかったテストファイル。
+    unpreloadable: Mutex<HashSet<usize>>,
 }
 
 /// 実行の通知1件(開いた接続について)。
@@ -171,6 +222,36 @@ impl Shared<'_> {
                 message,
                 locations,
             });
+    }
+
+    /// テスト `test` の結果が、mutant `chosen`([`MutateOptions::chosen`] の位置。先読みを使わないテストでは
+    /// `None`)で `change` のとおりに変わった。同じテストの同じ変わり方が既にあれば、何もしない。
+    fn changed(&self, test: &str, change: Change, chosen: Option<usize>) {
+        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        if changes.iter().any(|c| c.test == test && c.change == change) {
+            return;
+        }
+        changes.push(Changed {
+            test: test.to_owned(),
+            change,
+            mutant: chosen,
+        });
+    }
+
+    /// テストファイル `file` の親が先読みできなかったことを覚える。
+    fn mark_unpreloadable(&self, file: usize) {
+        self.unpreloadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(file);
+    }
+
+    /// テストファイル `file` の、起動し直した親か mutant の実行の親が先読みできなかったか。
+    fn unpreloadable(&self, file: usize) -> bool {
+        self.unpreloadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&file)
     }
 
     fn stopping(&self) -> bool {
@@ -230,6 +311,10 @@ pub fn run(
         told: Mutex::new(HashSet::new()),
         unchecked: AtomicBool::new(false),
         notices: Mutex::new(Vec::new()),
+        changes: Mutex::new(Vec::new()),
+        included: Mutex::new(BTreeSet::new()),
+        preload: OnceLock::new(),
+        unpreloadable: Mutex::new(HashSet::new()),
     };
     let mut failed_alone = 0;
     let mut report = |event: Event| match event {
@@ -239,6 +324,7 @@ pub fn run(
         }
         Event::Mutant(outcome) => reporter.mutant(&outcome),
         Event::Notice(notice) => reporter.notice(&notice),
+        Event::Changed(changed) => reporter.changed(&changed),
     };
 
     // 単独での実行: 全てのテストファイルについて終えてから、mutant を実行する
@@ -266,18 +352,20 @@ pub fn run(
         alone.extend(units);
         load_hits.extend(hits);
     }
-    let notices = std::mem::take(
-        &mut *shared
-            .notices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-    for notice in notices {
-        report(Event::Notice(notice));
-    }
-    finish_phase(&shared)?;
+    finish_phase(&shared, &mut report)?;
     // 結果の順を、並列の数と順番によらないものにする
     alone.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
+    if options.config.preload {
+        let included = std::mem::take(
+            &mut *shared
+                .included
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let _ignored = shared
+            .preload
+            .set(declaration_files(&included, options.php.syntax));
+    }
 
     // テストで判定しない mutant の状態を決め、判定が要るものを集める
     let mut judged: Vec<Judged> = Vec::new();
@@ -303,9 +391,22 @@ pub fn run(
             .copied()
             .filter(|&i| alone[i].passed)
             .collect();
+        // mutant のテスト: 単独での実行で、その mutant の演算子を実行したもの
+        let mut units = Vec::new();
+        for &i in &passing {
+            let Some(operators) = &alone[i].operators else {
+                return Err(internal(format!(
+                    "単独で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
+                    alone[i].unit.id
+                )));
+            };
+            if operators.binary_search(&chosen.number).is_ok() {
+                units.push(i);
+            }
+        }
         let also_in_load = load_hits.contains(&key);
         let status = if !passing.is_empty() {
-            None
+            units.is_empty().then_some(MutantStatus::Survived)
         } else if !covering.is_empty() {
             Some(MutantStatus::ExcludedTests)
         } else if also_in_load {
@@ -320,13 +421,14 @@ pub fn run(
                 tests,
                 also_in_load: status != MutantStatus::NoTests && also_in_load,
                 killed_by: None,
+                unexecuted: status == MutantStatus::Survived,
             })),
             None => judged.push(Judged {
                 chosen: index,
                 number: chosen.number,
                 tests,
                 also_in_load,
-                units: passing,
+                units,
                 verdict: Mutex::new(Verdict::Pending),
             }),
         }
@@ -345,6 +447,30 @@ pub fn run(
     let mutant_jobs: Vec<usize> = (0..files.len())
         .filter(|&f| !by_file[f].is_empty())
         .collect();
+    if options.config.preload {
+        // 先読みの事前の実行: 全てのテストファイルについて終えてから、mutant を実行する
+        let without = Mutex::new(Vec::new());
+        let used = in_threads(&shared, mutant_jobs.len(), &mut report, |number, job, _| {
+            let file = mutant_jobs[job];
+            let mut units: Vec<usize> = by_file[file]
+                .iter()
+                .flat_map(|(_, units)| units.iter().copied())
+                .collect();
+            units.sort_by_key(|&u| run_order(&alone[u].unit));
+            units.dedup();
+            if let Some(found) = pre_run_file(&shared, number, file, &units, &alone) {
+                without
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(found);
+            }
+        })?;
+        workers = workers.max(used);
+        finish_phase(&shared, &mut report)?;
+        for u in without.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            alone[u].without_preload = true;
+        }
+    }
     let used = in_threads(&shared, mutant_jobs.len(), &mut report, |number, job, _| {
         let file = mutant_jobs[job];
         run_mutants(
@@ -358,7 +484,7 @@ pub fn run(
         );
     })?;
     workers = workers.max(used);
-    finish_phase(&shared)?;
+    finish_phase(&shared, &mut report)?;
 
     // タイムアウトになった mutant を、1件ずつ順に、最初から実行し直す
     for (j, mutant) in judged.iter().enumerate() {
@@ -386,9 +512,18 @@ pub fn run(
                 break;
             }
         }
-        finish_phase(&shared)?;
+        finish_phase(&shared, &mut report)?;
     }
 
+    let changes = std::mem::take(
+        &mut *shared
+            .changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for changed in changes {
+        report(Event::Changed(changed));
+    }
     for mutant in judged {
         let verdict = mutant
             .verdict
@@ -404,6 +539,7 @@ pub fn run(
             tests: mutant.tests,
             also_in_load: mutant.also_in_load,
             killed_by,
+            unexecuted: false,
         }));
     }
     Ok(MutateSummary {
@@ -412,7 +548,7 @@ pub fn run(
     })
 }
 
-/// `mutant` の行を通る、単独で成功したテストのうち、テストファイル `file` のもの。
+/// `mutant` の mutant のテストのうち、テストファイル `file` のもの。
 fn units_in(mutant: &Judged, alone: &[Alone], file: usize) -> Vec<usize> {
     mutant
         .units
@@ -428,7 +564,7 @@ struct Judged {
     number: u64,
     tests: Vec<String>,
     also_in_load: bool,
-    /// その行を通る、単独で成功したテスト([`Alone`] の位置)。
+    /// mutant のテスト: その行を通り、単独で成功し、その mutant の演算子を実行したテスト([`Alone`] の位置)。
     units: Vec<usize>,
     verdict: Mutex<Verdict>,
 }
@@ -453,8 +589,18 @@ enum Verdict {
     TimedOut,
 }
 
-/// 段階の終わりに、中止する問題か、計装済みコードを読めなかった子があれば、その問題を返す。
-fn finish_phase(shared: &Shared<'_>) -> Result<(), Problem> {
+/// 段階の終わりに、その段階で起動した親が積んだ通知を `report` に渡し、中止する問題か、計装済みコードを
+/// 読めなかった子があれば、その問題を返す。
+fn finish_phase(shared: &Shared<'_>, report: &mut dyn FnMut(Event)) -> Result<(), Problem> {
+    let notices = std::mem::take(
+        &mut *shared
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for notice in notices {
+        report(Event::Notice(notice));
+    }
     if let Some(problem) = shared.take_problem() {
         return Err(problem);
     }
@@ -531,14 +677,112 @@ fn in_threads(
     Ok(spawned)
 }
 
-/// 親を起動し、準備ファイルとテストファイル `file` を読み込ませる。読み込みに失敗したら、その失敗を返す。
-/// 続けられなければ実行を中止して `None`。
+/// 親を起動し、準備ファイルとテストファイル `file` を読み込ませ(`preloaded` なら、その後に先読みさせ)、
+/// 最初の fork の前に、読み込みが開いたまま残した接続を調べる([`check_connections`])。読み込みか先読みに
+/// 失敗したら、その失敗を返す。続けられなければ実行を中止して `None`。
 fn start_parent(
     shared: &Shared<'_>,
     number: usize,
     file: usize,
+    preloaded: bool,
 ) -> Option<Result<Worker, Failure>> {
-    Some(start_counting(shared, number, file)?.map(|(worker, _)| worker))
+    let (mut worker, counts) = match start_counting(shared, number, file)? {
+        Ok(started) => started,
+        Err(failure) => return Some(Err(failure)),
+    };
+    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
+    let loaded = sockets_now(shared, &mut worker, number, timeout)?;
+    // 先読みで開いたまま残った接続は、テストファイルの読み込みのものと分けて知らせる
+    let mut after_preload = None;
+    if preloaded {
+        if let Err(detail) = preload(shared, &mut worker, number, timeout)? {
+            worker.kill();
+            return Some(Err(simple_failure(
+                FailureKind::Load,
+                format!("宣言だけのファイルの先読みに失敗しました: {detail}"),
+            )));
+        }
+        after_preload = sockets_now(shared, &mut worker, number, timeout)?;
+    }
+    let sockets = counts
+        .zip(loaded)
+        .map(|([before, booted], loaded)| [before, booted, loaded]);
+    if !check_connections(shared, file, sockets, after_preload) {
+        worker.kill();
+        return None;
+    }
+    Some(Ok(worker))
+}
+
+/// 親 `number` が今開いているソケットの数(調べられなければ `Some(None)`)。返事を上限時間 `timeout` まで
+/// 待つ。続けられなければ、実行を中止して `None`。
+fn sockets_now(
+    shared: &Shared<'_>,
+    worker: &mut Worker,
+    number: usize,
+    timeout: Duration,
+) -> Option<Option<i64>> {
+    worker.set_deadline(Instant::now().checked_add(timeout));
+    let answer = exchange(worker, &Command::Sockets);
+    worker.set_deadline(None);
+    match answer {
+        Ok(Reply::Sockets { count }) => Some(count),
+        Ok(reply) => {
+            shared.abort(internal(format!(
+                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+            )));
+            worker.kill();
+            None
+        }
+        Err(error) => {
+            shared.abort(worker_problem(number, &error));
+            None
+        }
+    }
+}
+
+/// テストファイルを読み込んだ親 `number` に、先読みさせる。例外、php の終了(同じ名前の宣言の fatal error
+/// など)、上限時間 `timeout` の超過のどれかで失敗したら、その説明を返す(その親は使わない)。予期しない
+/// 返事か、親とのやり取りを続けられないなら、実行を中止して `None`。
+fn preload(
+    shared: &Shared<'_>,
+    worker: &mut Worker,
+    number: usize,
+    timeout: Duration,
+) -> Option<Result<(), String>> {
+    let files = shared.preload.get().cloned().unwrap_or_default();
+    worker.set_deadline(Instant::now().checked_add(timeout));
+    let answer = exchange(worker, &Command::Preload(files));
+    worker.set_deadline(None);
+    let detail = match answer {
+        Ok(Reply::Preloaded) => return Some(Ok(())),
+        Ok(Reply::PreloadFailed { message }) => bytes_text(&shared.paths.relative_in(&message)),
+        Ok(Reply::CoverageUnavailable { message }) => {
+            shared.abort(unavailable_problem(&shared.paths, &message));
+            worker.kill();
+            return None;
+        }
+        Ok(reply) => {
+            shared.abort(internal(format!(
+                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+            )));
+            worker.kill();
+            return None;
+        }
+        Err(WorkerError::Exited { status, .. }) => format!(
+            "php ワーカーが終わりました({})",
+            status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
+        ),
+        Err(WorkerError::TimedOut) => format!(
+            "上限時間({})を超えたので、php ワーカーを止めました",
+            duration_text(timeout)
+        ),
+        Err(error) => {
+            shared.abort(worker_problem(number, &error));
+            return None;
+        }
+    };
+    Some(Err(detail))
 }
 
 /// 起動した親と、準備ファイルの読み込みの前と後に開いていたソケットの数(調べられなければ `None`)。
@@ -734,7 +978,7 @@ fn alone_file(
             let sockets = counts
                 .zip(sockets)
                 .map(|([before, booted], loaded)| [before, booted, loaded]);
-            if !check_connections(shared, file, sockets) {
+            if !check_connections(shared, file, sockets, None) {
                 parent.kill();
                 return None;
             }
@@ -765,8 +1009,17 @@ fn alone_file(
                     id: test.id.clone(),
                     cases: CasesRequest::Provide(function.clone()),
                 };
-                let ran = fork(shared, &mut parent, number, file, &unit, 0, timeout)?;
-                restart_if_connected(shared, &mut parent, number, file, &ran)?;
+                let ran = fork(
+                    shared,
+                    &mut parent,
+                    number,
+                    &unit,
+                    0,
+                    Single::Alone,
+                    timeout,
+                )?;
+                restart_if_connected(shared, &mut parent, number, file, false, &ran)?;
+                note_included(shared, &ran);
                 let labels = ran.replies.iter().find_map(|reply| match reply {
                     Reply::Cases { labels } => Some(labels.clone()),
                     _ => None,
@@ -812,14 +1065,27 @@ fn alone_file(
                 parent.kill();
                 return None;
             }
-            let ran = fork(shared, &mut parent, number, file, &unit, 0, timeout)?;
-            restart_if_connected(shared, &mut parent, number, file, &ran)?;
+            let ran = fork(
+                shared,
+                &mut parent,
+                number,
+                &unit,
+                0,
+                Single::Alone,
+                timeout,
+            )?;
+            restart_if_connected(shared, &mut parent, number, file, false, &ran)?;
+            note_included(shared, &ran);
             let result = verdict_of(&ran, timeout);
             let passed = result.failures.is_empty();
             let hits = matches!(ran.end, ChildEnd::Done).then(|| {
                 let mut hits = result.hits.clone();
                 hits.sort_unstable();
                 hits
+            });
+            let operators = result.operators.clone().map(|mut operators| {
+                operators.sort_unstable();
+                operators
             });
             if !passed {
                 send_failed(shared, events, &unit, number, &result);
@@ -829,6 +1095,8 @@ fn alone_file(
                 passed,
                 hits,
                 elapsed: ran.elapsed,
+                operators,
+                without_preload: false,
             });
         }
     }
@@ -836,10 +1104,136 @@ fn alone_file(
     Some((done, load_hits))
 }
 
-/// 親が準備ファイルとテストファイル `file` の読み込みの間に開いたまま残したソケットを調べる。残していて、
-/// 設定で許可していなければ、実行を中止して false を返す。許可していれば、そのことを知らせて、その親を
-/// 覚える。調べられなければ、そのことを1回だけ知らせる。
-fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>) -> bool {
+/// 単独での実行の子が読み込んだファイル `included` のうち、宣言だけのファイル(パスの順)。読めなくなった
+/// ファイルは除く。
+fn declaration_files(
+    included: &BTreeSet<Vec<u8>>,
+    syntax: ptest_core::php_version::SyntaxVersion,
+) -> Vec<PreloadFile> {
+    use std::os::unix::ffi::OsStrExt;
+    included
+        .iter()
+        .filter_map(|path| {
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+            let source = std::fs::read(&path).ok()?;
+            let needs = ptest_core::preload::requirements(&source, syntax)?;
+            Some(PreloadFile { path, needs })
+        })
+        .collect()
+}
+
+/// 先読みの事前の実行: テストファイル `file` の `units`([`Alone`] の位置。ファイルに書いた順)を、先読みした
+/// 親から fork したテスト1件の子で、mutant を無効にして実行し、成功か失敗かが単独での実行と違ったものを返す
+/// (`differs_with_preload` として記録する)。先読みした親を使えなければ、そのファイルの全てのテスト
+/// (`#[Skip]` のものを除く)を返す。中止したら `None`。
+fn pre_run_file(
+    shared: &Shared<'_>,
+    number: usize,
+    file: usize,
+    units: &[usize],
+    alone: &[Alone],
+) -> Option<Vec<usize>> {
+    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
+    let mut parent = match start_parent(shared, number, file, true)? {
+        Ok(worker) => worker,
+        Err(_) => return Some(all_without_preload(shared, file, alone)),
+    };
+    let mut found = Vec::new();
+    for &u in units {
+        if shared.stopping() {
+            parent.kill();
+            return None;
+        }
+        let test = &alone[u];
+        let ran = fork(
+            shared,
+            &mut parent,
+            number,
+            &test.unit,
+            0,
+            Single::Preloaded,
+            timeout,
+        )?;
+        restart_if_connected(shared, &mut parent, number, file, true, &ran)?;
+        if verdict_of(&ran, timeout).failures.is_empty() != test.passed {
+            shared.changed(&test.unit.id, Change::DiffersWithPreload, None);
+            found.push(u);
+        }
+    }
+    let _ignored = parent.quit_unless(&|| shared.stopping());
+    // 起動し直した親が先読みできなかった(後のテストは、先読みせずに比べた)
+    if shared.unpreloadable(file) {
+        return Some(all_without_preload(shared, file, alone));
+    }
+    Some(found)
+}
+
+/// 先読みした親を使えなかったテストファイル `file` の、全てのテスト(`#[Skip]` のものを除く)を、先読みを
+/// 使わないテストとして記録し、その [`Alone`] の位置を返す。
+fn all_without_preload(shared: &Shared<'_>, file: usize, alone: &[Alone]) -> Vec<usize> {
+    let mut found = Vec::new();
+    for (index, test) in shared.files[file].tests.iter().enumerate() {
+        if test.skip_reason.is_some() {
+            continue;
+        }
+        let of_test: Vec<usize> = (0..alone.len())
+            .filter(|&i| alone[i].unit.file == file && alone[i].unit.test == index)
+            .collect();
+        // 組の一覧を得られなかったテストは、テスト関数1件として出す
+        if of_test.is_empty() {
+            shared.changed(&test.id, Change::DiffersWithPreload, None);
+        }
+        for &i in &of_test {
+            shared.changed(&alone[i].unit.id, Change::DiffersWithPreload, None);
+        }
+        found.extend(of_test);
+    }
+    found
+}
+
+/// 止まった親の代わりに、同じ種類(`preloaded` なら先読みする親)の親を起動する。先読みする親を起動できな
+/// ければ、そのテストファイルを先読みできないものとして覚えて、先読みしない親を起動する。続けられなければ
+/// 実行を中止して `None`。先読みできないと分かったテストファイルでは、`preloaded` でも先読みしない親を
+/// 起動する(一度失敗した先読みが次に成功すると、先読みした親が、先読みしない親として使われるため)。
+fn restart_parent(
+    shared: &Shared<'_>,
+    number: usize,
+    file: usize,
+    preloaded: bool,
+) -> Option<Result<Worker, Failure>> {
+    let preloaded = preloaded && !shared.unpreloadable(file);
+    match start_parent(shared, number, file, preloaded)? {
+        Err(_) if preloaded => {
+            shared.mark_unpreloadable(file);
+            start_parent(shared, number, file, false)
+        }
+        started => Some(started),
+    }
+}
+
+/// 単独での実行の子が読み込んだファイルを、先読みするファイルの候補に足す。
+fn note_included(shared: &Shared<'_>, ran: &ForkRun) {
+    let mut included = shared
+        .included
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for reply in &ran.replies {
+        if let Reply::Included { files } = reply {
+            included.extend(files.iter().cloned());
+        }
+    }
+}
+
+/// 親が準備ファイルとテストファイル `file` の読み込みの間と、先読みの間(`after_preload` は、先読みした親の
+/// 先読みの後の数)に開いたまま残したソケットを調べる。残していて、設定で許可していなければ、実行を中止して
+/// false を返す。許可していれば、そのことを知らせて、その親を覚える。調べられなければ、そのことを1回だけ
+/// 知らせる。
+fn check_connections(
+    shared: &Shared<'_>,
+    file: usize,
+    sockets: Option<[i64; 3]>,
+    after_preload: Option<i64>,
+) -> bool {
     let Some([before, booted, loaded]) = sockets else {
         if !shared.unchecked.swap(true, Ordering::Relaxed) {
             shared.notify(
@@ -860,16 +1254,28 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
     let mut found = Vec::new();
     if booted > before {
         found.push((
-            format!("準備ファイル {}", path_text(&bootstrap)),
+            format!("準備ファイル {} の読み込み", path_text(&bootstrap)),
             bootstrap,
             booted - before,
         ));
     }
     if loaded > booted {
         found.push((
-            format!("テストファイル {}", path_text(&test_file)),
-            test_file,
+            format!("テストファイル {} の読み込み", path_text(&test_file)),
+            test_file.clone(),
             loaded - booted,
+        ));
+    }
+    if let Some(preloaded) = after_preload
+        && preloaded > loaded
+    {
+        found.push((
+            format!(
+                "テストファイル {} を読み込んだ親での、宣言だけのファイルの先読み",
+                path_text(&test_file)
+            ),
+            test_file,
+            preloaded - loaded,
         ));
     }
     if found.is_empty() {
@@ -890,7 +1296,7 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
             shared.abort(Problem::new(
                 ProblemKind::Connection,
                 format!(
-                    "{what} の読み込みが、ネットワークの接続を {count} 個開いたまま残しました。fork した子が接続を共有して mutant の判定を誤らせるので、実行を中止しました。接続は、テストか前準備の中で開き、片付けで閉じてください(止めずに実行するには、ptest.toml で allow_inherited_connections = true にします)。"
+                    "{what}が、ネットワークの接続を {count} 個開いたまま残しました。fork した子が接続を共有して mutant の判定を誤らせるので、実行を中止しました。接続は、テストか前準備の中で開き、片付けで閉じてください(止めずに実行するには、ptest.toml で allow_inherited_connections = true にします)。"
                 ),
                 vec![location],
             ));
@@ -901,12 +1307,12 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
             .told
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(path);
+            .insert(what.clone());
         if first {
             shared.notify(
                 "inherited_connections",
                 format!(
-                    "{what} の読み込みが、ネットワークの接続を {count} 個開いたまま残しました。全ての子がこの接続を共有するので、子が接続に残した状態が、後の判定に影響することがあります。"
+                    "{what}が、ネットワークの接続を {count} 個開いたまま残しました。全ての子がこの接続を共有するので、子が接続に残した状態が、後の判定に影響することがあります。"
                 ),
                 vec![location],
             );
@@ -915,13 +1321,14 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
     true
 }
 
-/// 開いた接続を持つ親で、子がタイムアウトか異常終了で止まったら、親を止めて起動し直す(子が接続に残した
-/// 状態を、後の子に持ち越さないため)。続けられなければ `None`。
+/// 開いた接続を持つ親で、子がタイムアウトか異常終了で止まったら、親を止めて、同じ種類(`preloaded` なら
+/// 先読みする親)で起動し直す(子が接続に残した状態を、後の子に持ち越さないため)。続けられなければ `None`。
 fn restart_if_connected(
     shared: &Shared<'_>,
     parent: &mut Worker,
     number: usize,
     file: usize,
+    preloaded: bool,
     ran: &ForkRun,
 ) -> Option<()> {
     let connected = shared
@@ -933,7 +1340,7 @@ fn restart_if_connected(
         return Some(());
     }
     parent.kill();
-    match start_parent(shared, number, file)? {
+    match restart_parent(shared, number, file, preloaded)? {
         Ok(worker) => {
             *parent = worker;
             Some(())
@@ -1008,6 +1415,8 @@ fn failed_result(failure: Failure, output: Vec<u8>) -> CaseResult {
         handler: None,
         deferred: false,
         hits: Vec::new(),
+        operators: None,
+        executed: None,
     }
 }
 
@@ -1085,39 +1494,115 @@ fn duration_text(limit: Duration) -> String {
     }
 }
 
-/// 親に子を fork させて `unit` を実行させる。親が止まったら、新しい親で1回だけやり直す。続けられなければ、
-/// 実行を中止して `None`。
-fn fork(
-    shared: &Shared<'_>,
-    parent: &mut Worker,
-    number: usize,
-    file: usize,
-    unit: &Unit,
-    mutant: u64,
-    limit: Duration,
-) -> Option<ForkRun> {
-    let run_file = &shared.files[unit.file];
-    let test = &run_file.tests[unit.test];
-    let request = TestRequest {
+/// `unit` を実行する、テスト1件の子への指示。
+fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
+    let test = &shared.files[unit.file].tests[unit.test];
+    TestRequest {
         function: test.id.clone(),
         before_each: test.before_each.clone(),
         throws: test.throws.clone(),
         cases: unit.cases.clone(),
+    }
+}
+
+/// テスト1件の子の使い道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Single {
+    /// 単独での実行。実行した mutant の演算子も返させ、先読みを有効にした実行では、読み込んだファイルも
+    /// 返させる。
+    Alone,
+    /// mutant の実行の実行し直し(先読みしない親)。
+    Again,
+    /// 先読みの事前の実行(先読みした親)。
+    Preloaded,
+}
+
+/// 親にテスト1件の子を fork させて `unit` を実行させる。親が止まったら、新しい親で1回だけやり直す。続け
+/// られなければ、実行を中止して `None`。
+fn fork(
+    shared: &Shared<'_>,
+    parent: &mut Worker,
+    number: usize,
+    unit: &Unit,
+    mutant: u64,
+    single: Single,
+    limit: Duration,
+) -> Option<ForkRun> {
+    let alone = single == Single::Alone;
+    let child = ChildRequest::Single {
+        request: request_of(shared, unit),
+        record: alone,
+        included: alone && shared.options.config.preload,
+    };
+    let preloaded = single == Single::Preloaded;
+    let ran = fork_child(shared, parent, preloaded, &child, mutant, &[unit], &[limit])?;
+    if let Some(problem) = unanswered_problem(number, unit, &ran) {
+        shared.abort(problem);
+        parent.kill();
+        return None;
+    }
+    Some(ran)
+}
+
+/// 親(`preloaded` なら先読みした親)にファイル単位の子を fork させて、`units` を順に実行させる。`limits` は
+/// テストごとの上限時間。続けられなければ、実行を中止して `None`。
+fn fork_unit(
+    shared: &Shared<'_>,
+    parent: &mut Worker,
+    preloaded: bool,
+    units: &[&Unit],
+    mutant: u64,
+    limits: &[Duration],
+) -> Option<ForkRun> {
+    let child = ChildRequest::FileUnit {
+        requests: units.iter().map(|unit| request_of(shared, unit)).collect(),
+        isolated: units.first().is_some_and(|unit| isolated(shared, unit)),
+    };
+    fork_child(shared, parent, preloaded, &child, mutant, units, limits)
+}
+
+/// 親(`preloaded` なら先読みした親)に、`units`(テストファイル1つのもの)を実行する `child` の子を fork
+/// させる。親が止まったら、同じ種類の新しい親で1回だけやり直す。子の返事が、テストの結果として扱えないもの
+/// なら、実行を中止する。続けられなければ `None`。
+fn fork_child(
+    shared: &Shared<'_>,
+    parent: &mut Worker,
+    preloaded: bool,
+    child: &ChildRequest,
+    mutant: u64,
+    units: &[&Unit],
+    limits: &[Duration],
+) -> Option<ForkRun> {
+    let file = units.first().map_or(0, |unit| unit.file);
+    let run_file = &shared.files[file];
+    let number = parent.number();
+    // 問題の説明に書く、実行中だったテスト: 結果を返していない最初のテスト
+    let running = |ran: &ForkRun| {
+        let returned = ran
+            .replies
+            .iter()
+            .filter(|reply| matches!(reply, Reply::Result(_)))
+            .count();
+        units
+            .get(returned.min(units.len().saturating_sub(1)))
+            .map(|unit| unit.id.clone())
+            .unwrap_or_default()
     };
     // 親が返事をしないまま動き続ける(準備ファイルが登録したシグナルハンドラの中など)なら、設定の上限時間で
     // 止まったものとする
     let answer = Duration::from_secs(shared.options.config.timeout_secs.get());
     let mut retried = false;
     loop {
-        match parent.fork_run(&shared.listener, mutant, &request, limit, answer) {
+        match parent.fork_run(&shared.listener, mutant, child, limits, answer) {
             Ok(ran) => {
                 if let Some(message) = unavailable_in_child(shared, &ran) {
                     shared.abort(unavailable_problem(&shared.paths, &message));
                     parent.kill();
                     return None;
                 }
-                if let Some(problem) = protocol_problem(number, unit, &ran)
-                    .or_else(|| switching_problem(shared, unit, mutant, &ran))
+                let during = running(&ran);
+                if let Some(problem) = mismatch_problem(&during, &ran)
+                    .or_else(|| switching_problem(shared, &during, mutant, &ran))
                 {
                     shared.abort(problem);
                     parent.kill();
@@ -1128,7 +1613,7 @@ fn fork(
             Err(ForkError::Worker(_)) if !retried && !shared.stopping() => {
                 // 親そのものが止まった。mutant が効くのは子の中だけなので、判定には数えずにやり直す
                 retried = true;
-                match start_parent(shared, number, file)? {
+                match restart_parent(shared, number, file, preloaded)? {
                     Ok(worker) => *parent = worker,
                     Err(_) => {
                         shared.abort(internal(format!(
@@ -1164,35 +1649,40 @@ fn unavailable_in_child(shared: &Shared<'_>, ran: &ForkRun) -> Option<Vec<u8>> {
         .or_else(|| unavailable_in_fatal(output))
 }
 
-/// 子の返事が、テストの結果として扱えないもの(`ptest run` なら実行を中止するもの)なら、その問題。本体と
-/// php ワーカーとで、ソースから読んだテストが食い違ったか、子が結果を返さずに終わりを返した。
-fn protocol_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem> {
-    let during = format!("実行中のテスト: {}。", unit.id);
-    if let Some(message) = ran.replies.iter().find_map(|reply| match reply {
+/// 本体と php ワーカーとで、ソースから読んだテストが食い違ったなら、その問題(`ptest run` なら実行を中止
+/// するもの)。
+fn mismatch_problem(during: &str, ran: &ForkRun) -> Option<Problem> {
+    let message = ran.replies.iter().find_map(|reply| match reply {
         Reply::Mismatch { message } => Some(message),
         _ => None,
-    }) {
-        return Some(internal(format!("{}。{during}", bytes_text(message))));
-    }
+    })?;
+    Some(internal(format!(
+        "{}。実行中のテスト: {during}。",
+        bytes_text(message)
+    )))
+}
+
+/// テスト1件の子が、テストの結果を返さずに終わりを返したなら、その問題。
+fn unanswered_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem> {
     // 組の一覧を得るための子が何も返さなかったことは、`alone_file` がデータの準備の失敗にする
     let answered = matches!(unit.cases, CasesRequest::Provide(_))
         || ran
             .replies
             .iter()
             .any(|reply| matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. }));
-    if ran.end == ChildEnd::Done && !answered {
-        return Some(internal(format!(
-            "php ワーカー {number} の子が、テストの結果を返さずに終わりを返しました。{during}"
-        )));
-    }
-    None
+    (ran.end == ChildEnd::Done && !answered).then(|| {
+        internal(format!(
+            "php ワーカー {number} の子が、テストの結果を返さずに終わりを返しました。実行中のテスト: {}。",
+            unit.id
+        ))
+    })
 }
 
 /// 子が、mutant `mutant` を有効にできずに止まった(拡張がその演算子を見つけられなかった)なら、その問題。ptest の
 /// 計装か拡張の不具合なので、mutant の判定に数えずに実行を中止する。
 fn switching_problem(
     shared: &Shared<'_>,
-    unit: &Unit,
+    during: &str,
     mutant: u64,
     ran: &ForkRun,
 ) -> Option<Problem> {
@@ -1213,14 +1703,16 @@ fn switching_problem(
         })
         .unwrap_or_else(|| mutant.to_string());
     Some(internal(format!(
-        "mutant {id} を有効にした子で、拡張がその演算子を見つけられず、php を止めました(ptest の不具合です): {}。実行中のテスト: {}。",
-        bytes_text(message),
-        unit.id
+        "mutant {id} を有効にした子で、拡張がその演算子を見つけられず、php を止めました(ptest の不具合です): {}。実行中のテスト: {during}。",
+        bytes_text(message)
     )))
 }
 
-/// テストファイル `file` の親で、`mutants`(判定する mutant と、そのファイルの中の通るテスト)を実行する。
-/// `again` なら、タイムアウトになった mutant の実行し直しで、タイムアウトを killed にする。
+/// テストファイル `file` の親で、`mutants`(判定する mutant と、そのファイルの中の mutant のテスト)を実行する。
+/// mutant ごとに、mutant のテストをファイルに書いた順に並べて、ファイル単位の子で続けて実行する。子の中で
+/// 失敗したテストは、テスト1件の子で実行し直して判定に使い、そこで成功したら、残りのテストを新しい
+/// ファイル単位の子で続ける。`again` なら、タイムアウトになった mutant の実行し直しで、タイムアウトを killed
+/// にする。
 fn run_mutants(
     shared: &Shared<'_>,
     number: usize,
@@ -1231,64 +1723,351 @@ fn run_mutants(
     again: bool,
 ) {
     let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let mut parent: Option<Worker> = None;
+    let mut parents = Parents::default();
     for (j, units) in mutants {
         let mutant = &judged[*j];
-        for &u in units {
+        let mut remaining = units.clone();
+        remaining.sort_by_key(|&u| run_order(&alone[u].unit));
+        while !remaining.is_empty() {
             if shared.stopping() || mutant.decided() {
                 break;
             }
-            if parent.is_none() {
-                match start_parent(shared, number, file) {
-                    Some(Ok(worker)) => parent = Some(worker),
-                    Some(Err(_)) => {
-                        shared.abort(internal(format!(
-                            "単独での実行で読み込めたテストファイル {} を、mutant の実行で読み込めませんでした。",
-                            path_text(&shared.files[file].path)
-                        )));
-                        return;
-                    }
+            // `#[Isolated]` のテスト関数の前後で、子を分ける
+            let units: Vec<&Unit> = remaining.iter().map(|&u| &alone[u].unit).collect();
+            let count = first_part(shared, &units);
+            let units = &units[..count];
+            let limits: Vec<Duration> = remaining[..count]
+                .iter()
+                .map(|&u| limit_of(timeout, &alone[u]))
+                .collect();
+            // 先読みを使わないテストを含む子と、最後の実行し直しは、先読みしない親から fork する
+            let preload = shared.options.config.preload
+                && !again
+                && remaining[..count]
+                    .iter()
+                    .all(|&u| !alone[u].without_preload);
+            let Some((worker, preloaded)) = parents.get(shared, number, file, preload) else {
+                return;
+            };
+            let Some(ran) = fork_unit(shared, worker, preloaded, units, mutant.number, &limits)
+            else {
+                return;
+            };
+            if restart_if_connected(shared, worker, number, file, preloaded, &ran).is_none() {
+                return;
+            }
+            let (end, executed) = match read_unit(&ran, count) {
+                Ok(read) => read,
+                Err(problem) => {
+                    shared.abort(internal(format!(
+                        "php ワーカー {number} の子が、{problem}。実行中のテスト: {}。",
+                        units[0].id
+                    )));
+                    worker.kill();
+                    return;
+                }
+            };
+            // 子の中で、mutant の演算子を1回も実行せずに成功したテストを、実行し直す
+            let mut decided = false;
+            for (i, count) in executed.iter().enumerate() {
+                if *count != Some(0) {
+                    continue;
+                }
+                let test = &alone[remaining[i]];
+                match run_again(shared, &mut parents, number, file, test, mutant, again) {
                     None => return,
+                    Some(Settled::Passed) => {}
+                    Some(Settled::Killed) => {
+                        shared.changed(
+                            &test.unit.id,
+                            Change::PassedAfterOthers,
+                            Some(mutant.chosen),
+                        );
+                        decided = true;
+                        break;
+                    }
+                    Some(Settled::TimedOut | Settled::Taken) => {
+                        decided = true;
+                        break;
+                    }
                 }
             }
-            let Some(worker) = parent.as_mut() else {
-                return;
-            };
-            let limit = timeout.min(alone[u].elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA);
-            let Some(ran) = fork(
-                shared,
-                worker,
-                number,
-                file,
-                &alone[u].unit,
-                mutant.number,
-                limit,
-            ) else {
-                return;
-            };
-            if restart_if_connected(shared, worker, number, file, &ran).is_none() {
-                return;
-            }
-            let result = verdict_of(&ran, limit);
-            let Some(first) = result.failures.first() else {
-                continue;
-            };
-            let mut verdict = mutant
-                .verdict
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if *verdict != Verdict::Pending {
+            if decided {
                 break;
             }
-            *verdict = if first.kind == FailureKind::Timeout && !again {
-                Verdict::TimedOut
-            } else {
-                Verdict::Killed(alone[u].unit.id.clone(), first.kind.as_str())
-            };
+            match end {
+                UnitEnd::Passed => {
+                    remaining.drain(..count);
+                }
+                UnitEnd::Restart { next } => {
+                    remaining.drain(..next);
+                }
+                UnitEnd::Failed { at } => {
+                    let test = &alone[remaining[at]];
+                    match run_again(shared, &mut parents, number, file, test, mutant, again) {
+                        None => return,
+                        Some(Settled::Passed) => {
+                            shared.changed(
+                                &test.unit.id,
+                                Change::FailedAfterOthers,
+                                Some(mutant.chosen),
+                            );
+                            remaining.drain(..=at);
+                        }
+                        Some(Settled::Killed | Settled::TimedOut | Settled::Taken) => break,
+                    }
+                }
+            }
         }
     }
-    if let Some(parent) = parent {
-        let _ignored = parent.quit_unless(&|| shared.stopping());
+    parents.quit(shared);
+    // 先読みする親を使えなかったファイルのテストは、事前の実行と同じく、先読みを使わないテストとして出す
+    if shared.unpreloadable(file) {
+        all_without_preload(shared, file, alone);
+    }
+}
+
+/// mutant の実行で、テストファイル1つについて持つ親: 先読みしない親と、先読みする親。同じ作業のスレッドが
+/// 持つので、同じ `PTEST_WORKER` を持ち、同時には子を持たない。
+#[derive(Default)]
+struct Parents {
+    plain: Option<Worker>,
+    preloaded: Option<Worker>,
+}
+
+impl Parents {
+    /// テストファイル `file` の親(`preload` なら先読みする親。起動できなければ、そのファイルを先読みできない
+    /// ものとして覚えて、先読みしない親)と、それが先読みした親か。まだなければ起動する。続けられなければ、
+    /// 実行を中止して `None`。
+    fn get(
+        &mut self,
+        shared: &Shared<'_>,
+        number: usize,
+        file: usize,
+        preload: bool,
+    ) -> Option<(&mut Worker, bool)> {
+        if preload && !shared.unpreloadable(file) && self.preloaded.is_none() {
+            match start_parent(shared, number, file, true)? {
+                Ok(worker) => self.preloaded = Some(worker),
+                Err(_) => shared.mark_unpreloadable(file),
+            }
+        }
+        // 先読みする親の代わりに起動した、先読みしない親([`restart_parent`])は、先読みしない親として使う
+        // (先読みしない親が既にあれば、止める)。そのままでは、使われない php が残る
+        if shared.unpreloadable(file)
+            && let Some(fallback) = self.preloaded.take()
+        {
+            if self.plain.is_none() {
+                self.plain = Some(fallback);
+            } else {
+                let _ignored = fallback.quit_unless(&|| shared.stopping());
+            }
+        }
+        let preload = preload && !shared.unpreloadable(file);
+        if preload && let Some(worker) = self.preloaded.as_mut() {
+            return Some((worker, true));
+        }
+        if self.plain.is_none() {
+            match start_parent(shared, number, file, false)? {
+                Ok(worker) => self.plain = Some(worker),
+                Err(_) => {
+                    shared.abort(internal(format!(
+                        "単独での実行で読み込めたテストファイル {} を、mutant の実行で読み込めませんでした。",
+                        path_text(&shared.files[file].path)
+                    )));
+                    return None;
+                }
+            }
+        }
+        self.plain.as_mut().map(|worker| (worker, false))
+    }
+
+    fn quit(self, shared: &Shared<'_>) {
+        for parent in [self.plain, self.preloaded].into_iter().flatten() {
+            let _ignored = parent.quit_unless(&|| shared.stopping());
+        }
+    }
+}
+
+/// `#[Isolated]` のテスト関数のテストか。
+fn isolated(shared: &Shared<'_>, unit: &Unit) -> bool {
+    shared.files[unit.file].tests[unit.test].isolated.is_some()
+}
+
+/// 1つのファイル単位の子で続けて実行する、`units` の先頭からのテストの数。先頭が `#[Isolated]` のテスト関数
+/// なら、そのテスト関数の組だけ。そうでなければ、次の `#[Isolated]` のテスト関数の前まで。
+fn first_part(shared: &Shared<'_>, units: &[&Unit]) -> usize {
+    let Some(first) = units.first() else {
+        return 0;
+    };
+    if isolated(shared, first) {
+        units
+            .iter()
+            .take_while(|unit| unit.test == first.test)
+            .count()
+    } else {
+        units
+            .iter()
+            .take_while(|unit| !isolated(shared, unit))
+            .count()
+    }
+}
+
+/// mutant を有効にしたテスト1件の上限時間。
+fn limit_of(timeout: Duration, test: &Alone) -> Duration {
+    timeout.min(test.elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA)
+}
+
+/// `ptest run` がテストを実行する順のキー: ファイルの中のテストの位置、組の位置。
+fn run_order(unit: &Unit) -> (usize, usize) {
+    let case = match &unit.cases {
+        CasesRequest::Listed { selected, .. } => selected.first().copied().unwrap_or(0),
+        CasesRequest::Pick { case, .. } => *case,
+        CasesRequest::None
+        | CasesRequest::From(_)
+        | CasesRequest::Again { .. }
+        | CasesRequest::Provide(_) => 0,
+    };
+    (unit.test, case)
+}
+
+/// テスト `test` を、mutant `mutant` を有効にしたテスト1件の子で実行し直して、その結果で判定を決める。
+/// 子は、先読みしない親から fork する。続けられなければ、実行を中止して `None`。
+fn run_again(
+    shared: &Shared<'_>,
+    parents: &mut Parents,
+    number: usize,
+    file: usize,
+    test: &Alone,
+    mutant: &Judged,
+    again: bool,
+) -> Option<Settled> {
+    let (parent, _) = parents.get(shared, number, file, false)?;
+    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
+    let limit = limit_of(timeout, test);
+    let ran = fork(
+        shared,
+        parent,
+        number,
+        &test.unit,
+        mutant.number,
+        Single::Again,
+        limit,
+    )?;
+    restart_if_connected(shared, parent, number, file, false, &ran)?;
+    let result = verdict_of(&ran, limit);
+    Some(settle(
+        mutant,
+        &test.unit.id,
+        result.failures.first(),
+        again,
+    ))
+}
+
+/// 実行し直した結果で、判定がどうなったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// テストが成功した。判定はまだ決まっていない。
+    Passed,
+    /// テストが失敗し、mutant が killed になった。
+    Killed,
+    /// テストがタイムアウトになったので、最後に実行し直すことにした。
+    TimedOut,
+    /// 他のテストファイルで判定が決まった後だったので、結果を使わなかった。
+    Taken,
+}
+
+/// 実行し直したテスト `id` の失敗(`failure`)で、mutant の判定を決める。タイムアウトは、`again` でなければ、
+/// 最後に実行し直すことにする。
+fn settle(mutant: &Judged, id: &str, failure: Option<&Failure>, again: bool) -> Settled {
+    let mut verdict = mutant
+        .verdict
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    // 他のテストファイルで決まった後の結果は使わない
+    if *verdict != Verdict::Pending {
+        return Settled::Taken;
+    }
+    let Some(failure) = failure else {
+        return Settled::Passed;
+    };
+    if failure.kind == FailureKind::Timeout && !again {
+        *verdict = Verdict::TimedOut;
+        return Settled::TimedOut;
+    }
+    *verdict = Verdict::Killed(id.to_owned(), failure.kind.as_str());
+    Settled::Killed
+}
+
+/// ファイル単位の子の終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitEnd {
+    /// 指示した全てのテストが成功した。
+    Passed,
+    /// `at` 番目のテストが失敗した(子が異常終了かタイムアウトで止まったときは、結果を返していない最初の
+    /// テスト。全ての結果を返した後に止まったときは、最後のテスト。作り直しを求める結果を返した後に止まった
+    /// ときは、その結果を返したテスト)。
+    Failed { at: usize },
+    /// `next` 番目より前のテストが成功し、その最後のテストの境界が作り直しを求めた。
+    Restart { next: usize },
+}
+
+/// ファイル単位の子(`count` 件のテストを指示した)の返事を読む。終わり方と、成功したテストごとの、有効な
+/// mutant の演算子が実行された回数(子の中で失敗にしたテストのものは含めない)を返す。テストの結果として
+/// 扱えなければ、その説明。
+fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
+    let mut executed = Vec::new();
+    // 作り直しを求めた結果を返した(子は、次のテストを始めずに終わる)
+    let mut restart = false;
+    for reply in &ran.replies {
+        match reply {
+            Reply::Result(result) => {
+                if executed.len() >= count {
+                    return Err("指示したテストより多くの結果を返しました");
+                }
+                if !result.failures.is_empty() {
+                    let at = executed.len();
+                    return Ok((UnitEnd::Failed { at }, executed));
+                }
+                executed.push(result.executed);
+                if result.restart {
+                    restart = true;
+                    break;
+                }
+            }
+            // `#[CasesFrom]` の関数が、続けられない状態を残した(テスト1件の子では、データの準備の失敗)
+            Reply::Unrecoverable { .. } => {
+                let at = executed.len();
+                return Ok((UnitEnd::Failed { at }, executed));
+            }
+            // 最後のテストの後の、省いた回収の失敗は、最後のテストの失敗にする
+            Reply::Collected(result) if !result.failures.is_empty() => {
+                let at = executed.len().saturating_sub(1);
+                executed.truncate(at);
+                return Ok((UnitEnd::Failed { at }, executed));
+            }
+            _ => {}
+        }
+    }
+    match ran.end {
+        ChildEnd::Done if executed.len() == count => Ok((UnitEnd::Passed, executed)),
+        ChildEnd::Done if restart => Ok((
+            UnitEnd::Restart {
+                next: executed.len(),
+            },
+            executed,
+        )),
+        ChildEnd::Done => Err("テストの結果を返さずに終わりを返しました"),
+        ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. } => {
+            // 作り直しを求めた後に止まったなら、その結果を返したテスト(次のテストは始まっていない)
+            let at = if restart {
+                executed.len() - 1
+            } else {
+                executed.len().min(count.saturating_sub(1))
+            };
+            executed.truncate(at);
+            Ok((UnitEnd::Failed { at }, executed))
+        }
     }
 }
 
@@ -1397,5 +2176,86 @@ fn fork_problem(number: usize, error: &ForkError) -> Problem {
         ForkError::Worker(error) => internal(format!(
             "php ワーカー {number} が、起動し直した後も、テストを実行する子の fork の途中で止まりました({error:?})。"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn passed() -> Reply {
+        Reply::Result(CaseResult {
+            failures: Vec::new(),
+            ..failed_result(
+                simple_failure(FailureKind::Assertion, String::new()),
+                Vec::new(),
+            )
+        })
+    }
+
+    fn restarting() -> Reply {
+        Reply::Result(CaseResult {
+            failures: Vec::new(),
+            restart: true,
+            ..failed_result(
+                simple_failure(FailureKind::Assertion, String::new()),
+                Vec::new(),
+            )
+        })
+    }
+
+    fn ran(replies: Vec<Reply>, end: ChildEnd) -> ForkRun {
+        ForkRun {
+            replies,
+            end,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn crashed() -> ChildEnd {
+        ChildEnd::Crashed {
+            exited: Some(255),
+            signal: None,
+            output: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_child_that_stops_after_all_results_fails_its_last_test() {
+        let run = ran(vec![passed(), passed()], crashed());
+
+        assert_eq!(
+            read_unit(&run, 2).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
+    }
+
+    #[test]
+    fn a_child_that_stops_before_a_result_fails_the_first_test_without_one() {
+        let run = ran(vec![passed()], ChildEnd::TimedOut { output: Vec::new() });
+
+        assert_eq!(
+            read_unit(&run, 3).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
+    }
+
+    #[test]
+    fn a_passing_result_that_asks_for_a_new_worker_continues_after_it() {
+        let middle = ran(vec![passed(), restarting()], ChildEnd::Done);
+        let last = ran(vec![passed(), restarting()], ChildEnd::Done);
+
+        assert_eq!(
+            read_unit(&middle, 3).map(|r| r.0),
+            Ok(UnitEnd::Restart { next: 2 })
+        );
+        assert_eq!(read_unit(&last, 2).map(|r| r.0), Ok(UnitEnd::Passed));
+    }
+
+    #[test]
+    fn a_child_that_ends_without_all_results_and_without_asking_for_a_new_worker_is_a_problem() {
+        let run = ran(vec![passed()], ChildEnd::Done);
+
+        assert!(read_unit(&run, 2).is_err());
     }
 }

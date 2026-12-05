@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
-use crate::protocol::{Command, ProtocolError, Reply, TestRequest, asks_to_read_stdout};
+use crate::protocol::{ChildRequest, Command, ProtocolError, Reply, asks_to_read_stdout};
 use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
@@ -508,27 +508,35 @@ impl Worker {
         self.process.stdout.lock().read_available();
     }
 
-    /// `ptest mutate` の親に、テスト1件を実行する子を fork させ、mutant `mutant`(0 なら無し)を有効にして
-    /// `request` を実行させる。子の返事は、子が `listener` に開く自分の接続で受け取る。指示を送ってから
-    /// `limit` を過ぎても子が終わりを返さなければ、本体が子を止める。子が終わった後に、親に回収させる
+    /// `ptest mutate` の親に、`child` のテストを実行する子を fork させ、mutant `mutant`(0 なら無し)を有効に
+    /// して実行させる。子の返事は、子が `listener` に開く自分の接続で受け取る。`limits` は、テスト1件ごとの
+    /// 上限時間(`child` のテストの順)。テスト1件の子では、指示を送ってから `limits[0]` を過ぎても子が終わりを
+    /// 返さなければ、本体が子を止める。ファイル単位の子では、結果が届くたびに、次のテストの上限を数え始める
+    /// (最後のテストの結果の後は、最後のテストの上限で終わりを待つ)。子が終わった後に、親に回収させる
     /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。親が fork と回収の
     /// 返事をそれぞれ `answer` までに返さなければ、親を止め、親とのやり取りが続けられないものとして扱う。
     pub fn fork_run(
         &mut self,
         listener: &Listener,
         mutant: u64,
-        request: &TestRequest,
-        limit: Duration,
+        child: &ChildRequest,
+        limits: &[Duration],
         answer: Duration,
     ) -> Result<ForkRun, ForkError> {
         let token = new_token();
         let expected = listener.expect(token.clone().into_bytes());
         let started = Instant::now();
-        let deadline = started + limit;
+        let first = limits.first().copied().unwrap_or_default();
+        let deadline = started + first;
+        // ファイル単位の子だけが、結果ごとに上限を数え直す
+        let limits = match child {
+            ChildRequest::Single { .. } => &[],
+            ChildRequest::FileUnit { .. } => limits,
+        };
         self.send(&Command::Fork {
             token,
             mutant,
-            request: request.clone(),
+            child: child.clone(),
         })
         .map_err(ForkError::Worker)?;
         let pid = match self.answer_within(answer).map_err(ForkError::Worker)? {
@@ -539,7 +547,7 @@ impl Worker {
         let mut replies = Vec::new();
         // 子が接続する前に終わったら、接続は届かない。上限まで待ったら、上限を過ぎたものとして扱う
         let talk = match expected.wait(&mut || Ok(Instant::now() >= deadline)) {
-            Ok(Some(stream)) => self.talk_to_child(stream, deadline, &mut replies),
+            Ok(Some(stream)) => self.talk_to_child(stream, deadline, limits, &mut replies),
             Ok(None) => ChildTalk::TimedOut,
             Err(error) => {
                 kill_process(pid);
@@ -589,13 +597,17 @@ impl Worker {
     }
 
     /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `replies` に足す。
+    /// `limits` が空でなければ、`Result` が届くたびに、`deadline` を、その時から次のテストの上限(`limits` の
+    /// 次の要素。無ければ最後の要素)の後にする。
     fn talk_to_child(
         &mut self,
         stream: TcpStream,
-        deadline: Instant,
+        mut deadline: Instant,
+        limits: &[Duration],
         replies: &mut Vec<Reply>,
     ) -> ChildTalk {
         let mut reader = BufReader::new(stream);
+        let mut results = 0;
         loop {
             let mut timed = Deadlined {
                 reader: &mut reader,
@@ -622,7 +634,7 @@ impl Worker {
             };
             match &mut reply {
                 Reply::Done => return ChildTalk::Done,
-                Reply::Result(result) => {
+                Reply::Result(result) | Reply::Collected(result) => {
                     let output = match self.process.stdout.result_output() {
                         Some(output) => output,
                         None => self.process.stdout.lock().splitter.take_unfinished(),
@@ -632,6 +644,13 @@ impl Worker {
                     }
                 }
                 _ => {}
+            }
+            // 最後のテストの後の回収は、最後のテストの上限の中で行う
+            if let Reply::Result(_) = reply {
+                results += 1;
+                if let Some(next) = limits.get(results).or(limits.last()) {
+                    deadline = Instant::now() + *next;
+                }
             }
             replies.push(reply);
         }

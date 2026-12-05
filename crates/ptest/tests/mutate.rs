@@ -1512,9 +1512,16 @@ fn a_mutant_that_makes_the_child_die_is_killed_as_a_crash_without_running_parent
         "<?php\nrequire __DIR__ . '/../src/deep.php';\n\
          register_shutdown_function(function () { file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); });\n",
     )
+    // 上限は単独での実行の時間の 10倍 + 0.1 秒で、数ミリ秒のテストでは、メモリを使い切るまでの再帰
+    // (約 0.1 秒)と変わらない。1回目(単独での実行)だけ 0.2 秒眠って、上限を約 2 秒にする
     .tests(
         "Deep",
-        &format!("#[Test]\nfunction depth3(): void {{ {MARK_CHILD} assert_eq(3, \\depth(3)); }}\n"),
+        &format!(
+            "#[Test]\nfunction depth3(): void {{ {MARK_CHILD}\n\
+             $solo = getenv('MARKS') . '/solo';\n\
+             if (!file_exists($solo)) {{ touch($solo); usleep(200000); }}\n\
+             assert_eq(3, \\depth(3)); }}\n"
+        ),
     );
     let run = project.mutate(&["src/deep.php", "--verbose"]);
     let crashed = run
@@ -1633,7 +1640,9 @@ fn a_mutant_that_changes_the_keys_cases_from_returns_is_killed_as_a_data_failure
 
 #[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
-    // 1回目(単独での実行)は速く、2回目(mutant を有効にした最初の実行)は上限より長く眠り、3回目は速い
+    // 1回目(単独での実行)は 0.2 秒眠り、2回目(ファイル単位の子)と3回目(その実行し直し)は上限より長く眠り、
+    // 4回目(最後の実行し直しのファイル単位の子)は速い。上限は単独での実行の時間の 10倍 + 0.1 秒なので、
+    // 1回目が数ミリ秒だと、速い4回目も負荷で上限を超え得る。1回目を眠らせて、上限を設定の 2 秒にする
     let project = source_project(
         "once",
         "<?php\nfunction once($n) {\n    return $n + 0;\n}\n",
@@ -1648,7 +1657,8 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
          $file = getenv('MARKS') . '/count';\n\
          $count = (int) @file_get_contents($file) + 1;\n\
          file_put_contents($file, (string) $count);\n\
-         if ($count === 2) { sleep(3); }\n\
+         if ($count === 1) { usleep(200000); }\n\
+         if ($count === 2 || $count === 3) { sleep(3); }\n\
          assert_eq(4, \\once(4));\n}\n",
     );
     let run = project.mutate(&["src/once.php", "--verbose"]);
@@ -1657,7 +1667,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
     assert_eq!(
         fs::read_to_string(project.marks().join("count")).expect("読める"),
-        "3"
+        "4"
     );
 }
 
@@ -2292,6 +2302,37 @@ fn allowing_inherited_connections_runs_to_the_end_and_tells_about_them() {
 }
 
 #[test]
+fn allowing_inherited_connections_tells_about_a_connection_only_a_later_parent_opens() {
+    let server = Server::new();
+    // 単独での実行の親の読み込みでは接続を開かず、mutant の実行の親の読み込みで初めて開く
+    let project = source_project("arith", ARITH)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\n$earlier = glob(getenv('MARKS') . '/bootstrap-*') !== [];\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/arith.php';\nif ($earlier) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}\n",
+                server.address()
+            ),
+        )
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\nallow_inherited_connections = true\n",
+        )
+        .tests(
+            "Conn",
+            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+        );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.of_type("notice")
+            .iter()
+            .any(|n| n["kind"] == "inherited_connections"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_connection_opened_in_setup_and_closed_in_cleanup_does_not_stop_the_run() {
     let server = Server::new();
     let project = source_project("arith", ARITH).tests(
@@ -2401,4 +2442,507 @@ fn allow_inherited_connections_that_is_not_a_boolean_is_a_config_error() {
         )
         .mutate(&[])
         .assert_error("config");
+}
+
+/// `if ($x > 10 && $y * 2 > 100)` を持つ関数。
+const GUARD: &str = "<?php\nfunction guard($x, $y) {\n    if ($x > 10 && $y * 2 > 100) {\n        return true;\n    }\n    return false;\n}\n";
+
+#[test]
+fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_tests() {
+    let project = source_project("guard", GUARD).tests(
+        "Guard",
+        "#[Test]\nfunction small(): void { assert_false(\\guard(1, 1)); }\n",
+    );
+    let run = project.mutate(&["src/guard.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    let times = mutants
+        .iter()
+        .find(|m| m["original"] == "$y * 2")
+        .expect("* の mutant");
+    assert_eq!(times["status"], "survived", "{times}");
+    assert_eq!(times["unexecuted"], true, "{times}");
+    let compared: Vec<&&Value> = mutants
+        .iter()
+        .filter(|m| m["original"] == "$x > 10")
+        .collect();
+    assert!(!compared.is_empty(), "{}", run.stdout);
+    for mutant in compared {
+        assert_eq!(mutant["unexecuted"], false, "{mutant}");
+    }
+    assert!(
+        mutants.iter().all(|m| m["status"] != "no_tests"),
+        "{}",
+        run.stdout
+    );
+}
+
+/// 静的プロパティを true にして `call` を呼ぶテスト a1 と、`call` を呼んでからその静的プロパティが false で
+/// あることを検証するテスト a2(どちらも `call` の結果は検証しない)。
+fn flag_tests(call: &str) -> String {
+    format!(
+        "final class Flag {{ public static bool $on = false; }}\n\
+         #[Test]\nfunction a1(): void {{ Flag::$on = true; {call}; assert_true(true); }}\n\
+         #[Test]\nfunction a2(): void {{ {call}; assert_false(Flag::$on); }}\n"
+    )
+}
+
+impl Run {
+    /// `changed` の行の (test, change) を並べたもの。
+    fn changes(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .of_type("changed")
+            .iter()
+            .map(|c| {
+                (
+                    c["test"].as_str().expect("文字列").to_owned(),
+                    c["change"].as_str().expect("文字列").to_owned(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+#[test]
+fn a_test_that_fails_only_after_another_in_the_same_child_is_run_again_and_reported_as_failed_after_others()
+ {
+    let project = source_project(
+        "add",
+        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\n",
+    )
+    .tests("Flag", &flag_tests("\\add(1, 2)"));
+    let run = project.mutate(&["src/add.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(
+        run.changes(),
+        vec![("T\\Flag\\a2".to_owned(), "failed_after_others".to_owned())],
+        "{}",
+        run.stdout
+    );
+    let changed = run.of_type("changed")[0];
+    assert_eq!(changed["mutant"], mutants[0]["id"], "{changed}");
+}
+
+#[test]
+fn a_test_that_changes_with_two_mutants_is_reported_once_and_counted_in_the_summary() {
+    let project = source_project(
+        "add",
+        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\nfunction both($a, $b) {\n    return add($a, $b) - 0;\n}\n",
+    )
+    .tests("Flag", &flag_tests("\\both(1, 2)"));
+    let run = project.mutate(&["src/add.php", "--verbose"]);
+    assert_eq!(
+        run.statuses()
+            .iter()
+            .filter(|(_, s)| s == "survived")
+            .count(),
+        2,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.changes(),
+        vec![("T\\Flag\\a2".to_owned(), "failed_after_others".to_owned())],
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.summary()["tests_changed"], 1, "{}", run.stdout);
+}
+
+#[test]
+fn each_test_in_a_file_unit_child_gets_its_own_time_limit() {
+    // a_slow は単独で約 0.5 秒、b_quick は約 10 ミリ秒。mutant を有効にすると b_quick だけが 1.5 秒かかる。
+    // 上限をテストごとの上限の合計にすると、b_quick は合計の中に収まってしまう
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
+        "Limit",
+        "#[Test]\nfunction a_slow(): void { usleep(500000); \\inc(1); assert_true(true); }\n\
+         #[Test]\nfunction b_quick(): void { if (\\inc(1) !== 2) { usleep(1500000); } assert_true(true); }\n",
+    );
+    let run = project.mutate(&["src/inc.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(mutants[0]["killed_kind"], "timeout", "{}", run.stdout);
+    assert_eq!(
+        mutants[0]["killed_by"], "T\\Limit\\b_quick",
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_test_that_passes_without_running_the_operator_after_another_is_run_again_and_kills_the_mutant()
+{
+    // b1 は twice を呼んでからメモの 4 番に 8 を入れる。b2 は、メモに無ければ twice を呼ぶ lookup の結果を
+    // 検証する
+    let project = source_project(
+        "twice",
+        "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfinal class Memo { public static array $values = []; }\nfunction lookup($n) {\n    if (!isset(Memo::$values[$n])) {\n        Memo::$values[$n] = twice($n);\n    }\n    return Memo::$values[$n];\n}\n",
+    )
+    .tests(
+        "Memo",
+        "#[Test]\nfunction b1(): void { \\twice(4); \\Memo::$values[4] = 8; assert_true(true); }\n\
+         #[Test]\nfunction b2(): void { assert_eq(8, \\lookup(4)); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(mutants[0]["killed_by"], "T\\Memo\\b2", "{}", run.stdout);
+    assert_eq!(
+        run.changes(),
+        vec![("T\\Memo\\b2".to_owned(), "passed_after_others".to_owned())],
+        "{}",
+        run.stdout
+    );
+    // 結果が変わったテストがあったことだけでは、終了コードを変えない
+    let id = mutants[0]["id"].as_str().expect("文字列").to_owned();
+    let only = project.mutate(&["--id", &id]);
+    assert_eq!(only.code, Some(0), "{}{}", only.stdout, only.stderr);
+    assert_eq!(only.of_type("changed").len(), 1, "{}", only.stdout);
+}
+
+/// 静的プロパティに値を入れて `touch` を呼ぶテストと、`touch` を呼んでから静的プロパティが初期値であることを
+/// 検証するテスト(どちらも `touch` の結果は検証しない)。`tests` は、テストファイルの中身。
+fn touching_project(tests: &str) -> Project {
+    source_project(
+        "touch",
+        "<?php\nfunction touch_it($n) {\n    return $n + 1;\n}\n",
+    )
+    .tests(
+        "Iso",
+        &format!("final class Box {{ public static int $value = 0; }}\n{tests}"),
+    )
+}
+
+#[test]
+fn an_isolated_test_does_not_see_what_an_earlier_test_of_its_file_left_while_mutants_run() {
+    let project = touching_project(
+        "#[Test]\nfunction a_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
+    );
+    let run = project.mutate(&["src/touch.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
+}
+
+#[test]
+fn a_test_after_an_isolated_one_does_not_see_what_a_test_before_it_left_while_mutants_run() {
+    let project = touching_project(
+        "#[Test]\nfunction a_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_true(true); }\n\
+         #[Test]\nfunction c_after(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
+    );
+    let run = project.mutate(&["src/touch.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
+}
+
+#[test]
+fn the_tests_after_one_whose_boundary_asks_for_a_new_worker_still_run_with_the_mutant() {
+    // a_breaks は、準備ファイルが置いたエラーハンドラを含めて全て外す。結果は成功のまま、テストの境界が
+    // ワーカーの作り直しを求める
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nset_error_handler(static fn (): bool => false);\n",
+        )
+        .tests(
+            "Break",
+            "#[Test]\nfunction a_breaks(): void { \\inc(1); while (get_error_handler() !== null) { restore_error_handler(); } assert_true(true); }\n\
+             #[Test]\nfunction b_checks(): void { assert_eq(2, \\inc(1)); }\n",
+        );
+    let run = project.mutate(&["src/inc.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        mutants[0]["killed_by"], "T\\Break\\b_checks",
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_collection_skipped_in_a_file_unit_child_is_made_at_its_end_and_counts_for_its_last_test() {
+    // 境界の回収を省く設定で、b_leaves が残した循環参照のデストラクタは、子の終わりの回収で動く。mutant を
+    // 有効にした子でだけ失敗する
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
+        "Late",
+        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { if (\\inc(1) !== 2) { fail('from destructor'); } } }\n\
+         #[Test]\nfunction a_warm(): void { \\inc(1); assert_true(true); }\n\
+         #[Test]\nfunction b_leaves(): void { \\inc(1); new Loop(); assert_true(true); }\n\
+         #[Test]\nfunction c_last(): void { \\inc(1); assert_true(true); }\n",
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args(["mutate", "--format", "jsonl", "src/inc.php", "--verbose"])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    let run = project.execute(command);
+    assert!(
+        run.failed_alone().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.changes(),
+        vec![(
+            "T\\Late\\c_last".to_owned(),
+            "failed_after_others".to_owned()
+        )],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_connection_the_bootstrap_leaves_open_only_in_a_parent_running_mutants_stops_the_run() {
+    let server = Server::new();
+    // 準備ファイルは、2回目に読み込まれたとき(mutant の実行の親)だけ接続を開いたままにする
+    let project = adding_project().file(
+        "tests/bootstrap.php",
+        &format!(
+            "<?php\nrequire __DIR__ . '/../src/math.php';\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads === 2) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}\n",
+            server.address()
+        ),
+    );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    run.assert_error("connection");
+    assert!(run.mutants().is_empty(), "{}", run.stdout);
+}
+
+/// mutant ごとの (id, status)、`changed` の行の (test, change)、集計の件数。
+type Outcome = (Vec<(String, String)>, Vec<(String, String)>, Value);
+
+impl Run {
+    /// mutant ごとの (id, status)、`changed` の行の (test, change)、集計の件数(時間を除く)。
+    fn outcome(&self) -> Outcome {
+        let mut summary = self.summary().clone();
+        summary
+            .as_object_mut()
+            .expect("集計は JSON のオブジェクト")
+            .remove("duration_ms");
+        (self.statuses(), self.changes(), summary)
+    }
+}
+
+#[test]
+fn a_run_without_preload_is_the_same_as_one_with_preload_set_to_false() {
+    let project = source_project(
+        "add",
+        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\n",
+    )
+    .tests("Flag", &flag_tests("\\add(1, 2)"));
+    let unset = project.mutate(&["src/add.php", "--verbose"]);
+    let project = project.file(
+        "ptest.toml",
+        "bootstrap = \"tests/bootstrap.php\"\npreload = false\n",
+    );
+    let off = project.mutate(&["src/add.php", "--verbose"]);
+    assert_eq!(off.code, unset.code, "{}{}", off.stdout, off.stderr);
+    assert_eq!(off.outcome(), unset.outcome());
+    assert!(!unset.changes().is_empty(), "{}", unset.stdout);
+    for run in [&unset, &off] {
+        assert!(
+            run.of_type("changed")
+                .iter()
+                .all(|c| c["change"] != "differs_with_preload"),
+            "{}",
+            run.stdout
+        );
+    }
+}
+
+/// `src/inc.php` の関数 `inc` と、`lib/` のクラスを読み込むオートローダーを持つ準備ファイルのプロジェクト。
+/// `lib` は (ファイル名, 中身) の並び。`preload` は設定の値。
+fn preloading_project(lib: &[(&str, &str)], preload: bool, tests: &str) -> Project {
+    let mut project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../lib/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n",
+        )
+        .file(
+            "ptest.toml",
+            &format!("bootstrap = \"tests/bootstrap.php\"\npreload = {preload}\n"),
+        );
+    for (name, text) in lib {
+        project = project.file(&format!("lib/{name}"), text);
+    }
+    project.tests("Pre", tests)
+}
+
+/// `differs_with_preload` の `changed` の行のテストの ID(並べたもの)。
+fn differing(run: &Run) -> Vec<String> {
+    let mut ids: Vec<String> = run
+        .of_type("changed")
+        .iter()
+        .filter(|c| c["change"] == "differs_with_preload")
+        .map(|c| {
+            assert!(c.get("mutant").is_none(), "{c}");
+            c["test"].as_str().expect("文字列").to_owned()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+const CHECKS_FOO: &str = "#[Test]\nfunction a_checks(): void { \\inc(1); assert_false(class_exists(\\Foo::class, false)); }\n\
+     #[Test]\nfunction b_uses(): void { assert_true(new \\Foo() instanceof \\Foo); }\n";
+
+#[test]
+fn a_test_that_checks_a_class_is_not_declared_yet_differs_with_preload_only_when_its_file_declares_only()
+ {
+    let declaring = preloading_project(&[("Foo.php", "<?php\nclass Foo {}\n")], true, CHECKS_FOO);
+    let run = declaring.mutate(&["src/inc.php"]);
+    assert_eq!(
+        differing(&run),
+        vec!["T\\Pre\\a_checks".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_changed"], 1, "{}", run.stdout);
+
+    let running = preloading_project(
+        &[("Foo.php", "<?php\nclass Foo {}\nstrlen('x');\n")],
+        true,
+        CHECKS_FOO,
+    );
+    let run = running.mutate(&["src/inc.php"]);
+    assert!(differing(&run).is_empty(), "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_test_that_requires_a_file_another_test_uses_differs_with_preload_and_keeps_the_statuses() {
+    let tests = "#[Test]\nfunction a_requires(): void { require __DIR__ . '/../lib/Bar.php'; assert_eq(2, \\inc(1)); }\n\
+         #[Test]\nfunction b_uses(): void { \\inc(1); assert_true(new \\Bar() instanceof \\Bar); }\n";
+    let lib = [("Bar.php", "<?php\nclass Bar {}\n")];
+    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(
+        differing(&on),
+        vec!["T\\Pre\\a_requires".to_owned()],
+        "{}{}",
+        on.stdout,
+        on.stderr
+    );
+    assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
+    assert_eq!(on.statuses().len(), 1, "{}", on.stdout);
+    assert!(differing(&off).is_empty(), "{}", off.stdout);
+}
+
+#[test]
+fn mutants_run_in_children_of_a_preloading_parent_so_a_check_on_an_undeclared_class_lets_one_survive()
+ {
+    // mutant だけが通る経路で、Foo が宣言済みでないことを調べる。先読みしなければ killed、先読みすると
+    // survived になる(このことを示す出力は無い)
+    let tests = "#[Test]\nfunction a_checks(): void { if (\\inc(1) !== 2 && !class_exists('Foo', false)) { fail('Foo is not declared'); } assert_true(true); }\n\
+         #[Test]\nfunction b_uses(): void { assert_true(new \\Foo() instanceof \\Foo); }\n";
+    let lib = [("Foo.php", "<?php\nclass Foo {}\n")];
+    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
+    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(
+        off.mutants()[0]["status"],
+        "killed",
+        "{}{}",
+        off.stdout,
+        off.stderr
+    );
+    assert_eq!(
+        on.mutants()[0]["status"],
+        "survived",
+        "{}{}",
+        on.stdout,
+        on.stderr
+    );
+    assert!(differing(&on).is_empty(), "{}", on.stdout);
+}
+
+#[test]
+fn a_parent_whose_preload_fails_is_not_used_and_every_test_of_its_file_differs_with_preload() {
+    // One.php と Two.php は同じ名前のクラスを宣言する。単独での実行では別々の子が読み込むが、先読みでは
+    // 2つ目の読み込みが fatal error になる
+    let tests = "#[Test]\nfunction a_one(): void { require __DIR__ . '/../lib/One.php'; assert_eq(2, \\inc(1)); }\n\
+         #[Test]\nfunction b_two(): void { require __DIR__ . '/../lib/Two.php'; \\inc(1); assert_true(true); }\n\
+         #[Test]\n#[Skip('理由')]\nfunction c_skipped(): void { assert_true(true); }\n";
+    let lib = [
+        ("One.php", "<?php\nclass Same {}\n"),
+        ("Two.php", "<?php\nclass Same {}\n"),
+    ];
+    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(on.code, off.code, "{}{}", on.stdout, on.stderr);
+    assert_eq!(
+        differing(&on),
+        vec!["T\\Pre\\a_one".to_owned(), "T\\Pre\\b_two".to_owned()],
+        "{}{}",
+        on.stdout,
+        on.stderr
+    );
+    assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
+    // 先読みの fatal error の文は、利用者の標準エラー出力に出さない
+    assert!(!on.stderr.contains("Fatal"), "{}", on.stderr);
+}
+
+#[test]
+fn a_connection_preloading_leaves_open_stops_the_run_naming_the_preload() {
+    let server = Server::new();
+    // Holder.php は最上位に宣言と `const` だけを持つ。その `new` が、接続を開く Conn を作る
+    let conn = format!(
+        "<?php\nclass Conn {{ public $socket; public function __construct() {{ $this->socket = stream_socket_client('tcp://{}'); }} }}\n",
+        server.address()
+    );
+    let lib = [
+        ("Conn.php", conn.as_str()),
+        (
+            "Holder.php",
+            "<?php\nclass Holder {}\nconst HELD = new Conn();\n",
+        ),
+    ];
+    let tests = "#[Test]\nfunction a_holds(): void { assert_true(new \\Holder() instanceof \\Holder); assert_eq(2, \\inc(1)); }\n";
+    let run = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    run.assert_error("connection");
+    let error = run.of_type("error")[0];
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("先読み"), "{message}");
+    assert!(message.contains("tests/Pre.php"), "{message}");
+}
+
+#[test]
+fn instrumented_code_deleted_before_preloading_stops_the_run_naming_the_file() {
+    // 準備ファイルは、2回目より後に読み込まれたとき(単独での実行より後の親)に、計装済みコードを消す。
+    // 先読みする Foo.php は sources の中にあるので、計装済みコードを使えない
+    let project = Project::new()
+        .file("src/inc.php", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file("src/Foo.php", "<?php\nclass Foo {}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../src/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads >= 2) { foreach (glob(dirname(__DIR__) . '/.ptest/mutate/code/*.php') as $f) { unlink($f); } }\n",
+        )
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\npreload = true\n",
+        )
+        .tests(
+            "Pre",
+            "#[Test]\nfunction a_uses(): void { assert_true(new \\Foo() instanceof \\Foo); assert_eq(2, \\inc(1)); }\n",
+        );
+    let run = project.mutate(&["--workers", "1"]);
+    run.assert_error("internal");
+    let error = run.of_type("error")[0];
+    let message = error["message"].as_str().expect("文字列");
+    // エラーは、読めなかったファイルを示す
+    assert!(message.contains("src/Foo.php"), "{message}");
 }
