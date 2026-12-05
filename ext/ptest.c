@@ -770,6 +770,8 @@ static zend_long ptest_active;
  */
 static bool ptest_recording;
 static HashTable ptest_ran;
+/* How many times the active mutant's operator ran since the last Coverage::executed(). */
+static zend_long ptest_executed;
 
 static void ptest_record(zend_long mutant)
 {
@@ -923,6 +925,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 			active = false;
 			variant = 0;
 		}
+		if (active) {
+			ptest_executed++;
+		}
 		/*
 		 * A * whose mutant is not active is armed as well, to be carried out with its operands in the order php
 		 * gives them to the * written in place (see ptest_native_type()).
@@ -1029,6 +1034,19 @@ static ZEND_METHOD(Ptest_Internal_Coverage, operators)
 		add_next_index_long(return_value, (zend_long) mutant);
 	} ZEND_HASH_FOREACH_END();
 	zend_hash_clean(&ptest_ran);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_executed, 0, 0, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+/* How many times the active mutant's operator ran since the last call. */
+static ZEND_METHOD(Ptest_Internal_Coverage, executed)
+{
+	zend_long count = ptest_executed;
+
+	ZEND_PARSE_PARAMETERS_NONE();
+	ptest_executed = 0;
+	RETURN_LONG(count);
 }
 
 static zval *ptest_operand(zend_execute_data *execute_data, const zend_op *opline, uint8_t type, znode_op node)
@@ -1148,6 +1166,7 @@ static int ptest_operator(zend_execute_data *execute_data)
 			user_opcode_handler_t previous = ptest_previous[opline->opcode];
 			return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
 		}
+		ptest_executed++;
 	} else if (EXPECTED(ptest_armed == 0 || ptest_arms[ptest_armed - 1].op != opline
 		|| ptest_arms[ptest_armed - 1].ex != execute_data)) {
 		user_opcode_handler_t previous = ptest_previous[opline->opcode];
@@ -1250,6 +1269,7 @@ static void ptest_remove_operators(void)
 }
 
 static const zend_function_entry ptest_coverage_methods[] = {
+	ZEND_ME(Ptest_Internal_Coverage, executed, arginfo_ptest_executed, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, m, arginfo_ptest_m, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, mutant, arginfo_ptest_mutant, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, operators, arginfo_ptest_operators, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

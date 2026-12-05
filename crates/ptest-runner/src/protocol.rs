@@ -331,6 +331,9 @@ pub struct CaseResult {
     /// `ptest mutate` の単独での実行の子で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
     /// 記録していない結果では `None`。
     pub operators: Option<Vec<u64>>,
+    /// `ptest mutate` のファイル単位の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
+    /// 数えていない結果では `None`。
+    pub executed: Option<u64>,
 }
 
 /// 失敗の種別。
@@ -623,6 +626,15 @@ impl Reply {
                                         .ok_or_else(|| invalid("operators"))
                                 })
                                 .collect::<Result<_, _>>()?,
+                        ),
+                    },
+                    executed: match value.get("executed") {
+                        None => None,
+                        Some(count) => Some(
+                            count
+                                .as_int()
+                                .and_then(|n| u64::try_from(n).ok())
+                                .ok_or_else(|| invalid("executed"))?,
                         ),
                     },
                 }))

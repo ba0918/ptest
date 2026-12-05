@@ -98,6 +98,8 @@ pub trait MutateReporter {
 pub enum Change {
     /// ファイル単位の子の中で失敗し、テスト1件の子で実行し直すと成功した。
     FailedAfterOthers,
+    /// ファイル単位の子の中で、mutant の演算子を実行せずに成功し、テスト1件の子で実行し直すと失敗した。
+    PassedAfterOthers,
 }
 
 impl Change {
@@ -105,6 +107,7 @@ impl Change {
     pub fn as_str(self) -> &'static str {
         match self {
             Change::FailedAfterOthers => "failed_after_others",
+            Change::PassedAfterOthers => "passed_after_others",
         }
     }
 }
@@ -1090,6 +1093,7 @@ fn failed_result(failure: Failure, output: Vec<u8>) -> CaseResult {
         deferred: false,
         hits: Vec::new(),
         operators: None,
+        executed: None,
     }
 }
 
@@ -1404,8 +1408,8 @@ fn run_mutants(
             if restart_if_connected(shared, worker, number, file, &ran).is_none() {
                 return;
             }
-            let end = match read_unit(&ran, remaining.len()) {
-                Ok(end) => end,
+            let (end, executed) = match read_unit(&ran, remaining.len()) {
+                Ok(read) => read,
                 Err(problem) => {
                     shared.abort(internal(format!(
                         "php ワーカー {number} の子が、{problem}。実行中のテスト: {}。",
@@ -1415,6 +1419,30 @@ fn run_mutants(
                     return;
                 }
             };
+            // 子の中で、mutant の演算子を1回も実行せずに成功したテストを、実行し直す
+            let mut decided = false;
+            for (i, count) in executed.iter().enumerate() {
+                if *count != Some(0) {
+                    continue;
+                }
+                let test = &alone[remaining[i]];
+                match run_again(shared, worker, number, file, test, mutant, again) {
+                    None => return,
+                    Some(Settled::Passed) => {}
+                    Some(Settled::Killed) => {
+                        shared.changed(&test.unit.id, Change::PassedAfterOthers, mutant.chosen);
+                        decided = true;
+                        break;
+                    }
+                    Some(Settled::TimedOut | Settled::Taken) => {
+                        decided = true;
+                        break;
+                    }
+                }
+            }
+            if decided {
+                break;
+            }
             match end {
                 UnitEnd::Passed => break,
                 UnitEnd::Restart { next } => {
@@ -1422,27 +1450,14 @@ fn run_mutants(
                 }
                 UnitEnd::Failed { at } => {
                     let test = &alone[remaining[at]];
-                    let limit = limit_of(timeout, test);
-                    let Some(ran) = fork(
-                        shared,
-                        worker,
-                        number,
-                        &test.unit,
-                        mutant.number,
-                        false,
-                        limit,
-                    ) else {
-                        return;
-                    };
-                    if restart_if_connected(shared, worker, number, file, &ran).is_none() {
-                        return;
+                    match run_again(shared, worker, number, file, test, mutant, again) {
+                        None => return,
+                        Some(Settled::Passed) => {
+                            shared.changed(&test.unit.id, Change::FailedAfterOthers, mutant.chosen);
+                            remaining.drain(..=at);
+                        }
+                        Some(Settled::Killed | Settled::TimedOut | Settled::Taken) => break,
                     }
-                    let result = verdict_of(&ran, limit);
-                    if !settle(mutant, &test.unit.id, result.failures.first(), again) {
-                        break;
-                    }
-                    shared.changed(&test.unit.id, Change::FailedAfterOthers, mutant.chosen);
-                    remaining.drain(..=at);
                 }
             }
         }
@@ -1492,26 +1507,71 @@ fn run_order(unit: &Unit) -> (usize, usize) {
     (unit.test, case)
 }
 
-/// 実行し直したテスト `id` の失敗(`failure`)で、mutant の判定を決める。まだ決まっておらず、テストが成功
-/// したので、残りのテストを続けるなら true。タイムアウトは、`again` でなければ、最後に実行し直すことにする。
-fn settle(mutant: &Judged, id: &str, failure: Option<&Failure>, again: bool) -> bool {
+/// テスト `test` を、mutant `mutant` を有効にしたテスト1件の子で実行し直して、その結果で判定を決める。
+/// 続けられなければ、実行を中止して `None`。
+fn run_again(
+    shared: &Shared<'_>,
+    parent: &mut Worker,
+    number: usize,
+    file: usize,
+    test: &Alone,
+    mutant: &Judged,
+    again: bool,
+) -> Option<Settled> {
+    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
+    let limit = limit_of(timeout, test);
+    let ran = fork(
+        shared,
+        parent,
+        number,
+        &test.unit,
+        mutant.number,
+        false,
+        limit,
+    )?;
+    restart_if_connected(shared, parent, number, file, &ran)?;
+    let result = verdict_of(&ran, limit);
+    Some(settle(
+        mutant,
+        &test.unit.id,
+        result.failures.first(),
+        again,
+    ))
+}
+
+/// 実行し直した結果で、判定がどうなったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settled {
+    /// テストが成功した。判定はまだ決まっていない。
+    Passed,
+    /// テストが失敗し、mutant が killed になった。
+    Killed,
+    /// テストがタイムアウトになったので、最後に実行し直すことにした。
+    TimedOut,
+    /// 他のテストファイルで判定が決まった後だったので、結果を使わなかった。
+    Taken,
+}
+
+/// 実行し直したテスト `id` の失敗(`failure`)で、mutant の判定を決める。タイムアウトは、`again` でなければ、
+/// 最後に実行し直すことにする。
+fn settle(mutant: &Judged, id: &str, failure: Option<&Failure>, again: bool) -> Settled {
     let mut verdict = mutant
         .verdict
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     // 他のテストファイルで決まった後の結果は使わない
     if *verdict != Verdict::Pending {
-        return false;
+        return Settled::Taken;
     }
     let Some(failure) = failure else {
-        return true;
+        return Settled::Passed;
     };
-    *verdict = if failure.kind == FailureKind::Timeout && !again {
-        Verdict::TimedOut
-    } else {
-        Verdict::Killed(id.to_owned(), failure.kind.as_str())
-    };
-    false
+    if failure.kind == FailureKind::Timeout && !again {
+        *verdict = Verdict::TimedOut;
+        return Settled::TimedOut;
+    }
+    *verdict = Verdict::Killed(id.to_owned(), failure.kind.as_str());
+    Settled::Killed
 }
 
 /// ファイル単位の子の終わり方。
@@ -1526,38 +1586,48 @@ enum UnitEnd {
     Restart { next: usize },
 }
 
-/// ファイル単位の子(`count` 件のテストを指示した)の返事を読む。テストの結果として扱えなければ、その説明。
-fn read_unit(ran: &ForkRun, count: usize) -> Result<UnitEnd, &'static str> {
-    let mut passed = 0;
+/// ファイル単位の子(`count` 件のテストを指示した)の返事を読む。終わり方と、成功したテストごとの、有効な
+/// mutant の演算子が実行された回数(子の中で失敗にしたテストのものは含めない)を返す。テストの結果として
+/// 扱えなければ、その説明。
+fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
+    let mut executed = Vec::new();
     for reply in &ran.replies {
         match reply {
             Reply::Result(result) => {
-                if passed >= count {
+                if executed.len() >= count {
                     return Err("指示したテストより多くの結果を返しました");
                 }
                 if !result.failures.is_empty() {
-                    return Ok(UnitEnd::Failed { at: passed });
+                    let at = executed.len();
+                    return Ok((UnitEnd::Failed { at }, executed));
                 }
-                passed += 1;
+                executed.push(result.executed);
                 if result.restart {
-                    return Ok(if passed == count {
+                    let next = executed.len();
+                    let end = if next == count {
                         UnitEnd::Passed
                     } else {
-                        UnitEnd::Restart { next: passed }
-                    });
+                        UnitEnd::Restart { next }
+                    };
+                    return Ok((end, executed));
                 }
             }
             // `#[CasesFrom]` の関数が、続けられない状態を残した(テスト1件の子では、データの準備の失敗)
-            Reply::Unrecoverable { .. } => return Ok(UnitEnd::Failed { at: passed }),
+            Reply::Unrecoverable { .. } => {
+                let at = executed.len();
+                return Ok((UnitEnd::Failed { at }, executed));
+            }
             _ => {}
         }
     }
     match ran.end {
-        ChildEnd::Done if passed == count => Ok(UnitEnd::Passed),
+        ChildEnd::Done if executed.len() == count => Ok((UnitEnd::Passed, executed)),
         ChildEnd::Done => Err("テストの結果を返さずに終わりを返しました"),
-        ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. } => Ok(UnitEnd::Failed {
-            at: passed.min(count.saturating_sub(1)),
-        }),
+        ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. } => {
+            let at = executed.len().min(count.saturating_sub(1));
+            executed.truncate(at);
+            Ok((UnitEnd::Failed { at }, executed))
+        }
     }
 }
 
@@ -1714,14 +1784,20 @@ mod tests {
     fn a_child_that_stops_after_all_results_fails_its_last_test() {
         let run = ran(vec![passed(), passed()], crashed());
 
-        assert_eq!(read_unit(&run, 2), Ok(UnitEnd::Failed { at: 1 }));
+        assert_eq!(
+            read_unit(&run, 2).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
     }
 
     #[test]
     fn a_child_that_stops_before_a_result_fails_the_first_test_without_one() {
         let run = ran(vec![passed()], ChildEnd::TimedOut { output: Vec::new() });
 
-        assert_eq!(read_unit(&run, 3), Ok(UnitEnd::Failed { at: 1 }));
+        assert_eq!(
+            read_unit(&run, 3).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
     }
 
     #[test]
@@ -1729,8 +1805,11 @@ mod tests {
         let middle = ran(vec![passed(), restarting()], ChildEnd::Done);
         let last = ran(vec![passed(), restarting()], ChildEnd::Done);
 
-        assert_eq!(read_unit(&middle, 3), Ok(UnitEnd::Restart { next: 2 }));
-        assert_eq!(read_unit(&last, 2), Ok(UnitEnd::Passed));
+        assert_eq!(
+            read_unit(&middle, 3).map(|r| r.0),
+            Ok(UnitEnd::Restart { next: 2 })
+        );
+        assert_eq!(read_unit(&last, 2).map(|r| r.0), Ok(UnitEnd::Passed));
     }
 
     #[test]

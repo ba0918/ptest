@@ -744,6 +744,10 @@ final class Worker
             Coverage::record();
             TestFunction::$operators = true;
         }
+        if ($message['unit']) {
+            // ファイル単位の子: テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
+            TestFunction::$executed = true;
+        }
         foreach ($message['tests'] as $request) {
             $test = new TestFunction($request);
             if (!$test->run(self::$channel) || !$message['unit'] || !$test->passed()) {
@@ -1229,6 +1233,12 @@ final class TestFunction
      */
     public static bool $operators = false;
 
+    /**
+     * 結果に、そのテスト(前準備、本体、片付け)の間に、有効な mutant の演算子が実行された回数を入れるか
+     * (`ptest mutate` のファイル単位の子)。区間は通過記録と同じにする。
+     */
+    public static bool $executed = false;
+
     /** 最後に送った組の結果が、失敗だったか。 */
     private bool $failed = false;
 
@@ -1678,7 +1688,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -1697,6 +1707,9 @@ final class TestFunction
         }
         if (isset($outcome['operators'])) {
             $result['operators'] = $outcome['operators'];
+        }
+        if (isset($outcome['executed'])) {
+            $result['executed'] = $outcome['executed'];
         }
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
@@ -1793,7 +1806,7 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int}
      */
     private function execute(array &$arguments, ?int $case): array
     {
@@ -1804,6 +1817,9 @@ final class TestFunction
         if (self::$operators) {
             // テストの外で実行した演算子は、どのテストにも入れない
             Coverage::operators();
+        }
+        if (self::$executed) {
+            Coverage::executed();
         }
         Output::begin();
         $start = hrtime(true);
@@ -1900,6 +1916,9 @@ final class TestFunction
         }
         if (self::$operators) {
             $outcome['operators'] = Coverage::operators();
+        }
+        if (self::$executed) {
+            $outcome['executed'] = Coverage::executed();
         }
         return $outcome;
     }

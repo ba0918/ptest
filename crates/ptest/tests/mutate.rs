@@ -2535,3 +2535,35 @@ fn each_test_in_a_file_unit_child_gets_its_own_time_limit() {
         run.stdout
     );
 }
+
+#[test]
+fn a_test_that_passes_without_running_the_operator_after_another_is_run_again_and_kills_the_mutant()
+{
+    // b1 は twice を呼んでからメモの 4 番に 8 を入れる。b2 は、メモに無ければ twice を呼ぶ lookup の結果を
+    // 検証する
+    let project = source_project(
+        "twice",
+        "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfinal class Memo { public static array $values = []; }\nfunction lookup($n) {\n    if (!isset(Memo::$values[$n])) {\n        Memo::$values[$n] = twice($n);\n    }\n    return Memo::$values[$n];\n}\n",
+    )
+    .tests(
+        "Memo",
+        "#[Test]\nfunction b1(): void { \\twice(4); \\Memo::$values[4] = 8; assert_true(true); }\n\
+         #[Test]\nfunction b2(): void { assert_eq(8, \\lookup(4)); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(mutants[0]["killed_by"], "T\\Memo\\b2", "{}", run.stdout);
+    assert_eq!(
+        run.changes(),
+        vec![("T\\Memo\\b2".to_owned(), "passed_after_others".to_owned())],
+        "{}",
+        run.stdout
+    );
+    // 結果が変わったテストがあったことだけでは、終了コードを変えない
+    let id = mutants[0]["id"].as_str().expect("文字列").to_owned();
+    let only = project.mutate(&["--id", &id]);
+    assert_eq!(only.code, Some(0), "{}{}", only.stdout, only.stderr);
+    assert_eq!(only.of_type("changed").len(), 1, "{}", only.stdout);
+}
