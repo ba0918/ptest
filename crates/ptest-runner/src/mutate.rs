@@ -1942,6 +1942,8 @@ enum UnitEnd {
 /// 扱えなければ、その説明。
 fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
     let mut executed = Vec::new();
+    // 作り直しを求めた結果を返した(子は、次のテストを始めずに終わる)
+    let mut restart = false;
     for reply in &ran.replies {
         match reply {
             Reply::Result(result) => {
@@ -1954,13 +1956,8 @@ fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>),
                 }
                 executed.push(result.executed);
                 if result.restart {
-                    let next = executed.len();
-                    let end = if next == count {
-                        UnitEnd::Passed
-                    } else {
-                        UnitEnd::Restart { next }
-                    };
-                    return Ok((end, executed));
+                    restart = true;
+                    break;
                 }
             }
             // `#[CasesFrom]` の関数が、続けられない状態を残した(テスト1件の子では、データの準備の失敗)
@@ -1979,9 +1976,20 @@ fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>),
     }
     match ran.end {
         ChildEnd::Done if executed.len() == count => Ok((UnitEnd::Passed, executed)),
+        ChildEnd::Done if restart => Ok((
+            UnitEnd::Restart {
+                next: executed.len(),
+            },
+            executed,
+        )),
         ChildEnd::Done => Err("テストの結果を返さずに終わりを返しました"),
         ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. } => {
-            let at = executed.len().min(count.saturating_sub(1));
+            // 作り直しを求めた後に止まったなら、その結果を返したテスト(次のテストは始まっていない)
+            let at = if restart {
+                executed.len() - 1
+            } else {
+                executed.len().min(count.saturating_sub(1))
+            };
             executed.truncate(at);
             Ok((UnitEnd::Failed { at }, executed))
         }
