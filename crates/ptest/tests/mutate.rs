@@ -2293,6 +2293,37 @@ fn allowing_inherited_connections_runs_to_the_end_and_tells_about_them() {
 }
 
 #[test]
+fn allowing_inherited_connections_tells_about_a_connection_only_a_later_parent_opens() {
+    let server = Server::new();
+    // 単独での実行の親の読み込みでは接続を開かず、mutant の実行の親の読み込みで初めて開く
+    let project = source_project("arith", ARITH)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\n$earlier = glob(getenv('MARKS') . '/bootstrap-*') !== [];\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/arith.php';\nif ($earlier) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}\n",
+                server.address()
+            ),
+        )
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\nallow_inherited_connections = true\n",
+        )
+        .tests(
+            "Conn",
+            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
+        );
+    let run = project.mutate(&["src/arith.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.of_type("notice")
+            .iter()
+            .any(|n| n["kind"] == "inherited_connections"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_connection_opened_in_setup_and_closed_in_cleanup_does_not_stop_the_run() {
     let server = Server::new();
     let project = source_project("arith", ARITH).tests(

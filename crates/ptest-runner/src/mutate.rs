@@ -344,16 +344,7 @@ pub fn run(
         alone.extend(units);
         load_hits.extend(hits);
     }
-    let notices = std::mem::take(
-        &mut *shared
-            .notices
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-    for notice in notices {
-        report(Event::Notice(notice));
-    }
-    finish_phase(&shared)?;
+    finish_phase(&shared, &mut report)?;
     // 結果の順を、並列の数と順番によらないものにする
     alone.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
     if options.config.preload {
@@ -467,7 +458,7 @@ pub fn run(
             }
         })?;
         workers = workers.max(used);
-        finish_phase(&shared)?;
+        finish_phase(&shared, &mut report)?;
         for u in without.into_inner().unwrap_or_else(PoisonError::into_inner) {
             alone[u].without_preload = true;
         }
@@ -485,7 +476,7 @@ pub fn run(
         );
     })?;
     workers = workers.max(used);
-    finish_phase(&shared)?;
+    finish_phase(&shared, &mut report)?;
 
     // タイムアウトになった mutant を、1件ずつ順に、最初から実行し直す
     for (j, mutant) in judged.iter().enumerate() {
@@ -513,7 +504,7 @@ pub fn run(
                 break;
             }
         }
-        finish_phase(&shared)?;
+        finish_phase(&shared, &mut report)?;
     }
 
     let changes = std::mem::take(
@@ -590,8 +581,18 @@ enum Verdict {
     TimedOut,
 }
 
-/// 段階の終わりに、中止する問題か、計装済みコードを読めなかった子があれば、その問題を返す。
-fn finish_phase(shared: &Shared<'_>) -> Result<(), Problem> {
+/// 段階の終わりに、その段階で起動した親が積んだ通知を `report` に渡し、中止する問題か、計装済みコードを
+/// 読めなかった子があれば、その問題を返す。
+fn finish_phase(shared: &Shared<'_>, report: &mut dyn FnMut(Event)) -> Result<(), Problem> {
+    let notices = std::mem::take(
+        &mut *shared
+            .notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for notice in notices {
+        report(Event::Notice(notice));
+    }
     if let Some(problem) = shared.take_problem() {
         return Err(problem);
     }
