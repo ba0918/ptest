@@ -2567,3 +2567,102 @@ fn a_test_that_passes_without_running_the_operator_after_another_is_run_again_an
     assert_eq!(only.code, Some(0), "{}{}", only.stdout, only.stderr);
     assert_eq!(only.of_type("changed").len(), 1, "{}", only.stdout);
 }
+
+/// 静的プロパティに値を入れて `touch` を呼ぶテストと、`touch` を呼んでから静的プロパティが初期値であることを
+/// 検証するテスト(どちらも `touch` の結果は検証しない)。`tests` は、テストファイルの中身。
+fn touching_project(tests: &str) -> Project {
+    source_project(
+        "touch",
+        "<?php\nfunction touch_it($n) {\n    return $n + 1;\n}\n",
+    )
+    .tests(
+        "Iso",
+        &format!("final class Box {{ public static int $value = 0; }}\n{tests}"),
+    )
+}
+
+#[test]
+fn an_isolated_test_does_not_see_what_an_earlier_test_of_its_file_left_while_mutants_run() {
+    let project = touching_project(
+        "#[Test]\nfunction a_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
+    );
+    let run = project.mutate(&["src/touch.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
+}
+
+#[test]
+fn a_test_after_an_isolated_one_does_not_see_what_a_test_before_it_left_while_mutants_run() {
+    let project = touching_project(
+        "#[Test]\nfunction a_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_true(true); }\n\
+         #[Test]\nfunction c_after(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
+    );
+    let run = project.mutate(&["src/touch.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
+}
+
+#[test]
+fn the_tests_after_one_whose_boundary_asks_for_a_new_worker_still_run_with_the_mutant() {
+    // a_breaks は、準備ファイルが置いたエラーハンドラを含めて全て外す。結果は成功のまま、テストの境界が
+    // ワーカーの作り直しを求める
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nset_error_handler(static fn (): bool => false);\n",
+        )
+        .tests(
+            "Break",
+            "#[Test]\nfunction a_breaks(): void { \\inc(1); while (get_error_handler() !== null) { restore_error_handler(); } assert_true(true); }\n\
+             #[Test]\nfunction b_checks(): void { assert_eq(2, \\inc(1)); }\n",
+        );
+    let run = project.mutate(&["src/inc.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        mutants[0]["killed_by"], "T\\Break\\b_checks",
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_collection_skipped_in_a_file_unit_child_is_made_at_its_end_and_counts_for_its_last_test() {
+    // 境界の回収を省く設定で、b_leaves が残した循環参照のデストラクタは、子の終わりの回収で動く。mutant を
+    // 有効にした子でだけ失敗する
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
+        "Late",
+        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { if (\\inc(1) !== 2) { fail('from destructor'); } } }\n\
+         #[Test]\nfunction a_warm(): void { \\inc(1); assert_true(true); }\n\
+         #[Test]\nfunction b_leaves(): void { \\inc(1); new Loop(); assert_true(true); }\n\
+         #[Test]\nfunction c_last(): void { \\inc(1); assert_true(true); }\n",
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args(["mutate", "--format", "jsonl", "src/inc.php", "--verbose"])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    let run = project.execute(command);
+    assert!(
+        run.failed_alone().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.changes(),
+        vec![(
+            "T\\Late\\c_last".to_owned(),
+            "failed_after_others".to_owned()
+        )],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}

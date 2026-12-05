@@ -1220,6 +1220,7 @@ fn fork_unit(
 ) -> Option<ForkRun> {
     let child = ChildRequest::FileUnit {
         requests: units.iter().map(|unit| request_of(shared, unit)).collect(),
+        isolated: units.first().is_some_and(|unit| isolated(shared, unit)),
     };
     // 実行中だったテストは、結果を返していない最初のテスト
     let running = |ran: &ForkRun| {
@@ -1397,18 +1398,21 @@ fn run_mutants(
             let Some(worker) = parent_of(shared, number, file, &mut parent) else {
                 return;
             };
-            let limits: Vec<Duration> = remaining
+            // `#[Isolated]` のテスト関数の前後で、子を分ける
+            let units: Vec<&Unit> = remaining.iter().map(|&u| &alone[u].unit).collect();
+            let count = first_part(shared, &units);
+            let units = &units[..count];
+            let limits: Vec<Duration> = remaining[..count]
                 .iter()
                 .map(|&u| limit_of(timeout, &alone[u]))
                 .collect();
-            let units: Vec<&Unit> = remaining.iter().map(|&u| &alone[u].unit).collect();
-            let Some(ran) = fork_unit(shared, worker, file, &units, mutant.number, &limits) else {
+            let Some(ran) = fork_unit(shared, worker, file, units, mutant.number, &limits) else {
                 return;
             };
             if restart_if_connected(shared, worker, number, file, &ran).is_none() {
                 return;
             }
-            let (end, executed) = match read_unit(&ran, remaining.len()) {
+            let (end, executed) = match read_unit(&ran, count) {
                 Ok(read) => read,
                 Err(problem) => {
                     shared.abort(internal(format!(
@@ -1444,7 +1448,9 @@ fn run_mutants(
                 break;
             }
             match end {
-                UnitEnd::Passed => break,
+                UnitEnd::Passed => {
+                    remaining.drain(..count);
+                }
                 UnitEnd::Restart { next } => {
                     remaining.drain(..next);
                 }
@@ -1487,6 +1493,30 @@ fn parent_of<'w>(
         }
     }
     slot.as_mut()
+}
+
+/// `#[Isolated]` のテスト関数のテストか。
+fn isolated(shared: &Shared<'_>, unit: &Unit) -> bool {
+    shared.files[unit.file].tests[unit.test].isolated.is_some()
+}
+
+/// 1つのファイル単位の子で続けて実行する、`units` の先頭からのテストの数。先頭が `#[Isolated]` のテスト関数
+/// なら、そのテスト関数の組だけ。そうでなければ、次の `#[Isolated]` のテスト関数の前まで。
+fn first_part(shared: &Shared<'_>, units: &[&Unit]) -> usize {
+    let Some(first) = units.first() else {
+        return 0;
+    };
+    if isolated(shared, first) {
+        units
+            .iter()
+            .take_while(|unit| unit.test == first.test)
+            .count()
+    } else {
+        units
+            .iter()
+            .take_while(|unit| !isolated(shared, unit))
+            .count()
+    }
 }
 
 /// mutant を有効にしたテスト1件の上限時間。
@@ -1615,6 +1645,12 @@ fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>),
             // `#[CasesFrom]` の関数が、続けられない状態を残した(テスト1件の子では、データの準備の失敗)
             Reply::Unrecoverable { .. } => {
                 let at = executed.len();
+                return Ok((UnitEnd::Failed { at }, executed));
+            }
+            // 最後のテストの後の、省いた回収の失敗は、最後のテストの失敗にする
+            Reply::Collected(result) if !result.failures.is_empty() => {
+                let at = executed.len().saturating_sub(1);
+                executed.truncate(at);
                 return Ok((UnitEnd::Failed { at }, executed));
             }
             _ => {}

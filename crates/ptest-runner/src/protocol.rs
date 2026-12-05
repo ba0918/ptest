@@ -52,8 +52,13 @@ pub enum ChildRequest {
     /// ([`CaseResult::operators`]。単独での実行の子)。
     Single { request: TestRequest, record: bool },
     /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
-    /// 求める結果を返したら、残りを実行せずに `Done` を返す。
-    FileUnit { requests: Vec<TestRequest> },
+    /// 求める結果を返したら、残りを実行しない。省いた循環参照の回収が残っていれば、最後のテストの後に行い、
+    /// その結果を `Collected` で返してから `Done` を返す。`isolated` なら、`#[Isolated]` のテスト関数だけの
+    /// 子で、テストの境界の回収を省かない。
+    FileUnit {
+        requests: Vec<TestRequest>,
+        isolated: bool,
+    },
 }
 
 /// 実行するテスト関数1つ。
@@ -143,11 +148,13 @@ impl Command {
                 mutant,
                 child,
             } => {
-                let (requests, unit, record) = match child {
+                let (requests, unit, record, isolated) = match child {
                     ChildRequest::Single { request, record } => {
-                        (std::slice::from_ref(request), false, *record)
+                        (std::slice::from_ref(request), false, *record, false)
                     }
-                    ChildRequest::FileUnit { requests } => (requests.as_slice(), true, false),
+                    ChildRequest::FileUnit { requests, isolated } => {
+                        (requests.as_slice(), true, false, *isolated)
+                    }
                 };
                 Value::map(vec![
                     ("type", Value::str("fork")),
@@ -167,6 +174,7 @@ impl Command {
                     ),
                     ("unit", Value::Bool(unit)),
                     ("record", Value::Bool(record)),
+                    ("isolated", Value::Bool(isolated)),
                 ])
             }
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
@@ -271,6 +279,9 @@ pub enum Reply {
     Cases { labels: Vec<Vec<u8>> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
+    /// `ptest mutate` のファイル単位の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
+    /// 出力は、最後のテストの結果に足す。
+    Collected(CaseResult),
     /// 指示されたテスト関数の全ての結果を返した。
     Done,
     /// 本体が渡した内容が、ワーカーが読み込んだものと合わない。
@@ -541,6 +552,70 @@ fn optional_int(value: &Value, key: &str) -> Result<Option<i64>, ProtocolError> 
     }
 }
 
+/// テスト1件の結果(`result` と `collected` の返事)。
+fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
+    let case = match value.get("case") {
+        None | Some(Value::Null) => None,
+        Some(index) => Some(
+            index
+                .as_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid("case"))?,
+        ),
+    };
+    let failures = value
+        .get("failures")
+        .and_then(Value::items)
+        .ok_or_else(|| invalid("failures"))?
+        .map(failure)
+        .collect::<Result<_, _>>()?;
+    let duration_ns = value
+        .get("duration_ns")
+        .and_then(Value::as_int)
+        .and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| invalid("duration_ns"))?;
+    // 出力は、ワーカーの標準出力から読んで、受け取った側が添える
+    Ok(CaseResult {
+        case,
+        failures,
+        duration_ns,
+        output: Vec::new(),
+        restart: value
+            .get("restart")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| invalid("restart"))?,
+        handler: optional_bytes(value, "handler")?,
+        deferred: match value.get("deferred") {
+            None => false,
+            Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
+        },
+        hits: hits(value)?,
+        operators: match value.get("operators") {
+            None => None,
+            Some(numbers) => Some(
+                numbers
+                    .items()
+                    .ok_or_else(|| invalid("operators"))?
+                    .map(|n| {
+                        n.as_int()
+                            .and_then(|n| u64::try_from(n).ok())
+                            .ok_or_else(|| invalid("operators"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            ),
+        },
+        executed: match value.get("executed") {
+            None => None,
+            Some(count) => Some(
+                count
+                    .as_int()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| invalid("executed"))?,
+            ),
+        },
+    })
+}
+
 impl Reply {
     pub fn from_value(value: &Value) -> Result<Reply, ProtocolError> {
         let kind = bytes(value, "type")?;
@@ -577,68 +652,8 @@ impl Reply {
                     })
                     .collect::<Result<_, _>>()?,
             }),
-            b"result" => {
-                let case = match value.get("case") {
-                    None | Some(Value::Null) => None,
-                    Some(index) => Some(
-                        index
-                            .as_int()
-                            .and_then(|n| usize::try_from(n).ok())
-                            .ok_or_else(|| invalid("case"))?,
-                    ),
-                };
-                let failures = value
-                    .get("failures")
-                    .and_then(Value::items)
-                    .ok_or_else(|| invalid("failures"))?
-                    .map(failure)
-                    .collect::<Result<_, _>>()?;
-                let duration_ns = value
-                    .get("duration_ns")
-                    .and_then(Value::as_int)
-                    .and_then(|n| u64::try_from(n).ok())
-                    .ok_or_else(|| invalid("duration_ns"))?;
-                // 出力は、ワーカーの標準出力から読んで、受け取った側が添える
-                Ok(Reply::Result(CaseResult {
-                    case,
-                    failures,
-                    duration_ns,
-                    output: Vec::new(),
-                    restart: value
-                        .get("restart")
-                        .and_then(Value::as_bool)
-                        .ok_or_else(|| invalid("restart"))?,
-                    handler: optional_bytes(value, "handler")?,
-                    deferred: match value.get("deferred") {
-                        None => false,
-                        Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
-                    },
-                    hits: hits(value)?,
-                    operators: match value.get("operators") {
-                        None => None,
-                        Some(numbers) => Some(
-                            numbers
-                                .items()
-                                .ok_or_else(|| invalid("operators"))?
-                                .map(|n| {
-                                    n.as_int()
-                                        .and_then(|n| u64::try_from(n).ok())
-                                        .ok_or_else(|| invalid("operators"))
-                                })
-                                .collect::<Result<_, _>>()?,
-                        ),
-                    },
-                    executed: match value.get("executed") {
-                        None => None,
-                        Some(count) => Some(
-                            count
-                                .as_int()
-                                .and_then(|n| u64::try_from(n).ok())
-                                .ok_or_else(|| invalid("executed"))?,
-                        ),
-                    },
-                }))
-            }
+            b"result" => Ok(Reply::Result(case_result(value)?)),
+            b"collected" => Ok(Reply::Collected(case_result(value)?)),
             b"done" => Ok(Reply::Done),
             b"load_hits" => Ok(Reply::LoadHits {
                 hits: hits(value)?,

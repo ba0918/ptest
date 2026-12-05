@@ -748,11 +748,19 @@ final class Worker
             // ファイル単位の子: テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
             TestFunction::$executed = true;
         }
+        if ($message['isolated']) {
+            // `#[Isolated]` のテスト関数だけの子は、`ptest run` の `#[Isolated]` のプロセスと同じく回収を省かない
+            Cycles::neverSkip();
+        }
         foreach ($message['tests'] as $request) {
             $test = new TestFunction($request);
             if (!$test->run(self::$channel) || !$message['unit'] || !$test->passed()) {
                 break;
             }
+        }
+        if ($message['unit'] && Cycles::pending()) {
+            // 子の終わりにデストラクタが動かないので、省いた回収を、最後に実行したテストの後に行う
+            TestFunction::collectPending(self::$channel, 'collected');
         }
         self::$channel->send(['type' => 'done']);
         exit_now(0);
@@ -1734,9 +1742,10 @@ final class TestFunction
     /**
      * 本体の `collect` の指示: ワーカーに次のファイルが無いので、回収を省いたテストがあれば回収する。
      * 本体は、この結果の失敗と出力を、そのワーカーの最後のテストの結果に足す。デストラクタは、テストの
-     * 片付けの区間と同じく扱う。
+     * 片付けの区間と同じく扱う。`ptest mutate` のファイル単位の子は、最後のテストの後に、返事の種類
+     * `collected` で使う。
      */
-    public static function collectPending(Channel $channel): void
+    public static function collectPending(Channel $channel, string $type = 'result'): void
     {
         if (Worker::$coverage) {
             Hits::clear();
@@ -1755,7 +1764,7 @@ final class TestFunction
         }
         Output::finish();
         $channel->send([
-            'type' => 'result',
+            'type' => $type,
             'case' => null,
             'failures' => [...Cycles::takeSunk(), ...$test->failures],
             'duration_ns' => 0,

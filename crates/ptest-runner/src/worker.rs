@@ -634,7 +634,7 @@ impl Worker {
             };
             match &mut reply {
                 Reply::Done => return ChildTalk::Done,
-                Reply::Result(result) => {
+                Reply::Result(result) | Reply::Collected(result) => {
                     let output = match self.process.stdout.result_output() {
                         Some(output) => output,
                         None => self.process.stdout.lock().splitter.take_unfinished(),
@@ -642,12 +642,15 @@ impl Worker {
                     if !result.failures.is_empty() {
                         result.output = output;
                     }
-                    results += 1;
-                    if let Some(next) = limits.get(results).or(limits.last()) {
-                        deadline = Instant::now() + *next;
-                    }
                 }
                 _ => {}
+            }
+            // 最後のテストの後の回収は、最後のテストの上限の中で行う
+            if let Reply::Result(_) = reply {
+                results += 1;
+                if let Some(next) = limits.get(results).or(limits.last()) {
+                    deadline = Instant::now() + *next;
+                }
             }
             replies.push(reply);
         }
