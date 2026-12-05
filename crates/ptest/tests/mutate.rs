@@ -1633,7 +1633,8 @@ fn a_mutant_that_changes_the_keys_cases_from_returns_is_killed_as_a_data_failure
 
 #[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
-    // 1回目(単独での実行)は速く、2回目(mutant を有効にした最初の実行)は上限より長く眠り、3回目は速い
+    // 1回目(単独での実行)は速く、2回目(ファイル単位の子)と3回目(その実行し直し)は上限より長く眠り、4回目
+    // (最後の実行し直しのファイル単位の子)は速い
     let project = source_project(
         "once",
         "<?php\nfunction once($n) {\n    return $n + 0;\n}\n",
@@ -1648,7 +1649,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
          $file = getenv('MARKS') . '/count';\n\
          $count = (int) @file_get_contents($file) + 1;\n\
          file_put_contents($file, (string) $count);\n\
-         if ($count === 2) { sleep(3); }\n\
+         if ($count === 2 || $count === 3) { sleep(3); }\n\
          assert_eq(4, \\once(4));\n}\n",
     );
     let run = project.mutate(&["src/once.php", "--verbose"]);
@@ -1657,7 +1658,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
     assert_eq!(
         fs::read_to_string(project.marks().join("count")).expect("読める"),
-        "3"
+        "4"
     );
 }
 
@@ -2431,6 +2432,105 @@ fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_te
     }
     assert!(
         mutants.iter().all(|m| m["status"] != "no_tests"),
+        "{}",
+        run.stdout
+    );
+}
+
+/// 静的プロパティを true にして `call` を呼ぶテスト a1 と、`call` を呼んでからその静的プロパティが false で
+/// あることを検証するテスト a2(どちらも `call` の結果は検証しない)。
+fn flag_tests(call: &str) -> String {
+    format!(
+        "final class Flag {{ public static bool $on = false; }}\n\
+         #[Test]\nfunction a1(): void {{ Flag::$on = true; {call}; assert_true(true); }}\n\
+         #[Test]\nfunction a2(): void {{ {call}; assert_false(Flag::$on); }}\n"
+    )
+}
+
+impl Run {
+    /// `changed` の行の (test, change) を並べたもの。
+    fn changes(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .of_type("changed")
+            .iter()
+            .map(|c| {
+                (
+                    c["test"].as_str().expect("文字列").to_owned(),
+                    c["change"].as_str().expect("文字列").to_owned(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+#[test]
+fn a_test_that_fails_only_after_another_in_the_same_child_is_run_again_and_reported_as_failed_after_others()
+ {
+    let project = source_project(
+        "add",
+        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\n",
+    )
+    .tests("Flag", &flag_tests("\\add(1, 2)"));
+    let run = project.mutate(&["src/add.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
+    assert_eq!(run.code, Some(1));
+    assert_eq!(
+        run.changes(),
+        vec![("T\\Flag\\a2".to_owned(), "failed_after_others".to_owned())],
+        "{}",
+        run.stdout
+    );
+    let changed = run.of_type("changed")[0];
+    assert_eq!(changed["mutant"], mutants[0]["id"], "{changed}");
+}
+
+#[test]
+fn a_test_that_changes_with_two_mutants_is_reported_once_and_counted_in_the_summary() {
+    let project = source_project(
+        "add",
+        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\nfunction both($a, $b) {\n    return add($a, $b) - 0;\n}\n",
+    )
+    .tests("Flag", &flag_tests("\\both(1, 2)"));
+    let run = project.mutate(&["src/add.php", "--verbose"]);
+    assert_eq!(
+        run.statuses()
+            .iter()
+            .filter(|(_, s)| s == "survived")
+            .count(),
+        2,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.changes(),
+        vec![("T\\Flag\\a2".to_owned(), "failed_after_others".to_owned())],
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.summary()["tests_changed"], 1, "{}", run.stdout);
+}
+
+#[test]
+fn each_test_in_a_file_unit_child_gets_its_own_time_limit() {
+    // a_slow は単独で約 0.5 秒、b_quick は約 10 ミリ秒。mutant を有効にすると b_quick だけが 1.5 秒かかる。
+    // 上限をテストごとの上限の合計にすると、b_quick は合計の中に収まってしまう
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
+        "Limit",
+        "#[Test]\nfunction a_slow(): void { usleep(500000); \\inc(1); assert_true(true); }\n\
+         #[Test]\nfunction b_quick(): void { if (\\inc(1) !== 2) { usleep(1500000); } assert_true(true); }\n",
+    );
+    let run = project.mutate(&["src/inc.php", "--verbose"]);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(mutants[0]["killed_kind"], "timeout", "{}", run.stdout);
+    assert_eq!(
+        mutants[0]["killed_by"], "T\\Limit\\b_quick",
         "{}",
         run.stdout
     );

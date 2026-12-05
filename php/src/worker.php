@@ -713,9 +713,11 @@ final class Worker
     }
 
     /**
-     * fork した子: 本体への自分の接続を開き、指示された mutant を有効にして、テスト1件を実行し、結果を
-     * 返して、PHP の終了処理を通らずに終わる。fatal error と `exit()` でも、最初に登録する shutdown 関数で
-     * 終わる(拡張が、親から受け継いだ shutdown 関数を外してある)。
+     * fork した子: 本体への自分の接続を開き、指示された mutant を有効にして、テストを実行し、結果を返して、
+     * PHP の終了処理を通らずに終わる。fatal error と `exit()` でも、最初に登録する shutdown 関数で終わる
+     * (拡張が、親から受け継いだ shutdown 関数を外してある)。テスト1件の子は `tests` の1件を実行する。
+     * ファイル単位の子(`unit`)は `tests` を順に実行し、成功した結果を返して続けられるテストの後だけ、次の
+     * テストに進む。
      *
      * @param array<string, mixed> $message
      */
@@ -742,7 +744,12 @@ final class Worker
             Coverage::record();
             TestFunction::$operators = true;
         }
-        (new TestFunction($message))->run(self::$channel);
+        foreach ($message['tests'] as $request) {
+            $test = new TestFunction($request);
+            if (!$test->run(self::$channel) || !$message['unit'] || !$test->passed()) {
+                break;
+            }
+        }
         self::$channel->send(['type' => 'done']);
         exit_now(0);
     }
@@ -1225,6 +1232,10 @@ final class TestFunction
     /** 最後に送った組の結果が、失敗だったか。 */
     private bool $failed = false;
 
+    /** 送った結果の数と、そのどれかが失敗だったか。 */
+    private int $sent = 0;
+    private bool $anyFailed = false;
+
     private string $function;
     /** @var list<string> */
     private array $beforeEach;
@@ -1281,8 +1292,16 @@ final class TestFunction
         $outcome = $this->execute($arguments, $case);
         $result = $this->result($case, $outcome);
         $this->failed = $result['failures'] !== [];
+        $this->sent++;
+        $this->anyFailed = $this->anyFailed || $this->failed;
         $channel->send($result);
         return !$outcome['restart'];
+    }
+
+    /** 結果を1つ以上返し、どれも成功だったか(テストの外の失敗で、結果を返さずに終わったものを除く)。 */
+    public function passed(): bool
+    {
+        return $this->sent > 0 && !$this->anyFailed;
     }
 
     /** `--fail-fast` で、失敗した組の後の組を始めないところか。 */
@@ -1694,6 +1713,8 @@ final class TestFunction
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
         Output::none();
+        $this->sent++;
+        $this->anyFailed = true;
         $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
     }
 

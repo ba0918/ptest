@@ -404,6 +404,19 @@ impl MutateReporter for MutateOutput<'_> {
         write_all(&mut std::io::stdout().lock(), &text);
     }
 
+    fn changed(&mut self, changed: &mutate::Changed) {
+        self.summary.tests_changed += 1;
+        let mutant = changed
+            .mutant
+            .map(|chosen| mutant_of(self.plan, self.chosen[chosen]).0.id.as_str());
+        let change = changed.change.as_str();
+        let text = match self.format {
+            Format::Jsonl => output::changed_line(&changed.test, change, mutant) + "\n",
+            Format::Text => output::changed_text(&changed.test, change, mutant),
+        };
+        write_all(&mut std::io::stdout().lock(), &text);
+    }
+
     fn mutant(&mut self, outcome: &MutantOutcome) {
         let chosen = self.chosen[outcome.chosen];
         let (mutant, _) = mutant_of(self.plan, chosen);

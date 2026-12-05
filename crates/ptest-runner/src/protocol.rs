@@ -31,21 +31,29 @@ pub enum Command {
     LoadHits,
     /// `ptest mutate` の親が開いているソケットの数を返す。返事は `Sockets`。
     Sockets,
-    /// `ptest mutate` の親に、テスト1件を実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
-    /// 開き、mutant `mutant`(0 なら無し)を有効にしてテストを実行し、その接続に結果と `Done` を返す。親の
-    /// 返事は `Forked` か `ForkFailed`。
+    /// `ptest mutate` の親に、テストを実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
+    /// 開き、mutant `mutant`(0 なら無し)を有効にして `child` のテストを実行し、その接続に結果と `Done` を
+    /// 返す。親の返事は `Forked` か `ForkFailed`。
     Fork {
         token: String,
         mutant: u64,
-        request: TestRequest,
-        /// 単独での実行の子か。そうなら、結果に、そのテストが実行した mutant の演算子を入れる
-        /// ([`CaseResult::operators`])。
-        record: bool,
+        child: ChildRequest,
     },
     /// fork した子を回収する(`Forked` の後に1回送る)。返事は `Reaped` か `WaitFailed`。
     Reap,
     /// 終了する。
     Quit,
+}
+
+/// `ptest mutate` の子に実行させるテスト。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildRequest {
+    /// テスト1件の子。`record` なら、結果に、そのテストが実行した mutant の演算子を入れる
+    /// ([`CaseResult::operators`]。単独での実行の子)。
+    Single { request: TestRequest, record: bool },
+    /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
+    /// 求める結果を返したら、残りを実行せずに `Done` を返す。
+    FileUnit { requests: Vec<TestRequest> },
 }
 
 /// 実行するテスト関数1つ。
@@ -122,50 +130,65 @@ impl Command {
                 ("type", Value::str("load")),
                 ("file", path_value(file)),
             ]),
-            Command::Run(request) => Value::map(vec![
-                ("type", Value::str("run")),
-                ("function", Value::str(&request.function)),
-                (
-                    "before_each",
-                    Value::list(request.before_each.iter().map(Value::str).collect()),
-                ),
-                (
-                    "throws",
-                    request.throws.as_ref().map_or(Value::Null, Value::str),
-                ),
-                ("cases", cases_value(&request.cases)),
-            ]),
+            Command::Run(request) => {
+                let mut entries = vec![("type", Value::str("run"))];
+                entries.extend(request_entries(request));
+                Value::map(entries)
+            }
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
             Command::LoadHits => Value::map(vec![("type", Value::str("load_hits"))]),
             Command::Sockets => Value::map(vec![("type", Value::str("sockets"))]),
             Command::Fork {
                 token,
                 mutant,
-                request,
-                record,
-            } => Value::map(vec![
-                ("type", Value::str("fork")),
-                ("token", Value::str(token)),
-                (
-                    "mutant",
-                    Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
-                ),
-                ("function", Value::str(&request.function)),
-                (
-                    "before_each",
-                    Value::list(request.before_each.iter().map(Value::str).collect()),
-                ),
-                (
-                    "throws",
-                    request.throws.as_ref().map_or(Value::Null, Value::str),
-                ),
-                ("cases", cases_value(&request.cases)),
-                ("record", Value::Bool(*record)),
-            ]),
+                child,
+            } => {
+                let (requests, unit, record) = match child {
+                    ChildRequest::Single { request, record } => {
+                        (std::slice::from_ref(request), false, *record)
+                    }
+                    ChildRequest::FileUnit { requests } => (requests.as_slice(), true, false),
+                };
+                Value::map(vec![
+                    ("type", Value::str("fork")),
+                    ("token", Value::str(token)),
+                    (
+                        "mutant",
+                        Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
+                    ),
+                    (
+                        "tests",
+                        Value::list(
+                            requests
+                                .iter()
+                                .map(|r| Value::map(request_entries(r)))
+                                .collect(),
+                        ),
+                    ),
+                    ("unit", Value::Bool(unit)),
+                    ("record", Value::Bool(record)),
+                ])
+            }
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
+}
+
+/// テスト関数1つを表す項目(`run` の指示と、`fork` の指示の `tests` の要素)。
+fn request_entries(request: &TestRequest) -> Vec<(&'static str, Value)> {
+    vec![
+        ("function", Value::str(&request.function)),
+        (
+            "before_each",
+            Value::list(request.before_each.iter().map(Value::str).collect()),
+        ),
+        (
+            "throws",
+            request.throws.as_ref().map_or(Value::Null, Value::str),
+        ),
+        ("cases", cases_value(&request.cases)),
+    ]
 }
 
 fn positions(items: &[usize]) -> Value {
