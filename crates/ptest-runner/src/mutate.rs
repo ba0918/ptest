@@ -741,6 +741,11 @@ fn preload(
     let detail = match answer {
         Ok(Reply::Preloaded) => return Some(Ok(())),
         Ok(Reply::PreloadFailed { message }) => bytes_text(&shared.paths.relative_in(&message)),
+        Ok(Reply::CoverageUnavailable { message }) => {
+            shared.abort(unavailable_problem(&shared.paths, &message));
+            worker.kill();
+            return None;
+        }
         Ok(reply) => {
             shared.abort(internal(format!(
                 "php ワーカー {number} が予期しない返事をしました({reply:?})。"
