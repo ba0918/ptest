@@ -179,8 +179,8 @@ struct Shared<'a> {
     stop: AtomicBool,
     /// 開いた接続を持つ親のテストファイル。
     connected: Mutex<HashSet<usize>>,
-    /// 開いた接続を知らせたファイル。
-    told: Mutex<HashSet<PathBuf>>,
+    /// 開いた接続を知らせた読み込みか先読み(知らせの文の主語)。
+    told: Mutex<HashSet<String>>,
     /// 開いた接続を調べられないことを知らせたか。
     unchecked: AtomicBool,
     /// 通知を、本体のスレッドに届ける。
@@ -691,38 +691,54 @@ fn start_parent(
         Err(failure) => return Some(Err(failure)),
     };
     let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    if preloaded && let Err(detail) = preload(shared, &mut worker, number, timeout)? {
-        worker.kill();
-        return Some(Err(simple_failure(
-            FailureKind::Load,
-            format!("宣言だけのファイルの先読みに失敗しました: {detail}"),
-        )));
+    let loaded = sockets_now(shared, &mut worker, number, timeout)?;
+    // 先読みで開いたまま残った接続は、テストファイルの読み込みのものと分けて知らせる
+    let mut after_preload = None;
+    if preloaded {
+        if let Err(detail) = preload(shared, &mut worker, number, timeout)? {
+            worker.kill();
+            return Some(Err(simple_failure(
+                FailureKind::Load,
+                format!("宣言だけのファイルの先読みに失敗しました: {detail}"),
+            )));
+        }
+        after_preload = sockets_now(shared, &mut worker, number, timeout)?;
     }
+    let sockets = counts
+        .zip(loaded)
+        .map(|([before, booted], loaded)| [before, booted, loaded]);
+    if !check_connections(shared, file, sockets, after_preload) {
+        worker.kill();
+        return None;
+    }
+    Some(Ok(worker))
+}
+
+/// 親 `number` が今開いているソケットの数(調べられなければ `Some(None)`)。返事を上限時間 `timeout` まで
+/// 待つ。続けられなければ、実行を中止して `None`。
+fn sockets_now(
+    shared: &Shared<'_>,
+    worker: &mut Worker,
+    number: usize,
+    timeout: Duration,
+) -> Option<Option<i64>> {
     worker.set_deadline(Instant::now().checked_add(timeout));
-    let loaded = exchange(&mut worker, &Command::Sockets);
+    let answer = exchange(worker, &Command::Sockets);
     worker.set_deadline(None);
-    let loaded = match loaded {
-        Ok(Reply::Sockets { count }) => count,
+    match answer {
+        Ok(Reply::Sockets { count }) => Some(count),
         Ok(reply) => {
             shared.abort(internal(format!(
                 "php ワーカー {number} が予期しない返事をしました({reply:?})。"
             )));
             worker.kill();
-            return None;
+            None
         }
         Err(error) => {
             shared.abort(worker_problem(number, &error));
-            return None;
+            None
         }
-    };
-    let sockets = counts
-        .zip(loaded)
-        .map(|([before, booted], loaded)| [before, booted, loaded]);
-    if !check_connections(shared, file, sockets) {
-        worker.kill();
-        return None;
     }
-    Some(Ok(worker))
 }
 
 /// テストファイルを読み込んだ親 `number` に、先読みさせる。例外、php の終了(同じ名前の宣言の fatal error
@@ -962,7 +978,7 @@ fn alone_file(
             let sockets = counts
                 .zip(sockets)
                 .map(|([before, booted], loaded)| [before, booted, loaded]);
-            if !check_connections(shared, file, sockets) {
+            if !check_connections(shared, file, sockets, None) {
                 parent.kill();
                 return None;
             }
@@ -1206,10 +1222,16 @@ fn note_included(shared: &Shared<'_>, ran: &ForkRun) {
     }
 }
 
-/// 親が準備ファイルとテストファイル `file` の読み込みの間に開いたまま残したソケットを調べる。残していて、
-/// 設定で許可していなければ、実行を中止して false を返す。許可していれば、そのことを知らせて、その親を
-/// 覚える。調べられなければ、そのことを1回だけ知らせる。
-fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>) -> bool {
+/// 親が準備ファイルとテストファイル `file` の読み込みの間と、先読みの間(`after_preload` は、先読みした親の
+/// 先読みの後の数)に開いたまま残したソケットを調べる。残していて、設定で許可していなければ、実行を中止して
+/// false を返す。許可していれば、そのことを知らせて、その親を覚える。調べられなければ、そのことを1回だけ
+/// 知らせる。
+fn check_connections(
+    shared: &Shared<'_>,
+    file: usize,
+    sockets: Option<[i64; 3]>,
+    after_preload: Option<i64>,
+) -> bool {
     let Some([before, booted, loaded]) = sockets else {
         if !shared.unchecked.swap(true, Ordering::Relaxed) {
             shared.notify(
@@ -1230,16 +1252,28 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
     let mut found = Vec::new();
     if booted > before {
         found.push((
-            format!("準備ファイル {}", path_text(&bootstrap)),
+            format!("準備ファイル {} の読み込み", path_text(&bootstrap)),
             bootstrap,
             booted - before,
         ));
     }
     if loaded > booted {
         found.push((
-            format!("テストファイル {}", path_text(&test_file)),
-            test_file,
+            format!("テストファイル {} の読み込み", path_text(&test_file)),
+            test_file.clone(),
             loaded - booted,
+        ));
+    }
+    if let Some(preloaded) = after_preload
+        && preloaded > loaded
+    {
+        found.push((
+            format!(
+                "テストファイル {} を読み込んだ親での、宣言だけのファイルの先読み",
+                path_text(&test_file)
+            ),
+            test_file,
+            preloaded - loaded,
         ));
     }
     if found.is_empty() {
@@ -1260,7 +1294,7 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
             shared.abort(Problem::new(
                 ProblemKind::Connection,
                 format!(
-                    "{what} の読み込みが、ネットワークの接続を {count} 個開いたまま残しました。fork した子が接続を共有して mutant の判定を誤らせるので、実行を中止しました。接続は、テストか前準備の中で開き、片付けで閉じてください(止めずに実行するには、ptest.toml で allow_inherited_connections = true にします)。"
+                    "{what}が、ネットワークの接続を {count} 個開いたまま残しました。fork した子が接続を共有して mutant の判定を誤らせるので、実行を中止しました。接続は、テストか前準備の中で開き、片付けで閉じてください(止めずに実行するには、ptest.toml で allow_inherited_connections = true にします)。"
                 ),
                 vec![location],
             ));
@@ -1271,12 +1305,12 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
             .told
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(path);
+            .insert(what.clone());
         if first {
             shared.notify(
                 "inherited_connections",
                 format!(
-                    "{what} の読み込みが、ネットワークの接続を {count} 個開いたまま残しました。全ての子がこの接続を共有するので、子が接続に残した状態が、後の判定に影響することがあります。"
+                    "{what}が、ネットワークの接続を {count} 個開いたまま残しました。全ての子がこの接続を共有するので、子が接続に残した状態が、後の判定に影響することがあります。"
                 ),
                 vec![location],
             );

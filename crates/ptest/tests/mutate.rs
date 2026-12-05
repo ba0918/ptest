@@ -2895,3 +2895,27 @@ fn a_parent_whose_preload_fails_is_not_used_and_every_test_of_its_file_differs_w
     // 先読みの fatal error の文は、利用者の標準エラー出力に出さない
     assert!(!on.stderr.contains("Fatal"), "{}", on.stderr);
 }
+
+#[test]
+fn a_connection_preloading_leaves_open_stops_the_run_naming_the_preload() {
+    let server = Server::new();
+    // Holder.php は最上位に宣言と `const` だけを持つ。その `new` が、接続を開く Conn を作る
+    let conn = format!(
+        "<?php\nclass Conn {{ public $socket; public function __construct() {{ $this->socket = stream_socket_client('tcp://{}'); }} }}\n",
+        server.address()
+    );
+    let lib = [
+        ("Conn.php", conn.as_str()),
+        (
+            "Holder.php",
+            "<?php\nclass Holder {}\nconst HELD = new Conn();\n",
+        ),
+    ];
+    let tests = "#[Test]\nfunction a_holds(): void { assert_true(new \\Holder() instanceof \\Holder); assert_eq(2, \\inc(1)); }\n";
+    let run = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    run.assert_error("connection");
+    let error = run.of_type("error")[0];
+    let message = error["message"].as_str().expect("文字列");
+    assert!(message.contains("先読み"), "{message}");
+    assert!(message.contains("tests/Pre.php"), "{message}");
+}
