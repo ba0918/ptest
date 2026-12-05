@@ -2724,3 +2724,132 @@ fn a_run_without_preload_is_the_same_as_one_with_preload_set_to_false() {
         );
     }
 }
+
+/// `src/inc.php` の関数 `inc` と、`lib/` のクラスを読み込むオートローダーを持つ準備ファイルのプロジェクト。
+/// `lib` は (ファイル名, 中身) の並び。`preload` は設定の値。
+fn preloading_project(lib: &[(&str, &str)], preload: bool, tests: &str) -> Project {
+    let mut project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../lib/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n",
+        )
+        .file(
+            "ptest.toml",
+            &format!("bootstrap = \"tests/bootstrap.php\"\npreload = {preload}\n"),
+        );
+    for (name, text) in lib {
+        project = project.file(&format!("lib/{name}"), text);
+    }
+    project.tests("Pre", tests)
+}
+
+/// `differs_with_preload` の `changed` の行のテストの ID(並べたもの)。
+fn differing(run: &Run) -> Vec<String> {
+    let mut ids: Vec<String> = run
+        .of_type("changed")
+        .iter()
+        .filter(|c| c["change"] == "differs_with_preload")
+        .map(|c| {
+            assert!(c.get("mutant").is_none(), "{c}");
+            c["test"].as_str().expect("文字列").to_owned()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+const CHECKS_FOO: &str = "#[Test]\nfunction a_checks(): void { \\inc(1); assert_false(class_exists(\\Foo::class, false)); }\n\
+     #[Test]\nfunction b_uses(): void { assert_true(new \\Foo() instanceof \\Foo); }\n";
+
+#[test]
+fn a_test_that_checks_a_class_is_not_declared_yet_differs_with_preload_only_when_its_file_declares_only()
+ {
+    let declaring = preloading_project(&[("Foo.php", "<?php\nclass Foo {}\n")], true, CHECKS_FOO);
+    let run = declaring.mutate(&["src/inc.php"]);
+    assert_eq!(
+        differing(&run),
+        vec!["T\\Pre\\a_checks".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_changed"], 1, "{}", run.stdout);
+
+    let running = preloading_project(
+        &[("Foo.php", "<?php\nclass Foo {}\nstrlen('x');\n")],
+        true,
+        CHECKS_FOO,
+    );
+    let run = running.mutate(&["src/inc.php"]);
+    assert!(differing(&run).is_empty(), "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_test_that_requires_a_file_another_test_uses_differs_with_preload_and_keeps_the_statuses() {
+    let tests = "#[Test]\nfunction a_requires(): void { require __DIR__ . '/../lib/Bar.php'; assert_eq(2, \\inc(1)); }\n\
+         #[Test]\nfunction b_uses(): void { \\inc(1); assert_true(new \\Bar() instanceof \\Bar); }\n";
+    let lib = [("Bar.php", "<?php\nclass Bar {}\n")];
+    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(
+        differing(&on),
+        vec!["T\\Pre\\a_requires".to_owned()],
+        "{}{}",
+        on.stdout,
+        on.stderr
+    );
+    assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
+    assert_eq!(on.statuses().len(), 1, "{}", on.stdout);
+    assert!(differing(&off).is_empty(), "{}", off.stdout);
+}
+
+#[test]
+fn mutants_run_in_children_of_a_preloading_parent_so_a_check_on_an_undeclared_class_lets_one_survive()
+ {
+    // mutant だけが通る経路で、Foo が宣言済みでないことを調べる。先読みしなければ killed、先読みすると
+    // survived になる(このことを示す出力は無い)
+    let tests = "#[Test]\nfunction a_checks(): void { if (\\inc(1) !== 2 && !class_exists('Foo', false)) { fail('Foo is not declared'); } assert_true(true); }\n\
+         #[Test]\nfunction b_uses(): void { assert_true(new \\Foo() instanceof \\Foo); }\n";
+    let lib = [("Foo.php", "<?php\nclass Foo {}\n")];
+    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
+    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(
+        off.mutants()[0]["status"],
+        "killed",
+        "{}{}",
+        off.stdout,
+        off.stderr
+    );
+    assert_eq!(
+        on.mutants()[0]["status"],
+        "survived",
+        "{}{}",
+        on.stdout,
+        on.stderr
+    );
+    assert!(differing(&on).is_empty(), "{}", on.stdout);
+}
+
+#[test]
+fn a_parent_whose_preload_fails_is_not_used_and_every_test_of_its_file_differs_with_preload() {
+    // One.php と Two.php は同じ名前のクラスを宣言する。単独での実行では別々の子が読み込むが、先読みでは
+    // 2つ目の読み込みが fatal error になる
+    let tests = "#[Test]\nfunction a_one(): void { require __DIR__ . '/../lib/One.php'; assert_eq(2, \\inc(1)); }\n\
+         #[Test]\nfunction b_two(): void { require __DIR__ . '/../lib/Two.php'; \\inc(1); assert_true(true); }\n\
+         #[Test]\n#[Skip('理由')]\nfunction c_skipped(): void { assert_true(true); }\n";
+    let lib = [
+        ("One.php", "<?php\nclass Same {}\n"),
+        ("Two.php", "<?php\nclass Same {}\n"),
+    ];
+    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
+    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(on.code, off.code, "{}{}", on.stdout, on.stderr);
+    assert_eq!(
+        differing(&on),
+        vec!["T\\Pre\\a_one".to_owned(), "T\\Pre\\b_two".to_owned()],
+        "{}{}",
+        on.stdout,
+        on.stderr
+    );
+    assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
+}

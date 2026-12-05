@@ -628,6 +628,9 @@ final class Worker
                 case 'fork':
                     self::fork($message);
                     break;
+                case 'preload':
+                    self::preload($message['files']);
+                    break;
                 case 'quit':
                     Cycles::outside('ワーカーが終わる前');
                     return false;
@@ -738,6 +741,8 @@ final class Worker
         self::$channel = Channel::open(self::$address, (string) $message['token'], self::$spin);
         $own = self::$channel;
         Output::rebind(self::$channel);
+        // 親が読み込み済みのファイル(子が読み込んだファイルを返すときに除く)
+        $inherited = $message['included'] ? get_included_files() : [];
         Coverage::mutant((int) $message['mutant']);
         if ($message['record']) {
             // 単独での実行の子: テストごとに、実行した mutant の演算子を結果に入れる
@@ -762,8 +767,57 @@ final class Worker
             // 子の終わりにデストラクタが動かないので、省いた回収を、最後に実行したテストの後に行う
             TestFunction::collectPending(self::$channel, 'collected');
         }
+        if ($message['included']) {
+            self::$channel->send(['type' => 'included', 'files' => array_values(array_diff(get_included_files(), $inherited))]);
+        }
         self::$channel->send(['type' => 'done']);
         exit_now(0);
+    }
+
+    /**
+     * `ptest mutate` の先読み: テストファイルを読み込んだ親が、`$files`(パスと、読み込む前に宣言済みになって
+     * いる必要がある名前)のうち、まだ読み込んでいないものを、必要な名前が全て宣言済みになったものから順に
+     * 読み込む。宣言済みかどうかは、オートローダーを起こさずに調べる。進まなくなったら、残りは読み込まない。
+     * 例外を受け取ったら、そこでやめて `preload_failed` を返す(同じ名前の宣言などの fatal error では、php が
+     * 終わる)。warning、notice、deprecation は失敗にせず、出力もしない。
+     *
+     * @param list<array{path: string, needs: list<string>}> $files
+     */
+    private static function preload(array $files): void
+    {
+        $loaded = array_flip(get_included_files());
+        $pending = [];
+        foreach ($files as $file) {
+            if (!isset($loaded[$file['path']])) {
+                $pending[] = $file;
+            }
+        }
+        set_error_handler(static fn (): bool => true);
+        try {
+            do {
+                $progress = false;
+                foreach ($pending as $index => $file) {
+                    foreach ($file['needs'] as $name) {
+                        if (!class_exists($name, false) && !interface_exists($name, false) && !trait_exists($name, false)) {
+                            continue 2;
+                        }
+                    }
+                    unset($pending[$index]);
+                    $progress = true;
+                    try {
+                        (static function (string $path): void {
+                            include_once $path;
+                        })($file['path']);
+                    } catch (\Throwable $error) {
+                        self::$channel->send(['type' => 'preload_failed', 'message' => "{$file['path']}: " . get_class($error) . ': ' . $error->getMessage()]);
+                        return;
+                    }
+                }
+            } while ($progress);
+        } finally {
+            restore_error_handler();
+        }
+        self::$channel->send(['type' => 'preloaded']);
     }
 
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */

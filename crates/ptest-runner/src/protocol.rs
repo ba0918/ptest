@@ -41,6 +41,9 @@ pub enum Command {
     },
     /// fork した子を回収する(`Forked` の後に1回送る)。返事は `Reaped` か `WaitFailed`。
     Reap,
+    /// `ptest mutate` の親(テストファイルを読み込んだ後)に、宣言だけのファイルを先読みさせる。返事は
+    /// `Preloaded` か `PreloadFailed`。
+    Preload(Vec<PreloadFile>),
     /// 終了する。
     Quit,
 }
@@ -49,8 +52,14 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildRequest {
     /// テスト1件の子。`record` なら、結果に、そのテストが実行した mutant の演算子を入れる
-    /// ([`CaseResult::operators`]。単独での実行の子)。
-    Single { request: TestRequest, record: bool },
+    /// ([`CaseResult::operators`]。単独での実行の子)。`included` なら、`Done` の前に、子が読み込んだ
+    /// ファイル(fork した時点で親が読み込み済みだったものを除く)を `Included` で返す(先読みを有効にした
+    /// 実行の、単独での実行の子)。
+    Single {
+        request: TestRequest,
+        record: bool,
+        included: bool,
+    },
     /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
     /// 求める結果を返したら、残りを実行しない。省いた循環参照の回収が残っていれば、最後のテストの後に行い、
     /// その結果を `Collected` で返してから `Done` を返す。`isolated` なら、`#[Isolated]` のテスト関数だけの
@@ -59,6 +68,14 @@ pub enum ChildRequest {
         requests: Vec<TestRequest>,
         isolated: bool,
     },
+}
+
+/// 先読みするファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreloadFile {
+    pub path: PathBuf,
+    /// 読み込む前に宣言済みになっている必要がある、クラス・インターフェース・トレイトの完全修飾名。
+    pub needs: Vec<String>,
 }
 
 /// 実行するテスト関数1つ。
@@ -148,12 +165,20 @@ impl Command {
                 mutant,
                 child,
             } => {
-                let (requests, unit, record, isolated) = match child {
-                    ChildRequest::Single { request, record } => {
-                        (std::slice::from_ref(request), false, *record, false)
-                    }
+                let (requests, unit, record, included, isolated) = match child {
+                    ChildRequest::Single {
+                        request,
+                        record,
+                        included,
+                    } => (
+                        std::slice::from_ref(request),
+                        false,
+                        *record,
+                        *included,
+                        false,
+                    ),
                     ChildRequest::FileUnit { requests, isolated } => {
-                        (requests.as_slice(), true, false, *isolated)
+                        (requests.as_slice(), true, false, false, *isolated)
                     }
                 };
                 Value::map(vec![
@@ -174,10 +199,31 @@ impl Command {
                     ),
                     ("unit", Value::Bool(unit)),
                     ("record", Value::Bool(record)),
+                    ("included", Value::Bool(included)),
                     ("isolated", Value::Bool(isolated)),
                 ])
             }
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
+            Command::Preload(files) => Value::map(vec![
+                ("type", Value::str("preload")),
+                (
+                    "files",
+                    Value::list(
+                        files
+                            .iter()
+                            .map(|file| {
+                                Value::map(vec![
+                                    ("path", path_value(&file.path)),
+                                    (
+                                        "needs",
+                                        Value::list(file.needs.iter().map(Value::str).collect()),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
@@ -315,6 +361,13 @@ pub enum Reply {
     },
     /// 子を回収できなかった。
     WaitFailed { errno: i64 },
+    /// `ptest mutate` の単独での実行の子が読み込んだファイル(fork した時点で親が読み込み済みだったものを
+    /// 除く)。
+    Included { files: Vec<Vec<u8>> },
+    /// 親が先読みを終えた。
+    Preloaded,
+    /// 親が先読みの途中で例外を受け取った。`message` はその説明。親は、この後に fork しない。
+    PreloadFailed { message: Vec<u8> },
 }
 
 /// テスト1件の結果。
@@ -679,6 +732,22 @@ impl Reply {
                 message: bytes(value, "message")?,
             }),
             b"unrecoverable" => Ok(Reply::Unrecoverable {
+                message: bytes(value, "message")?,
+            }),
+            b"included" => Ok(Reply::Included {
+                files: value
+                    .get("files")
+                    .and_then(Value::items)
+                    .ok_or_else(|| invalid("files"))?
+                    .map(|file| {
+                        file.as_bytes()
+                            .map(<[u8]>::to_vec)
+                            .ok_or_else(|| invalid("files"))
+                    })
+                    .collect::<Result<_, _>>()?,
+            }),
+            b"preloaded" => Ok(Reply::Preloaded),
+            b"preload_failed" => Ok(Reply::PreloadFailed {
                 message: bytes(value, "message")?,
             }),
             b"switch_failed" => Ok(Reply::SwitchFailed {
