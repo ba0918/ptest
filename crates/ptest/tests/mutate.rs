@@ -2666,3 +2666,19 @@ fn a_collection_skipped_in_a_file_unit_child_is_made_at_its_end_and_counts_for_i
         run.stderr
     );
 }
+
+#[test]
+fn a_connection_the_bootstrap_leaves_open_only_in_a_parent_running_mutants_stops_the_run() {
+    let server = Server::new();
+    // 準備ファイルは、2回目に読み込まれたとき(mutant の実行の親)だけ接続を開いたままにする
+    let project = adding_project().file(
+        "tests/bootstrap.php",
+        &format!(
+            "<?php\nrequire __DIR__ . '/../src/math.php';\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads === 2) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}\n",
+            server.address()
+        ),
+    );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    run.assert_error("connection");
+    assert!(run.mutants().is_empty(), "{}", run.stdout);
+}

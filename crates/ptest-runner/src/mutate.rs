@@ -610,14 +610,44 @@ fn in_threads(
     Ok(spawned)
 }
 
-/// 親を起動し、準備ファイルとテストファイル `file` を読み込ませる。読み込みに失敗したら、その失敗を返す。
-/// 続けられなければ実行を中止して `None`。
+/// 親を起動し、準備ファイルとテストファイル `file` を読み込ませ、最初の fork の前に、読み込みが開いたまま
+/// 残した接続を調べる([`check_connections`])。読み込みに失敗したら、その失敗を返す。続けられなければ実行を
+/// 中止して `None`。
 fn start_parent(
     shared: &Shared<'_>,
     number: usize,
     file: usize,
 ) -> Option<Result<Worker, Failure>> {
-    Some(start_counting(shared, number, file)?.map(|(worker, _)| worker))
+    let (mut worker, counts) = match start_counting(shared, number, file)? {
+        Ok(started) => started,
+        Err(failure) => return Some(Err(failure)),
+    };
+    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
+    worker.set_deadline(Instant::now().checked_add(timeout));
+    let loaded = exchange(&mut worker, &Command::Sockets);
+    worker.set_deadline(None);
+    let loaded = match loaded {
+        Ok(Reply::Sockets { count }) => count,
+        Ok(reply) => {
+            shared.abort(internal(format!(
+                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+            )));
+            worker.kill();
+            return None;
+        }
+        Err(error) => {
+            shared.abort(worker_problem(number, &error));
+            return None;
+        }
+    };
+    let sockets = counts
+        .zip(loaded)
+        .map(|([before, booted], loaded)| [before, booted, loaded]);
+    if !check_connections(shared, file, sockets) {
+        worker.kill();
+        return None;
+    }
+    Some(Ok(worker))
 }
 
 /// 起動した親と、準備ファイルの読み込みの前と後に開いていたソケットの数(調べられなければ `None`)。
