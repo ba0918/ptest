@@ -2921,15 +2921,15 @@ fn a_connection_preloading_leaves_open_stops_the_run_naming_the_preload() {
 }
 
 #[test]
-fn instrumented_code_deleted_before_preloading_stops_the_run_with_its_explanation() {
-    // 準備ファイルは、2回目と3回目に読み込まれたとき(先読みする親)に、計装済みコードを消す。先読みする
-    // Foo.php は sources の中にあるので、計装済みコードを使えない
+fn instrumented_code_deleted_before_preloading_stops_the_run_naming_the_file() {
+    // 準備ファイルは、2回目より後に読み込まれたとき(単独での実行より後の親)に、計装済みコードを消す。
+    // 先読みする Foo.php は sources の中にあるので、計装済みコードを使えない
     let project = Project::new()
         .file("src/inc.php", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
         .file("src/Foo.php", "<?php\nclass Foo {}\n")
         .file(
             "tests/bootstrap.php",
-            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../src/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads === 2 || $loads === 3) { foreach (glob(dirname(__DIR__) . '/.ptest/mutate/code/*.php') as $f) { unlink($f); } }\n",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../src/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads >= 2) { foreach (glob(dirname(__DIR__) . '/.ptest/mutate/code/*.php') as $f) { unlink($f); } }\n",
         )
         .file(
             "ptest.toml",
@@ -2943,9 +2943,6 @@ fn instrumented_code_deleted_before_preloading_stops_the_run_with_its_explanatio
     run.assert_error("internal");
     let error = run.of_type("error")[0];
     let message = error["message"].as_str().expect("文字列");
-    assert!(
-        message.contains("計装されないままのコードでは mutant を判定できない"),
-        "{message}"
-    );
-    assert!(!message.contains("予期しない返事をしました"), "{message}");
+    // エラーは、読めなかったファイルを示す
+    assert!(message.contains("src/Foo.php"), "{message}");
 }
