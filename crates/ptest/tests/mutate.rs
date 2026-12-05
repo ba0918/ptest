@@ -2892,4 +2892,6 @@ fn a_parent_whose_preload_fails_is_not_used_and_every_test_of_its_file_differs_w
         on.stderr
     );
     assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
+    // 先読みの fatal error の文は、利用者の標準エラー出力に出さない
+    assert!(!on.stderr.contains("Fatal"), "{}", on.stderr);
 }

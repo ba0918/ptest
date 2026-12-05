@@ -779,7 +779,8 @@ final class Worker
      * いる必要がある名前)のうち、まだ読み込んでいないものを、必要な名前が全て宣言済みになったものから順に
      * 読み込む。宣言済みかどうかは、オートローダーを起こさずに調べる。進まなくなったら、残りは読み込まない。
      * 例外を受け取ったら、そこでやめて `preload_failed` を返す(同じ名前の宣言などの fatal error では、php が
-     * 終わる)。warning、notice、deprecation は失敗にせず、出力もしない。
+     * 終わる)。warning、notice、deprecation は失敗にせず、出力もしない。fatal error の文も出力しない(本体は
+     * その親を使わずに続けるので、利用者に見せる失敗ではない)。
      *
      * @param list<array{path: string, needs: list<string>}> $files
      */
@@ -793,6 +794,9 @@ final class Worker
             }
         }
         set_error_handler(static fn (): bool => true);
+        // fatal error は set_error_handler() に届かず、php が表示と記録をしてから終わる
+        $display = ini_set('display_errors', '0');
+        $log = ini_set('log_errors', '0');
         try {
             do {
                 $progress = false;
@@ -815,6 +819,12 @@ final class Worker
                 }
             } while ($progress);
         } finally {
+            if ($display !== false) {
+                ini_set('display_errors', $display);
+            }
+            if ($log !== false) {
+                ini_set('log_errors', $log);
+            }
             restore_error_handler();
         }
         self::$channel->send(['type' => 'preloaded']);
