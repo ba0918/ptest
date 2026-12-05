@@ -475,6 +475,7 @@ impl MutateOutput<'_> {
                 .collect(),
             tests_total: outcome.tests.len(),
             also_in_load: outcome.also_in_load,
+            unexecuted: outcome.unexecuted,
             killed_by: outcome.killed_by.as_ref().map(|(id, _)| id.clone()),
             killed_kind: outcome.killed_by.as_ref().map(|(_, kind)| *kind),
         };

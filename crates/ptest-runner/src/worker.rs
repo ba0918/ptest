@@ -509,8 +509,8 @@ impl Worker {
     }
 
     /// `ptest mutate` の親に、テスト1件を実行する子を fork させ、mutant `mutant`(0 なら無し)を有効にして
-    /// `request` を実行させる。子の返事は、子が `listener` に開く自分の接続で受け取る。指示を送ってから
-    /// `limit` を過ぎても子が終わりを返さなければ、本体が子を止める。子が終わった後に、親に回収させる
+    /// `request` を実行させる。`record` なら、結果に、実行した mutant の演算子を入れさせる。子の返事は、子が
+    /// `listener` に開く自分の接続で受け取る。指示を送ってから `limit` を過ぎても子が終わりを返さなければ、本体が子を止める。子が終わった後に、親に回収させる
     /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。親が fork と回収の
     /// 返事をそれぞれ `answer` までに返さなければ、親を止め、親とのやり取りが続けられないものとして扱う。
     pub fn fork_run(
@@ -518,6 +518,7 @@ impl Worker {
         listener: &Listener,
         mutant: u64,
         request: &TestRequest,
+        record: bool,
         limit: Duration,
         answer: Duration,
     ) -> Result<ForkRun, ForkError> {
@@ -529,6 +530,7 @@ impl Worker {
             token,
             mutant,
             request: request.clone(),
+            record,
         })
         .map_err(ForkError::Worker)?;
         let pid = match self.answer_within(answer).map_err(ForkError::Worker)? {

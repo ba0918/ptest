@@ -915,6 +915,7 @@ impl Driver<'_> {
                         handler: None,
                         deferred: false,
                         hits: Vec::new(),
+                        operators: None,
                     },
                 );
             }
@@ -1232,6 +1233,7 @@ impl Driver<'_> {
                         handler: None,
                         deferred: false,
                         hits: Vec::new(),
+                        operators: None,
                     },
                 );
             }

@@ -76,6 +76,8 @@ pub struct MutantOutcome {
     pub also_in_load: bool,
     /// killed のとき、失敗したテストの ID と失敗の種別。
     pub killed_by: Option<(String, &'static str)>,
+    /// mutant のテストが1件も無いので、実行せずに survived にしたか。
+    pub unexecuted: bool,
 }
 
 /// 結果の受け取り手。分かった順に呼ばれる。
@@ -114,6 +116,8 @@ struct Alone {
     hits: Option<Vec<u32>>,
     /// fork を指示してから結果を受け取るまでの時間。
     elapsed: Duration,
+    /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
+    operators: Option<Vec<u64>>,
 }
 
 /// 作業のスレッドから、本体のスレッドへ届けるもの。
@@ -303,9 +307,22 @@ pub fn run(
             .copied()
             .filter(|&i| alone[i].passed)
             .collect();
+        // mutant のテスト: 単独での実行で、その mutant の演算子を実行したもの
+        let mut units = Vec::new();
+        for &i in &passing {
+            let Some(operators) = &alone[i].operators else {
+                return Err(internal(format!(
+                    "単独で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
+                    alone[i].unit.id
+                )));
+            };
+            if operators.binary_search(&chosen.number).is_ok() {
+                units.push(i);
+            }
+        }
         let also_in_load = load_hits.contains(&key);
         let status = if !passing.is_empty() {
-            None
+            units.is_empty().then_some(MutantStatus::Survived)
         } else if !covering.is_empty() {
             Some(MutantStatus::ExcludedTests)
         } else if also_in_load {
@@ -320,13 +337,14 @@ pub fn run(
                 tests,
                 also_in_load: status != MutantStatus::NoTests && also_in_load,
                 killed_by: None,
+                unexecuted: status == MutantStatus::Survived,
             })),
             None => judged.push(Judged {
                 chosen: index,
                 number: chosen.number,
                 tests,
                 also_in_load,
-                units: passing,
+                units,
                 verdict: Mutex::new(Verdict::Pending),
             }),
         }
@@ -404,6 +422,7 @@ pub fn run(
             tests: mutant.tests,
             also_in_load: mutant.also_in_load,
             killed_by,
+            unexecuted: false,
         }));
     }
     Ok(MutateSummary {
@@ -412,7 +431,7 @@ pub fn run(
     })
 }
 
-/// `mutant` の行を通る、単独で成功したテストのうち、テストファイル `file` のもの。
+/// `mutant` の mutant のテストのうち、テストファイル `file` のもの。
 fn units_in(mutant: &Judged, alone: &[Alone], file: usize) -> Vec<usize> {
     mutant
         .units
@@ -428,7 +447,7 @@ struct Judged {
     number: u64,
     tests: Vec<String>,
     also_in_load: bool,
-    /// その行を通る、単独で成功したテスト([`Alone`] の位置)。
+    /// mutant のテスト: その行を通り、単独で成功し、その mutant の演算子を実行したテスト([`Alone`] の位置)。
     units: Vec<usize>,
     verdict: Mutex<Verdict>,
 }
@@ -765,7 +784,7 @@ fn alone_file(
                     id: test.id.clone(),
                     cases: CasesRequest::Provide(function.clone()),
                 };
-                let ran = fork(shared, &mut parent, number, file, &unit, 0, timeout)?;
+                let ran = fork(shared, &mut parent, number, file, &unit, 0, true, timeout)?;
                 restart_if_connected(shared, &mut parent, number, file, &ran)?;
                 let labels = ran.replies.iter().find_map(|reply| match reply {
                     Reply::Cases { labels } => Some(labels.clone()),
@@ -812,7 +831,7 @@ fn alone_file(
                 parent.kill();
                 return None;
             }
-            let ran = fork(shared, &mut parent, number, file, &unit, 0, timeout)?;
+            let ran = fork(shared, &mut parent, number, file, &unit, 0, true, timeout)?;
             restart_if_connected(shared, &mut parent, number, file, &ran)?;
             let result = verdict_of(&ran, timeout);
             let passed = result.failures.is_empty();
@@ -820,6 +839,10 @@ fn alone_file(
                 let mut hits = result.hits.clone();
                 hits.sort_unstable();
                 hits
+            });
+            let operators = result.operators.clone().map(|mut operators| {
+                operators.sort_unstable();
+                operators
             });
             if !passed {
                 send_failed(shared, events, &unit, number, &result);
@@ -829,6 +852,7 @@ fn alone_file(
                 passed,
                 hits,
                 elapsed: ran.elapsed,
+                operators,
             });
         }
     }
@@ -1008,6 +1032,7 @@ fn failed_result(failure: Failure, output: Vec<u8>) -> CaseResult {
         handler: None,
         deferred: false,
         hits: Vec::new(),
+        operators: None,
     }
 }
 
@@ -1085,8 +1110,9 @@ fn duration_text(limit: Duration) -> String {
     }
 }
 
-/// 親に子を fork させて `unit` を実行させる。親が止まったら、新しい親で1回だけやり直す。続けられなければ、
-/// 実行を中止して `None`。
+/// 親に子を fork させて `unit` を実行させる(`record` なら、実行した mutant の演算子も返させる)。親が
+/// 止まったら、新しい親で1回だけやり直す。続けられなければ、実行を中止して `None`。
+#[allow(clippy::too_many_arguments)]
 fn fork(
     shared: &Shared<'_>,
     parent: &mut Worker,
@@ -1094,6 +1120,7 @@ fn fork(
     file: usize,
     unit: &Unit,
     mutant: u64,
+    record: bool,
     limit: Duration,
 ) -> Option<ForkRun> {
     let run_file = &shared.files[unit.file];
@@ -1109,7 +1136,7 @@ fn fork(
     let answer = Duration::from_secs(shared.options.config.timeout_secs.get());
     let mut retried = false;
     loop {
-        match parent.fork_run(&shared.listener, mutant, &request, limit, answer) {
+        match parent.fork_run(&shared.listener, mutant, &request, record, limit, answer) {
             Ok(ran) => {
                 if let Some(message) = unavailable_in_child(shared, &ran) {
                     shared.abort(unavailable_problem(&shared.paths, &message));
@@ -1262,6 +1289,7 @@ fn run_mutants(
                 file,
                 &alone[u].unit,
                 mutant.number,
+                false,
                 limit,
             ) else {
                 return;

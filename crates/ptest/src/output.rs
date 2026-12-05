@@ -444,6 +444,8 @@ pub struct MutantLine {
     pub tests: Vec<String>,
     pub tests_total: usize,
     pub also_in_load: bool,
+    /// mutant のテストが1件も無いので、実行せずに survived にしたか。
+    pub unexecuted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -490,6 +492,9 @@ pub fn mutant_text(mutant: &MutantLine) -> String {
     }
     if mutant.also_in_load {
         text.push_str(", also run while loading");
+    }
+    if mutant.unexecuted {
+        text.push_str(", not run (no test ran its operator alone)");
     }
     if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
         text.push_str(&format!(", killed by {by} ({kind})"));

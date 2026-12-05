@@ -2402,3 +2402,36 @@ fn allow_inherited_connections_that_is_not_a_boolean_is_a_config_error() {
         .mutate(&[])
         .assert_error("config");
 }
+
+/// `if ($x > 10 && $y * 2 > 100)` を持つ関数。
+const GUARD: &str = "<?php\nfunction guard($x, $y) {\n    if ($x > 10 && $y * 2 > 100) {\n        return true;\n    }\n    return false;\n}\n";
+
+#[test]
+fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_tests() {
+    let project = source_project("guard", GUARD).tests(
+        "Guard",
+        "#[Test]\nfunction small(): void { assert_false(\\guard(1, 1)); }\n",
+    );
+    let run = project.mutate(&["src/guard.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    let times = mutants
+        .iter()
+        .find(|m| m["original"] == "$y * 2")
+        .expect("* の mutant");
+    assert_eq!(times["status"], "survived", "{times}");
+    assert_eq!(times["unexecuted"], true, "{times}");
+    let compared: Vec<&&Value> = mutants
+        .iter()
+        .filter(|m| m["original"] == "$x > 10")
+        .collect();
+    assert!(!compared.is_empty(), "{}", run.stdout);
+    for mutant in compared {
+        assert_eq!(mutant["unexecuted"], false, "{mutant}");
+    }
+    assert!(
+        mutants.iter().all(|m| m["status"] != "no_tests"),
+        "{}",
+        run.stdout
+    );
+}

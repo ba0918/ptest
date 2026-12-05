@@ -737,6 +737,11 @@ final class Worker
         $own = self::$channel;
         Output::rebind(self::$channel);
         Coverage::mutant((int) $message['mutant']);
+        if ($message['record']) {
+            // 単独での実行の子: テストごとに、実行した mutant の演算子を結果に入れる
+            Coverage::record();
+            TestFunction::$operators = true;
+        }
         (new TestFunction($message))->run(self::$channel);
         self::$channel->send(['type' => 'done']);
         exit_now(0);
@@ -1211,6 +1216,12 @@ final class TestFunction
      */
     public static bool $failFast = false;
 
+    /**
+     * 結果に、そのテスト(前準備、本体、片付け)が実行した mutant の演算子の番号を入れるか(`ptest mutate` の
+     * 単独での実行の子)。区間は通過記録と同じにする。
+     */
+    public static bool $operators = false;
+
     /** 最後に送った組の結果が、失敗だったか。 */
     private bool $failed = false;
 
@@ -1648,7 +1659,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>} $outcome
      * @return array<string, mixed>
      */
     private function result(?int $case, array $outcome): array
@@ -1664,6 +1675,9 @@ final class TestFunction
         ];
         if (Cycles::pending()) {
             $result['deferred'] = true;
+        }
+        if (isset($outcome['operators'])) {
+            $result['operators'] = $outcome['operators'];
         }
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
@@ -1758,13 +1772,17 @@ final class TestFunction
      * 出力は、開始の区切りと終わりの区切りの間に、ワーカーの標準出力に書かれる。
      *
      * @param list<mixed> $arguments
-     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true}
+     * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>}
      */
     private function execute(array &$arguments, ?int $case): array
     {
         if (Worker::$coverage) {
             // テストの外(テストファイルの読み込み、組の値を作る処理など)で通った行は、どのテストにも入れない
             Hits::clear();
+        }
+        if (self::$operators) {
+            // テストの外で実行した演算子は、どのテストにも入れない
+            Coverage::operators();
         }
         Output::begin();
         $start = hrtime(true);
@@ -1858,6 +1876,9 @@ final class TestFunction
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;
+        }
+        if (self::$operators) {
+            $outcome['operators'] = Coverage::operators();
         }
         return $outcome;
     }

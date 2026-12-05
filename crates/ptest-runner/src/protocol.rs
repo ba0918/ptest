@@ -38,6 +38,9 @@ pub enum Command {
         token: String,
         mutant: u64,
         request: TestRequest,
+        /// 単独での実行の子か。そうなら、結果に、そのテストが実行した mutant の演算子を入れる
+        /// ([`CaseResult::operators`])。
+        record: bool,
     },
     /// fork した子を回収する(`Forked` の後に1回送る)。返事は `Reaped` か `WaitFailed`。
     Reap,
@@ -139,6 +142,7 @@ impl Command {
                 token,
                 mutant,
                 request,
+                record,
             } => Value::map(vec![
                 ("type", Value::str("fork")),
                 ("token", Value::str(token)),
@@ -156,6 +160,7 @@ impl Command {
                     request.throws.as_ref().map_or(Value::Null, Value::str),
                 ),
                 ("cases", cases_value(&request.cases)),
+                ("record", Value::Bool(*record)),
             ]),
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
@@ -300,6 +305,9 @@ pub struct CaseResult {
     pub deferred: bool,
     /// `--coverage` の実行で、テスト1件の間に通った行の、通過記録のキー。
     pub hits: Vec<u32>,
+    /// `ptest mutate` の単独での実行の子で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
+    /// 記録していない結果では `None`。
+    pub operators: Option<Vec<u64>>,
 }
 
 /// 失敗の種別。
@@ -580,6 +588,20 @@ impl Reply {
                         Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,
                     },
                     hits: hits(value)?,
+                    operators: match value.get("operators") {
+                        None => None,
+                        Some(numbers) => Some(
+                            numbers
+                                .items()
+                                .ok_or_else(|| invalid("operators"))?
+                                .map(|n| {
+                                    n.as_int()
+                                        .and_then(|n| u64::try_from(n).ok())
+                                        .ok_or_else(|| invalid("operators"))
+                                })
+                                .collect::<Result<_, _>>()?,
+                        ),
+                    },
                 }))
             }
             b"done" => Ok(Reply::Done),
@@ -959,6 +981,37 @@ mod tests {
         assert_eq!(with.hits, vec![1, 300, 70_000, u32::MAX]);
         assert!(without.hits.is_empty());
         assert!(Reply::from_value(&broken).is_err());
+    }
+
+    #[test]
+    fn operators_of_a_result_are_read_when_recorded() {
+        let with = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("operators", Value::list(vec![Value::Int(3), Value::Int(1)])),
+            ],
+        );
+        let without = result_value(Vec::new(), vec![("restart", Value::Bool(false))]);
+        let empty = result_value(
+            Vec::new(),
+            vec![
+                ("restart", Value::Bool(false)),
+                ("operators", Value::list(Vec::new())),
+            ],
+        );
+
+        let (Reply::Result(with), Reply::Result(without), Reply::Result(empty)) = (
+            Reply::from_value(&with).unwrap(),
+            Reply::from_value(&without).unwrap(),
+            Reply::from_value(&empty).unwrap(),
+        ) else {
+            panic!();
+        };
+
+        assert_eq!(with.operators, Some(vec![3, 1]));
+        assert_eq!(without.operators, None);
+        assert_eq!(empty.operators, Some(Vec::new()));
     }
 
     #[test]
