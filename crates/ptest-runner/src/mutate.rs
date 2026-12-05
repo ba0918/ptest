@@ -191,7 +191,7 @@ struct Shared<'a> {
     included: Mutex<BTreeSet<Vec<u8>>>,
     /// 先読みするファイル(単独での実行の後に決まる)。
     preload: OnceLock<Vec<PreloadFile>>,
-    /// 起動し直した親が先読みできなかったテストファイル。
+    /// 起動し直した親か、mutant の実行の親が先読みできなかったテストファイル。
     unpreloadable: Mutex<HashSet<usize>>,
 }
 
@@ -238,7 +238,15 @@ impl Shared<'_> {
         });
     }
 
-    /// テストファイル `file` の、起動し直した親が先読みできなかったか。
+    /// テストファイル `file` の親が先読みできなかったことを覚える。
+    fn mark_unpreloadable(&self, file: usize) {
+        self.unpreloadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(file);
+    }
+
+    /// テストファイル `file` の、起動し直した親か mutant の実行の親が先読みできなかったか。
     fn unpreloadable(&self, file: usize) -> bool {
         self.unpreloadable
             .lock()
@@ -1173,11 +1181,7 @@ fn restart_parent(
 ) -> Option<Result<Worker, Failure>> {
     match start_parent(shared, number, file, preloaded)? {
         Err(_) if preloaded => {
-            shared
-                .unpreloadable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(file);
+            shared.mark_unpreloadable(file);
             start_parent(shared, number, file, false)
         }
         started => Some(started),
@@ -1776,6 +1780,10 @@ fn run_mutants(
         }
     }
     parents.quit(shared);
+    // 先読みする親を使えなかったファイルのテストは、事前の実行と同じく、先読みを使わないテストとして出す
+    if shared.unpreloadable(file) {
+        all_without_preload(shared, file, alone);
+    }
 }
 
 /// mutant の実行で、テストファイル1つについて持つ親: 先読みしない親と、先読みする親。同じ作業のスレッドが
@@ -1784,13 +1792,12 @@ fn run_mutants(
 struct Parents {
     plain: Option<Worker>,
     preloaded: Option<Worker>,
-    /// 先読みする親を起動できなかった(先読みしない親を使う)。
-    unpreloadable: bool,
 }
 
 impl Parents {
-    /// テストファイル `file` の親(`preload` なら先読みする親。起動できなければ先読みしない親)と、それが
-    /// 先読みした親か。まだなければ起動する。続けられなければ、実行を中止して `None`。
+    /// テストファイル `file` の親(`preload` なら先読みする親。起動できなければ、そのファイルを先読みできない
+    /// ものとして覚えて、先読みしない親)と、それが先読みした親か。まだなければ起動する。続けられなければ、
+    /// 実行を中止して `None`。
     fn get(
         &mut self,
         shared: &Shared<'_>,
@@ -1798,13 +1805,13 @@ impl Parents {
         file: usize,
         preload: bool,
     ) -> Option<(&mut Worker, bool)> {
-        let preload = preload && !shared.unpreloadable(file);
-        if preload && !self.unpreloadable && self.preloaded.is_none() {
+        if preload && !shared.unpreloadable(file) && self.preloaded.is_none() {
             match start_parent(shared, number, file, true)? {
                 Ok(worker) => self.preloaded = Some(worker),
-                Err(_) => self.unpreloadable = true,
+                Err(_) => shared.mark_unpreloadable(file),
             }
         }
+        let preload = preload && !shared.unpreloadable(file);
         if preload && let Some(worker) = self.preloaded.as_mut() {
             return Some((worker, true));
         }
