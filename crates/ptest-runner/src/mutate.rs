@@ -1193,13 +1193,15 @@ fn all_without_preload(shared: &Shared<'_>, file: usize, alone: &[Alone]) -> Vec
 
 /// 止まった親の代わりに、同じ種類(`preloaded` なら先読みする親)の親を起動する。先読みする親を起動できな
 /// ければ、そのテストファイルを先読みできないものとして覚えて、先読みしない親を起動する。続けられなければ
-/// 実行を中止して `None`。
+/// 実行を中止して `None`。先読みできないと分かったテストファイルでは、`preloaded` でも先読みしない親を
+/// 起動する(一度失敗した先読みが次に成功すると、先読みした親が、先読みしない親として使われるため)。
 fn restart_parent(
     shared: &Shared<'_>,
     number: usize,
     file: usize,
     preloaded: bool,
 ) -> Option<Result<Worker, Failure>> {
+    let preloaded = preloaded && !shared.unpreloadable(file);
     match start_parent(shared, number, file, preloaded)? {
         Err(_) if preloaded => {
             shared.mark_unpreloadable(file);
