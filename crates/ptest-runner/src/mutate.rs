@@ -683,7 +683,7 @@ fn start_parent(
         Err(failure) => return Some(Err(failure)),
     };
     let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    if preloaded && let Err(detail) = preload(shared, &mut worker, timeout) {
+    if preloaded && let Err(detail) = preload(shared, &mut worker, number, timeout)? {
         worker.kill();
         return Some(Err(simple_failure(
             FailureKind::Load,
@@ -717,17 +717,29 @@ fn start_parent(
     Some(Ok(worker))
 }
 
-/// テストファイルを読み込んだ親に、先読みさせる。例外、php の終了(同じ名前の宣言の fatal error など)、
-/// 上限時間 `timeout` の超過のどれでも、その説明を返す(その親は使わない)。
-fn preload(shared: &Shared<'_>, worker: &mut Worker, timeout: Duration) -> Result<(), String> {
+/// テストファイルを読み込んだ親 `number` に、先読みさせる。例外、php の終了(同じ名前の宣言の fatal error
+/// など)、上限時間 `timeout` の超過のどれかで失敗したら、その説明を返す(その親は使わない)。予期しない
+/// 返事か、親とのやり取りを続けられないなら、実行を中止して `None`。
+fn preload(
+    shared: &Shared<'_>,
+    worker: &mut Worker,
+    number: usize,
+    timeout: Duration,
+) -> Option<Result<(), String>> {
     let files = shared.preload.get().cloned().unwrap_or_default();
     worker.set_deadline(Instant::now().checked_add(timeout));
     let answer = exchange(worker, &Command::Preload(files));
     worker.set_deadline(None);
     let detail = match answer {
-        Ok(Reply::Preloaded) => return Ok(()),
+        Ok(Reply::Preloaded) => return Some(Ok(())),
         Ok(Reply::PreloadFailed { message }) => bytes_text(&shared.paths.relative_in(&message)),
-        Ok(reply) => format!("予期しない返事をしました({reply:?})"),
+        Ok(reply) => {
+            shared.abort(internal(format!(
+                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+            )));
+            worker.kill();
+            return None;
+        }
         Err(WorkerError::Exited { status, .. }) => format!(
             "php ワーカーが終わりました({})",
             status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
@@ -736,9 +748,12 @@ fn preload(shared: &Shared<'_>, worker: &mut Worker, timeout: Duration) -> Resul
             "上限時間({})を超えたので、php ワーカーを止めました",
             duration_text(timeout)
         ),
-        Err(error) => format!("{error:?}"),
+        Err(error) => {
+            shared.abort(worker_problem(number, &error));
+            return None;
+        }
     };
-    Err(detail)
+    Some(Err(detail))
 }
 
 /// 起動した親と、準備ファイルの読み込みの前と後に開いていたソケットの数(調べられなければ `None`)。
