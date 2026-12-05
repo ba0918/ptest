@@ -1512,9 +1512,16 @@ fn a_mutant_that_makes_the_child_die_is_killed_as_a_crash_without_running_parent
         "<?php\nrequire __DIR__ . '/../src/deep.php';\n\
          register_shutdown_function(function () { file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); });\n",
     )
+    // 上限は単独での実行の時間の 10倍 + 0.1 秒で、数ミリ秒のテストでは、メモリを使い切るまでの再帰
+    // (約 0.1 秒)と変わらない。1回目(単独での実行)だけ 0.2 秒眠って、上限を約 2 秒にする
     .tests(
         "Deep",
-        &format!("#[Test]\nfunction depth3(): void {{ {MARK_CHILD} assert_eq(3, \\depth(3)); }}\n"),
+        &format!(
+            "#[Test]\nfunction depth3(): void {{ {MARK_CHILD}\n\
+             $solo = getenv('MARKS') . '/solo';\n\
+             if (!file_exists($solo)) {{ touch($solo); usleep(200000); }}\n\
+             assert_eq(3, \\depth(3)); }}\n"
+        ),
     );
     let run = project.mutate(&["src/deep.php", "--verbose"]);
     let crashed = run
@@ -1633,8 +1640,9 @@ fn a_mutant_that_changes_the_keys_cases_from_returns_is_killed_as_a_data_failure
 
 #[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
-    // 1回目(単独での実行)は速く、2回目(ファイル単位の子)と3回目(その実行し直し)は上限より長く眠り、4回目
-    // (最後の実行し直しのファイル単位の子)は速い
+    // 1回目(単独での実行)は 0.2 秒眠り、2回目(ファイル単位の子)と3回目(その実行し直し)は上限より長く眠り、
+    // 4回目(最後の実行し直しのファイル単位の子)は速い。上限は単独での実行の時間の 10倍 + 0.1 秒なので、
+    // 1回目が数ミリ秒だと、速い4回目も負荷で上限を超え得る。1回目を眠らせて、上限を設定の 2 秒にする
     let project = source_project(
         "once",
         "<?php\nfunction once($n) {\n    return $n + 0;\n}\n",
@@ -1649,6 +1657,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
          $file = getenv('MARKS') . '/count';\n\
          $count = (int) @file_get_contents($file) + 1;\n\
          file_put_contents($file, (string) $count);\n\
+         if ($count === 1) { usleep(200000); }\n\
          if ($count === 2 || $count === 3) { sleep(3); }\n\
          assert_eq(4, \\once(4));\n}\n",
     );
