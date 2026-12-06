@@ -51,11 +51,13 @@ pub enum Command {
 /// `ptest mutate` の子に実行させるテスト。子は `requests` を順に実行し、テスト1件ごとに結果(有効な mutant の
 /// 演算子が実行された回数を含む)を返す。失敗した結果か、作り直しを求める結果を返したら、残りを実行しない。
 /// 省いた循環参照の回収が残っていれば、最後のテストの後に行い、その結果を `Collected` で返してから `Done` を
-/// 返す。`isolated` なら、`#[Isolated]` のテスト関数だけの子で、テストの境界の回収を省かない。
+/// 返す。`isolated` なら、`#[Isolated]` のテスト関数だけの子で、テストの境界の回収を省かない。`record` なら、
+/// 結果に、そのテストが実行した mutant の演算子を入れる(通過記録を取る実行の `#[Isolated]` のテスト)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildRequest {
     pub requests: Vec<TestRequest>,
     pub isolated: bool,
+    pub record: bool,
 }
 
 /// 実行するテスト関数1つ。
@@ -162,6 +164,7 @@ impl Command {
                     ),
                 ),
                 ("isolated", Value::Bool(child.isolated)),
+                ("record", Value::Bool(child.record)),
             ]),
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),

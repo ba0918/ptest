@@ -271,16 +271,25 @@ pub fn deprecation_line(deprecation: &Deprecation) -> String {
     serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
 }
 
-/// 失敗したテスト1件を、text 形式にする(末尾に改行を含む)。`ptest mutate` の2回目に失敗するテストでは、
-/// そのことを書く(原因は断定しない)。
-pub fn failed_test_text(outcome: &TestOutcome) -> String {
-    let mut text = match outcome.status {
-        Status::FailsWhenRepeated => format!(
-            "2回目に失敗: {}\n  mutant が無くても、親が1回実行した後の子の中で失敗しました\n",
-            outcome.id
-        ),
-        Status::Passed | Status::Failed | Status::Skipped => format!("失敗: {}\n", outcome.id),
+/// `ptest mutate` の2回目に失敗するテスト1件を、text 形式にする(末尾に改行を含む)。mutant が無くても子の中で
+/// 失敗したことを書き、原因は断定しない。`isolated` なら `#[Isolated]` のテスト(子の中での実行は2回目ではない)。
+pub fn repeated_test_text(outcome: &TestOutcome, isolated: bool) -> String {
+    let what = if isolated {
+        "mutant が無くても、子の中で失敗しました"
+    } else {
+        "mutant が無くても、親が1回実行した後の子の中で失敗しました"
     };
+    format!("2回目に失敗: {}\n  {what}\n", outcome.id) + &failure_details(outcome)
+}
+
+/// 失敗したテスト1件を、text 形式にする(末尾に改行を含む)。
+pub fn failed_test_text(outcome: &TestOutcome) -> String {
+    format!("失敗: {}\n", outcome.id) + &failure_details(outcome)
+}
+
+/// 失敗したテスト1件の、見出しの行の後ろ(表示名、場所、失敗の内容、出力)。
+fn failure_details(outcome: &TestOutcome) -> String {
+    let mut text = String::new();
     if outcome.name != outcome.id && !outcome.id.ends_with(&format!("\\{}", outcome.name)) {
         text.push_str(&format!("  表示名: {}\n", outcome.name));
     }

@@ -787,21 +787,72 @@ fn cleanup_runs_in_the_child_before_the_result_and_its_failure_is_reported() {
 
 #[test]
 fn an_isolated_test_runs_in_a_child_without_starting_a_new_process() {
-    let body = |isolated: &str| {
+    // 2つの #[Isolated] のテスト関数は、どちらも2件の mutant に届く(結果は検証しないので survived)
+    let project = source_project("twice", TWICE).tests(
+        "Iso",
+        "#[Test]\n#[Isolated]\nfunction one(): void { \\thrice(1); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction two(): void { \\thrice(2); assert_true(true); }\n\
+         #[Test]\nfunction three(): void { assert_true(true); }\n",
+    );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert!(
+        run.of_type("test").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["survived"], 2, "{}", run.stdout);
+    // テストを実行した親 1 つと、#[Isolated] のテストのあるファイルの、テストを実行していない親 1 つ
+    let loads = marks_named(&project, "bootstrap-").len();
+    assert!(loads <= 2, "{loads}");
+}
+
+#[test]
+fn a_test_and_an_isolated_test_of_one_file_both_pass_in_the_pass_record_run() {
+    let project = source_project("twice", TWICE).tests(
+        "Iso",
+        "final class Box { public static int $value = 0; }\n\
+         #[Test]\nfunction a_sets(): void { Box::$value = 5; assert_eq(4, \\twice(2)); }\n\
+         #[Test]\n#[Isolated]\nfunction b_initial(): void { assert_eq(0, Box::$value); }\n",
+    );
+    let run = project.mutate(&["src/twice.php"]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
+}
+
+#[test]
+fn ptest_worker_of_an_isolated_child_is_that_of_the_parent_its_file_was_dealt_to() {
+    let test = |name: &str| {
         format!(
-            "#[Test]{isolated}\nfunction one(): void {{ assert_true(true); }}\n#[Test]\nfunction two(): void {{ assert_true(true); }}\n"
+            "#[Test]\nfunction a_plain(): void {{ file_put_contents(getenv('MARKS') . '/plain-{name}-' . getenv('PTEST_WORKER'), ''); assert_true(true); }}\n\
+             #[Test]\n#[Isolated]\nfunction b_isolated(): void {{ file_put_contents(getenv('MARKS') . '/isolated-{name}-' . getenv('PTEST_WORKER'), ''); assert_true(true); }}\n"
         )
     };
-    let plain = marked_project().tests("Iso", &body(""));
-    let isolated = marked_project().tests("Iso", &body("\n#[Isolated]"));
-    let run = plain.mutate(&[]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    let run = isolated.mutate(&[]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(
-        marks_named(&plain, "bootstrap-").len(),
-        marks_named(&isolated, "bootstrap-").len()
+    let project = marked_project()
+        .tests("A", &test("A"))
+        .tests("B", &test("B"));
+    let run = project.mutate(&["--workers", "2"]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
     );
+    for name in ["A", "B"] {
+        let worker = |kind: &str| {
+            marks_named(&project, &format!("{kind}-{name}-"))
+                .iter()
+                .map(|m| m.rsplit('-').next().expect("番号").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(worker("plain").len(), 1);
+        assert_eq!(worker("plain"), worker("isolated"), "{name}");
+    }
 }
 
 #[test]
@@ -2778,24 +2829,38 @@ fn an_isolated_test_does_not_see_what_an_earlier_test_of_its_file_left_while_mut
          #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
     );
     let run = project.mutate(&["src/touch.php", "--verbose"]);
+    // #[Isolated] のテストは、通過記録を取る実行で成功して mutant のテストになり、mutant の実行でも、
+    // mutant なしでの実行でも、前のテストが入れた値を読まない
+    assert!(
+        run.of_type("test").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
     let mutants = run.mutants();
-    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
-    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
+    assert_eq!(mutants[0]["unexecuted"], false, "{}", run.stdout);
 }
 
 #[test]
-fn a_test_after_an_isolated_one_does_not_see_what_a_test_before_it_left_while_mutants_run() {
+fn a_test_after_an_isolated_one_does_not_see_what_the_isolated_test_left() {
     let project = touching_project(
-        "#[Test]\nfunction a_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
-         #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_true(true); }\n\
-         #[Test]\nfunction c_after(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
+        "#[Test]\n#[Isolated]\nfunction a_isolated_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
+         #[Test]\nfunction b_after(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
     );
     let run = project.mutate(&["src/touch.php", "--verbose"]);
+    assert!(
+        run.of_type("test").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
     let mutants = run.mutants();
-    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
-    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
 }
 
 #[test]

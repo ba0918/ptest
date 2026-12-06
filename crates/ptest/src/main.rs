@@ -404,11 +404,11 @@ impl MutateReporter for MutateOutput<'_> {
         write_all(&mut std::io::stdout().lock(), &text);
     }
 
-    fn repeated(&mut self, outcome: &TestOutcome) {
+    fn repeated(&mut self, outcome: &TestOutcome, isolated: bool) {
         self.summary.tests_fail_when_repeated += 1;
         let text = match self.format {
             Format::Jsonl => output::run_test_line(outcome) + "\n",
-            Format::Text => output::failed_test_text(outcome) + "\n",
+            Format::Text => output::repeated_test_text(outcome, isolated) + "\n",
         };
         write_all(&mut std::io::stdout().lock(), &text);
     }

@@ -540,9 +540,17 @@ impl Worker {
             other => return Err(ForkError::Unexpected(Box::new(other))),
         };
         let mut replies = Vec::new();
+        let mut arrivals = Vec::new();
         // 子が接続する前に終わったら、接続は届かない。上限まで待ったら、上限を過ぎたものとして扱う
         let talk = match expected.wait(&mut || Ok(Instant::now() >= deadline)) {
-            Ok(Some(stream)) => self.talk_to_child(stream, deadline, limits, &mut replies),
+            Ok(Some(stream)) => {
+                let mut received = Received {
+                    started,
+                    replies: &mut replies,
+                    arrivals: &mut arrivals,
+                };
+                self.talk_to_child(stream, deadline, limits, &mut received)
+            }
             Ok(None) => ChildTalk::TimedOut,
             Err(error) => {
                 kill_process(pid);
@@ -578,6 +586,7 @@ impl Worker {
         };
         Ok(ForkRun {
             replies,
+            arrivals,
             end,
             elapsed,
         })
@@ -591,7 +600,7 @@ impl Worker {
         reply
     }
 
-    /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `replies` に足す。
+    /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `received` に足す。
     /// `limits` が空でなければ、`Result` が届くたびに、`deadline` を、その時から次のテストの上限(`limits` の
     /// 次の要素。無ければ最後の要素)の後にする。
     fn talk_to_child(
@@ -599,7 +608,7 @@ impl Worker {
         stream: TcpStream,
         mut deadline: Instant,
         limits: &[Duration],
-        replies: &mut Vec<Reply>,
+        received: &mut Received<'_>,
     ) -> ChildTalk {
         let mut reader = BufReader::new(stream);
         let mut results = 0;
@@ -647,7 +656,8 @@ impl Worker {
                     deadline = Instant::now() + *next;
                 }
             }
-            replies.push(reply);
+            received.replies.push(reply);
+            received.arrivals.push(received.started.elapsed());
         }
     }
 
@@ -659,11 +669,20 @@ impl Worker {
     }
 }
 
+/// 子から受け取っている返事と、それぞれが届いた時(fork を指示してからの時間)。
+struct Received<'r> {
+    started: Instant,
+    replies: &'r mut Vec<Reply>,
+    arrivals: &'r mut Vec<Duration>,
+}
+
 /// [`Worker::fork_run`] で、子1つが実行した結果。
 #[derive(Debug)]
 pub struct ForkRun {
     /// 子が返した組の一覧、テストの結果、通知(届いた順)。
     pub replies: Vec<Reply>,
+    /// `replies` のそれぞれが届いた時(fork を指示してからの時間)。
+    pub arrivals: Vec<Duration>,
     pub end: ChildEnd,
     /// fork を指示してから、子が終わりを返すか、本体が止めるまでの時間。
     pub elapsed: Duration,

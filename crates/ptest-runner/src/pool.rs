@@ -475,6 +475,14 @@ pub trait ParentHooks {
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason>;
     /// テストファイル `file`(渡したファイルの位置)を読み込ませた後に行う。続けられなければ、その理由。
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason>;
+    /// `#[Isolated]` のテスト関数(ファイル `file` のテスト `test`)を、ワーカーの外で実行する。その間、ワーカー
+    /// は何もしない。返したもの(組の一覧と結果)を、起きた順に呼び出し側に渡す。続けられなければ、その理由。
+    fn isolated(
+        &self,
+        file: usize,
+        test: usize,
+        request: &TestRequest,
+    ) -> Result<Vec<Event>, StopReason>;
 }
 
 /// 準備ファイルを読み込ませたワーカーと、読み込ませたテストファイル。
@@ -957,7 +965,31 @@ impl Driver<'_> {
                 let request = match entry {
                     JobTest::Run(request) => request,
                     JobTest::Isolated(request) => {
-                        self.run_isolated(config, (index, &job.file), &job.tests, test, request)?;
+                        match self.parent {
+                            Some(parent) => {
+                                // ワーカーが出すのを待たせている結果は、別のプロセスの結果とは影響し合わない
+                                let held = self.held.borrow_mut().take();
+                                let running = Running {
+                                    file: index,
+                                    test,
+                                    case: None,
+                                };
+                                let events = parent
+                                    .isolated(index, test, request)
+                                    .map_err(|reason| self.stopped(Some(running), reason))?;
+                                for event in events {
+                                    self.event(event);
+                                }
+                                *self.held.borrow_mut() = held;
+                            }
+                            None => self.run_isolated(
+                                config,
+                                (index, &job.file),
+                                &job.tests,
+                                test,
+                                request,
+                            )?,
+                        }
                         continue;
                     }
                     JobTest::Skip => {

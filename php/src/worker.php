@@ -743,9 +743,12 @@ final class Worker
         $own = self::$channel;
         Output::rebind(self::$channel);
         Coverage::mutant((int) $message['mutant']);
-        // 通過記録を取る実行の親の子は、結果に演算子を入れる設定を受け継ぐので、外す(拡張は記録を続けるが、
-        // 読まれない)
-        TestFunction::$operators = false;
+        // 通過記録を取る実行の親の子は、結果に演算子を入れる設定を受け継ぐので、決め直す(拡張は記録を続けるが、
+        // 読まれない)。`record` は、通過記録を取る実行の `#[Isolated]` のテストの子
+        TestFunction::$operators = (bool) $message['record'];
+        if ($message['record']) {
+            Coverage::record();
+        }
         // テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
         TestFunction::$executed = true;
         if ($message['isolated']) {
