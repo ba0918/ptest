@@ -712,8 +712,15 @@ impl Driver<'_> {
                 Ok(Reply::Result(collected)) => {
                     result.failures.extend(collected.failures);
                     result.output.extend(collected.output);
-                    // 配るファイルが無くなったときの回収で通った行は、その回収を待っていたテストに入れる
+                    // 配るファイルが無くなったときの回収で通った行と実行した mutant の演算子は、その回収を
+                    // 待っていたテストに入れる
                     result.hits.extend(collected.hits);
+                    if let Some(operators) = collected.operators {
+                        result
+                            .operators
+                            .get_or_insert_with(Vec::new)
+                            .extend(operators);
+                    }
                     if collected.restart
                         && let Some(ended) = live.take()
                     {

@@ -1742,6 +1742,10 @@ final class TestFunction
         if (Worker::$coverage) {
             Hits::clear();
         }
+        if (self::$operators) {
+            // この回収で実行した演算子だけを、回収を待っていたテストに入れる
+            Coverage::operators();
+        }
         Output::begin();
         $test = Runtime::begin();
         $test->phase = Phase::Cleanup;
@@ -1755,7 +1759,7 @@ final class TestFunction
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage([self::unfinished()])]);
         }
         Output::finish();
-        $channel->send([
+        $result = [
             'type' => $type,
             'case' => null,
             'failures' => [...Cycles::takeSunk(), ...$test->failures],
@@ -1764,7 +1768,11 @@ final class TestFunction
             'handler' => null,
             // `--coverage` なら、送るときに通過記録を取り出す
             'hits' => Worker::$coverage ? true : '',
-        ]);
+        ];
+        if (self::$operators) {
+            $result['operators'] = Coverage::operators();
+        }
+        $channel->send($result);
     }
 
     /** 回収が決まった回数の中で終わらなかったことの説明。 */

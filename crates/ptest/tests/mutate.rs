@@ -3560,3 +3560,37 @@ fn a_destructor_left_while_collections_are_skipped_that_exits_in_the_last_collec
         run.stdout
     );
 }
+
+/// 境界の回収を省かせて(`PTEST_COLLECT_LIMITS=0:0:1`)、`--workers 1` で `src/twice.php` の mutant を実行する。
+/// 最後のテスト b_leaves は、デストラクタが `twice` の結果を検証する循環参照を残す(`twice` を呼ぶのは
+/// そのデストラクタだけ)。
+fn destructor_checking_run() -> Run {
+    let project = source_project("twice", TWICE).tests(
+        "A",
+        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { assert_eq(4, \\twice(2)); } }\n\
+         #[Test]\nfunction a_first(): void { assert_true(true); }\n\
+         #[Test]\nfunction b_leaves(): void { new Loop(); assert_true(true); }\n",
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args([
+            "mutate",
+            "--format",
+            "jsonl",
+            "src/twice.php",
+            "--workers",
+            "1",
+            "--verbose",
+        ])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    project.execute(command)
+}
+
+#[test]
+fn a_mutant_only_a_destructor_run_in_the_last_skipped_collection_reaches_is_run() {
+    let run = destructor_checking_run();
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["unexecuted"], false, "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["status"], "killed", "{}", run.stdout);
+    assert_eq!(twice["killed_by"], "T\\A\\b_leaves", "{}", run.stdout);
+}
