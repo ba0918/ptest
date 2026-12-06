@@ -3376,3 +3376,30 @@ fn a_cases_from_function_of_an_isolated_test_that_times_out_when_called_again_fa
     let run = project.mutate(&[]);
     assert_eq!(failure_kinds(&run), in_run, "{}{}", run.stdout, run.stderr);
 }
+
+#[test]
+fn a_file_that_loaded_and_failed_to_load_again_after_its_test_stopped_the_parent_is_loaded_in_the_restart()
+ {
+    // B は読み込みの間に A の関数を呼ぶ。b2 が親を止めると、新しいワーカーは A を読み込まずに B を読み込み直す
+    // ので失敗する。B は通過記録を取る実行で読み込めて、b1 が成功したので、起動し直した親は B を読み込む
+    let project = source_project("twice", TWICE)
+        .tests(
+            "A",
+            "function helper(): int { return 1; }\n#[Test]\nfunction a(): void { assert_true(true); }\n",
+        )
+        .tests(
+            "B",
+            "\\T\\A\\helper();\n\
+             #[Test]\nfunction b1(): void { assert_eq(4, \\twice(2)); }\n\
+             #[Test]\nfunction b2(): void { exit(3); }\n\
+             #[Test]\nfunction b3(): void { assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert!(
+        run.of_type("error").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+}

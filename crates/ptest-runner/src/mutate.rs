@@ -1338,6 +1338,7 @@ fn record_parent(
         number,
         before: Cell::new(None),
         causes: RefCell::new(Vec::new()),
+        loaded: RefCell::new(HashSet::new()),
         load_hits: RefCell::new(Vec::new()),
         cold: RefCell::new(HashMap::new()),
     };
@@ -1415,10 +1416,18 @@ fn record_parent(
         ..Restart::default()
     };
     // 途中でワーカーを取り替えた親は、原因を問わず、前のテストを実行していないので起動し直す。原因のテストは
-    // 実行せず、原因のファイルは読み込まない
+    // 実行しない。読み込みの失敗が原因のファイルは、1回も読み込めなかったものだけを読み込まない(読み込めて
+    // テストを実行したファイルは、そのテストの状態を残すために読み込む)
     let causes = recorder.causes.into_inner();
     if !causes.is_empty() {
-        exclude_causes(shared, &causes, &labels.borrow(), &mut restart);
+        let loaded = recorder.loaded.borrow();
+        exclude_causes(
+            shared,
+            &causes,
+            &labels.borrow(),
+            |file| !loaded.contains(&file),
+            &mut restart,
+        );
         if let Some(mut worker) = worker.take() {
             worker.kill();
         }
@@ -1434,12 +1443,13 @@ fn record_parent(
 }
 
 /// 親のワーカーを取り替えた原因 `causes` を、起動し直すときに除くものとして `restart` に足す: 原因のテストは
-/// 実行せず、読み込めなかったファイルは読み込まない。`labels` は、その実行で分かった `#[CasesFrom]` の組。
-/// 新しく除いたものがあれば true。
+/// 実行せず、読み込めなかったファイルのうち `left_out` が true のものは読み込まない。`labels` は、その実行で
+/// 分かった `#[CasesFrom]` の組。新しく除いたものがあれば true。
 fn exclude_causes(
     shared: &Shared<'_>,
     causes: &[Replacement],
     labels: &CasesLabels,
+    left_out: impl Fn(usize) -> bool,
     restart: &mut Restart,
 ) -> bool {
     let mut more = false;
@@ -1451,7 +1461,10 @@ fn exclude_causes(
                 let unit = recorded_unit(shared, *file, *test, *case, labels);
                 more |= restart.excluded.insert(unit.id);
             }
-            Replacement::Load { file, .. } => more |= restart.unloaded.insert(*file),
+            Replacement::Load { file, .. } if left_out(*file) => {
+                more |= restart.unloaded.insert(*file);
+            }
+            Replacement::Load { .. } => {}
             Replacement::Unknown => {}
         }
     }
@@ -1546,7 +1559,8 @@ fn restart_warm(
         if let Some(mut worker) = worker {
             worker.kill();
         }
-        let excluded_more = exclude_causes(shared, &causes, &labels.borrow(), restart);
+        // 起動し直しで読み込めなかったファイルは、そのテストを全て2回目に失敗するテストにするので、もう読み込まない
+        let excluded_more = exclude_causes(shared, &causes, &labels.borrow(), |_| true, restart);
         let mut tested = false;
         for cause in &causes {
             match cause {
@@ -1987,6 +2001,8 @@ struct Recorder<'s, 'a> {
     before: Cell<Option<i64>>,
     /// 親のワーカーを取り替えた原因(取り替えた順)。
     causes: RefCell<Vec<Replacement>>,
+    /// 1回でも読み込めたテストファイル。
+    loaded: RefCell<HashSet<usize>>,
     load_hits: RefCell<Vec<u32>>,
     /// `#[Isolated]` のテストのあるテストファイルごとの、テストを実行していない親。初めて要るときに起動し、
     /// 実行の終わりまで使う。
@@ -2048,13 +2064,14 @@ impl ParentHooks for Recorder<'_, '_> {
         self.causes.borrow_mut().push(cause);
     }
 
-    fn loaded(&self, _file: usize, worker: &mut Worker) -> Result<(), StopReason> {
+    fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason> {
         worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
         let answer = exchange(worker, &Command::LoadHits);
         worker.set_deadline(None);
         match answer {
             Ok(Reply::LoadHits { hits, .. }) => {
                 self.load_hits.borrow_mut().extend(hits);
+                self.loaded.borrow_mut().insert(file);
                 Ok(())
             }
             Ok(Reply::CoverageUnavailable { message }) => Err(StopReason::Coverage(message)),
