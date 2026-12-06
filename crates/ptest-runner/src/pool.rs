@@ -1708,7 +1708,6 @@ fn unreadable_failure(deferred: bool) -> Failure {
     failure(FailureKind::Crash, message)
 }
 
-/// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
 /// `#[CasesFrom]` の関数の呼び出しが、上限時間 `limit` を超えたので、ワーカーを止めた(データの準備の失敗)。
 pub(crate) fn provider_timeout_failure(limit: Duration) -> Failure {
     failure(
@@ -1732,6 +1731,7 @@ pub(crate) fn recall_timeout_failure(limit: Duration) -> Failure {
     )
 }
 
+/// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
 fn recall_failure(status: Option<ExitStatus>) -> Failure {
     failure(
         FailureKind::Data,
