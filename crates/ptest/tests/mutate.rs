@@ -3297,3 +3297,77 @@ fn a_parent_recreated_to_load_a_file_again_after_a_destructor_stopped_its_loadin
         run.stderr
     );
 }
+
+/// 失敗した `test` の行の (ID, 最初の失敗の種別)。ID の順。
+fn failure_kinds(run: &Run) -> Vec<(String, String)> {
+    let mut kinds: Vec<(String, String)> = run
+        .of_type("test")
+        .iter()
+        .filter(|t| t["status"] == "failed")
+        .map(|t| {
+            (
+                t["id"].as_str().expect("文字列").to_owned(),
+                t["failures"][0]["kind"]
+                    .as_str()
+                    .expect("文字列")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+#[test]
+fn a_cases_from_function_of_an_isolated_test_that_times_out_fails_as_in_run() {
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { usleep(2000000); return ['a' => [1]]; }\n\
+             #[Test]\n#[Isolated]\n#[CasesFrom('rows')]\nfunction slow(int $n): void { assert_eq(1, $n); }\n",
+        );
+    let expected = vec![("T\\Rows\\slow".to_owned(), "data".to_owned())];
+    assert_eq!(
+        failure_kinds(&project.command(&["run", "--format", "jsonl"])),
+        expected
+    );
+    let run = project.mutate(&[]);
+    assert_eq!(
+        failure_kinds(&run),
+        expected,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_cases_from_function_of_an_isolated_test_that_times_out_when_called_again_fails_as_in_run() {
+    // 組 a は exit() を呼ぶので、残りの組は関数を呼び直して続ける。関数は、2回目の呼び出しでだけ上限時間
+    // (1 秒)を超える
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { $calls = getenv('MARKS') . '/calls'; file_put_contents($calls, \"x\\n\", FILE_APPEND); if (count(file($calls)) === 2) { usleep(2000000); } return ['a' => [true], 'b' => [false]]; }\n\
+             #[Test]\n#[Isolated]\n#[CasesFrom('rows')]\nfunction each(bool $exits): void { if ($exits) { exit(3); } assert_true(true); }\n",
+        );
+    let in_run = failure_kinds(&project.command(&["run", "--format", "jsonl"]));
+    assert_eq!(
+        in_run,
+        vec![
+            ("T\\Rows\\each[a]".to_owned(), "crash".to_owned()),
+            ("T\\Rows\\each[b]".to_owned(), "data".to_owned()),
+        ]
+    );
+    fs::remove_file(project.marks().join("calls")).expect("消せる");
+    let run = project.mutate(&[]);
+    assert_eq!(failure_kinds(&run), in_run, "{}{}", run.stdout, run.stderr);
+}

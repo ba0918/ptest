@@ -1750,9 +1750,12 @@ fn record_isolated(
         let mut provider = Duration::ZERO;
         // 最後の結果のテストの境界が、ワーカーの作り直しを求めた(子は、残りの組を始めずに終わる)
         let mut restart = false;
+        // この子が組の一覧を返したか
+        let mut listed = false;
         for (reply, at) in ran.replies.iter().zip(&ran.arrivals) {
             match reply {
                 Reply::Cases { labels: found } => {
+                    listed = true;
                     provider = at.saturating_sub(previous);
                     previous = *at;
                     if labels.is_none() {
@@ -1823,6 +1826,44 @@ fn record_isolated(
                 timeout,
             );
             result.case = running;
+            // `#[CasesFrom]` の関数の呼び出しか呼び直しの途中で止まったら、`ptest run` と同じく、データの準備の
+            // 失敗にする(呼び直しでは、残りの全ての組)
+            if !listed {
+                match (&cases, &ran.end) {
+                    (CasesRequest::From(_), ChildEnd::TimedOut { .. }) => {
+                        result.failures = vec![pool::provider_timeout_failure(timeout)];
+                    }
+                    (CasesRequest::Again { .. }, end) => {
+                        let failure = match end {
+                            ChildEnd::Crashed { exited, signal, .. } => simple_failure(
+                                FailureKind::Data,
+                                format!(
+                                    "作り直した後の #[CasesFrom] の関数を呼び直している間に、テストを実行した子のプロセスが終わりました({})",
+                                    exit_text(*exited, *signal)
+                                ),
+                            ),
+                            ChildEnd::TimedOut { .. } | ChildEnd::Done => {
+                                pool::recall_timeout_failure(timeout)
+                            }
+                        };
+                        for case in std::iter::once(running).chain(pending) {
+                            events.push(pool::Event::Result {
+                                worker: number,
+                                file,
+                                test,
+                                result: CaseResult {
+                                    case,
+                                    ..failed_result(failure.clone(), Vec::new(), Duration::ZERO)
+                                },
+                                elapsed: Duration::ZERO,
+                                stopped: false,
+                            });
+                        }
+                        return Some(events);
+                    }
+                    _ => {}
+                }
+            }
             events.push(pool::Event::Result {
                 worker: number,
                 file,
@@ -2180,11 +2221,7 @@ fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
             },
             _,
         ) => {
-            let status = match (exited, signal) {
-                (Some(code), _) => format!("終了コード {code}"),
-                (None, Some(signal)) => format!("シグナル {signal} で終了"),
-                (None, None) => "終了の状態は不明".to_owned(),
-            };
+            let status = exit_text(*exited, *signal);
             failed_result(
                 simple_failure(
                     FailureKind::Crash,
@@ -2194,6 +2231,15 @@ fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
                 ran.elapsed,
             )
         }
+    }
+}
+
+/// 子の終了の状態の説明。
+fn exit_text(exited: Option<i64>, signal: Option<i64>) -> String {
+    match (exited, signal) {
+        (Some(code), _) => format!("終了コード {code}"),
+        (None, Some(signal)) => format!("シグナル {signal} で終了"),
+        (None, None) => "終了の状態は不明".to_owned(),
     }
 }
 

@@ -1350,19 +1350,11 @@ impl Driver<'_> {
                         std::mem::take(&mut output),
                     ),
                     Lost::Provider if timed_out => {
-                        let mut message = format!(
-                            "#[CasesFrom] の関数の呼び出しが、上限時間({})を超えたので、php ワーカーを止めました",
-                            seconds(self.timeout)
-                        );
+                        let mut failure = provider_timeout_failure(self.timeout);
                         if deferred {
-                            message.push_str(SKIPPED_LOST);
+                            failure.message.extend_from_slice(SKIPPED_LOST.as_bytes());
                         }
-                        (
-                            None,
-                            failure(FailureKind::Data, message),
-                            elapsed,
-                            Vec::new(),
-                        )
+                        (None, failure, elapsed, Vec::new())
                     }
                     Lost::Provider => (
                         None,
@@ -1373,13 +1365,7 @@ impl Driver<'_> {
                     Lost::Data(case) => (
                         Some(case),
                         if timed_out {
-                            failure(
-                                FailureKind::Data,
-                                format!(
-                                    "ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが、上限時間({})を超えたので、php ワーカーを止めました",
-                                    seconds(self.timeout)
-                                ),
-                            )
+                            recall_timeout_failure(self.timeout)
                         } else {
                             recall_failure(status)
                         },
@@ -1723,6 +1709,29 @@ fn unreadable_failure(deferred: bool) -> Failure {
 }
 
 /// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
+/// `#[CasesFrom]` の関数の呼び出しが、上限時間 `limit` を超えたので、ワーカーを止めた(データの準備の失敗)。
+pub(crate) fn provider_timeout_failure(limit: Duration) -> Failure {
+    failure(
+        FailureKind::Data,
+        format!(
+            "#[CasesFrom] の関数の呼び出しが、上限時間({})を超えたので、php ワーカーを止めました",
+            seconds(limit)
+        ),
+    )
+}
+
+/// ワーカーを作り直した後の `#[CasesFrom]` の関数の呼び直しが、上限時間 `limit` を超えたので、ワーカーを
+/// 止めた(残りの組のデータの準備の失敗)。
+pub(crate) fn recall_timeout_failure(limit: Duration) -> Failure {
+    failure(
+        FailureKind::Data,
+        format!(
+            "ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが、上限時間({})を超えたので、php ワーカーを止めました",
+            seconds(limit)
+        ),
+    )
+}
+
 fn recall_failure(status: Option<ExitStatus>) -> Failure {
     failure(
         FailureKind::Data,
