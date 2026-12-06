@@ -852,7 +852,15 @@ fn run_mutant(
             break;
         }
         // 2回目に失敗すると分かったテストは、どの mutant でも実行しない
-        remaining.retain(|&u| !shared.is_repeated(u));
+        {
+            let repeated = shared
+                .repeated
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !repeated.is_empty() {
+                remaining.retain(|u| !repeated.contains(u));
+            }
+        }
         if remaining.is_empty() {
             break;
         }
@@ -915,9 +923,17 @@ fn run_mutant(
         for (i, count) in executed.iter().enumerate() {
             mutant.passed(&recorded[batch[i]].unit.id, *count);
         }
-        // `batch` の先頭から `count` 件を、残りから外す
+        // `batch` の先頭から `count` 件を、残りから外す。`batch` は `remaining` から順を保って選んだものなので、
+        // 先頭から1回なぞるだけで外せる
         let done = |remaining: &mut Vec<usize>, count: usize| {
-            remaining.retain(|u| !batch[..count].contains(u));
+            let mut finished = batch[..count].iter().peekable();
+            remaining.retain(|u| {
+                let hit = finished.peek() == Some(&u);
+                if hit {
+                    finished.next();
+                }
+                !hit
+            });
         };
         match end {
             UnitEnd::Passed => done(&mut remaining, batch.len()),
