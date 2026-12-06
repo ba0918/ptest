@@ -594,6 +594,11 @@ final class Worker
                         }
                         self::$coverage = true;
                     }
+                    if ($message['operators']) {
+                        // `ptest mutate` の通過記録を取る実行の親: テストごとに、実行した mutant の演算子を結果に入れる
+                        Coverage::record();
+                        TestFunction::$operators = true;
+                    }
                     if ($message['bootstrap'] === null) {
                         self::$channel->send(['type' => 'ready']);
                         break;
@@ -739,11 +744,9 @@ final class Worker
         $own = self::$channel;
         Output::rebind(self::$channel);
         Coverage::mutant((int) $message['mutant']);
-        if ($message['record']) {
-            // 単独での実行の子: テストごとに、実行した mutant の演算子を結果に入れる
-            Coverage::record();
-            TestFunction::$operators = true;
-        }
+        // 通過記録を取る実行の親の子は、結果に演算子を入れる設定を受け継ぐので、外す(拡張は記録を続けるが、
+        // 読まれない)
+        TestFunction::$operators = false;
         if ($message['unit']) {
             // ファイル単位の子: テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
             TestFunction::$executed = true;
@@ -1237,7 +1240,7 @@ final class TestFunction
 
     /**
      * 結果に、そのテスト(前準備、本体、片付け)が実行した mutant の演算子の番号を入れるか(`ptest mutate` の
-     * 単独での実行の子)。区間は通過記録と同じにする。
+     * 通過記録を取る実行の親)。区間は通過記録と同じにする。
      */
     public static bool $operators = false;
 
@@ -1292,8 +1295,6 @@ final class TestFunction
                 return $this->runFrom($channel);
             case 'again':
                 return $this->runAgain($channel);
-            case 'provide':
-                return $this->runProvide($channel);
             case 'pick':
                 return $this->runPick($channel);
         }
@@ -1445,31 +1446,9 @@ final class TestFunction
     }
 
     /**
-     * `ptest mutate` の、組の一覧を得るための子: `#[CasesFrom]` の関数を呼び、組の一覧を返す。テストは
-     * 実行しない。呼び出しが失敗したら、`ptest run` と同じくデータの準備の失敗を返す。
-     */
-    private function runProvide(Channel $channel): bool
-    {
-        $start = hrtime(true);
-        Output::received();
-        $cases = $this->provide((string) $this->cases['function']);
-        if (!$this->settled($channel)) {
-            return true;
-        }
-        if (isset($cases['failure'])) {
-            $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start);
-            return true;
-        }
-        $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
-        self::discardUnused(static function () use (&$cases): void {
-            $cases = null;
-        });
-        return true;
-    }
-
-    /**
      * `ptest mutate` の、組1つを実行する子: `#[CasesFrom]` の関数をもう1回呼び、組 `case` だけを実行する。
-     * 組のキーの並びが、組の一覧を得た子と違うか、呼び出しが失敗したら、その組をデータの準備の失敗にする。
+     * 組のキーの並びが、通過記録を取る実行の親で組の一覧を得たときと違うか、呼び出しが失敗したら、その組を
+     * データの準備の失敗にする。
      */
     private function runPick(Channel $channel): bool
     {

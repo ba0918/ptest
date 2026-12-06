@@ -87,12 +87,15 @@ pub enum Event {
         test: usize,
         labels: Vec<Vec<u8>>,
     },
-    /// テスト1件の結果。`worker` は実行したワーカーの `PTEST_WORKER` の値。
+    /// テスト1件の結果。`worker` は実行したワーカーの `PTEST_WORKER` の値。`elapsed` は、本体が測った
+    /// そのテストの時間: テスト関数の実行を指示した時(同じ指示の2件目からは、前の結果が届いた時)から、
+    /// 結果が届くまで。`#[CasesFrom]` のテストでは、指示から組の一覧が届くまでの時間を足す。
     Result {
         worker: usize,
         file: usize,
         test: usize,
         result: CaseResult,
+        elapsed: Duration,
     },
     /// deprecation か、失敗にしなかった warning と notice。`running` は、そのとき実行していたテスト。
     Notice {
@@ -284,9 +287,12 @@ fn run_until_spawning(
             let registry = Arc::clone(&stoppers);
             let shared = isolated.then(|| Arc::clone(&listener));
             let drive = move || {
+                let sink = |message: Message| {
+                    let _ignored = sender.send(message);
+                };
                 let mut driver = Driver {
                     number,
-                    sender,
+                    sink: &sink,
                     stop,
                     halt,
                     fail_fast: config.fail_fast,
@@ -297,9 +303,10 @@ fn run_until_spawning(
                     held: RefCell::new(None),
                     files_done: config.files_done,
                     done: RefCell::new(Vec::new()),
+                    parent: None,
                 };
                 if let Err(stopped) = driver.drive(config, listener, queue) {
-                    let _ignored = driver.sender.send(Message::Failed(stopped));
+                    sink(Message::Failed(stopped));
                 }
             };
             let spawned = if may_spawn(number) {
@@ -356,10 +363,79 @@ fn run_until_spawning(
     })
 }
 
+/// `ptest mutate` の親: 番号 `number` のワーカー1つに、`jobs`((渡すファイルの位置, ファイル) の並び)を順に
+/// 実行させる。失敗の内容と続け方は `ptest run` のワーカーと同じである(読み込みの失敗、異常終了、タイムアウト、
+/// 作り直しでは、同じ番号の新しいワーカーで続ける)。最初のワーカーは `listener` で接続を待つ。起きたことは
+/// 起きた順に `on_event` に渡す。全てのファイルを終えたら、省いた回収を行い、そのときのワーカーを返す
+/// (作り直した後に起動していなければ `None`)。`stop` が立ったら、残りを実行せずに `None` を返す。
+pub fn serve_parent(
+    config: &PoolConfig,
+    number: usize,
+    listener: &Listener,
+    jobs: Vec<(usize, FileJob)>,
+    hooks: &dyn ParentHooks,
+    stop: &AtomicBool,
+    on_event: &dyn Fn(Event),
+) -> Result<Option<Worker>, Stopped> {
+    let halt = AtomicBool::new(false);
+    let paths = Paths::new(&config.worker.root);
+    let sink = |message: Message| {
+        if let Message::Event(event) = message {
+            on_event(event);
+        }
+    };
+    let mut driver = Driver {
+        number,
+        sink: &sink,
+        stop,
+        halt: &halt,
+        fail_fast: false,
+        paths: &paths,
+        stoppers: Arc::new(Stoppers::default()),
+        listener: None,
+        timeout: config.timeout,
+        held: RefCell::new(None),
+        files_done: false,
+        done: RefCell::new(Vec::new()),
+        parent: Some(hooks),
+    };
+    let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
+    let started = Worker::start_on(listener, &config.worker, number, &|| driver.stopping())
+        .map_err(|error| driver.stopped(None, StopReason::Worker(error)))?;
+    let mut live = Some(driver.prepare(config, started, false)?);
+    let served = match driver.serve(config, &queue, &mut live) {
+        Ok(true) => driver.collect(&mut live).map(|()| true),
+        other => other,
+    };
+    driver.release();
+    match (served, live) {
+        (Ok(true), live) => Ok(live.map(|live| {
+            let mut worker = live.worker;
+            worker.set_deadline(None);
+            worker
+        })),
+        (Ok(false), live) => {
+            if let Some(mut live) = live {
+                live.worker.read_outside();
+            }
+            Ok(None)
+        }
+        (Err(mut stopped), live) => {
+            if let Some(mut live) = live
+                && stopped.output.is_none()
+            {
+                stopped.output = Some(live.worker.last_output());
+            }
+            Err(stopped)
+        }
+    }
+}
+
 /// ワーカー1つを動かすスレッドの状態。
 struct Driver<'a> {
     number: usize,
-    sender: mpsc::Sender<Message>,
+    /// 呼び出し側に渡すもの。
+    sink: &'a dyn Fn(Message),
     stop: &'a AtomicBool,
     /// `--fail-fast` で、新しいテストを始めないことになったか。全てのワーカーで共有する。
     halt: &'a AtomicBool,
@@ -374,14 +450,28 @@ struct Driver<'a> {
     listener: Option<Arc<Listener>>,
     /// `PoolConfig::timeout`。
     timeout: Duration,
-    /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果)。次の指示
-    /// (次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
+    /// 循環参照の回収を省いたまま返された、このワーカーの最新の結果: (ファイル, テスト, 結果, 時間)。次の
+    /// 指示(次のテスト関数、次のファイル)を送る前に渡す。配るファイルがもう無ければ、省いた回収を行わせ、
     /// そこで表に出た失敗と出力を足してから渡す。
-    held: RefCell<Option<(usize, usize, CaseResult)>>,
+    held: RefCell<Option<Held>>,
     /// `PoolConfig::files_done`。
     files_done: bool,
     /// 全てのテストを終えたが、`held` の結果を渡すまで `Event::FileDone` を待たせているファイル。
     done: RefCell<Vec<usize>>,
+    /// `ptest mutate` の親としてワーカーを動かすときの、`ptest run` と違う所。`ptest run` では `None`。
+    parent: Option<&'a dyn ParentHooks>,
+}
+
+/// 渡すのを待たせている結果: (ファイル, テスト, 結果, 時間)。
+type Held = (usize, usize, CaseResult, Duration);
+
+/// `ptest mutate` の親として、ワーカー1つに配ったテストファイルを実行させるときに、`ptest run` のワーカーに
+/// 足すこと。ワーカーには、テストごとに、実行した mutant の演算子を結果に入れさせる。
+pub trait ParentHooks {
+    /// 起動したワーカーに、準備ファイルを読み込ませる前に行う。続けられなければ、その理由。
+    fn started(&self, worker: &mut Worker) -> Result<(), StopReason>;
+    /// テストファイル `file`(渡したファイルの位置)を読み込ませた後に行う。続けられなければ、その理由。
+    fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason>;
 }
 
 /// 準備ファイルを読み込ませたワーカーと、読み込ませたテストファイル。
@@ -470,21 +560,23 @@ impl Driver<'_> {
         if let Event::Result { result, .. } = &event {
             self.noticed(result);
         }
-        let _ignored = self.sender.send(Message::Event(event));
+        (self.sink)(Message::Event(event));
     }
 
     /// テスト1件の結果を呼び出し側に渡す。回収を省いたままの結果は、次の指示を送るまで持っておく。
-    fn result(&self, file: usize, test: usize, result: CaseResult) {
+    /// `elapsed` は、本体が測ったそのテストの時間([`Event::Result`])。
+    fn result(&self, file: usize, test: usize, result: CaseResult, elapsed: Duration) {
         self.release();
         self.noticed(&result);
         if result.deferred {
-            *self.held.borrow_mut() = Some((file, test, result));
+            *self.held.borrow_mut() = Some((file, test, result, elapsed));
         } else {
             self.event(Event::Result {
                 worker: self.number,
                 file,
                 test,
                 result,
+                elapsed,
             });
         }
     }
@@ -494,13 +586,14 @@ impl Driver<'_> {
     fn attach(&self, config: &PoolConfig, failures: Vec<Failure>) {
         let held = self.held.borrow_mut().take();
         match held {
-            Some((file, test, mut result)) => {
+            Some((file, test, mut result, elapsed)) => {
                 result.failures.extend(failures);
                 self.event(Event::Result {
                     worker: self.number,
                     file,
                     test,
                     result,
+                    elapsed,
                 });
                 self.tell_done();
             }
@@ -520,12 +613,13 @@ impl Driver<'_> {
     /// 持っておいた結果があれば、そのまま渡す。
     fn release(&self) {
         let held = self.held.borrow_mut().take();
-        if let Some((file, test, result)) = held {
+        if let Some((file, test, result, elapsed)) = held {
             self.event(Event::Result {
                 worker: self.number,
                 file,
                 test,
                 result,
+                elapsed,
             });
             self.tell_done();
         }
@@ -557,7 +651,7 @@ impl Driver<'_> {
     /// 足してから渡す。ワーカーが作り直しを求めたら、終わらせる。`--coverage` の実行で、ワーカーが計装済みの
     /// コードを実行できなくなったと返したら、持っておいた結果を渡さずに、実行を続けられないことを返す。
     fn collect(&self, live: &mut Option<Live>) -> Result<(), Stopped> {
-        let Some((file, test, mut result)) = self.held.borrow_mut().take() else {
+        let Some((file, test, mut result, elapsed)) = self.held.borrow_mut().take() else {
             return Ok(());
         };
         if let Some(current) = live.as_mut() {
@@ -632,6 +726,7 @@ impl Driver<'_> {
             file,
             test,
             result,
+            elapsed,
         });
         self.tell_done();
         Ok(())
@@ -729,11 +824,17 @@ impl Driver<'_> {
             fail_fast: config.fail_fast,
             isolated,
             coverage: config.worker.coverage.as_ref().map(|c| c.records),
+            operators: self.parent.is_some(),
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = Some(worker.last_output());
             stopped
         };
+        if let Some(parent) = self.parent
+            && let Err(reason) = parent.started(&mut worker)
+        {
+            return Err(failed(self.stopped(None, reason), &mut worker));
+        }
         self.limit(&mut worker, Instant::now());
         match self.exchange(&mut worker, &init) {
             Ok(Reply::Ready) => Ok(Live {
@@ -919,6 +1020,7 @@ impl Driver<'_> {
                         operators: None,
                         executed: None,
                     },
+                    Duration::ZERO,
                 );
             }
         }
@@ -964,6 +1066,12 @@ impl Driver<'_> {
                 Ok(Reply::Loaded) => {
                     self.release();
                     current.loaded = Some(file);
+                    if let Some(parent) = self.parent
+                        && let Err(reason) = parent.loaded(file, &mut current.worker)
+                    {
+                        *live = Some(current);
+                        return Err(self.stopped(None, reason));
+                    }
                     return Ok(Loaded::Worker(&mut live.insert(current).worker));
                 }
                 Ok(Reply::CoverageUnavailable { message }) => {
@@ -1239,6 +1347,7 @@ impl Driver<'_> {
                         operators: None,
                         executed: None,
                     },
+                    duration,
                 );
             }
             if progress.finished() || self.halted() {
@@ -1376,6 +1485,8 @@ impl Driver<'_> {
             self.stopped(Some(running(progress)), StopReason::Unexpected(reason))
         };
         let mut mark = Instant::now();
+        // `#[CasesFrom]` の関数の呼び出しにかかった時間。組ごとの時間に足す
+        let mut provider = Duration::ZERO;
         let mut last_failed = false;
         self.limit(worker, mark);
         self.release();
@@ -1391,6 +1502,7 @@ impl Driver<'_> {
             };
             match reply {
                 Reply::Cases { labels } => {
+                    provider = mark.elapsed();
                     let first = progress
                         .cases(&labels)
                         .map_err(|reason| mismatch(progress, reason))?;
@@ -1399,11 +1511,12 @@ impl Driver<'_> {
                     }
                 }
                 Reply::Result(result) => {
+                    let elapsed = mark.elapsed() + provider;
                     progress
                         .result(result.case)
                         .map_err(|reason| mismatch(progress, reason))?;
                     last_failed = !result.failures.is_empty();
-                    self.result(file, test, result);
+                    self.result(file, test, result, elapsed);
                     if worker.needs_restart() {
                         return Ok(Attempt::Restart);
                     }
@@ -1629,7 +1742,7 @@ impl Progress {
     fn new(cases: &CasesRequest) -> Progress {
         let (source, pending, phase) = match cases {
             // `Provide` と `Pick` は `ptest mutate` の子だけに送るもので、ここには来ない
-            CasesRequest::None | CasesRequest::Provide(_) | CasesRequest::Pick { .. } => {
+            CasesRequest::None | CasesRequest::Pick { .. } => {
                 (Source::None, VecDeque::from([None]), Phase::Requested)
             }
             CasesRequest::Listed { labels, selected } => (

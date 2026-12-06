@@ -389,7 +389,8 @@ pub struct MutateSummary {
     pub excluded_tests: usize,
     pub load_only: usize,
     pub no_tests: usize,
-    pub tests_failed_alone: usize,
+    /// 通過記録を取る実行で失敗したテストの件数。
+    pub tests_failed: usize,
     /// `changed` の行の数。
     pub tests_changed: usize,
     pub duration_ms: u64,
@@ -417,7 +418,7 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
 /// `ptest mutate` の集計の text の行。
 pub fn mutate_summary_text(summary: &MutateSummary) -> String {
     format!(
-        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed alone: {}, tests changed: {}, {} ms, workers: {}\n",
+        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed: {}, tests changed: {}, {} ms, workers: {}\n",
         summary.mutants,
         summary.killed,
         summary.survived,
@@ -425,7 +426,7 @@ pub fn mutate_summary_text(summary: &MutateSummary) -> String {
         summary.excluded_tests,
         summary.load_only,
         summary.no_tests,
-        summary.tests_failed_alone,
+        summary.tests_failed,
         summary.tests_changed,
         summary.duration_ms,
         summary.workers

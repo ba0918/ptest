@@ -5,7 +5,8 @@
 //! テストファイルの組ごとのファイル単位の子で行う。親は、テストファイルごとに起動し、そのファイルの
 //! テストを実行し終えたら終わらせる。
 
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -13,7 +14,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ptest_core::check::{RunCases, RunFile, RunTest};
+use ptest_core::check::{RunCases, RunFile};
 use ptest_core::config::Config;
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
@@ -25,6 +26,7 @@ use ptest_core::problem::{
 use crate::coverage::unavailable_in_fatal;
 use crate::library;
 use crate::paths::Paths;
+use crate::pool::{self, FileJob, JobTest, ParentHooks, PoolConfig, StopReason, Stopped};
 use crate::protocol::{
     CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
 };
@@ -83,8 +85,8 @@ pub struct MutantOutcome {
 
 /// 結果の受け取り手。分かった順に呼ばれる。
 pub trait MutateReporter {
-    /// 単独で失敗するテスト1件。
-    fn failed_alone(&mut self, outcome: &TestOutcome);
+    /// 通過記録を取る実行で失敗したテスト1件。
+    fn failed(&mut self, outcome: &TestOutcome);
     /// 状態が決まった mutant 1件。
     fn mutant(&mut self, outcome: &MutantOutcome);
     /// 実行の通知1件。
@@ -125,7 +127,8 @@ pub struct Changed {
 /// 実行の集計(状態ごとの件数は、受け取り手が数える)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MutateSummary {
-    pub tests_failed_alone: usize,
+    /// 通過記録を取る実行で失敗したテストの件数。
+    pub tests_failed: usize,
     /// 同時に動かした親の数の最大。
     pub workers: usize,
 }
@@ -139,14 +142,14 @@ struct Unit {
     cases: CasesRequest,
 }
 
-/// 単独での実行の、テスト1件の結果。
+/// 通過記録を取る実行の、テスト1件の結果。
 #[derive(Debug, Clone)]
 struct Alone {
     unit: Unit,
     passed: bool,
     /// 通った行の通過記録のキー(昇順)。タイムアウトか異常終了なら `None`。
     hits: Option<Vec<u32>>,
-    /// fork を指示してから結果を受け取るまでの時間。
+    /// 本体が測ったテストの時間([`pool::Event::Result`] の `elapsed`)。
     elapsed: Duration,
     /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
     operators: Option<Vec<u64>>,
@@ -154,7 +157,7 @@ struct Alone {
 
 /// 作業のスレッドから、本体のスレッドへ届けるもの。
 enum Event {
-    FailedAlone(Box<TestOutcome>),
+    Failed(Box<TestOutcome>),
     Mutant(MutantOutcome),
     Notice(Notice),
     Changed(Changed),
@@ -282,43 +285,37 @@ pub fn run(
         notices: Mutex::new(Vec::new()),
         changes: Mutex::new(Vec::new()),
     };
-    let mut failed_alone = 0;
+    let mut tests_failed = 0;
     let mut report = |event: Event| match event {
-        Event::FailedAlone(outcome) => {
-            failed_alone += 1;
-            reporter.failed_alone(&outcome);
+        Event::Failed(outcome) => {
+            tests_failed += 1;
+            reporter.failed(&outcome);
         }
         Event::Mutant(outcome) => reporter.mutant(&outcome),
         Event::Notice(notice) => reporter.notice(&notice),
         Event::Changed(changed) => reporter.changed(&changed),
     };
 
-    // 単独での実行: 全てのテストファイルについて終えてから、mutant を実行する
-    let alone_jobs: Vec<usize> = (0..files.len())
-        .filter(|&f| files[f].tests.iter().any(|t| t.skip_reason.is_none()))
-        .collect();
+    // 通過記録を取る実行: 親が、配られたテストファイルのテストを自分で1回実行する。全ての親がこれを終えて
+    // から、mutant を実行する
+    let dealt = deal(files, options.workers);
+    let recorded = in_parents(&shared, &dealt, &mut report, |number, files, events| {
+        record_parent(&shared, number, files, events)
+    });
+    let mut workers = recorded.len();
     let mut alone: Vec<Alone> = Vec::new();
     let mut load_hits: HashSet<u32> = HashSet::new();
-    let results = Mutex::new((Vec::new(), HashSet::new()));
-    let used = in_threads(
-        &shared,
-        alone_jobs.len(),
-        &mut report,
-        |number, job, events| {
-            if let Some((units, hits)) = alone_file(&shared, number, alone_jobs[job], events) {
-                let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
-                results.0.extend(units);
-                results.1.extend(hits);
-            }
-        },
-    )?;
-    let mut workers = used;
-    {
-        let (units, hits) = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-        alone.extend(units);
-        load_hits.extend(hits);
+    let mut parents = Vec::new();
+    for parent in recorded.into_iter().flatten() {
+        alone.extend(parent.tests);
+        load_hits.extend(parent.load_hits);
+        parents.push(parent.worker);
     }
     finish_phase(&shared, &mut report)?;
+    // mutant の実行は、まだテストファイルごとに起動した親で行うので、通過記録を取った親は使わない
+    for parent in parents.into_iter().flatten() {
+        let _ignored = parent.quit_unless(&|| shared.stopping());
+    }
     // 結果の順を、並列の数と順番によらないものにする
     alone.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
 
@@ -351,7 +348,7 @@ pub fn run(
         for &i in &passing {
             let Some(operators) = &alone[i].operators else {
                 return Err(internal(format!(
-                    "単独で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
+                    "通過記録を取る実行で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
                     alone[i].unit.id
                 )));
             };
@@ -474,7 +471,7 @@ pub fn run(
         }));
     }
     Ok(MutateSummary {
-        tests_failed_alone: failed_alone,
+        tests_failed,
         workers,
     })
 }
@@ -624,7 +621,7 @@ fn start_parent(
     let loaded = sockets_now(shared, &mut worker, number, timeout)?;
     let sockets = counts
         .zip(loaded)
-        .map(|([before, booted], loaded)| [before, booted, loaded]);
+        .map(|([before, _], loaded)| (before, loaded));
     check_connections(shared, file, sockets);
     Some(Ok(worker))
 }
@@ -698,6 +695,7 @@ fn start_counting(
         fail_fast: false,
         isolated: false,
         coverage: Some(shared.options.process.records),
+        operators: false,
     };
     // 準備ファイルとテストファイルの読み込みにも、それぞれ設定の上限時間を使う(`ptest run` と同じ)
     let timeout = Duration::from_secs(config.timeout_secs.get());
@@ -815,164 +813,338 @@ fn exchange(worker: &mut Worker, command: &Command) -> Result<Reply, WorkerError
     }
 }
 
-/// テストファイル `file` のテストを、1件ずつ単独で実行する。単独で失敗したテストは `events` に送る。
-/// 実行したテストと、親が読み込みの間に通った行を返す。中止したら `None`。
-fn alone_file(
+/// 通過記録を取る実行で、親ごとに配るテストファイル(配る順)。`#[Skip]` でないテストを1件以上持つファイルを、
+/// パスの順に並べて、先頭から1つずつ親に順番に配る。親の数は、`workers` と配るファイルの数の小さい方。
+fn deal(files: &[RunFile], workers: NonZeroUsize) -> Vec<Vec<usize>> {
+    let mut dealt: Vec<usize> = (0..files.len())
+        .filter(|&f| files[f].tests.iter().any(|t| t.skip_reason.is_none()))
+        .collect();
+    dealt.sort_by(|&a, &b| files[a].path.cmp(&files[b].path));
+    let parents = workers.get().min(dealt.len());
+    (0..parents)
+        .map(|parent| {
+            dealt
+                .iter()
+                .copied()
+                .skip(parent)
+                .step_by(parents)
+                .collect()
+        })
+        .collect()
+}
+
+/// 親1つにつき作業のスレッドを1つ作り、`work(親の番号, 配ったファイル, 送り先)` を行う(番号は 1 から)。
+/// 届いたものは、このスレッドで `report` に渡す。親ごとの結果を返す。
+fn in_parents<T: Send>(
+    shared: &Shared<'_>,
+    dealt: &[Vec<usize>],
+    report: &mut dyn FnMut(Event),
+    work: impl Fn(usize, &[usize], &Sender<Event>) -> Option<T> + Sync,
+) -> Vec<Option<T>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (index, files) in dealt.iter().enumerate() {
+            let sender = sender.clone();
+            let work = &work;
+            let started = std::thread::Builder::new()
+                .spawn_scoped(scope, move || work(index + 1, files, &sender));
+            match started {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    shared.abort(thread_problem(&error));
+                    break;
+                }
+            }
+        }
+        drop(sender);
+        for event in receiver {
+            report(event);
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
+/// 分かった `#[CasesFrom]` のテストの、組の `[キー]` の中身: (ファイル, テスト) ごと。
+type CasesLabels = HashMap<(usize, usize), Vec<Vec<u8>>>;
+
+/// 親1つの、通過記録を取る実行の結果。
+struct RecordedParent {
+    tests: Vec<Alone>,
+    /// 親が、準備ファイルとテストファイルの読み込みの間に通った行。
+    load_hits: Vec<u32>,
+    /// 配られた全てのテストを実行し終えた親。作り直した後に起動していなければ `None`。
+    worker: Option<Worker>,
+}
+
+/// 番号 `number` の親に、テストファイル `files` を配った順に読み込ませ、そのテストを `ptest run` のワーカーと
+/// 同じく自分で実行させて、テストごとの通過記録、実行した mutant の演算子、時間を取る。失敗したテストは
+/// `events` に送る。続けられなければ、実行を中止して `None`。
+fn record_parent(
     shared: &Shared<'_>,
     number: usize,
-    file: usize,
+    files: &[usize],
     events: &Sender<Event>,
-) -> Option<(Vec<Alone>, Vec<u32>)> {
-    let run_file = &shared.files[file];
-    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let (mut parent, counts) = match start_counting(shared, number, file)? {
-        Ok(started) => started,
-        Err(failure) => {
-            // 読み込みに失敗したファイルのテストは、全て単独で失敗する
-            for (index, test) in run_file.tests.iter().enumerate() {
-                if test.skip_reason.is_some() {
-                    continue;
-                }
-                for unit in listed_units(file, index, test) {
-                    let result = failed_result(failure.clone(), Vec::new());
-                    send_failed(shared, events, &unit, number, &result);
-                }
-            }
-            return Some((Vec::new(), Vec::new()));
-        }
+) -> Option<RecordedParent> {
+    let config = shared.options.config;
+    let pool_config = PoolConfig {
+        worker: shared.worker.clone(),
+        bootstrap: shared.bootstrap.clone(),
+        fail_on_warning: config.fail_on_warning,
+        workers: shared.options.workers,
+        spin: config.spin,
+        timeout: Duration::from_secs(config.timeout_secs.get()),
+        fail_fast: false,
+        files_done: false,
     };
-    parent.set_deadline(Instant::now().checked_add(timeout));
-    let load_hits = exchange(&mut parent, &Command::LoadHits);
-    parent.set_deadline(None);
-    let load_hits = match load_hits {
-        Ok(Reply::LoadHits { hits, sockets }) => {
-            let sockets = counts
-                .zip(sockets)
-                .map(|([before, booted], loaded)| [before, booted, loaded]);
-            check_connections(shared, file, sockets);
-            hits
-        }
-        Ok(reply) => {
-            shared.abort(internal(format!(
-                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
-            )));
-            parent.kill();
-            return None;
-        }
-        Err(error) => {
-            shared.abort(worker_problem(number, &error));
-            return None;
-        }
+    let jobs = files
+        .iter()
+        .map(|&file| (file, file_job(&shared.files[file])))
+        .collect();
+    let recorder = Recorder {
+        shared,
+        before: Cell::new(None),
+        load_hits: RefCell::new(Vec::new()),
     };
-    let mut done = Vec::new();
-    for (index, test) in run_file.tests.iter().enumerate() {
-        if test.skip_reason.is_some() {
-            continue;
+    let tests = RefCell::new(Vec::new());
+    let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
+    let on_event = |event: pool::Event| match event {
+        pool::Event::Cases {
+            file,
+            test,
+            labels: found,
+        } => {
+            labels.borrow_mut().insert((file, test), found);
         }
-        let units = match &test.cases {
-            RunCases::From(function) => {
-                let unit = Unit {
-                    file,
-                    test: index,
-                    id: test.id.clone(),
-                    cases: CasesRequest::Provide(function.clone()),
-                };
-                let ran = fork(
-                    shared,
-                    &mut parent,
-                    number,
-                    &unit,
-                    0,
-                    Single::Alone,
-                    timeout,
-                )?;
-                restart_if_connected(shared, &mut parent, number, file, &ran)?;
-                let labels = ran.replies.iter().find_map(|reply| match reply {
-                    Reply::Cases { labels } => Some(labels.clone()),
-                    _ => None,
-                });
-                match (labels, verdict_of(&ran, timeout)) {
-                    (Some(labels), _) => labels
-                        .iter()
-                        .enumerate()
-                        .map(|(case, label)| Unit {
-                            file,
-                            test: index,
-                            id: format!("{}[{}]", test.id, bytes_text(label)),
-                            cases: CasesRequest::Pick {
-                                function: function.clone(),
-                                labels: labels.clone(),
-                                case,
-                            },
-                        })
-                        .collect(),
-                    (None, result) => {
-                        // 組の一覧を得られなかった。テスト関数1件の失敗にする
-                        let result = if result.failures.is_empty() {
-                            failed_result(
-                                simple_failure(
-                                    FailureKind::Data,
-                                    "#[CasesFrom] の関数を呼んだ子が、組の一覧を返しませんでした"
-                                        .to_owned(),
-                                ),
-                                Vec::new(),
-                            )
-                        } else {
-                            result
-                        };
-                        send_failed(shared, events, &unit, number, &result);
-                        continue;
-                    }
-                }
-            }
-            _ => listed_units(file, index, test),
-        };
-        for unit in units {
-            if shared.stopping() {
-                parent.kill();
-                return None;
-            }
-            let ran = fork(
-                shared,
-                &mut parent,
-                number,
-                &unit,
-                0,
-                Single::Alone,
-                timeout,
-            )?;
-            restart_if_connected(shared, &mut parent, number, file, &ran)?;
-            let result = verdict_of(&ran, timeout);
+        pool::Event::Result {
+            worker,
+            file,
+            test,
+            result,
+            elapsed,
+        } => {
+            let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
             let passed = result.failures.is_empty();
-            let hits = matches!(ran.end, ChildEnd::Done).then(|| {
+            // タイムアウトか異常終了になったテストの通過記録は使わない
+            let stopped = result
+                .failures
+                .iter()
+                .any(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Crash));
+            let hits = (!stopped).then(|| {
                 let mut hits = result.hits.clone();
                 hits.sort_unstable();
+                hits.dedup();
                 hits
             });
             let operators = result.operators.clone().map(|mut operators| {
                 operators.sort_unstable();
+                operators.dedup();
                 operators
             });
             if !passed {
-                send_failed(shared, events, &unit, number, &result);
+                send_failed(shared, events, &unit, worker, &result);
             }
-            done.push(Alone {
+            tests.borrow_mut().push(Alone {
                 unit,
                 passed,
                 hits,
-                elapsed: ran.elapsed,
+                elapsed,
                 operators,
             });
         }
+        pool::Event::Skipped { .. } | pool::Event::Notice { .. } | pool::Event::FileDone { .. } => {
+        }
+    };
+    let served = pool::serve_parent(
+        &pool_config,
+        number,
+        &shared.listener,
+        jobs,
+        &recorder,
+        &shared.stop,
+        &on_event,
+    );
+    match served {
+        Ok(worker) => Some(RecordedParent {
+            tests: tests.into_inner(),
+            load_hits: recorder.load_hits.into_inner(),
+            worker,
+        }),
+        Err(stopped) => {
+            shared.abort(stopped_problem(shared, &stopped));
+            None
+        }
     }
-    let _ignored = parent.quit_unless(&|| shared.stopping());
-    Some((done, load_hits))
 }
 
-/// 親が準備ファイルとテストファイル `file` の読み込みの間に開いたまま残したソケットを調べる。残していたら、
-/// その親のテストファイルを覚える(実行は止めず、出力もしない)。調べられなければ、そのことを1回だけ知らせる。
-fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>) {
-    let Some([before, booted, loaded]) = sockets else {
+/// テストファイル `file` の、親に実行させるテスト(`#[Skip]` のテストは実行しない)。
+fn file_job(file: &RunFile) -> FileJob {
+    FileJob {
+        file: file.absolute.clone(),
+        tests: file
+            .tests
+            .iter()
+            .map(|test| match test.skip_reason {
+                Some(_) => JobTest::Skip,
+                None => JobTest::Run(TestRequest {
+                    function: test.id.clone(),
+                    before_each: test.before_each.clone(),
+                    throws: test.throws.clone(),
+                    cases: match &test.cases {
+                        RunCases::None => CasesRequest::None,
+                        RunCases::Listed { labels, selected } => CasesRequest::Listed {
+                            labels: labels.clone(),
+                            selected: selected.clone(),
+                        },
+                        RunCases::From(function) => CasesRequest::From(function.clone()),
+                    },
+                }),
+            })
+            .collect(),
+    }
+}
+
+/// 通過記録を取る実行の、テストファイル `file` のテスト `test` の組 `case` の結果のテスト。子でそのテストだけを
+/// 実行する指示を持つ。`labels` は、分かった `#[CasesFrom]` の組の `[キー]` の中身。
+fn recorded_unit(
+    shared: &Shared<'_>,
+    file: usize,
+    test: usize,
+    case: Option<usize>,
+    labels: &CasesLabels,
+) -> Unit {
+    let run_test = &shared.files[file].tests[test];
+    let (id, cases) = match (&run_test.cases, case) {
+        (RunCases::Listed { labels, .. }, Some(case)) => (
+            format!(
+                "{}[{}]",
+                run_test.id,
+                labels.get(case).map_or("", String::as_str)
+            ),
+            CasesRequest::Listed {
+                labels: labels.clone(),
+                selected: vec![case],
+            },
+        ),
+        (RunCases::From(function), Some(case)) => {
+            let labels = labels.get(&(file, test)).cloned().unwrap_or_default();
+            (
+                format!(
+                    "{}[{}]",
+                    run_test.id,
+                    labels.get(case).map(|l| bytes_text(l)).unwrap_or_default()
+                ),
+                CasesRequest::Pick {
+                    function: function.clone(),
+                    labels,
+                    case,
+                },
+            )
+        }
+        // 組の無いテストと、組が分かる前に失敗した `#[CasesFrom]` のテスト
+        _ => (run_test.id.clone(), CasesRequest::None),
+    };
+    Unit {
+        file,
+        test,
+        id,
+        cases,
+    }
+}
+
+/// 通過記録を取る実行の親に、`ptest run` のワーカーに足して行うこと: 準備ファイルの前に開いているソケットを
+/// 数え、テストファイルを読み込むたびに、読み込みの間に通った行を取り、開いたソケットが増えたかを調べる。
+struct Recorder<'s, 'a> {
+    shared: &'s Shared<'a>,
+    /// 最後に起動した親が、準備ファイルを読み込む前に開いていたソケットの数(調べられなければ `None`)。
+    before: Cell<Option<i64>>,
+    load_hits: RefCell<Vec<u32>>,
+}
+
+impl ParentHooks for Recorder<'_, '_> {
+    fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
+        let timeout = Duration::from_secs(self.shared.options.config.timeout_secs.get());
+        worker.set_deadline(Instant::now().checked_add(timeout));
+        let answer = exchange(worker, &Command::Sockets);
+        worker.set_deadline(None);
+        match answer {
+            Ok(Reply::Sockets { count }) => {
+                self.before.set(count);
+                Ok(())
+            }
+            Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
+            Err(error) => Err(StopReason::Worker(error)),
+        }
+    }
+
+    fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason> {
+        let timeout = Duration::from_secs(self.shared.options.config.timeout_secs.get());
+        worker.set_deadline(Instant::now().checked_add(timeout));
+        let answer = exchange(worker, &Command::LoadHits);
+        worker.set_deadline(None);
+        match answer {
+            Ok(Reply::LoadHits { hits, sockets }) => {
+                self.load_hits.borrow_mut().extend(hits);
+                check_connections(self.shared, file, self.before.get().zip(sockets));
+                Ok(())
+            }
+            Ok(Reply::CoverageUnavailable { message }) => Err(StopReason::Coverage(message)),
+            Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
+            Err(error) => Err(StopReason::Worker(error)),
+        }
+    }
+}
+
+/// 親とのやり取りを続けられなくなったときの、実行を中止する問題。
+fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
+    let number = stopped.worker;
+    let during = stopped
+        .running
+        .map(|running| {
+            format!(
+                "実行中のテスト: {}。",
+                shared.files[running.file].tests[running.test].id
+            )
+        })
+        .unwrap_or_default();
+    let mut problem = match &stopped.reason {
+        StopReason::Worker(error) => {
+            let mut problem = worker_problem(number, error);
+            problem.message.push_str(&during);
+            problem
+        }
+        StopReason::BootstrapFailed { detail, place } => {
+            bootstrap_problem(shared, detail, place.as_ref())
+        }
+        StopReason::Coverage(message) => unavailable_problem(&shared.paths, message),
+        StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => {
+            internal(format!("{}。{during}", bytes_text(message)))
+        }
+        StopReason::Unexpected(reply) => internal(format!(
+            "php ワーカー {number} が予期しない返事をしました({reply})。{during}"
+        )),
+        StopReason::Requested => internal("実行を中止しました。".to_owned()),
+    };
+    problem.output = stopped
+        .output
+        .as_deref()
+        .map(bytes_text)
+        .unwrap_or_default();
+    problem
+}
+
+/// 親が準備ファイルの読み込みの前と、テストファイル `file` の読み込みの後に開いていたソケットの数
+/// (`sockets`)で、親が開いたまま残したソケットを調べる。残していたら、そのテストファイルを覚える(実行は
+/// 止めず、出力もしない)。調べられなければ、そのことを1回だけ知らせる。
+fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<(i64, i64)>) {
+    let Some((before, loaded)) = sockets else {
         if !shared.unchecked.swap(true, Ordering::Relaxed) {
             shared.notify(
                 "connection_check_unavailable",
@@ -983,7 +1155,7 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<[i64; 3]>
         }
         return;
     };
-    if booted > before || loaded > booted {
+    if loaded > before {
         shared
             .connected
             .lock()
@@ -1025,37 +1197,6 @@ fn restart_if_connected(
     }
 }
 
-/// 組の一覧がソースで分かっているテストの、組ごとのテスト(組の無いテストは1件)。
-fn listed_units(file: usize, index: usize, test: &RunTest) -> Vec<Unit> {
-    match &test.cases {
-        RunCases::None => vec![Unit {
-            file,
-            test: index,
-            id: test.id.clone(),
-            cases: CasesRequest::None,
-        }],
-        RunCases::Listed { labels, selected } => selected
-            .iter()
-            .map(|&case| Unit {
-                file,
-                test: index,
-                id: format!("{}[{}]", test.id, labels[case]),
-                cases: CasesRequest::Listed {
-                    labels: labels.clone(),
-                    selected: vec![case],
-                },
-            })
-            .collect(),
-        // 組の一覧を得る前に読み込みに失敗したテストは、テスト関数1件として扱う
-        RunCases::From(_) => vec![Unit {
-            file,
-            test: index,
-            id: test.id.clone(),
-            cases: CasesRequest::None,
-        }],
-    }
-}
-
 fn send_failed(
     shared: &Shared<'_>,
     events: &Sender<Event>,
@@ -1072,7 +1213,7 @@ fn send_failed(
         number,
         result,
     );
-    let _ignored = events.send(Event::FailedAlone(Box::new(outcome)));
+    let _ignored = events.send(Event::Failed(Box::new(outcome)));
 }
 
 fn failed_result(failure: Failure, output: Vec<u8>) -> CaseResult {
@@ -1116,11 +1257,14 @@ fn verdict_of(ran: &ForkRun, limit: Duration) -> CaseResult {
                 },
                 Vec::new(),
             ),
-            // 組の一覧だけを返す子(結果を返さない子が他に無いことは、`fork` が確かめる)
-            None => CaseResult {
-                failures: Vec::new(),
-                ..failed_result(simple_failure(FailureKind::Data, String::new()), Vec::new())
-            },
+            // 結果を返さない子が無いことは、`fork` が確かめる
+            None => failed_result(
+                simple_failure(
+                    FailureKind::Crash,
+                    "テストを実行した子が、結果を返さずに終わりを返しました".to_owned(),
+                ),
+                Vec::new(),
+            ),
         },
         (ChildEnd::TimedOut { output }, _) => failed_result(
             simple_failure(
@@ -1175,15 +1319,6 @@ fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
     }
 }
 
-/// テスト1件の子の使い道。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Single {
-    /// 単独での実行。実行した mutant の演算子も返させる。
-    Alone,
-    /// mutant の実行の実行し直し。
-    Again,
-}
-
 /// 親にテスト1件の子を fork させて `unit` を実行させる。親が止まったら、新しい親で1回だけやり直す。続け
 /// られなければ、実行を中止して `None`。
 fn fork(
@@ -1192,12 +1327,10 @@ fn fork(
     number: usize,
     unit: &Unit,
     mutant: u64,
-    single: Single,
     limit: Duration,
 ) -> Option<ForkRun> {
     let child = ChildRequest::Single {
         request: request_of(shared, unit),
-        record: single == Single::Alone,
     };
     let ran = fork_child(shared, parent, &child, mutant, &[unit], &[limit])?;
     if let Some(problem) = unanswered_problem(number, unit, &ran) {
@@ -1325,12 +1458,10 @@ fn mismatch_problem(during: &str, ran: &ForkRun) -> Option<Problem> {
 
 /// テスト1件の子が、テストの結果を返さずに終わりを返したなら、その問題。
 fn unanswered_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem> {
-    // 組の一覧を得るための子が何も返さなかったことは、`alone_file` がデータの準備の失敗にする
-    let answered = matches!(unit.cases, CasesRequest::Provide(_))
-        || ran
-            .replies
-            .iter()
-            .any(|reply| matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. }));
+    let answered = ran
+        .replies
+        .iter()
+        .any(|reply| matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. }));
     (ran.end == ChildEnd::Done && !answered).then(|| {
         internal(format!(
             "php ワーカー {number} の子が、テストの結果を返さずに終わりを返しました。実行中のテスト: {}。",
@@ -1542,10 +1673,7 @@ fn run_order(unit: &Unit) -> (usize, usize) {
     let case = match &unit.cases {
         CasesRequest::Listed { selected, .. } => selected.first().copied().unwrap_or(0),
         CasesRequest::Pick { case, .. } => *case,
-        CasesRequest::None
-        | CasesRequest::From(_)
-        | CasesRequest::Again { .. }
-        | CasesRequest::Provide(_) => 0,
+        CasesRequest::None | CasesRequest::From(_) | CasesRequest::Again { .. } => 0,
     };
     (unit.test, case)
 }
@@ -1564,15 +1692,7 @@ fn run_again(
     let parent = parents.get(shared, number, file)?;
     let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
     let limit = limit_of(timeout, test);
-    let ran = fork(
-        shared,
-        parent,
-        number,
-        &test.unit,
-        mutant.number,
-        Single::Again,
-        limit,
-    )?;
+    let ran = fork(shared, parent, number, &test.unit, mutant.number, limit)?;
     restart_if_connected(shared, parent, number, file, &ran)?;
     let result = verdict_of(&ran, limit);
     Some(settle(

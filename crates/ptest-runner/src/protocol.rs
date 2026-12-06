@@ -19,6 +19,9 @@ pub enum Command {
         /// `--coverage` の実行で、ptest の拡張が用意した通過記録の置き場の長さ。ワーカーは、置き場が無いか
         /// 長さが違えば `CoverageUnavailable` を返す。`--coverage` でなければ `None`。
         coverage: Option<u32>,
+        /// `ptest mutate` の通過記録を取る実行の親か。テストごとの結果に、そのテストが実行した mutant の
+        /// 演算子を入れる([`CaseResult::operators`])。
+        operators: bool,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -48,9 +51,8 @@ pub enum Command {
 /// `ptest mutate` の子に実行させるテスト。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildRequest {
-    /// テスト1件の子。`record` なら、結果に、そのテストが実行した mutant の演算子を入れる
-    /// ([`CaseResult::operators`]。単独での実行の子)。
-    Single { request: TestRequest, record: bool },
+    /// テスト1件の子。
+    Single { request: TestRequest },
     /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
     /// 求める結果を返したら、残りを実行しない。省いた循環参照の回収が残っていれば、最後のテストの後に行い、
     /// その結果を `Collected` で返してから `Done` を返す。`isolated` なら、`#[Isolated]` のテスト関数だけの
@@ -93,8 +95,6 @@ pub enum CasesRequest {
         labels: Vec<Vec<u8>>,
         remaining: Vec<usize>,
     },
-    /// `ptest mutate` の子で、`#[CasesFrom]` の関数を呼んで組の一覧(`Cases`)だけを返す。テストは実行しない。
-    Provide(String),
     /// `ptest mutate` の子で、`#[CasesFrom]` の関数をもう1回呼び、組の `[キー]` の中身の並びが `labels` と
     /// 同じなら `Cases` を返して、組 `case`(`labels` の中での位置)だけを実行する。
     Pick {
@@ -117,6 +117,7 @@ impl Command {
                 fail_fast,
                 isolated,
                 coverage,
+                operators,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -130,6 +131,7 @@ impl Command {
                     "coverage",
                     coverage.map_or(Value::Null, |records| Value::Int(i64::from(records))),
                 ),
+                ("operators", Value::Bool(*operators)),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),
@@ -148,12 +150,12 @@ impl Command {
                 mutant,
                 child,
             } => {
-                let (requests, unit, record, isolated) = match child {
-                    ChildRequest::Single { request, record } => {
-                        (std::slice::from_ref(request), false, *record, false)
+                let (requests, unit, isolated) = match child {
+                    ChildRequest::Single { request } => {
+                        (std::slice::from_ref(request), false, false)
                     }
                     ChildRequest::FileUnit { requests, isolated } => {
-                        (requests.as_slice(), true, false, *isolated)
+                        (requests.as_slice(), true, *isolated)
                     }
                 };
                 Value::map(vec![
@@ -173,7 +175,6 @@ impl Command {
                         ),
                     ),
                     ("unit", Value::Bool(unit)),
-                    ("record", Value::Bool(record)),
                     ("isolated", Value::Bool(isolated)),
                 ])
             }
@@ -235,10 +236,6 @@ fn cases_value(cases: &CasesRequest) -> Value {
                 Value::list(labels.iter().map(Value::str).collect()),
             ),
             ("remaining", positions(remaining)),
-        ]),
-        CasesRequest::Provide(function) => Value::map(vec![
-            ("kind", Value::str("provide")),
-            ("function", Value::str(function)),
         ]),
         CasesRequest::Pick {
             function,
@@ -339,7 +336,7 @@ pub struct CaseResult {
     pub deferred: bool,
     /// `--coverage` の実行で、テスト1件の間に通った行の、通過記録のキー。
     pub hits: Vec<u32>,
-    /// `ptest mutate` の単独での実行の子で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
+    /// `ptest mutate` の通過記録を取る実行の親で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
     /// 記録していない結果では `None`。
     pub operators: Option<Vec<u64>>,
     /// `ptest mutate` のファイル単位の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。

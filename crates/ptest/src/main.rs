@@ -301,7 +301,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
         },
         records: &records,
     };
-    // 対象の mutant が0件なら、単独での実行もしない
+    // 対象の mutant が0件なら、通過記録を取る実行もしない
     if !chosen.is_empty() {
         let options = MutateOptions {
             root: &root,
@@ -315,7 +315,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
         };
         match mutate::run(&options, &plan.files, &mut reporter) {
             Ok(ran) => {
-                reporter.summary.tests_failed_alone = ran.tests_failed_alone;
+                reporter.summary.tests_failed = ran.tests_failed;
                 reporter.summary.workers = ran.workers;
             }
             Err(problem) => {
@@ -356,7 +356,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
         Format::Text => output::mutate_summary_text(&summary),
     };
     write_all(&mut std::io::stdout().lock(), &out);
-    if summary.survived > 0 || summary.tests_failed_alone > 0 {
+    if summary.survived > 0 || summary.tests_failed > 0 {
         ExitCode::from(EXIT_TEST_FAILED)
     } else {
         ExitCode::SUCCESS
@@ -388,7 +388,7 @@ impl MutateOutput<'_> {
 const MUTANT_TESTS_SHOWN: usize = 10;
 
 impl MutateReporter for MutateOutput<'_> {
-    fn failed_alone(&mut self, outcome: &TestOutcome) {
+    fn failed(&mut self, outcome: &TestOutcome) {
         let text = match self.format {
             Format::Jsonl => output::run_test_line(outcome) + "\n",
             Format::Text => output::failed_test_text(outcome) + "\n",

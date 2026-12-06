@@ -557,6 +557,7 @@ impl State<'_> {
                 file,
                 test,
                 result,
+                ..
             } => {
                 let running = Running {
                     file,
