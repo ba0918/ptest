@@ -1783,7 +1783,7 @@ enum Lost {
 impl Progress {
     fn new(cases: &CasesRequest) -> Progress {
         let (source, pending, phase) = match cases {
-            // `Provide` と `Pick` は `ptest mutate` の子だけに送るもので、ここには来ない
+            // `Pick` は `ptest mutate` の子だけに送るもので、ここには来ない
             CasesRequest::None | CasesRequest::Pick { .. } => {
                 (Source::None, VecDeque::from([None]), Phase::Requested)
             }
