@@ -3067,3 +3067,32 @@ fn the_cases_after_one_of_an_isolated_test_whose_boundary_asks_for_a_new_worker_
     let run = project.mutate(&["src/inc.php", "--verbose"]);
     assert_eq!(run.failed_tests(), failed, "{}{}", run.stdout, run.stderr);
 }
+
+#[test]
+fn a_parent_without_tests_run_that_has_a_connection_is_started_again_after_an_isolated_child_ends_in_the_pass_record_run()
+ {
+    // 準備ファイルが接続を開いて残す。組 a は、テストを実行していない親の子で exit() を呼ぶので、その親は
+    // 起動し直され、組 b はその新しい親の子で実行される。準備ファイルを読み込むのは、ファイルを配られた親と、
+    // テストを実行していない親の2回(起動し直しの分で 3回)
+    let server = Server::new();
+    let project = crashing_project(&server, true, "").tests(
+        "Crash",
+        "#[Test]\n#[Isolated]\n#[Cases(['a' => [true], 'b' => [false]])]\nfunction each(bool $exits): void { if ($exits) { exit(3); } assert_eq(2, \\step(1)); }\n",
+    );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Crash\\each[a]".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("step")["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        3,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}

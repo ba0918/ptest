@@ -788,19 +788,28 @@ impl Parent<'_> {
         let Some(loaded) = slot.filter(|loaded| loaded.connected) else {
             return Some(());
         };
-        loaded.worker.kill();
-        let started = match cold {
-            Some(file) => started_or_abort(shared, number, &[file])?,
-            None => restart_warm(shared, number, self.restart, (recorded, self.ids), events)?,
-        };
         match cold {
-            Some(file) => {
-                self.cold.insert(file, started);
+            Some(file) => restart_cold(shared, number, file, loaded),
+            None => {
+                loaded.worker.kill();
+                *loaded = restart_warm(shared, number, self.restart, (recorded, self.ids), events)?;
+                Some(())
             }
-            None => *self.worker = Some(started),
         }
-        Some(())
     }
+}
+
+/// テストファイル `file` のテストを実行していない親 `loaded` を止めて、読み込みだけを行う新しい親に置き換える。
+/// 続けられなければ、実行を中止して `None`。
+fn restart_cold(
+    shared: &Shared<'_>,
+    number: usize,
+    file: usize,
+    loaded: &mut Loaded,
+) -> Option<()> {
+    loaded.worker.kill();
+    *loaded = started_or_abort(shared, number, &[file])?;
+    Some(())
 }
 
 /// [`start_loaded`]。通過記録を取る実行で読み込めたテストファイルを読み込めなければ、実行を中止する。
@@ -1619,11 +1628,11 @@ impl ParentHooks for Restarter<'_, '_> {
 /// 返すのは、`ptest run` のワーカーと同じ組の一覧と結果。続けられなければ、実行を中止して `None`。
 fn record_isolated(
     shared: &Shared<'_>,
-    worker: &mut Worker,
+    loaded: &mut Loaded,
     (file, test): (usize, usize),
     request: &TestRequest,
 ) -> Option<Vec<pool::Event>> {
-    let number = worker.number();
+    let number = loaded.worker.number();
     let timeout = shared.timeout();
     let id = &shared.files[file].tests[test].id;
     let unit = Unit {
@@ -1652,7 +1661,19 @@ fn record_isolated(
             record: true,
             watch: None,
         };
-        let ran = fork_requests(shared, worker, vec![current], &[&unit], 0, &[timeout], kind)?;
+        let ran = fork_requests(
+            shared,
+            &mut loaded.worker,
+            vec![current],
+            &[&unit],
+            0,
+            &[timeout],
+            kind,
+        )?;
+        // 開いた接続を持つ親は、子が止まったら起動し直す
+        if ran.end != ChildEnd::Done && loaded.connected {
+            restart_cold(shared, number, file, loaded)?;
+        }
         let mut previous = Duration::ZERO;
         let mut provider = Duration::ZERO;
         // 最後の結果のテストの境界が、ワーカーの作り直しを求めた(子は、残りの組を始めずに終わる)
@@ -1909,8 +1930,7 @@ impl ParentHooks for Recorder<'_, '_> {
                 }
             },
         };
-        record_isolated(self.shared, &mut worker.worker, (file, test), request)
-            .ok_or(StopReason::Requested)
+        record_isolated(self.shared, worker, (file, test), request).ok_or(StopReason::Requested)
     }
 
     fn listener(&self) -> &Listener {
