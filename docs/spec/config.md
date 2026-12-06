@@ -30,8 +30,6 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 | `workers` | 整数 | CPU のコア数 | php ワーカーの数 |
 | `timeout` | 整数 | `60` | テスト1件の上限時間(秒)。準備ファイルの読み込み、テストファイルの読み込み、`#[CasesFrom]` の関数にも使う([異常時の動き](test-run.md#異常時の動き)) |
 | `fail_on_warning` | 真偽値 | `true` | [warning と notice でテストを失敗にする](test-writing.md#warning-と-notice)かどうか |
-| `allow_inherited_connections` | 真偽値 | `false` | `ptest mutate` で、[fork の前に開いた接続](mutation.md#fork-の前に開いた接続)を見つけても実行を続けるかどうか |
-| `preload` | 真偽値 | `false` | `ptest mutate` で、[先読み](mutation-preload.md)をするかどうか |
 | `spin` | 文字列 | `"auto"` | 本体と php ワーカーが返事を待つとき、眠る前に最大 100 マイクロ秒スピン待ちするかどうか。`"on"` はスピン待ちし、`"off"` はすぐ眠る。`"auto"` は、実際に起動するワーカーの数の 2 倍が CPU のコア数以下ならスピン待ちする |
 
 - パスは、プロジェクトのルートからの相対パスで書く。
