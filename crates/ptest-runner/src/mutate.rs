@@ -1614,7 +1614,8 @@ impl ParentHooks for Restarter<'_, '_> {
 
 /// 通過記録を取る実行で、`#[Isolated]` のテスト関数(ファイル `file` のテスト `test`。指示は `request`)を、
 /// テストを実行していない親 `worker` から fork した子で実行する。結果には、実行した mutant の演算子を入れる。
-/// 子が止まったら、まだ結果の無い組を新しい子で続ける(`ptest run` の `#[Isolated]` のプロセスと同じ)。
+/// 子が止まるか、テストの境界が作り直しを求めて終わったら、まだ結果の無い組を新しい子で続ける(`ptest run` の
+/// `#[Isolated]` のプロセスと同じ)。
 /// 返すのは、`ptest run` のワーカーと同じ組の一覧と結果。続けられなければ、実行を中止して `None`。
 fn record_isolated(
     shared: &Shared<'_>,
@@ -1654,6 +1655,8 @@ fn record_isolated(
         let ran = fork_requests(shared, worker, vec![current], &[&unit], 0, &[timeout], kind)?;
         let mut previous = Duration::ZERO;
         let mut provider = Duration::ZERO;
+        // 最後の結果のテストの境界が、ワーカーの作り直しを求めた(子は、残りの組を始めずに終わる)
+        let mut restart = false;
         for (reply, at) in ran.replies.iter().zip(&ran.arrivals) {
             match reply {
                 Reply::Cases { labels: found } => {
@@ -1672,6 +1675,7 @@ fn record_isolated(
                 Reply::Result(result) => {
                     let elapsed = at.saturating_sub(previous) + provider;
                     previous = *at;
+                    restart = result.restart;
                     pending.retain(|&case| case != result.case);
                     events.push(pool::Event::Result {
                         worker: number,
@@ -1706,28 +1710,31 @@ fn record_isolated(
                 _ => {}
             }
         }
-        if ran.end == ChildEnd::Done || pending.is_empty() {
+        if pending.is_empty() || (ran.end == ChildEnd::Done && !restart) {
             return Some(events);
         }
-        // 止まった子が実行中だった組を、そのタイムアウトか異常終了の失敗にし、残りの組を新しい子で続ける
-        let running = pending.remove(0);
-        let mut result = first_result(
-            &ForkRun {
-                replies: Vec::new(),
-                arrivals: Vec::new(),
-                end: ran.end.clone(),
+        // 止まった子が実行中だった組を、そのタイムアウトか異常終了の失敗にし、残りの組を新しい子で続ける。
+        // 作り直しを求めて終わった子の残りの組は、そのまま新しい子で続ける
+        if ran.end != ChildEnd::Done {
+            let running = pending.remove(0);
+            let mut result = first_result(
+                &ForkRun {
+                    replies: Vec::new(),
+                    arrivals: Vec::new(),
+                    end: ran.end.clone(),
+                    elapsed: ran.elapsed.saturating_sub(previous),
+                },
+                timeout,
+            );
+            result.case = running;
+            events.push(pool::Event::Result {
+                worker: number,
+                file,
+                test,
                 elapsed: ran.elapsed.saturating_sub(previous),
-            },
-            timeout,
-        );
-        result.case = running;
-        events.push(pool::Event::Result {
-            worker: number,
-            file,
-            test,
-            elapsed: ran.elapsed.saturating_sub(previous),
-            result,
-        });
+                result,
+            });
+        }
         let remaining: Vec<usize> = pending.into_iter().flatten().collect();
         if remaining.is_empty() {
             return Some(events);

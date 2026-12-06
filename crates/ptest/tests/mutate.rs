@@ -3048,3 +3048,22 @@ fn an_isolated_test_that_ends_its_child_does_not_start_the_parent_of_its_file_ag
         run.stderr
     );
 }
+
+#[test]
+fn the_cases_after_one_of_an_isolated_test_whose_boundary_asks_for_a_new_worker_still_run() {
+    // 組 a は、準備ファイルが置いたエラーハンドラを含めて全て外す。結果は成功のまま、テストの境界がワーカーの
+    // 作り直しを求める。組 b は失敗する
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nset_error_handler(static fn (): bool => false);\n",
+        )
+        .tests(
+            "Break",
+            "#[Test]\n#[Isolated]\n#[Cases(['a' => [true], 'b' => [false]])]\nfunction each(bool $breaks): void { \\inc(1); if ($breaks) { while (get_error_handler() !== null) { restore_error_handler(); } } assert_true($breaks); }\n",
+        );
+    let failed = vec!["T\\Break\\each[b]".to_owned()];
+    assert_eq!(failed_in_run(&project), failed);
+    let run = project.mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(run.failed_tests(), failed, "{}{}", run.stdout, run.stderr);
+}
