@@ -1157,6 +1157,45 @@ fn a_mutant_of_a_function_only_the_bootstrap_calls_is_load_only_and_keeps_the_ex
 }
 
 #[test]
+fn lines_run_while_loading_count_for_load_only_even_when_the_test_file_fails_to_load() {
+    // 準備ファイルが呼ぶ関数と、読み込みに失敗するテストファイルが失敗の前に呼ぶ関数。後者は、別のテスト
+    // ファイルが読み込めても、その読み込みの間には通らない
+    let project = marked_project()
+        .file(
+            "src/setup.php",
+            "<?php\nfunction configure($n) {\n    return $n * 2;\n}\nfunction prepare($n) {\n    return $n + 1;\n}\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/setup.php';\n$GLOBALS['configured'] = configure(2);\n",
+        )
+        .tests(
+            "A",
+            "\\prepare(1);\nthrow new \\RuntimeException('broken');\n#[Test]\nfunction a(): void { assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/setup.php", "--workers", "1"]);
+    for function in ["configure", "prepare"] {
+        assert_eq!(
+            run.mutant_of(function)["status"],
+            "load_only",
+            "{}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+    let run = project
+        .tests("B", "#[Test]\nfunction b(): void { assert_true(true); }\n")
+        .mutate(&["src/setup.php", "--workers", "1"]);
+    assert_eq!(
+        run.mutant_of("prepare")["status"],
+        "load_only",
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
 fn a_mutant_whose_line_only_failed_tests_pass_is_excluded_tests_even_if_also_run_while_loading() {
     let project = marked_project()
         .file(

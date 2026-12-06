@@ -475,6 +475,8 @@ pub trait ParentHooks {
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason>;
     /// テストファイル `file`(渡したファイルの位置)を読み込ませた後に行う。続けられなければ、その理由。
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason>;
+    /// テストファイル `file` の読み込みに失敗し、まだ返事のできるワーカーを終わらせる前に行う。
+    fn load_failed(&self, file: usize, worker: &mut Worker);
     /// `#[Isolated]` のテスト関数(ファイル `file` のテスト `test`)を、ワーカーの外で実行する。その間、ワーカー
     /// は何もしない。返したもの(組の一覧と結果)を、起きた順に呼び出し側に渡す。続けられなければ、その理由。
     fn isolated(
@@ -1187,6 +1189,12 @@ impl Driver<'_> {
                 Ok(Reply::LoadFailed { failure, fatal, .. }) => {
                     // 読み込みの間に待たせていた結果は、そのまま渡す
                     self.release();
+                    // fatal error のワーカーは、もう返事をしない
+                    if let Some(parent) = self.parent
+                        && !fatal
+                    {
+                        parent.load_failed(file, &mut current.worker);
+                    }
                     current.worker.read_outside();
                     let deferred = current.worker.deferred();
                     current.worker.retire();
