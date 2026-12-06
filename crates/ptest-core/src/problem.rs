@@ -22,8 +22,6 @@ pub enum ProblemKind {
     Git,
     /// 確認済みの記録のファイルを読めない、または形が正しくない。
     Accepted,
-    /// `ptest mutate` の親が、fork の前に開いた接続を残していた。
-    Connection,
 }
 
 impl ProblemKind {
@@ -42,7 +40,6 @@ impl ProblemKind {
             ProblemKind::Internal => "internal",
             ProblemKind::Git => "git",
             ProblemKind::Accepted => "accepted",
-            ProblemKind::Connection => "connection",
         }
     }
 }
