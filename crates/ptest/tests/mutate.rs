@@ -1221,9 +1221,10 @@ fn a_test_that_does_not_end_times_out_and_the_next_test_runs_in_a_new_parent() {
             .map(|mark| mark.trim_start_matches(&format!("ran-{name}-")).to_owned())
             .collect()
     };
+    // b_next は、通過記録を取る実行の新しい親と、起動し直した親で実行される(止まったテストは実行し直さない)
     assert_eq!(pid_of("a").len(), 1, "{}", run.stderr);
-    assert_eq!(pid_of("b").len(), 1, "{}", run.stderr);
-    assert_ne!(pid_of("a"), pid_of("b"));
+    assert!(!pid_of("b").is_empty(), "{}", run.stderr);
+    assert!(!pid_of("b").contains(&pid_of("a")[0]), "{}", run.stderr);
 }
 
 #[test]
@@ -2727,6 +2728,53 @@ fn a_test_that_does_not_pass_the_line_of_a_mutant_is_run_only_in_the_pass_record
     assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
     let runs = fs::read_to_string(project.marks().join("runs")).expect("読める");
     assert_eq!(runs.lines().count(), 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_parent_recreated_in_the_pass_record_run_is_started_again_and_runs_the_tests_before_it() {
+    // a_sets が静的プロパティに入れた値は、b_exits で作り直した親には無い。起動し直した親は a_sets を実行
+    // するので、その子の c_checks には見える。d_once は2回目に実行されると(どのプロセスでも)exit() を呼ぶので、
+    // 起動し直しの中で親を止め、2回目に失敗するテストになる
+    let project = child_project()
+        .file("src/twice.php", TWICE)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .tests(
+            "Restart",
+            "final class Box { public static int $value = 0; }\n\
+             #[Test]\nfunction a_sets(): void { Box::$value = 7; assert_true(true); }\n\
+             #[Test]\nfunction b_exits(): void { exit(3); }\n\
+             #[Test]\nfunction c_checks(): void { if (\\in_child() && Box::$value === 7) { file_put_contents(getenv('MARKS') . '/saw-a', ''); } assert_eq(4, \\twice(2)); }\n\
+             #[Test]\nfunction d_once(): void { $ran = getenv('MARKS') . '/d-ran'; if (file_exists($ran)) { exit(4); } touch($ran); assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Restart\\b_exits".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        marks_named(&project, "saw-"),
+        vec!["saw-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let repeated = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\Restart\\d_once");
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]

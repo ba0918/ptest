@@ -131,6 +131,8 @@ struct Recorded {
     order: usize,
     /// `#[Isolated]` のテストか。
     isolated: bool,
+    /// 親を止めたテスト(異常終了、タイムアウト、ワーカーの作り直しを求めた)か。
+    stopped: bool,
     passed: bool,
     /// 通った行の通過記録のキー(昇順)。タイムアウトか異常終了なら `None`。
     hits: Option<Vec<u32>>,
@@ -314,6 +316,7 @@ pub fn run(
                     Kept {
                         worker: parent.worker,
                         cold: parent.cold,
+                        restart: Restart::default(),
                     },
                     parent.loaded,
                 )
@@ -326,6 +329,61 @@ pub fn run(
     finish_phase(&shared, &mut report)?;
     // 結果の順を、並列の数と順番によらないものにする
     recorded.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
+    let ids: HashMap<String, usize> = recorded
+        .iter()
+        .enumerate()
+        .map(|(index, r)| (r.unit.id.clone(), index))
+        .collect();
+
+    // 通過記録を取る実行の途中で作り直した親(テストが親を止めたか、テストファイルを読み込めなかった)と、
+    // 最後のテストで止まった親は、配られた全てのテストを実行し終えた状態にするため、起動し直す。全ての親が
+    // これを終えてから、mutant を実行する
+    let mut restarting = Vec::new();
+    for (index, slot) in parents.iter_mut().enumerate() {
+        let kept = slot.get_mut().unwrap_or_else(PoisonError::into_inner);
+        kept.restart = Restart {
+            files: dealt[index].clone(),
+            unloaded: dealt[index]
+                .iter()
+                .copied()
+                .filter(|file| !loaded[index].contains(file))
+                .collect(),
+            excluded: recorded
+                .iter()
+                .filter(|r| r.parent == index && r.stopped)
+                .map(|r| r.unit.id.clone())
+                .collect(),
+        };
+        if kept.worker.is_none()
+            || !kept.restart.unloaded.is_empty()
+            || !kept.restart.excluded.is_empty()
+        {
+            restarting.push(index);
+        }
+    }
+    if !restarting.is_empty() {
+        in_parents(&shared, &dealt, &mut report, |number, _, events| {
+            let index = number - 1;
+            if !restarting.contains(&index) {
+                return Some(());
+            }
+            let mut kept = parents[index]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut worker) = kept.worker.take() {
+                worker.kill();
+            }
+            kept.worker = restart_warm(
+                &shared,
+                number,
+                &mut kept.restart,
+                (&recorded, &ids),
+                events,
+            );
+            Some(())
+        });
+        finish_phase(&shared, &mut report)?;
+    }
 
     // テストで判定しない mutant の状態を決め、判定が要るものを集める
     let mut judged: Vec<Judged> = Vec::new();
@@ -583,6 +641,8 @@ struct Kept {
     worker: Option<Worker>,
     /// テストを実行していない親(テストファイルごと)。
     cold: HashMap<usize, Worker>,
+    /// テストを実行した親を起動し直すときに、読み込むものと実行しないもの。
+    restart: Restart,
 }
 
 /// 作業のスレッドが持つ親。
@@ -1148,6 +1208,7 @@ fn record_parent(
             let order = tests.len();
             tests.push(Recorded {
                 isolated: shared.files[file].tests[test].isolated.is_some(),
+                stopped: stopped || result.restart,
                 unit,
                 parent: number - 1,
                 order,
@@ -1180,6 +1241,188 @@ fn record_parent(
             shared.abort(stopped_problem(shared, &stopped));
             None
         }
+    }
+}
+
+/// 親を起動し直すときに、読み込むものと実行しないもの。
+#[derive(Debug, Default)]
+struct Restart {
+    /// 配られたテストファイル(配った順)。
+    files: Vec<usize>,
+    /// 読み込まないテストファイル(通過記録を取る実行か起動し直しで、読み込みに失敗したもの)。
+    unloaded: HashSet<usize>,
+    /// 実行しないテストの ID(親を止めたテストと、起動し直しで2回目に失敗するテストになったもの)。
+    excluded: HashSet<String>,
+}
+
+/// 番号 `number` の親を起動し直す: 配られたテストファイルを最初から順に読み込み、そのテストを、`restart` が
+/// 除くもの以外、mutant を全て無効にして1回実行する(この実行の記録と結果は使わない)。途中で親がまた止まったら、
+/// 止めたテスト(読み込みの失敗では、そのファイルの全てのテスト)を2回目に失敗するテストとして `events` に
+/// 送り、除いて、もう一度起動し直す。`ids` は、テストの ID から [`Recorded`] の位置。続けられなければ、実行を
+/// 中止して `None`。
+fn restart_warm(
+    shared: &Shared<'_>,
+    number: usize,
+    restart: &mut Restart,
+    (recorded, ids): (&[Recorded], &HashMap<String, usize>),
+    events: &Sender<Event>,
+) -> Option<Worker> {
+    let config = shared.options.config;
+    let pool_config = PoolConfig {
+        worker: shared.worker.clone(),
+        bootstrap: shared.bootstrap.clone(),
+        fail_on_warning: config.fail_on_warning,
+        workers: shared.options.workers,
+        spin: config.spin,
+        // 起動し直した親のテストの上限は、通過記録を取る実行と同じく、設定の上限
+        timeout: shared.timeout(),
+        fail_fast: false,
+        files_done: false,
+    };
+    loop {
+        let jobs = restart
+            .files
+            .iter()
+            .filter(|file| !restart.unloaded.contains(file))
+            .map(|&file| (file, restart_job(shared, file, &restart.excluded)))
+            .collect();
+        let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
+        // 親を止めたテストと、その結果を出したワーカーの番号
+        let stops: RefCell<Vec<(Unit, CaseResult)>> = RefCell::new(Vec::new());
+        let on_event = |event: pool::Event| match event {
+            pool::Event::Cases {
+                file,
+                test,
+                labels: found,
+            } => {
+                labels.borrow_mut().insert((file, test), found);
+            }
+            pool::Event::Result {
+                file, test, result, ..
+            } => {
+                let stopped = result.restart
+                    || result.failures.iter().any(|f| {
+                        matches!(
+                            f.kind,
+                            FailureKind::Timeout | FailureKind::Crash | FailureKind::Load
+                        )
+                    });
+                if stopped {
+                    let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
+                    stops.borrow_mut().push((unit, result));
+                }
+            }
+            pool::Event::Skipped { .. }
+            | pool::Event::Notice { .. }
+            | pool::Event::FileDone { .. } => {}
+        };
+        let hooks = Restarter { shared };
+        let served =
+            pool::serve_parent(&pool_config, number, jobs, &hooks, &shared.stop, &on_event);
+        let worker = match served {
+            Ok(worker) => worker,
+            Err(stopped) => {
+                shared.abort(stopped_problem(shared, &stopped));
+                return None;
+            }
+        };
+        if shared.stopping() {
+            return None;
+        }
+        let stops = stops.into_inner();
+        if stops.is_empty() {
+            if worker.is_none() {
+                shared.abort(internal(format!(
+                    "php ワーカー {number} を起動し直せませんでした(ptest の不具合です)。"
+                )));
+            }
+            return worker;
+        }
+        if let Some(mut worker) = worker {
+            worker.kill();
+        }
+        let mut excluded_more = false;
+        for (unit, result) in stops {
+            if result.failures.iter().any(|f| f.kind == FailureKind::Load) {
+                excluded_more |= restart.unloaded.insert(unit.file);
+            }
+            excluded_more |= restart.excluded.insert(unit.id.clone());
+            if let Some(&index) = ids.get(&unit.id) {
+                report_repeated(shared, &recorded[index], index, number, &result, events);
+            }
+        }
+        if !excluded_more {
+            shared.abort(internal(format!(
+                "php ワーカー {number} を起動し直すたびに、同じテストで止まりました(ptest の不具合です)。"
+            )));
+            return None;
+        }
+    }
+}
+
+/// 起動し直した親に実行させる、テストファイル `file` のテスト: `#[Skip]` と `#[Isolated]` のテストと、ID が
+/// `excluded` にあるテスト(組のあるテストでは、その組。`#[CasesFrom]` のテストでは、どれかの組があれば
+/// テスト関数ごと)は実行しない。
+fn restart_job(shared: &Shared<'_>, file: usize, excluded: &HashSet<String>) -> FileJob {
+    let mut job = file_job(&shared.files[file]);
+    for (index, entry) in job.tests.iter_mut().enumerate() {
+        let test = &shared.files[file].tests[index];
+        let keep = match entry {
+            JobTest::Skip | JobTest::Isolated(_) => false,
+            JobTest::Run(request) => match &mut request.cases {
+                CasesRequest::Listed { labels, selected } => {
+                    selected.retain(|&case| {
+                        let id = format!(
+                            "{}[{}]",
+                            test.id,
+                            labels.get(case).map_or("", String::as_str)
+                        );
+                        !excluded.contains(&id)
+                    });
+                    !selected.is_empty()
+                }
+                CasesRequest::From(_) => {
+                    let prefix = format!("{}[", test.id);
+                    !excluded
+                        .iter()
+                        .any(|id| *id == test.id || id.starts_with(&prefix))
+                }
+                _ => !excluded.contains(&test.id),
+            },
+        };
+        if !keep {
+            *entry = JobTest::Skip;
+        }
+    }
+    job
+}
+
+/// 起動し直す親に、`ptest run` のワーカーに足して行うこと(子が接続するソケットで待つ)。
+struct Restarter<'s, 'a> {
+    shared: &'s Shared<'a>,
+}
+
+impl ParentHooks for Restarter<'_, '_> {
+    fn listener(&self) -> &Listener {
+        &self.shared.listener
+    }
+
+    fn started(&self, _worker: &mut Worker) -> Result<(), StopReason> {
+        Ok(())
+    }
+
+    fn loaded(&self, _file: usize, _worker: &mut Worker) -> Result<(), StopReason> {
+        Ok(())
+    }
+
+    fn isolated(
+        &self,
+        _file: usize,
+        _test: usize,
+        _request: &TestRequest,
+    ) -> Result<Vec<pool::Event>, StopReason> {
+        // 起動し直した親は `#[Isolated]` のテストを実行しない([`restart_job`] が除く)
+        Ok(Vec::new())
     }
 }
 
