@@ -1541,6 +1541,17 @@ fn restart_warm(
             excluded_more |= restart.excluded.insert(unit.id.clone());
             if let Some(&index) = ids.get(&unit.id) {
                 report_repeated(shared, &recorded[index], index, number, &result, events);
+            } else if matches!(
+                shared.files[unit.file].tests[unit.test].cases,
+                RunCases::From(_)
+            ) {
+                // 組の一覧が届く前に親を止めた `#[CasesFrom]` のテストは、通過記録を取る実行で記録した、その
+                // テスト関数の全ての組を、2回目に失敗するテストにする
+                for (index, test) in recorded.iter().enumerate() {
+                    if test.unit.file == unit.file && test.unit.test == unit.test {
+                        report_repeated(shared, test, index, number, &result, events);
+                    }
+                }
             }
         }
         if !excluded_more {

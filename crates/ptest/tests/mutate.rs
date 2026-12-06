@@ -3120,3 +3120,45 @@ fn the_cases_from_function_and_each_case_of_an_isolated_test_get_their_own_limit
         run.stderr
     );
 }
+
+#[test]
+fn every_case_of_a_cases_from_test_whose_function_stops_a_parent_started_again_fails_when_repeated()
+{
+    // a_exits が親を止めるので、親を起動し直す。b_rows の組を返す関数は、2回目の呼び出し(起動し直した親での
+    // 呼び出し)でだけ exit() を呼び、組の一覧が届く前に親を止める
+    let project = source_project("twice", TWICE).tests(
+        "Rows",
+        "function rows(): array { $calls = getenv('MARKS') . '/calls'; file_put_contents($calls, \"x\\n\", FILE_APPEND); if (count(file($calls)) === 2) { exit(4); } return ['a' => [1], 'b' => [2]]; }\n\
+         #[Test]\nfunction a_exits(): void { exit(3); }\n\
+         #[Test]\n#[CasesFrom('rows')]\nfunction b_rows(int $n): void { assert_eq(2 * $n, \\twice($n)); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Rows\\a_exits".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let mut repeated: Vec<&str> = run
+        .repeated()
+        .iter()
+        .map(|t| t["id"].as_str().expect("文字列"))
+        .collect();
+    repeated.sort_unstable();
+    assert_eq!(
+        repeated,
+        vec!["T\\Rows\\b_rows[a]", "T\\Rows\\b_rows[b]"],
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        2,
+        "{}",
+        run.stdout
+    );
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
+}
