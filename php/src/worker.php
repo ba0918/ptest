@@ -125,6 +125,18 @@ final class Channel
     }
 
     /**
+     * 待たずに調べて、接続に読めるもの(本体からの指示か、接続の終わり)が届いているか。`ptest mutate` の子が、
+     * テスト1件の結果を返すたびに、終わりの指示を確かめるのに使う。
+     */
+    public function hasMessage(): bool
+    {
+        $read = [$this->socket];
+        $write = null;
+        $except = null;
+        return @stream_select($read, $write, $except, 0, 0) > 0;
+    }
+
+    /**
      * 接続に読めるものが届くまで、`SPIN_NANOS` の間スピン待ちする。眠ったプロセスを起こすには時間が
      * かかるので、すぐに届く指示は、スピン待ちするほうが早く受け取れる。届かなければ、続く読み取りで
      * 眠って待つ。
@@ -757,7 +769,8 @@ final class Worker
         }
         foreach ($message['tests'] as $request) {
             $test = new TestFunction($request);
-            if (!$test->run(self::$channel) || !$test->passed()) {
+            // 本体が終わりを指示したら(他の親の子で mutant の判定が決まった)、次のテストを始めない
+            if (!$test->run(self::$channel) || !$test->passed() || self::$channel->hasMessage()) {
                 break;
             }
         }

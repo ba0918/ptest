@@ -32,6 +32,7 @@ use crate::protocol::{
     CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
 };
 use crate::run::{Status, TestOutcome, outcome_of};
+use crate::wire::{Value, write_message};
 use crate::worker::{
     ChildEnd, CoverageProcess, ForkError, ForkRun, Listener, OutputSink, Ticker, Worker,
     WorkerConfig, WorkerError,
@@ -466,6 +467,8 @@ pub fn run(
                     also_in_load,
                     units,
                     state: Mutex::new(Judging::default()),
+                    running: Mutex::new(Vec::new()),
+                    next: AtomicUsize::new(0),
                 });
             }
         }
@@ -578,6 +581,18 @@ struct Judged {
     /// mutant のテスト([`Recorded`] の位置)。親ごとに、親が実行した順。
     units: Vec<usize>,
     state: Mutex<Judging>,
+    /// この mutant を有効にして実行中の子への接続(子に終わりを指示するため)。
+    running: Mutex<Vec<RunningChild>>,
+    /// 次に登録する子の番号。
+    next: AtomicUsize,
+}
+
+/// mutant を有効にして実行中の子1つ。
+struct RunningChild {
+    id: usize,
+    stream: std::net::TcpStream,
+    /// 終わりを指示したか。
+    told: bool,
 }
 
 /// mutant 1件の判定の途中の状態。
@@ -629,20 +644,71 @@ impl Judged {
         }
     }
 
-    /// テスト `id` の、mutant を有効にした子の中での失敗(種別 `kind`)で killed にする。他の親で決まった後なら
-    /// 何もしない。
+    /// テスト `id` の、mutant を有効にした子の中での失敗(種別 `kind`)で killed にする。他の親で killed が
+    /// 決まった後なら何もしない。タイムアウトになった後なら、killed にする(その時に実行中だった子で決まった)。
+    /// 実行中の他の子には、終わりを指示する。
     fn kill(&self, id: &str, kind: FailureKind) {
-        let mut state = self.state();
-        if state.verdict == Verdict::Pending {
+        {
+            let mut state = self.state();
+            if matches!(state.verdict, Verdict::Killed(..)) {
+                return;
+            }
             state.verdict = Verdict::Killed(id.to_owned(), kind.as_str());
+        }
+        self.tell_running();
+    }
+
+    /// タイムアウトになったので、最後に実行し直すことにする。他の親で決まった後なら何もしない。実行中の他の子
+    /// には、終わりを指示する。
+    fn time_out(&self) {
+        {
+            let mut state = self.state();
+            if state.verdict != Verdict::Pending {
+                return;
+            }
+            state.verdict = Verdict::TimedOut;
+        }
+        self.tell_running();
+    }
+
+    fn killed(&self) -> bool {
+        matches!(self.state().verdict, Verdict::Killed(..))
+    }
+
+    /// 実行中の子に、実行中のテスト1件の後で終わるよう指示する(子は、結果を返すたびに確かめる)。
+    fn tell_running(&self) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        for child in running.iter_mut().filter(|child| !child.told) {
+            child.told = true;
+            let stop = Value::map(vec![("type", Value::str("stop"))]);
+            // 書けないのは、子が終わって接続が閉じたとき
+            let _ignored = write_message(&mut child.stream, &stop);
         }
     }
 
-    /// タイムアウトになったので、最後に実行し直すことにする。他の親で決まった後なら何もしない。
-    fn time_out(&self) {
-        let mut state = self.state();
-        if state.verdict == Verdict::Pending {
-            state.verdict = Verdict::TimedOut;
+    /// 接続した子 `stream` を、実行中の子として覚え、その番号を返す。判定が既に決まっていれば、終わりを指示する。
+    fn register(&self, stream: &std::net::TcpStream) -> Option<usize> {
+        let stream = stream.try_clone().ok()?;
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(RunningChild {
+                id,
+                stream,
+                told: false,
+            });
+        if self.decided() {
+            self.tell_running();
+        }
+        Some(id)
+    }
+
+    /// 終わった子 `id` を外す。
+    fn unregister(&self, id: usize) {
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = running.iter().position(|child| child.id == id) {
+            running.swap_remove(at);
         }
     }
 }
@@ -812,10 +878,12 @@ fn run_mutant(
         let child = Child {
             isolated: cold.is_some(),
             record: false,
+            watch: Some(mutant),
         };
         let worker = parent.worker(shared, cold)?;
         let ran = fork_tests(shared, worker, &units, mutant.number, &limits, child)?;
-        let (end, executed) = match read_unit(&ran, units.len()) {
+        // 他の親で判定が決まったら、子は、実行中のテストの後で終わる
+        let (end, executed) = match read_unit(&ran, units.len(), mutant.decided()) {
             Ok(read) => read,
             Err(problem) => {
                 shared.abort(internal(format!(
@@ -828,8 +896,9 @@ fn run_mutant(
         };
         // 開いた接続を持つ親は、子が止まったら起動し直す(mutant なしでの実行は、起動し直した親から fork する)
         parent.after_child(shared, cold, &ran.end, recorded, events)?;
-        // 他の親で killed が決まった後の結果は使わない
-        if mutant.decided() {
+        // 他の親で killed が決まった後の結果は使わない。タイムアウトになった後は、子が終わる前に返した失敗を、
+        // mutant なしで確かめて killed にできる
+        if mutant.killed() {
             break;
         }
         for (i, count) in executed.iter().enumerate() {
@@ -841,7 +910,7 @@ fn run_mutant(
         };
         match end {
             UnitEnd::Passed => done(&mut remaining, batch.len()),
-            UnitEnd::Restart { next } => done(&mut remaining, next),
+            UnitEnd::Restart { next } | UnitEnd::Stopped { next } => done(&mut remaining, next),
             UnitEnd::Failed { at } => {
                 let unit = batch[at];
                 let id = &recorded[unit].unit.id;
@@ -859,8 +928,12 @@ fn run_mutant(
                         timeout
                     };
                     let worker = parent.worker(shared, cold)?;
+                    let plain = Child {
+                        watch: None,
+                        ..child
+                    };
                     let ran =
-                        fork_tests(shared, worker, &[&recorded[unit].unit], 0, &[limit], child)?;
+                        fork_tests(shared, worker, &[&recorded[unit].unit], 0, &[limit], plain)?;
                     parent.after_child(shared, cold, &ran.end, recorded, events)?;
                     let result = first_result(&ran, limit);
                     let passed = result.failures.is_empty();
@@ -872,6 +945,10 @@ fn run_mutant(
                 }
                 done(&mut remaining, at + 1);
             }
+        }
+        // タイムアウトになった mutant の、この親の残りのテストは実行しない
+        if mutant.decided() {
+            break;
         }
     }
     Some(())
@@ -1568,6 +1645,7 @@ fn record_isolated(
         let kind = Child {
             isolated: true,
             record: true,
+            watch: None,
         };
         let ran = fork_requests(shared, worker, vec![current], &[&unit], 0, &[timeout], kind)?;
         let mut previous = Duration::ZERO;
@@ -2063,12 +2141,14 @@ fn fork_tests(
 }
 
 /// 子の種類。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Child {
+#[derive(Clone, Copy)]
+struct Child<'j> {
     /// `#[Isolated]` のテスト関数の子(テストの境界の回収を省かない)。
     isolated: bool,
     /// 結果に、実行した mutant の演算子を入れる(通過記録を取る実行の `#[Isolated]` のテスト)。
     record: bool,
+    /// mutant を有効にした子なら、その mutant。他の親で判定が決まったら、子に終わりを指示する。
+    watch: Option<&'j Judged>,
 }
 
 /// [`fork_tests`]。子への指示を `requests` で渡す(`units` は、問題の説明に書くテスト)。
@@ -2104,7 +2184,16 @@ fn fork_requests(
     let answer = shared.timeout();
     let busy = shared.busy.fetch_add(1, Ordering::Relaxed) + 1;
     shared.peak.fetch_max(busy, Ordering::Relaxed);
-    let forked = worker.fork_run(&shared.listener, mutant, &child, limits, answer);
+    let registered = Cell::new(None);
+    let connected = |stream: &std::net::TcpStream| {
+        if let Some(judged) = kind.watch {
+            registered.set(judged.register(stream));
+        }
+    };
+    let forked = worker.fork_run(&shared.listener, mutant, &child, limits, answer, &connected);
+    if let (Some(judged), Some(id)) = (kind.watch, registered.get()) {
+        judged.unregister(id);
+    }
     shared.busy.fetch_sub(1, Ordering::Relaxed);
     match forked {
         Ok(ran) => {
@@ -2206,11 +2295,18 @@ enum UnitEnd {
     Failed { at: usize },
     /// `next` 番目より前のテストが成功し、その最後のテストの境界が作り直しを求めた。
     Restart { next: usize },
+    /// `next` 番目より前のテストが成功し、本体の指示で、子が次のテストを始めずに終わった。
+    Stopped { next: usize },
 }
 
 /// 子(`count` 件のテストを指示した)の返事を読む。終わり方と、成功したテストごとの、有効な mutant の演算子が
-/// 実行された回数(子の中で失敗にしたテストのものは含めない)を返す。テストの結果として扱えなければ、その説明。
-fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
+/// 実行された回数(子の中で失敗にしたテストのものは含めない)を返す。`told` は、子に終わりを指示したことが
+/// あるか。テストの結果として扱えなければ、その説明。
+fn read_unit(
+    ran: &ForkRun,
+    count: usize,
+    told: bool,
+) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
     let mut executed = Vec::new();
     // 作り直しを求めた結果を返した(子は、次のテストを始めずに終わる)
     let mut restart = false;
@@ -2248,6 +2344,12 @@ fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>),
         ChildEnd::Done if executed.len() == count => Ok((UnitEnd::Passed, executed)),
         ChildEnd::Done if restart => Ok((
             UnitEnd::Restart {
+                next: executed.len(),
+            },
+            executed,
+        )),
+        ChildEnd::Done if told => Ok((
+            UnitEnd::Stopped {
                 next: executed.len(),
             },
             executed,
@@ -2403,7 +2505,7 @@ mod tests {
         let run = ran(vec![passed(), passed()], crashed());
 
         assert_eq!(
-            read_unit(&run, 2).map(|r| r.0),
+            read_unit(&run, 2, false).map(|r| r.0),
             Ok(UnitEnd::Failed { at: 1 })
         );
     }
@@ -2413,7 +2515,7 @@ mod tests {
         let run = ran(vec![passed()], ChildEnd::TimedOut { output: Vec::new() });
 
         assert_eq!(
-            read_unit(&run, 3).map(|r| r.0),
+            read_unit(&run, 3, false).map(|r| r.0),
             Ok(UnitEnd::Failed { at: 1 })
         );
     }
@@ -2424,16 +2526,26 @@ mod tests {
         let last = ran(vec![passed(), restarting()], ChildEnd::Done);
 
         assert_eq!(
-            read_unit(&middle, 3).map(|r| r.0),
+            read_unit(&middle, 3, false).map(|r| r.0),
             Ok(UnitEnd::Restart { next: 2 })
         );
-        assert_eq!(read_unit(&last, 2).map(|r| r.0), Ok(UnitEnd::Passed));
+        assert_eq!(read_unit(&last, 2, false).map(|r| r.0), Ok(UnitEnd::Passed));
     }
 
     #[test]
     fn a_child_that_ends_without_all_results_and_without_asking_for_a_new_worker_is_a_problem() {
         let run = ran(vec![passed()], ChildEnd::Done);
 
-        assert!(read_unit(&run, 2).is_err());
+        assert!(read_unit(&run, 2, false).is_err());
+    }
+
+    #[test]
+    fn a_child_told_to_stop_that_ends_without_all_results_stops_after_its_last_result() {
+        let run = ran(vec![passed()], ChildEnd::Done);
+
+        assert_eq!(
+            read_unit(&run, 2, true).map(|r| r.0),
+            Ok(UnitEnd::Stopped { next: 1 })
+        );
     }
 }

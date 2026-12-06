@@ -2819,6 +2819,51 @@ fn a_parent_recreated_in_the_pass_record_run_is_started_again_and_runs_the_tests
 }
 
 #[test]
+fn a_running_child_of_another_parent_ends_after_its_current_test_once_the_mutant_is_killed() {
+    // A のテストは、B の子が1件目を始めるのを待ってから印 stop-a を書き、mutant で失敗する。B の1件目は、子の
+    // 中で印 stop-a ができるのを待ってから 1 秒眠る(その間に A で killed が決まる)。B の2件目は、子の中で実行
+    // されたら印 stop-b を書く(どのテストも、通過記録を取る実行で mutant の演算子を実行する)
+    let project = child_project()
+        .tests(
+            "A",
+            "#[Test]\nfunction kills(): void {\n\
+             $flag = \\flag();\n\
+             if (\\in_child() && $flag !== 2) {\n\
+                 $until = microtime(true) + 10;\n\
+                 while (!file_exists(getenv('MARKS') . '/waiting-b') && microtime(true) < $until) { usleep(1000); }\n\
+                 touch(getenv('MARKS') . '/stop-a');\n\
+             }\n\
+             assert_eq(2, $flag);\n}\n",
+        )
+        .tests(
+            "B",
+            "#[Test]\nfunction a_waits(): void {\n\
+             $flag = \\flag();\n\
+             // 通過記録を取る実行で 0.3 秒かかるので、子の中での上限は約 3 秒になる\n\
+             if (!\\in_child()) { usleep(300000); }\n\
+             if (\\in_child() && $flag !== 2) {\n\
+                 touch(getenv('MARKS') . '/waiting-b');\n\
+                 $until = microtime(true) + 10;\n\
+                 while (!file_exists(getenv('MARKS') . '/stop-a') && microtime(true) < $until) { usleep(1000); }\n\
+                 sleep(1);\n\
+             }\n\
+             assert_true(true);\n}\n\
+             #[Test]\nfunction b_marks(): void { $flag = \\flag(); if (\\in_child() && $flag !== 2) { touch(getenv('MARKS') . '/stop-b'); } assert_true(true); }\n",
+        );
+    let run = project.mutate(&["--workers", "2", "--verbose"]);
+    let flag = run.mutant_of("flag");
+    assert_eq!(flag["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(flag["tests_total"], 3, "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "stop-"),
+        vec!["stop-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
 fn a_parent_that_ends_while_mutants_run_stops_the_run_without_starting_it_again() {
     // mutant を有効にした子の中でだけ、テストが自分の親を止める
     let project = child_project()

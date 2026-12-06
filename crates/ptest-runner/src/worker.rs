@@ -515,6 +515,8 @@ impl Worker {
     /// 上限で終わりを待つ)。子が終わった後に、親に回収させる
     /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。親が fork と回収の
     /// 返事をそれぞれ `answer` までに返さなければ、親を止め、親とのやり取りが続けられないものとして扱う。
+    ///
+    /// 子が接続したら、その接続を `connected` に渡す(子に終わりを指示できるように)。
     pub fn fork_run(
         &mut self,
         listener: &Listener,
@@ -522,6 +524,7 @@ impl Worker {
         child: &ChildRequest,
         limits: &[Duration],
         answer: Duration,
+        connected: &dyn Fn(&TcpStream),
     ) -> Result<ForkRun, ForkError> {
         let token = new_token();
         let expected = listener.expect(token.clone().into_bytes());
@@ -544,6 +547,7 @@ impl Worker {
         // 子が接続する前に終わったら、接続は届かない。上限まで待ったら、上限を過ぎたものとして扱う
         let talk = match expected.wait(&mut || Ok(Instant::now() >= deadline)) {
             Ok(Some(stream)) => {
+                connected(&stream);
                 let mut received = Received {
                     started,
                     replies: &mut replies,
