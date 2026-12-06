@@ -162,8 +162,6 @@ struct Shared<'a> {
     /// 実行を中止する問題。最初のものだけを持つ。
     problem: Mutex<Option<Problem>>,
     stop: AtomicBool,
-    /// 開いた接続を持つ親のテストファイル。
-    connected: Mutex<HashSet<usize>>,
     /// 開いた接続を調べられないことを知らせたか。
     unchecked: AtomicBool,
     /// 通知を、本体のスレッドに届ける。
@@ -278,7 +276,6 @@ pub fn run(
         }),
         problem: Mutex::new(None),
         stop: AtomicBool::new(false),
-        connected: Mutex::new(HashSet::new()),
         unchecked: AtomicBool::new(false),
         notices: Mutex::new(Vec::new()),
         repeated: Mutex::new(HashSet::new()),
@@ -307,24 +304,28 @@ pub fn run(
     let mut parents: Vec<Mutex<Kept>> = Vec::new();
     // 親ごとの、通過記録を取る実行で読み込めたテストファイル(配った順)
     let mut loaded: Vec<Vec<usize>> = Vec::new();
+    // 親ごとの、通過記録を取る実行を終えた親と、それが準備ファイルの前に開いていたソケットの数
+    let mut finished_workers: Vec<(Option<Worker>, Option<i64>)> = Vec::new();
     for parent in finished {
-        let (kept, files) = match parent {
+        let (kept, files, worker) = match parent {
             Some(parent) => {
                 recorded.extend(parent.tests);
                 load_hits.extend(parent.load_hits);
                 (
                     Kept {
-                        worker: parent.worker,
+                        worker: None,
                         cold: parent.cold,
                         restart: Restart::default(),
                     },
                     parent.loaded,
+                    (parent.worker, parent.before),
                 )
             }
-            None => (Kept::default(), Vec::new()),
+            None => (Kept::default(), Vec::new(), (None, None)),
         };
         parents.push(Mutex::new(kept));
         loaded.push(files);
+        finished_workers.push(worker);
     }
     finish_phase(&shared, &mut report)?;
     // 結果の順を、並列の数と順番によらないものにする
@@ -354,11 +355,24 @@ pub fn run(
                 .map(|r| r.unit.id.clone())
                 .collect(),
         };
-        if kept.worker.is_none()
+        let (worker, before) = &mut finished_workers[index];
+        if worker.is_none()
             || !kept.restart.unloaded.is_empty()
             || !kept.restart.excluded.is_empty()
         {
+            if let Some(mut worker) = worker.take() {
+                worker.kill();
+            }
             restarting.push(index);
+        } else if let Some(mut worker) = worker.take() {
+            // 通過記録を取る実行を終えた親は、ここが最初の子を fork する直前である
+            let Some(connected) = connected_now(&shared, *before, &mut worker) else {
+                finish_phase(&shared, &mut report)?;
+                return Err(internal(
+                    "php ワーカーとのやり取りを続けられませんでした。".to_owned(),
+                ));
+            };
+            kept.worker = Some(Loaded { worker, connected });
         }
     }
     if !restarting.is_empty() {
@@ -370,9 +384,6 @@ pub fn run(
             let mut kept = parents[index]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(mut worker) = kept.worker.take() {
-                worker.kill();
-            }
             kept.worker = restart_warm(
                 &shared,
                 number,
@@ -382,8 +393,8 @@ pub fn run(
             );
             Some(())
         });
-        finish_phase(&shared, &mut report)?;
     }
+    finish_phase(&shared, &mut report)?;
 
     // テストで判定しない mutant の状態を決め、判定が要るものを集める
     let mut judged: Vec<Judged> = Vec::new();
@@ -473,7 +484,8 @@ pub fn run(
             index,
             worker: &mut kept.worker,
             cold: &mut kept.cold,
-            loaded: &loaded[index],
+            restart: &mut kept.restart,
+            ids: &ids,
         };
         for mutant in &judged {
             if shared.stopping() {
@@ -508,7 +520,8 @@ pub fn run(
                 index,
                 worker: &mut kept.worker,
                 cold: &mut kept.cold,
-                loaded: &loaded[index],
+                restart: &mut kept.restart,
+                ids: &ids,
             };
             let ran = run_mutant(&shared, &mut parent, mutant, &recorded, true, &sender);
             for event in receiver.try_iter() {
@@ -521,8 +534,8 @@ pub fn run(
         finish_phase(&shared, &mut report)?;
     }
     for kept in parents {
-        for worker in kept.worker.into_iter().chain(kept.cold.into_values()) {
-            let _ignored = worker.quit_unless(&|| shared.stopping());
+        for loaded in kept.worker.into_iter().chain(kept.cold.into_values()) {
+            let _ignored = loaded.worker.quit_unless(&|| shared.stopping());
         }
     }
 
@@ -638,9 +651,9 @@ impl Judged {
 #[derive(Default)]
 struct Kept {
     /// テストを実行した親。
-    worker: Option<Worker>,
+    worker: Option<Loaded>,
     /// テストを実行していない親(テストファイルごと)。
-    cold: HashMap<usize, Worker>,
+    cold: HashMap<usize, Loaded>,
     /// テストを実行した親を起動し直すときに、読み込むものと実行しないもの。
     restart: Restart,
 }
@@ -649,12 +662,14 @@ struct Kept {
 struct Parent<'p> {
     /// 親の位置(0 から)。`PTEST_WORKER` は、これに 1 を足した値。
     index: usize,
-    /// 通過記録を取る実行を終えた親(テストを実行した親)。作り直した後に起動していなければ `None`。
-    worker: &'p mut Option<Worker>,
+    /// 通過記録を取る実行を終えた親(テストを実行した親)。
+    worker: &'p mut Option<Loaded>,
     /// `#[Isolated]` のテストのあるテストファイルごとの、テストを実行していない親。
-    cold: &'p mut HashMap<usize, Worker>,
-    /// 通過記録を取る実行で読み込めたテストファイル(配った順)。
-    loaded: &'p [usize],
+    cold: &'p mut HashMap<usize, Loaded>,
+    /// テストを実行した親を起動し直すときに、読み込むものと実行しないもの。
+    restart: &'p mut Restart,
+    /// テストの ID から [`Recorded`] の位置。
+    ids: &'p HashMap<String, usize>,
 }
 
 impl Parent<'_> {
@@ -662,32 +677,68 @@ impl Parent<'_> {
         self.index + 1
     }
 
-    /// 子を fork させる、テストを実行した親。通過記録を取る実行の最後のテストで止まり、作り直した後に起動して
-    /// いなければ、テストを実行せずに、読み込めたテストファイルを読み込んだ親を起動する。続けられなければ、
-    /// 実行を中止して `None`。
-    fn worker(&mut self, shared: &Shared<'_>) -> Option<&mut Worker> {
-        if self.worker.is_none() {
-            let started = started_or_abort(shared, self.number(), self.loaded)?;
-            *self.worker = Some(started);
-        }
-        self.worker.as_mut()
+    /// 子を fork させる親: `cold` が `Some(ファイル)` なら、そのファイルのテストを実行していない親(まだ無ければ
+    /// 起動する)、`None` ならテストを実行した親。続けられなければ、実行を中止して `None`。
+    fn worker(&mut self, shared: &Shared<'_>, cold: Option<usize>) -> Option<&mut Worker> {
+        let number = self.number();
+        let loaded = match cold {
+            Some(file) => match self.cold.entry(file) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(started_or_abort(shared, number, &[file])?),
+            },
+            None => match self.worker {
+                Some(loaded) => loaded,
+                None => {
+                    shared.abort(internal(format!(
+                        "php ワーカー {number} がありません(ptest の不具合です)。"
+                    )));
+                    return None;
+                }
+            },
+        };
+        Some(&mut loaded.worker)
     }
 
-    /// テストファイル `file` の、テストを実行していない親。まだ無ければ起動する。続けられなければ、実行を
-    /// 中止して `None`。
-    fn cold(&mut self, shared: &Shared<'_>, file: usize) -> Option<&mut Worker> {
-        let number = self.number();
-        match self.cold.entry(file) {
-            Entry::Occupied(entry) => Some(entry.into_mut()),
-            Entry::Vacant(entry) => Some(entry.insert(started_or_abort(shared, number, &[file])?)),
+    /// 子が止まった(タイムアウトか異常終了。`end`)親が開いた接続を持つなら、その親を止めて、起動し直す
+    /// (テストを実行していない親は、読み込みだけを行う)。続けられなければ、実行を中止して `None`。
+    fn after_child(
+        &mut self,
+        shared: &Shared<'_>,
+        cold: Option<usize>,
+        end: &ChildEnd,
+        recorded: &[Recorded],
+        events: &Sender<Event>,
+    ) -> Option<()> {
+        if *end == ChildEnd::Done {
+            return Some(());
         }
+        let number = self.number();
+        let slot = match cold {
+            Some(file) => self.cold.get_mut(&file),
+            None => self.worker.as_mut(),
+        };
+        let Some(loaded) = slot.filter(|loaded| loaded.connected) else {
+            return Some(());
+        };
+        loaded.worker.kill();
+        let started = match cold {
+            Some(file) => started_or_abort(shared, number, &[file])?,
+            None => restart_warm(shared, number, self.restart, (recorded, self.ids), events)?,
+        };
+        match cold {
+            Some(file) => {
+                self.cold.insert(file, started);
+            }
+            None => *self.worker = Some(started),
+        }
+        Some(())
     }
 }
 
 /// [`start_loaded`]。通過記録を取る実行で読み込めたテストファイルを読み込めなければ、実行を中止する。
-fn started_or_abort(shared: &Shared<'_>, number: usize, files: &[usize]) -> Option<Worker> {
+fn started_or_abort(shared: &Shared<'_>, number: usize, files: &[usize]) -> Option<Loaded> {
     match start_loaded(shared, number, files)? {
-        Ok(worker) => Some(worker),
+        Ok(loaded) => Some(loaded),
         Err(failure) => {
             shared.abort(internal(format!(
                 "通過記録を取る実行で読み込めたテストファイルを、起動した php ワーカー {number} が読み込めませんでした: {}",
@@ -758,14 +809,11 @@ fn run_mutant(
             })
             .collect();
         let number = parent.number();
-        let worker = match cold {
-            Some(file) => parent.cold(shared, file)?,
-            None => parent.worker(shared)?,
-        };
         let child = Child {
             isolated: cold.is_some(),
             record: false,
         };
+        let worker = parent.worker(shared, cold)?;
         let ran = fork_tests(shared, worker, &units, mutant.number, &limits, child)?;
         let (end, executed) = match read_unit(&ran, units.len()) {
             Ok(read) => read,
@@ -778,6 +826,8 @@ fn run_mutant(
                 return None;
             }
         };
+        // 開いた接続を持つ親は、子が止まったら起動し直す(mutant なしでの実行は、起動し直した親から fork する)
+        parent.after_child(shared, cold, &ran.end, recorded, events)?;
         // 他の親で killed が決まった後の結果は使わない
         if mutant.decided() {
             break;
@@ -808,8 +858,12 @@ fn run_mutant(
                     } else {
                         timeout
                     };
-                    let (passed, result) =
-                        without_mutant(shared, worker, &recorded[unit], limit, child)?;
+                    let worker = parent.worker(shared, cold)?;
+                    let ran =
+                        fork_tests(shared, worker, &[&recorded[unit].unit], 0, &[limit], child)?;
+                    parent.after_child(shared, cold, &ran.end, recorded, events)?;
+                    let result = first_result(&ran, limit);
+                    let passed = result.failures.is_empty();
                     if passed {
                         mutant.kill(id, kind);
                         break;
@@ -821,20 +875,6 @@ fn run_mutant(
         }
     }
     Some(())
-}
-
-/// テスト `test` を、親 `worker` から fork した新しい子で、mutant を全て無効にして、上限 `limit` で実行する。
-/// 成功したかと、その結果を返す。続けられなければ、実行を中止して `None`。
-fn without_mutant(
-    shared: &Shared<'_>,
-    worker: &mut Worker,
-    test: &Recorded,
-    limit: Duration,
-    child: Child,
-) -> Option<(bool, CaseResult)> {
-    let ran = fork_tests(shared, worker, &[&test.unit], 0, &[limit], child)?;
-    let result = first_result(&ran, limit);
-    Some((result.failures.is_empty(), result))
 }
 
 /// テスト `test`([`Recorded`] の位置は `unit`)を2回目に失敗するテストとして覚え、初めてなら、その出力
@@ -906,7 +946,7 @@ fn start_loaded(
     shared: &Shared<'_>,
     number: usize,
     files: &[usize],
-) -> Option<Result<Worker, Failure>> {
+) -> Option<Result<Loaded, Failure>> {
     let config = shared.options.config;
     let abandon = || shared.stopping();
     let mut worker = match Worker::start_on(&shared.listener, &shared.worker, number, &abandon) {
@@ -918,6 +958,7 @@ fn start_loaded(
             return None;
         }
     };
+    let before = sockets_of(shared, &mut worker)?;
     let init = Command::Init {
         bootstrap: shared.bootstrap.clone(),
         fail_on_warning: config.fail_on_warning,
@@ -1025,7 +1066,59 @@ fn start_loaded(
     }
     // 子の上限時間は fork_run が持つ。親への後の指示には上限を残さない
     worker.set_deadline(None);
-    Some(Ok(worker))
+    // テストを実行していない親は、読み込みの後が、最初の子を fork する直前である
+    let connected = connected_now(shared, before, &mut worker)?;
+    Some(Ok(Loaded { worker, connected }))
+}
+
+/// テストを実行せずに読み込んだ親。
+struct Loaded {
+    worker: Worker,
+    /// 開いた接続を持つ親か。
+    connected: bool,
+}
+
+/// 親が今開いているソケットの数(調べられなければ `Some(None)`)。続けられなければ、実行を中止して `None`。
+fn sockets_of(shared: &Shared<'_>, worker: &mut Worker) -> Option<Option<i64>> {
+    let number = worker.number();
+    worker.set_deadline(Instant::now().checked_add(shared.timeout()));
+    let answer = exchange(worker, &Command::Sockets);
+    worker.set_deadline(None);
+    match answer {
+        Ok(Reply::Sockets { count }) => Some(count),
+        Ok(reply) => {
+            shared.abort(internal(format!(
+                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+            )));
+            worker.kill();
+            None
+        }
+        Err(error) => {
+            shared.abort(worker_problem(number, &error));
+            None
+        }
+    }
+}
+
+/// 最初の子を fork する直前の親が、準備ファイルの読み込みの前(`before`)より多くのソケットを開いているか
+/// (開いた接続を持つ親か)。調べられなければ、そのことを1回だけ知らせて、持たない親として扱う。続けられなければ、
+/// 実行を中止して `None`。
+fn connected_now(shared: &Shared<'_>, before: Option<i64>, worker: &mut Worker) -> Option<bool> {
+    let now = sockets_of(shared, worker)?;
+    match before.zip(now) {
+        Some((before, now)) => Some(now > before),
+        None => {
+            if !shared.unchecked.swap(true, Ordering::Relaxed) {
+                shared.notify(
+                    "connection_check_unavailable",
+                    "開いた接続を調べられない環境なので(/proc/self/fd を読めない)、fork の前に開いたままの接続を調べずに実行しました。"
+                        .to_owned(),
+                    Vec::new(),
+                );
+            }
+            Some(false)
+        }
+    }
 }
 
 /// 読み込みの失敗を、テストの失敗の形にする(`ptest run` と同じ)。
@@ -1131,7 +1224,9 @@ struct RecordedParent {
     /// 読み込めたテストファイル(配った順)。
     loaded: Vec<usize>,
     /// `#[Isolated]` のテストのあるテストファイルごとの、テストを実行していない親。
-    cold: HashMap<usize, Worker>,
+    cold: HashMap<usize, Loaded>,
+    /// `worker` が準備ファイルを読み込む前に開いていたソケットの数(調べられなければ `None`)。
+    before: Option<i64>,
 }
 
 /// 番号 `number` の親に、テストファイル `files` を配った順に読み込ませ、そのテストを `ptest run` のワーカーと
@@ -1236,6 +1331,7 @@ fn record_parent(
             worker,
             loaded: recorder.loaded.into_inner(),
             cold: recorder.cold.into_inner(),
+            before: recorder.before.get(),
         }),
         Err(stopped) => {
             shared.abort(stopped_problem(shared, &stopped));
@@ -1266,7 +1362,7 @@ fn restart_warm(
     restart: &mut Restart,
     (recorded, ids): (&[Recorded], &HashMap<String, usize>),
     events: &Sender<Event>,
-) -> Option<Worker> {
+) -> Option<Loaded> {
     let config = shared.options.config;
     let pool_config = PoolConfig {
         worker: shared.worker.clone(),
@@ -1316,7 +1412,10 @@ fn restart_warm(
             | pool::Event::Notice { .. }
             | pool::Event::FileDone { .. } => {}
         };
-        let hooks = Restarter { shared };
+        let hooks = Restarter {
+            shared,
+            before: Cell::new(None),
+        };
         let served =
             pool::serve_parent(&pool_config, number, jobs, &hooks, &shared.stop, &on_event);
         let worker = match served {
@@ -1331,12 +1430,15 @@ fn restart_warm(
         }
         let stops = stops.into_inner();
         if stops.is_empty() {
-            if worker.is_none() {
+            let Some(mut worker) = worker else {
                 shared.abort(internal(format!(
                     "php ワーカー {number} を起動し直せませんでした(ptest の不具合です)。"
                 )));
-            }
-            return worker;
+                return None;
+            };
+            // 起動し直した親は、その親自身の、準備ファイルの読み込みの前と最初の子を fork する直前とで比べる
+            let connected = connected_now(shared, hooks.before.get(), &mut worker)?;
+            return Some(Loaded { worker, connected });
         }
         if let Some(mut worker) = worker {
             worker.kill();
@@ -1397,9 +1499,12 @@ fn restart_job(shared: &Shared<'_>, file: usize, excluded: &HashSet<String>) -> 
     job
 }
 
-/// 起動し直す親に、`ptest run` のワーカーに足して行うこと(子が接続するソケットで待つ)。
+/// 起動し直す親に、`ptest run` のワーカーに足して行うこと(子が接続するソケットで待ち、準備ファイルの前に
+/// 開いているソケットを数える)。
 struct Restarter<'s, 'a> {
     shared: &'s Shared<'a>,
+    /// 最後に起動した親が、準備ファイルを読み込む前に開いていたソケットの数。
+    before: Cell<Option<i64>>,
 }
 
 impl ParentHooks for Restarter<'_, '_> {
@@ -1407,8 +1512,8 @@ impl ParentHooks for Restarter<'_, '_> {
         &self.shared.listener
     }
 
-    fn started(&self, _worker: &mut Worker) -> Result<(), StopReason> {
-        Ok(())
+    fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
+        count_before(worker, self.shared.timeout(), &self.before)
     }
 
     fn loaded(&self, _file: usize, _worker: &mut Worker) -> Result<(), StopReason> {
@@ -1639,8 +1744,28 @@ fn recorded_unit(
     }
 }
 
+/// 起動した親が準備ファイルを読み込む前に開いているソケットの数を `before` に入れる(調べられなければ `None`)。
+fn count_before(
+    worker: &mut Worker,
+    timeout: Duration,
+    before: &Cell<Option<i64>>,
+) -> Result<(), StopReason> {
+    worker.set_deadline(Instant::now().checked_add(timeout));
+    let answer = exchange(worker, &Command::Sockets);
+    worker.set_deadline(None);
+    match answer {
+        Ok(Reply::Sockets { count }) => {
+            before.set(count);
+            Ok(())
+        }
+        Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
+        Err(error) => Err(StopReason::Worker(error)),
+    }
+}
+
 /// 通過記録を取る実行の親に、`ptest run` のワーカーに足して行うこと: 準備ファイルの前に開いているソケットを
-/// 数え、テストファイルを読み込むたびに、読み込みの間に通った行を取り、開いたソケットが増えたかを調べる。
+/// 数え、テストファイルを読み込むたびに、読み込みの間に通った行を取り、`#[Isolated]` のテストを、テストを
+/// 実行していない親から fork した子で実行する。
 struct Recorder<'s, 'a> {
     shared: &'s Shared<'a>,
     /// 親の番号(`PTEST_WORKER`)。
@@ -1652,7 +1777,7 @@ struct Recorder<'s, 'a> {
     loaded: RefCell<Vec<usize>>,
     /// `#[Isolated]` のテストのあるテストファイルごとの、テストを実行していない親。初めて要るときに起動し、
     /// 実行の終わりまで使う。
-    cold: RefCell<HashMap<usize, Worker>>,
+    cold: RefCell<HashMap<usize, Loaded>>,
 }
 
 impl ParentHooks for Recorder<'_, '_> {
@@ -1695,7 +1820,8 @@ impl ParentHooks for Recorder<'_, '_> {
                 }
             },
         };
-        record_isolated(self.shared, worker, (file, test), request).ok_or(StopReason::Requested)
+        record_isolated(self.shared, &mut worker.worker, (file, test), request)
+            .ok_or(StopReason::Requested)
     }
 
     fn listener(&self) -> &Listener {
@@ -1703,17 +1829,7 @@ impl ParentHooks for Recorder<'_, '_> {
     }
 
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
-        worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
-        let answer = exchange(worker, &Command::Sockets);
-        worker.set_deadline(None);
-        match answer {
-            Ok(Reply::Sockets { count }) => {
-                self.before.set(count);
-                Ok(())
-            }
-            Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
-            Err(error) => Err(StopReason::Worker(error)),
-        }
+        count_before(worker, self.shared.timeout(), &self.before)
     }
 
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason> {
@@ -1721,13 +1837,12 @@ impl ParentHooks for Recorder<'_, '_> {
         let answer = exchange(worker, &Command::LoadHits);
         worker.set_deadline(None);
         match answer {
-            Ok(Reply::LoadHits { hits, sockets }) => {
+            Ok(Reply::LoadHits { hits, .. }) => {
                 self.load_hits.borrow_mut().extend(hits);
                 let mut loaded = self.loaded.borrow_mut();
                 if !loaded.contains(&file) {
                     loaded.push(file);
                 }
-                check_connections(self.shared, file, self.before.get().zip(sockets));
                 Ok(())
             }
             Ok(Reply::CoverageUnavailable { message }) => Err(StopReason::Coverage(message)),
@@ -1773,30 +1888,6 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
         .map(bytes_text)
         .unwrap_or_default();
     problem
-}
-
-/// 親が準備ファイルの読み込みの前と、テストファイル `file` の読み込みの後に開いていたソケットの数
-/// (`sockets`)で、親が開いたまま残したソケットを調べる。残していたら、そのテストファイルを覚える(実行は
-/// 止めず、出力もしない)。調べられなければ、そのことを1回だけ知らせる。
-fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<(i64, i64)>) {
-    let Some((before, loaded)) = sockets else {
-        if !shared.unchecked.swap(true, Ordering::Relaxed) {
-            shared.notify(
-                "connection_check_unavailable",
-                "開いた接続を調べられない環境なので(/proc/self/fd を読めない)、fork の前に開いたままの接続を調べずに実行しました。"
-                    .to_owned(),
-                Vec::new(),
-            );
-        }
-        return;
-    };
-    if loaded > before {
-        shared
-            .connected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(file);
-    }
 }
 
 fn send_failed(

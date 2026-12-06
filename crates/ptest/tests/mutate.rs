@@ -2531,52 +2531,93 @@ fn a_file_the_bootstrap_leaves_open_does_not_stop_the_run() {
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
 }
 
+/// 準備ファイルが読み込まれるたびに目印 `bootstrap-<pid>-...` を作り(`connect` なら、`server` への接続を
+/// 開いて残し)、mutant を有効にした子の中でだけ fatal error で止まるテストを持つプロジェクト。`test_prefix` は、
+/// そのテストの最初に置く文。
+fn crashing_project(server: &Server, connect: bool, test_prefix: &str) -> Project {
+    let open = if connect {
+        format!(
+            "$GLOBALS['conn'] = stream_socket_client('tcp://{}');\n",
+            server.address()
+        )
+    } else {
+        String::new()
+    };
+    source_project("crash", "<?php\nfunction step($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/crash.php';\n{open}"
+            ),
+        )
+        .tests(
+            "Crash",
+            &format!(
+                "#[Test]\nfunction dies_with_the_mutant(): void {{ {test_prefix} if (\\step(1) !== 2) {{ ini_set('memory_limit', '4M'); $kept = str_repeat('x', 16 * 1024 * 1024); }} assert_true(true); }}\n"
+            ),
+        )
+}
+
 #[test]
-fn a_parent_with_inherited_connections_is_started_again_after_a_child_times_out() {
+fn a_parent_with_a_connection_its_bootstrap_left_open_is_started_again_after_a_child_crashes() {
     let server = Server::new();
-    let project = connecting_project(&server, "timeout = 1\n")
-        .tests(
-            "Hang",
-            "#[Test]\nfunction a_hangs(): void { while (true) { usleep(1000); } }\n#[Test]\nfunction b_next(): void { assert_true(true); }\n",
-        );
-    let plain = connecting_project(&server, "timeout = 1\n")
-        .tests(
-            "Hang",
-            "#[Test]\nfunction a_quick(): void { assert_true(true); }\n#[Test]\nfunction b_next(): void { assert_true(true); }\n",
-        );
-    let _ = plain.mutate(&["src/arith.php"]);
-    let run = project.mutate(&["src/arith.php"]);
-    assert_eq!(run.failed_tests(), vec!["T\\Hang\\a_hangs".to_owned()]);
+    let project = crashing_project(&server, true, "");
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(run.of_type("notice").is_empty(), "{}", run.stdout);
+    assert!(run.of_type("error").is_empty(), "{}", run.stdout);
+    assert_eq!(
+        run.mutant_of("step")["killed_kind"],
+        "crash",
+        "{}",
+        run.stdout
+    );
     assert!(
-        marks_named(&project, "bootstrap-").len() > marks_named(&plain, "bootstrap-").len(),
-        "{}{}",
-        run.stdout,
+        marks_named(&project, "bootstrap-").len() > 1,
+        "{}",
         run.stderr
     );
 }
 
 #[test]
-fn a_parent_with_inherited_connections_is_started_again_after_a_child_listing_cases_times_out() {
+fn a_parent_without_open_connections_is_not_started_again_after_a_child_crashes() {
     let server = Server::new();
-    let project = connecting_project(&server, "timeout = 1\n").tests(
-        "Hang",
-        "function rows(): array { while (true) { usleep(1000); } }\n\
-             #[Test]\n#[CasesFrom('rows')]\nfunction a_hangs(int $n): void { assert_true(true); }\n\
-             #[Test]\nfunction b_next(): void { assert_true(true); }\n",
+    let project = crashing_project(&server, false, "");
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.mutant_of("step")["killed_kind"],
+        "crash",
+        "{}",
+        run.stdout
     );
-    let plain = connecting_project(&server, "timeout = 1\n").tests(
-        "Hang",
-        "function rows(): array { return ['a' => [1]]; }\n\
-             #[Test]\n#[CasesFrom('rows')]\nfunction a_quick(int $n): void { assert_true(true); }\n\
-             #[Test]\nfunction b_next(): void { assert_true(true); }\n",
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        1,
+        "{}",
+        run.stderr
     );
-    let _ = plain.mutate(&["src/arith.php"]);
-    let run = project.mutate(&["src/arith.php"]);
-    assert_eq!(run.failed_tests(), vec!["T\\Hang\\a_hangs".to_owned()]);
+}
+
+#[test]
+fn a_parent_with_a_connection_a_test_left_open_is_started_again_after_a_child_crashes() {
+    let server = Server::new();
+    let open = format!(
+        "if (!isset($GLOBALS['conn'])) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}",
+        server.address()
+    );
+    let project = crashing_project(&server, false, &open);
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.mutant_of("step")["killed_kind"],
+        "crash",
+        "{}",
+        run.stdout
+    );
     assert!(
-        marks_named(&project, "bootstrap-").len() > marks_named(&plain, "bootstrap-").len(),
-        "{}{}",
-        run.stdout,
+        marks_named(&project, "bootstrap-").len() > 1,
+        "{}",
         run.stderr
     );
 }
