@@ -3403,3 +3403,40 @@ fn a_file_that_loaded_and_failed_to_load_again_after_its_test_stopped_the_parent
     );
     assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
 }
+
+#[test]
+fn a_test_that_failed_in_the_pass_record_run_is_not_also_output_as_failing_when_repeated_when_its_file_fails_to_load()
+ {
+    // 起動し直した親では、a_defines が残した値のために B を読み込めない。B の y_crashes は、通過記録を取る
+    // 実行で失敗として出たので、2回目に失敗するテストとしては出ない。成功していた z_checks だけが出る
+    let project = source_project("twice", TWICE)
+        .tests(
+            "A",
+            "#[Test]\nfunction a_defines(): void { $GLOBALS['poison'] = true; assert_true(true); }\n\
+             #[Test]\nfunction x_crashes(): void { exit(3); }\n",
+        )
+        .tests(
+            "B",
+            "if (isset($GLOBALS['poison'])) { throw new \\RuntimeException('poisoned'); }\n\
+             #[Test]\nfunction y_crashes(): void { exit(4); }\n\
+             #[Test]\nfunction z_checks(): void { assert_eq(4, \\twice(2)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\A\\x_crashes".to_owned(), "T\\B\\y_crashes".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let repeated: Vec<&Value> = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\B\\z_checks", "{}", run.stdout);
+    assert_eq!(run.summary()["tests_failed"], 2, "{}", run.stdout);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+}

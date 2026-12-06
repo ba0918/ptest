@@ -958,7 +958,8 @@ fn run_mutant(
 }
 
 /// テスト `test`([`Recorded`] の位置は `unit`)を2回目に失敗するテストとして覚え、初めてなら、その出力
-/// (mutant なしでの実行の結果 `result` を、親 `number` で実行したもの)を `events` に送る。
+/// (mutant なしでの実行の結果 `result` を、親 `number` で実行したもの)を `events` に送る。通過記録を取る
+/// 実行で失敗したテストは、何もしない。
 fn report_repeated(
     shared: &Shared<'_>,
     test: &Recorded,
@@ -967,7 +968,8 @@ fn report_repeated(
     result: &CaseResult,
     events: &Sender<Event>,
 ) {
-    if !shared.mark_repeated(unit) {
+    // 通過記録を取る実行で失敗したテストは、その失敗として出力済みで、mutant の実行にも使わない
+    if !test.passed || !shared.mark_repeated(unit) {
         return;
     }
     let run_file = &shared.files[test.unit.file];
