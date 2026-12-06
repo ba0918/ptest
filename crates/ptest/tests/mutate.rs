@@ -1794,6 +1794,66 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
 }
 
 #[test]
+fn a_mutant_that_only_makes_a_test_wait_about_a_second_survives() {
+    let project = source_project(
+        "wait",
+        "<?php\nfunction wait_for($a, $b) {\n    usleep(($a - $b) * 1000);\n    return true;\n}\n",
+    )
+    .tests(
+        "Wait",
+        "#[Test]\nfunction waits(): void { assert_true(\\wait_for(500, 499)); }\n",
+    );
+    let run = project.mutate(&["src/wait.php", "--verbose"]);
+    let minus = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["original"] == "$a - $b")
+        .expect("- の mutant")
+        .clone();
+    assert_eq!(minus["status"], "survived", "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_test_that_waits_from_its_second_run_in_a_process_fails_when_repeated_and_its_mutant_survives()
+{
+    let project = source_project("twice", TWICE).tests(
+        "Slow",
+        "function slow_after_first(): void { static $seen = false; if ($seen) { sleep(5); } $seen = true; }\n\
+         #[Test]\nfunction waits(): void { slow_after_first(); \\twice(2); assert_true(true); }\n",
+    );
+    assert_eq!(failed_in_run(&project), Vec::<String>::new());
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
+    let repeated = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\Slow\\waits");
+}
+
+#[test]
+fn the_time_of_the_cases_from_function_counts_in_the_limit_of_each_case() {
+    // 組を返す関数は 3.5 秒かかり、組の本体は数ミリ秒で終わる。関数の時間を組の時間に足さないと、上限が約
+    // 0.1 秒になり、子の中で関数を呼び直すだけで上限を超える
+    let project = source_project("twice", TWICE)
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 60\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { usleep(3500000); return ['a' => [2]]; }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction doubles(int $n): void { assert_eq(4, \\twice($n)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_kind"], "assertion", "{}", run.stdout);
+    assert!(run.repeated().is_empty(), "{}", run.stdout);
+}
+
+#[test]
 fn a_mutant_on_a_line_run_while_loading_and_by_tests_is_run_and_marked() {
     let project = source_project(
         "twice",
@@ -2677,13 +2737,14 @@ fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_te
 }
 
 #[test]
-fn each_test_in_a_file_unit_child_gets_its_own_time_limit() {
-    // a_slow は単独で約 0.5 秒、b_quick は約 10 ミリ秒。mutant を有効にすると b_quick だけが 1.5 秒かかる。
-    // 上限をテストごとの上限の合計にすると、b_quick は合計の中に収まってしまう
+fn each_test_in_a_child_gets_its_own_time_limit() {
+    // a_slow は通過記録を取る実行で約 0.5 秒(上限は約 5.1 秒)、b_quick は数ミリ秒(最後の実行し直しの上限は
+    // 下限の 3 秒)。mutant を有効にすると b_quick だけが 3.5 秒かかる。上限をテストごとの上限の合計にすると、
+    // b_quick は合計の中に収まってしまう
     let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
         "Limit",
         "#[Test]\nfunction a_slow(): void { usleep(500000); \\inc(1); assert_true(true); }\n\
-         #[Test]\nfunction b_quick(): void { if (\\inc(1) !== 2) { usleep(1500000); } assert_true(true); }\n",
+         #[Test]\nfunction b_quick(): void { if (\\inc(1) !== 2) { usleep(3500000); } assert_true(true); }\n",
     );
     let run = project.mutate(&["src/inc.php", "--verbose"]);
     let mutants = run.mutants();

@@ -42,6 +42,9 @@ pub const TIMEOUT_FACTOR: u32 = 10;
 /// mutant を有効にしたテスト1件の上限の、倍率を掛けた後に足す時間。
 pub const TIMEOUT_EXTRA: Duration = Duration::from_millis(100);
 
+/// タイムアウトになった mutant の最後の実行し直しでの、テスト1件の上限の下限(設定の `timeout` は超えない)。
+pub const AGAIN_FLOOR: Duration = Duration::from_secs(3);
+
 /// 実行の設定。
 pub struct MutateOptions<'a> {
     pub root: &'a Path,
@@ -615,7 +618,15 @@ fn run_mutant(
         let units: Vec<&Unit> = remaining.iter().map(|&u| &recorded[u].unit).collect();
         let limits: Vec<Duration> = remaining
             .iter()
-            .map(|&u| limit_of(timeout, &recorded[u]))
+            .map(|&u| {
+                let limit = limit_of(timeout, &recorded[u]);
+                // 最後の実行し直しでは、他の負荷で遅れただけのテストを killed にしないよう、下限を置く
+                if again {
+                    limit.max(AGAIN_FLOOR).min(timeout)
+                } else {
+                    limit
+                }
+            })
             .collect();
         let number = parent.number();
         let worker = parent.worker(shared)?;
@@ -647,19 +658,19 @@ fn run_mutant(
                 let unit = remaining[at];
                 let id = &recorded[unit].unit.id;
                 let kind = failure_kind(&ran);
-                if kind == FailureKind::Timeout {
-                    if again {
-                        // 最後の実行し直しでは、上限を超えたテストで killed にする
-                        mutant.kill(id, kind);
-                    } else {
-                        mutant.time_out();
-                    }
+                if kind == FailureKind::Timeout && !again {
+                    mutant.time_out();
                     break;
                 }
-                // 既に2回目に失敗すると分かったテストの失敗は、判定に使わない
+                // 既に2回目に失敗すると分かったテストの失敗は、判定に使わない。mutant なしでの実行の上限は、
+                // 最後の実行し直しで上限を超えたテストでは同じ上限、それ以外は設定の上限
                 if !shared.is_repeated(unit) {
-                    let (passed, result) =
-                        without_mutant(shared, worker, &recorded[unit], timeout)?;
+                    let limit = if kind == FailureKind::Timeout {
+                        limits[at]
+                    } else {
+                        timeout
+                    };
+                    let (passed, result) = without_mutant(shared, worker, &recorded[unit], limit)?;
                     if passed {
                         mutant.kill(id, kind);
                         break;
