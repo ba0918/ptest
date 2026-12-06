@@ -339,8 +339,7 @@ pub fn run(
         .map(|(index, r)| (r.unit.id.clone(), index))
         .collect();
 
-    // 通過記録を取る実行の途中で作り直した親(テストが親を止めたか、テストファイルを読み込めなかった)と、
-    // 最後のテストで止まった親は、配られた全てのテストを実行し終えた状態にするため、起動し直す。全ての親が
+    // 通過記録を取る実行の途中でワーカーを取り替えた親(原因を問わない)と、最後のテストで止まった親は、配られた全てのテストを実行し終えた状態にするため、起動し直す。全ての親が
     // これを終えてから、mutant を実行する
     let mut restarting = Vec::new();
     for (index, slot) in parents.iter_mut().enumerate() {
@@ -1323,7 +1322,7 @@ struct RecordedParent {
     tests: Vec<Recorded>,
     /// 親が、準備ファイルとテストファイルの読み込みの間に通った行。
     load_hits: Vec<u32>,
-    /// 配られた全てのテストを実行し終えた親。作り直した後に起動していなければ `None`。
+    /// 配られた全てのテストを実行し終えた親。途中でワーカーを取り替えたなら `None`(起動し直す)。
     worker: Option<Worker>,
     /// 読み込めたテストファイル(配った順)。
     loaded: Vec<usize>,
@@ -1361,6 +1360,7 @@ fn record_parent(
         shared,
         number,
         before: Cell::new(None),
+        starts: Cell::new(0),
         load_hits: RefCell::new(Vec::new()),
         loaded: RefCell::new(Vec::new()),
         cold: RefCell::new(HashMap::new()),
@@ -1432,10 +1432,18 @@ fn record_parent(
         &on_event,
     );
     match served {
-        Ok(worker) => Some(RecordedParent {
+        Ok(mut worker) => Some(RecordedParent {
             tests: tests.into_inner(),
             load_hits: recorder.load_hits.into_inner(),
-            worker,
+            // 途中でワーカーを取り替えた親は、原因を問わず、前のテストを実行していないので起動し直す
+            worker: if recorder.starts.get() > 1 {
+                if let Some(worker) = worker.as_mut() {
+                    worker.kill();
+                }
+                None
+            } else {
+                worker
+            },
             loaded: recorder.loaded.into_inner(),
             cold: recorder.cold.into_inner(),
             before: recorder.before.get(),
@@ -1460,8 +1468,8 @@ struct Restart {
 
 /// 番号 `number` の親を起動し直す: 配られたテストファイルを最初から順に読み込み、そのテストを、`restart` が
 /// 除くもの以外、mutant を全て無効にして1回実行する(この実行の記録と結果は使わない)。途中で親がまた止まったら、
-/// 止めたテスト(読み込みの失敗では、そのファイルの全てのテスト)を2回目に失敗するテストとして `events` に
-/// 送り、除いて、もう一度起動し直す。`ids` は、テストの ID から [`Recorded`] の位置。続けられなければ、実行を
+/// 止めたテスト(読み込みの失敗では、そのファイルの全てのテスト。止めたテストを特定できない取り替えでは、その
+/// 直前の結果のテスト)を2回目に失敗するテストとして `events` に送り、除いて、もう一度起動し直す。`ids` は、テストの ID から [`Recorded`] の位置。続けられなければ、実行を
 /// 中止して `None`。
 fn restart_warm(
     shared: &Shared<'_>,
@@ -1492,6 +1500,13 @@ fn restart_warm(
         let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
         // 親を止めたテストと、その結果を出したワーカーの番号
         let stops: RefCell<Vec<(Unit, CaseResult)>> = RefCell::new(Vec::new());
+        let hooks = Restarter {
+            shared,
+            before: Cell::new(None),
+            starts: Cell::new(0),
+            last: RefCell::new(None),
+            unmarked: RefCell::new(Vec::new()),
+        };
         let on_event = |event: pool::Event| match event {
             pool::Event::Cases {
                 file,
@@ -1518,15 +1533,14 @@ fn restart_warm(
                 if stopped {
                     let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
                     stops.borrow_mut().push((unit, result));
+                    *hooks.last.borrow_mut() = None;
+                } else {
+                    *hooks.last.borrow_mut() = Some((file, test, result));
                 }
             }
             pool::Event::Skipped { .. }
             | pool::Event::Notice { .. }
             | pool::Event::FileDone { .. } => {}
-        };
-        let hooks = Restarter {
-            shared,
-            before: Cell::new(None),
         };
         let served =
             pool::serve_parent(&pool_config, number, jobs, &hooks, &shared.stop, &on_event);
@@ -1540,7 +1554,19 @@ fn restart_warm(
         if shared.stopping() {
             return None;
         }
-        let stops = stops.into_inner();
+        // 親を止めたテストを特定できないままワーカーを取り替えた(最後のテストの後に無くなったものを含む)なら、
+        // その直前の結果のテストを、親を止めたテストとして扱う
+        let mut unmarked = hooks.unmarked.into_inner();
+        if worker.is_none()
+            && let Some(last) = hooks.last.into_inner()
+        {
+            unmarked.push(last);
+        }
+        let mut stops = stops.into_inner();
+        for (file, test, result) in unmarked {
+            let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
+            stops.push((unit, result));
+        }
         if stops.is_empty() {
             let Some(mut worker) = worker else {
                 shared.abort(internal(format!(
@@ -1628,6 +1654,12 @@ struct Restarter<'s, 'a> {
     shared: &'s Shared<'a>,
     /// 最後に起動した親が、準備ファイルを読み込む前に開いていたソケットの数。
     before: Cell<Option<i64>>,
+    /// 親のワーカーを起動した回数。
+    starts: Cell<usize>,
+    /// 最後に届いた、親を止めた印の無い結果: (ファイル, テスト, 結果)。親を止めた印のある結果が届いたら空にする。
+    last: RefCell<Option<(usize, usize, CaseResult)>>,
+    /// 親を止めたテストを特定できないままワーカーを取り替えたときの、その直前の結果(止めたテストとして扱う)。
+    unmarked: RefCell<Vec<(usize, usize, CaseResult)>>,
 }
 
 impl ParentHooks for Restarter<'_, '_> {
@@ -1636,6 +1668,13 @@ impl ParentHooks for Restarter<'_, '_> {
     }
 
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
+        let starts = self.starts.get() + 1;
+        self.starts.set(starts);
+        if starts > 1
+            && let Some(last) = self.last.borrow_mut().take()
+        {
+            self.unmarked.borrow_mut().push(last);
+        }
         count_before(worker, self.shared.timeout(), &self.before)
     }
 
@@ -1919,6 +1958,8 @@ struct Recorder<'s, 'a> {
     number: usize,
     /// 最後に起動した親が、準備ファイルを読み込む前に開いていたソケットの数(調べられなければ `None`)。
     before: Cell<Option<i64>>,
+    /// 親のワーカーを起動した回数(2以上なら、途中で取り替えた)。
+    starts: Cell<usize>,
     load_hits: RefCell<Vec<u32>>,
     /// 読み込めたテストファイル(配った順。作り直した親が読み込み直したものは、もう1回足さない)。
     loaded: RefCell<Vec<usize>>,
@@ -1976,6 +2017,7 @@ impl ParentHooks for Recorder<'_, '_> {
     }
 
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
+        self.starts.set(self.starts.get() + 1);
         count_before(worker, self.shared.timeout(), &self.before)
     }
 

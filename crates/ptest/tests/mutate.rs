@@ -3243,3 +3243,57 @@ fn every_case_of_a_cases_from_test_whose_function_times_out_in_a_parent_started_
         run.stdout
     );
 }
+
+#[test]
+fn a_parent_recreated_to_load_a_file_again_after_a_destructor_stopped_its_loading_is_started_again()
+{
+    // 境界の回収を省くので、A の b_leaves が残した循環参照は、B の読み込みの間の回収で壊され、そのデストラクタが
+    // 投げた例外で読み込みが止まる。本体は新しいワーカーで B を読み込み直すので、その親は a_sets を実行して
+    // いない。起動し直した親は a_sets を実行するので、その子の B\checks には a_sets が入れた値が見える
+    let project = child_project()
+        .file("src/twice.php", TWICE)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .tests(
+            "A",
+            "final class Box { public static int $value = 0; }\n\
+             final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { throw new \\RuntimeException('loop'); } }\n\
+             #[Test]\nfunction a_sets(): void { Box::$value = 7; assert_true(true); }\n\
+             #[Test]\nfunction b_leaves(): void { new Loop(); assert_true(true); }\n",
+        )
+        .tests(
+            "B",
+            "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; unset($o); }\n\
+             #[Test]\nfunction checks(): void { if (\\in_child() && \\T\\A\\Box::$value === 7) { file_put_contents(getenv('MARKS') . '/saw-a', ''); } assert_eq(4, \\twice(2)); }\n",
+        );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args([
+            "mutate",
+            "--format",
+            "jsonl",
+            "src/twice.php",
+            "--workers",
+            "1",
+            "--verbose",
+        ])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    let run = project.execute(command);
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    // 起動し直した親でも同じく読み込みが止まるので、読み込みを止めた結果のテストを2回目に失敗するテストにして、
+    // もう一度起動し直す
+    let repeated: Vec<&Value> = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\A\\b_leaves", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "saw-"),
+        vec!["saw-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
