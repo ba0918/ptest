@@ -91,9 +91,8 @@ pub enum Event {
     /// そのテストの時間: テスト関数の実行を指示した時(同じ指示の2件目からは、前の結果が届いた時)から、
     /// 結果が届くまで。`#[CasesFrom]` のテストでは、指示から組の一覧が届くまでの時間を足す。
     ///
-    /// `stopped` は、この結果のテストの途中か後で、ワーカーが終わったか本体がワーカーを止めたので、そのワーカー
-    /// では続けないこと(異常終了、上限時間の超過、`#[CasesFrom]` の関数の呼び出しの途中で止まった、省いた回収で
-    /// 止まった)。テストの境界が作り直しを求めた結果は、`CaseResult::restart` が示す。
+    /// `stopped` は、テストの途中でワーカーが終わったか本体がワーカーを止めたので、本体が作った結果であること
+    /// (異常終了、上限時間の超過、`#[CasesFrom]` の関数の呼び出しの途中で止まった)。そのワーカーでは続けない。
     Result {
         worker: usize,
         file: usize,
@@ -678,8 +677,6 @@ impl Driver<'_> {
         let Some((file, test, mut result, elapsed)) = self.held.borrow_mut().take() else {
             return Ok(());
         };
-        // 回収の途中か後で、ワーカーが終わるか、本体が止めたか、作り直しを求めたら、`live` を空にする
-        let collecting = live.is_some();
         if let Some(current) = live.as_mut() {
             let running = Some(Running {
                 file,
@@ -753,7 +750,7 @@ impl Driver<'_> {
             test,
             result,
             elapsed,
-            stopped: collecting && live.is_none(),
+            stopped: false,
         });
         self.tell_done();
         Ok(())
