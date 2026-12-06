@@ -3021,3 +3021,30 @@ fn the_tests_after_one_whose_boundary_asks_for_a_new_worker_still_run_with_the_m
         run.stdout
     );
 }
+
+#[test]
+fn an_isolated_test_that_ends_its_child_does_not_start_the_parent_of_its_file_again() {
+    // b_exits は、テストを実行していない親の子で exit() を呼ぶ。止まったのはその子で、ファイルを配られた親は
+    // 止まっていないので、起動し直さない(準備ファイルを読み込むのは、その2つの親だけ)
+    let project = source_project("twice", TWICE).tests(
+        "Iso",
+        "#[Test]\nfunction a_checks(): void { assert_eq(4, \\twice(2)); }\n\
+         #[Test]\n#[Isolated]\nfunction b_exits(): void { exit(3); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Iso\\b_exits".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        2,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}

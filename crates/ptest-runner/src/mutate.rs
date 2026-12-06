@@ -1380,9 +1380,11 @@ fn record_parent(
             }
             let mut tests = tests.borrow_mut();
             let order = tests.len();
+            // `#[Isolated]` のテストが止めたのは、テストを実行していない親の子で、ファイルを配られた親ではない
+            let isolated = shared.files[file].tests[test].isolated.is_some();
             tests.push(Recorded {
-                isolated: shared.files[file].tests[test].isolated.is_some(),
-                stopped: stopped || result.restart,
+                isolated,
+                stopped: !isolated && (stopped || result.restart),
                 unit,
                 parent: number - 1,
                 order,
