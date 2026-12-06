@@ -486,6 +486,8 @@ pub trait ParentHooks {
     /// ワーカーを終わらせて取り替えることにした(次のテストは新しいワーカーで実行する。最後のテストの後なら、
     /// 新しいワーカーは起動しない)。取り替えるたびに1回、その原因 `cause` を渡す。
     fn replaced(&self, cause: Replacement);
+    /// ワーカーに、テストの境界の循環参照の回収を省かせないか(`#[Isolated]` のテスト用のプロセスと同じ)。
+    fn collects_every_boundary(&self) -> bool;
 }
 
 /// `ptest mutate` の親のワーカーを取り替えた原因。
@@ -870,7 +872,7 @@ impl Driver<'_> {
             bootstrap: config.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
             fail_fast: config.fail_fast,
-            isolated,
+            isolated: isolated || self.parent.is_some_and(|p| p.collects_every_boundary()),
             coverage: config.worker.coverage.as_ref().map(|c| c.records),
             operators: self.parent.is_some(),
         };

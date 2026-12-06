@@ -1686,6 +1686,12 @@ impl ParentHooks for Restarter<'_, '_> {
         self.causes.borrow_mut().push(cause);
     }
 
+    fn collects_every_boundary(&self) -> bool {
+        // 省いた回収で動いたデストラクタの失敗は、保留していた後のテストのものになり、それを親を止めたテストに
+        // すると、ごみを残していないテストが除かれる。境界ごとに回収して、ごみを残したテスト自身の失敗にする
+        true
+    }
+
     fn loaded(&self, _file: usize, _worker: &mut Worker) -> Result<(), StopReason> {
         Ok(())
     }
@@ -2065,6 +2071,11 @@ impl ParentHooks for Recorder<'_, '_> {
 
     fn replaced(&self, cause: Replacement) {
         self.causes.borrow_mut().push(cause);
+    }
+
+    fn collects_every_boundary(&self) -> bool {
+        // 通過記録を取る実行は、`ptest run` のワーカーと同じく回収を省く
+        false
     }
 
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason> {

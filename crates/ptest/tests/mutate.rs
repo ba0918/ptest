@@ -3440,3 +3440,84 @@ fn a_test_that_failed_in_the_pass_record_run_is_not_also_output_as_failing_when_
         run.stdout
     );
 }
+
+/// 境界の回収を省かせて(`PTEST_COLLECT_LIMITS=0:0:1`)、`--workers 1` で `src/twice.php` の mutant を実行する。
+/// A の b_leaves は、デストラクタが `destructor` を実行する循環参照を残す。c_checks は `twice` を検証する。
+/// `more` は、A の後ろに置くテストファイル(無ければ空)。
+fn leaving_garbage_run(destructor: &str, more: &str) -> Run {
+    let mut project = child_project().file("src/twice.php", TWICE).file(
+        "tests/bootstrap.php",
+        &format!("<?php\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"),
+    );
+    project = project.tests(
+        "A",
+        &format!(
+            "final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ {destructor} }} }}\n\
+             #[Test]\nfunction a_first(): void {{ assert_true(true); }}\n\
+             #[Test]\nfunction b_leaves(): void {{ new Loop(); assert_true(true); }}\n\
+             #[Test]\nfunction c_checks(): void {{ assert_eq(4, \\twice(2)); }}\n\
+             #[Test]\nfunction d_plain(): void {{ assert_true(true); }}\n"
+        ),
+    );
+    if !more.is_empty() {
+        project = project.tests("B", more);
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args([
+            "mutate",
+            "--format",
+            "jsonl",
+            "src/twice.php",
+            "--workers",
+            "1",
+            "--verbose",
+        ])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    project.execute(command)
+}
+
+impl Run {
+    /// fails_when_repeated の行のテストの ID。
+    fn repeated_ids(&self) -> Vec<String> {
+        self.repeated()
+            .iter()
+            .map(|t| t["id"].as_str().expect("文字列").to_owned())
+            .collect()
+    }
+}
+
+#[test]
+fn a_destructor_left_while_collections_are_skipped_that_stops_the_next_load_in_a_restart_blames_no_later_test()
+ {
+    // B の読み込みの間の回収で、b_leaves が残した循環参照のデストラクタが例外を投げて、読み込みが止まる。
+    // 起動し直した親は境界の回収を省かないので、デストラクタは b_leaves の境界で動き、後のテストを止めた
+    // テストにしない
+    let run = leaving_garbage_run(
+        "throw new \\RuntimeException('loop');",
+        "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; unset($o); }\n\
+         #[Test]\nfunction checks(): void { assert_true(true); }\n",
+    );
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_by"], "T\\A\\c_checks", "{}", run.stdout);
+    assert!(
+        !run.repeated_ids().contains(&"T\\A\\c_checks".to_owned()),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_destructor_left_while_collections_are_skipped_that_exits_in_the_last_collection_of_a_restart_blames_no_later_test()
+ {
+    let run = leaving_garbage_run("exit(3);", "");
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_by"], "T\\A\\c_checks", "{}", run.stdout);
+    assert!(
+        !run.repeated_ids().contains(&"T\\A\\c_checks".to_owned()),
+        "{}",
+        run.stdout
+    );
+}
