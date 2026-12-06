@@ -3162,3 +3162,84 @@ fn every_case_of_a_cases_from_test_whose_function_stops_a_parent_started_again_f
     assert_eq!(twice["status"], "survived", "{}", run.stdout);
     assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
 }
+
+#[test]
+fn a_parent_recreated_by_a_cases_from_function_that_times_out_is_started_again_and_runs_the_tests_before_it()
+ {
+    // b_rows の組を返す関数は上限時間(1 秒)を超えるので、親は作り直される。a_sets が静的プロパティに入れた値は、
+    // 作り直した親には無い。起動し直した親は a_sets を実行するので、その子の c_checks には見える
+    let project = child_project()
+        .file("src/twice.php", TWICE)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Slow",
+            "final class Box { public static int $value = 0; }\n\
+             function rows(): array { usleep(2000000); return ['a' => [1]]; }\n\
+             #[Test]\nfunction a_sets(): void { Box::$value = 7; assert_true(true); }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction b_rows(int $n): void { assert_true(true); }\n\
+             #[Test]\nfunction c_checks(): void { if (\\in_child() && Box::$value === 7) { file_put_contents(getenv('MARKS') . '/saw-a', ''); } assert_eq(4, \\twice(2)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Slow\\b_rows".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "saw-"),
+        vec!["saw-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn every_case_of_a_cases_from_test_whose_function_times_out_in_a_parent_started_again_fails_when_repeated()
+ {
+    // a_exits が親を止めるので、親を起動し直す。b_rows の組を返す関数は、2回目の呼び出し(起動し直した親での
+    // 呼び出し)でだけ上限時間(1 秒)を超え、組の一覧が届く前に親を止める
+    let project = source_project("twice", TWICE)
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { $calls = getenv('MARKS') . '/calls'; file_put_contents($calls, \"x\\n\", FILE_APPEND); if (count(file($calls)) === 2) { usleep(2000000); } return ['a' => [1], 'b' => [2]]; }\n\
+             #[Test]\nfunction a_exits(): void { exit(3); }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction b_rows(int $n): void { assert_eq(2 * $n, \\twice($n)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    let mut repeated: Vec<&str> = run
+        .repeated()
+        .iter()
+        .map(|t| t["id"].as_str().expect("文字列"))
+        .collect();
+    repeated.sort_unstable();
+    assert_eq!(
+        repeated,
+        vec!["T\\Rows\\b_rows[a]", "T\\Rows\\b_rows[b]"],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.mutant_of("twice")["status"],
+        "survived",
+        "{}",
+        run.stdout
+    );
+}

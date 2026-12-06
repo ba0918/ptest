@@ -90,12 +90,17 @@ pub enum Event {
     /// テスト1件の結果。`worker` は実行したワーカーの `PTEST_WORKER` の値。`elapsed` は、本体が測った
     /// そのテストの時間: テスト関数の実行を指示した時(同じ指示の2件目からは、前の結果が届いた時)から、
     /// 結果が届くまで。`#[CasesFrom]` のテストでは、指示から組の一覧が届くまでの時間を足す。
+    ///
+    /// `stopped` は、この結果のテストの途中か後で、ワーカーが終わったか本体がワーカーを止めたので、そのワーカー
+    /// では続けないこと(異常終了、上限時間の超過、`#[CasesFrom]` の関数の呼び出しの途中で止まった、省いた回収で
+    /// 止まった)。テストの境界が作り直しを求めた結果は、`CaseResult::restart` が示す。
     Result {
         worker: usize,
         file: usize,
         test: usize,
         result: CaseResult,
         elapsed: Duration,
+        stopped: bool,
     },
     /// deprecation か、失敗にしなかった warning と notice。`running` は、そのとき実行していたテスト。
     Notice {
@@ -577,9 +582,14 @@ impl Driver<'_> {
     /// テスト1件の結果を呼び出し側に渡す。回収を省いたままの結果は、次の指示を送るまで持っておく。
     /// `elapsed` は、本体が測ったそのテストの時間([`Event::Result`])。
     fn result(&self, file: usize, test: usize, result: CaseResult, elapsed: Duration) {
+        self.give(file, test, result, elapsed, false);
+    }
+
+    /// [`Driver::result`]。`stopped` は [`Event::Result`] のもの(止まったワーカーの結果は、持っておかない)。
+    fn give(&self, file: usize, test: usize, result: CaseResult, elapsed: Duration, stopped: bool) {
         self.release();
         self.noticed(&result);
-        if result.deferred {
+        if result.deferred && !stopped {
             *self.held.borrow_mut() = Some((file, test, result, elapsed));
         } else {
             self.event(Event::Result {
@@ -588,6 +598,7 @@ impl Driver<'_> {
                 test,
                 result,
                 elapsed,
+                stopped,
             });
         }
     }
@@ -605,6 +616,7 @@ impl Driver<'_> {
                     test,
                     result,
                     elapsed,
+                    stopped: false,
                 });
                 self.tell_done();
             }
@@ -631,6 +643,7 @@ impl Driver<'_> {
                 test,
                 result,
                 elapsed,
+                stopped: false,
             });
             self.tell_done();
         }
@@ -665,6 +678,8 @@ impl Driver<'_> {
         let Some((file, test, mut result, elapsed)) = self.held.borrow_mut().take() else {
             return Ok(());
         };
+        // 回収の途中か後で、ワーカーが終わるか、本体が止めたか、作り直しを求めたら、`live` を空にする
+        let collecting = live.is_some();
         if let Some(current) = live.as_mut() {
             let running = Some(Running {
                 file,
@@ -738,6 +753,7 @@ impl Driver<'_> {
             test,
             result,
             elapsed,
+            stopped: collecting && live.is_none(),
         });
         self.tell_done();
         Ok(())
@@ -1374,7 +1390,7 @@ impl Driver<'_> {
                         Vec::new(),
                     ),
                 };
-                self.result(
+                self.give(
                     file,
                     test,
                     CaseResult {
@@ -1390,6 +1406,7 @@ impl Driver<'_> {
                         executed: None,
                     },
                     duration,
+                    true,
                 );
             }
             if progress.finished() || self.halted() {

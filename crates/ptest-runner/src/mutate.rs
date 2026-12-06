@@ -1365,15 +1365,16 @@ fn record_parent(
             test,
             result,
             elapsed,
+            stopped,
         } => {
             let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
             let passed = result.failures.is_empty();
             // タイムアウトか異常終了になったテストの通過記録は使わない
-            let stopped = result
+            let broken = result
                 .failures
                 .iter()
                 .any(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Crash));
-            let hits = (!stopped).then(|| {
+            let hits = (!broken).then(|| {
                 let mut hits = result.hits.clone();
                 hits.sort_unstable();
                 hits.dedup();
@@ -1393,7 +1394,7 @@ fn record_parent(
             let isolated = shared.files[file].tests[test].isolated.is_some();
             tests.push(Recorded {
                 isolated,
-                stopped: !isolated && (stopped || result.restart),
+                stopped: !isolated && (stopped || broken || result.restart),
                 unit,
                 parent: number - 1,
                 order,
@@ -1484,9 +1485,14 @@ fn restart_warm(
                 labels.borrow_mut().insert((file, test), found);
             }
             pool::Event::Result {
-                file, test, result, ..
+                file,
+                test,
+                result,
+                stopped,
+                ..
             } => {
-                let stopped = result.restart
+                let stopped = stopped
+                    || result.restart
                     || result.failures.iter().any(|f| {
                         matches!(
                             f.kind,
@@ -1715,6 +1721,8 @@ fn record_isolated(
                         test,
                         result: result.clone(),
                         elapsed,
+                        // 子が止まっても、ファイルを配られた親は止まらない
+                        stopped: false,
                     });
                 }
                 Reply::Collected(collected) => {
@@ -1736,6 +1744,7 @@ fn record_isolated(
                         test,
                         result,
                         elapsed: Duration::ZERO,
+                        stopped: false,
                     });
                     return Some(events);
                 }
@@ -1765,6 +1774,7 @@ fn record_isolated(
                 test,
                 elapsed: ran.elapsed.saturating_sub(previous),
                 result,
+                stopped: false,
             });
         }
         let remaining: Vec<usize> = pending.into_iter().flatten().collect();
@@ -1935,6 +1945,7 @@ impl ParentHooks for Recorder<'_, '_> {
                                 test,
                                 result,
                                 elapsed: Duration::ZERO,
+                                stopped: false,
                             }
                         })
                         .collect());
