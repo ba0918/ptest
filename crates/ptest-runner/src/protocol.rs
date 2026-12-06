@@ -48,19 +48,14 @@ pub enum Command {
     Quit,
 }
 
-/// `ptest mutate` の子に実行させるテスト。
+/// `ptest mutate` の子に実行させるテスト。子は `requests` を順に実行し、テスト1件ごとに結果(有効な mutant の
+/// 演算子が実行された回数を含む)を返す。失敗した結果か、作り直しを求める結果を返したら、残りを実行しない。
+/// 省いた循環参照の回収が残っていれば、最後のテストの後に行い、その結果を `Collected` で返してから `Done` を
+/// 返す。`isolated` なら、`#[Isolated]` のテスト関数だけの子で、テストの境界の回収を省かない。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChildRequest {
-    /// テスト1件の子。
-    Single { request: TestRequest },
-    /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
-    /// 求める結果を返したら、残りを実行しない。省いた循環参照の回収が残っていれば、最後のテストの後に行い、
-    /// その結果を `Collected` で返してから `Done` を返す。`isolated` なら、`#[Isolated]` のテスト関数だけの
-    /// 子で、テストの境界の回収を省かない。
-    FileUnit {
-        requests: Vec<TestRequest>,
-        isolated: bool,
-    },
+pub struct ChildRequest {
+    pub requests: Vec<TestRequest>,
+    pub isolated: bool,
 }
 
 /// 実行するテスト関数1つ。
@@ -149,35 +144,25 @@ impl Command {
                 token,
                 mutant,
                 child,
-            } => {
-                let (requests, unit, isolated) = match child {
-                    ChildRequest::Single { request } => {
-                        (std::slice::from_ref(request), false, false)
-                    }
-                    ChildRequest::FileUnit { requests, isolated } => {
-                        (requests.as_slice(), true, *isolated)
-                    }
-                };
-                Value::map(vec![
-                    ("type", Value::str("fork")),
-                    ("token", Value::str(token)),
-                    (
-                        "mutant",
-                        Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
+            } => Value::map(vec![
+                ("type", Value::str("fork")),
+                ("token", Value::str(token)),
+                (
+                    "mutant",
+                    Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "tests",
+                    Value::list(
+                        child
+                            .requests
+                            .iter()
+                            .map(|r| Value::map(request_entries(r)))
+                            .collect(),
                     ),
-                    (
-                        "tests",
-                        Value::list(
-                            requests
-                                .iter()
-                                .map(|r| Value::map(request_entries(r)))
-                                .collect(),
-                        ),
-                    ),
-                    ("unit", Value::Bool(unit)),
-                    ("isolated", Value::Bool(isolated)),
-                ])
-            }
+                ),
+                ("isolated", Value::Bool(child.isolated)),
+            ]),
             Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
@@ -276,7 +261,7 @@ pub enum Reply {
     Cases { labels: Vec<Vec<u8>> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
-    /// `ptest mutate` のファイル単位の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
+    /// `ptest mutate` の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
     /// 出力は、最後のテストの結果に足す。
     Collected(CaseResult),
     /// 指示されたテスト関数の全ての結果を返した。
@@ -339,7 +324,7 @@ pub struct CaseResult {
     /// `ptest mutate` の通過記録を取る実行の親で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
     /// 記録していない結果では `None`。
     pub operators: Option<Vec<u64>>,
-    /// `ptest mutate` のファイル単位の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
+    /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
 }

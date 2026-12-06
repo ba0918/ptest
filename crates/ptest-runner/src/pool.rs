@@ -365,13 +365,12 @@ fn run_until_spawning(
 
 /// `ptest mutate` の親: 番号 `number` のワーカー1つに、`jobs`((渡すファイルの位置, ファイル) の並び)を順に
 /// 実行させる。失敗の内容と続け方は `ptest run` のワーカーと同じである(読み込みの失敗、異常終了、タイムアウト、
-/// 作り直しでは、同じ番号の新しいワーカーで続ける)。最初のワーカーは `listener` で接続を待つ。起きたことは
+/// 作り直しでは、同じ番号の新しいワーカーで続ける)。ワーカーは `hooks` のソケットで接続を待つ。起きたことは
 /// 起きた順に `on_event` に渡す。全てのファイルを終えたら、省いた回収を行い、そのときのワーカーを返す
 /// (作り直した後に起動していなければ `None`)。`stop` が立ったら、残りを実行せずに `None` を返す。
 pub fn serve_parent(
     config: &PoolConfig,
     number: usize,
-    listener: &Listener,
     jobs: Vec<(usize, FileJob)>,
     hooks: &dyn ParentHooks,
     stop: &AtomicBool,
@@ -400,8 +399,10 @@ pub fn serve_parent(
         parent: Some(hooks),
     };
     let queue = Mutex::new(jobs.into_iter().collect::<VecDeque<_>>());
-    let started = Worker::start_on(listener, &config.worker, number, &|| driver.stopping())
-        .map_err(|error| driver.stopped(None, StopReason::Worker(error)))?;
+    let started = Worker::start_on(hooks.listener(), &config.worker, number, &|| {
+        driver.stopping()
+    })
+    .map_err(|error| driver.stopped(None, StopReason::Worker(error)))?;
     let mut live = Some(driver.prepare(config, started, false)?);
     let served = match driver.serve(config, &queue, &mut live) {
         Ok(true) => driver.collect(&mut live).map(|()| true),
@@ -468,6 +469,8 @@ type Held = (usize, usize, CaseResult, Duration);
 /// `ptest mutate` の親として、ワーカー1つに配ったテストファイルを実行させるときに、`ptest run` のワーカーに
 /// 足すこと。ワーカーには、テストごとに、実行した mutant の演算子を結果に入れさせる。
 pub trait ParentHooks {
+    /// ワーカーを起動するときに接続を待つソケット。ワーカーが fork した子も、ここに接続する。
+    fn listener(&self) -> &Listener;
     /// 起動したワーカーに、準備ファイルを読み込ませる前に行う。続けられなければ、その理由。
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason>;
     /// テストファイル `file`(渡したファイルの位置)を読み込ませた後に行う。続けられなければ、その理由。
@@ -1042,10 +1045,17 @@ impl Driver<'_> {
                 Some(current) => current,
                 None => {
                     let abandon = || self.stopping();
-                    let worker = match (&self.listener, isolated) {
-                        (Some(listener), true) => {
+                    let worker = match (&self.listener, isolated, self.parent) {
+                        (Some(listener), true, _) => {
                             Worker::start_on(listener, &config.worker, self.number, &abandon)
                         }
+                        // `ptest mutate` の親の子は、親が起動したときの接続先に接続するので、親もそこで待つ
+                        (_, _, Some(parent)) => Worker::start_on(
+                            parent.listener(),
+                            &config.worker,
+                            self.number,
+                            &abandon,
+                        ),
                         _ => Worker::start_unless(&config.worker, self.number, &abandon),
                     }
                     .map_err(|error| self.stopped(None, StopReason::Worker(error)))?;

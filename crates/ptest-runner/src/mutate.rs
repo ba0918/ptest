@@ -1,12 +1,12 @@
-//! `ptest mutate` の実行: 単独での実行、mutant の実行、タイムアウトになった mutant の実行し直し。
+//! `ptest mutate` の実行: 通過記録を取る実行、mutant の実行、タイムアウトになった mutant の実行し直し。
 //!
-//! テストは全て、テストファイル1つを読み込んだ php ワーカー(親)から fork した子で実行する
-//! ([`Worker::fork_run`])。単独での実行と実行し直しはテスト1件の子で、mutant の実行は、mutant と
-//! テストファイルの組ごとのファイル単位の子で行う。親は、テストファイルごとに起動し、そのファイルの
-//! テストを実行し終えたら終わらせる。
+//! 親(php ワーカー)は、`ptest run` と同じ数だけ起動し、テストファイルをパスの順に1つずつ順番に配る。親は、
+//! 配られたテストを自分で1回実行して、テストごとの通過記録、実行した mutant の演算子、時間を取る(通過記録を
+//! 取る実行)。mutant を有効にしたテストは、全て、その親から fork した子で実行する([`Worker::fork_run`])。
+//! 親1つを、作業のスレッド1つが持つ。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,13 +30,13 @@ use crate::pool::{self, FileJob, JobTest, ParentHooks, PoolConfig, StopReason, S
 use crate::protocol::{
     CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
 };
-use crate::run::{TestOutcome, outcome_of};
+use crate::run::{Status, TestOutcome, outcome_of};
 use crate::worker::{
     ChildEnd, CoverageProcess, ForkError, ForkRun, Listener, OutputSink, Ticker, Worker,
     WorkerConfig, WorkerError,
 };
 
-/// mutant を有効にしたテスト1件の上限の、単独での実行の時間に掛ける倍率。
+/// mutant を有効にしたテスト1件の上限の、通過記録を取る実行の時間に掛ける倍率。
 pub const TIMEOUT_FACTOR: u32 = 10;
 
 /// mutant を有効にしたテスト1件の上限の、倍率を掛けた後に足す時間。
@@ -73,63 +73,37 @@ pub struct MutantOutcome {
     /// [`MutateOptions::chosen`] の位置。
     pub chosen: usize,
     pub status: MutantStatus,
-    /// その行を通るテストの ID(単独で失敗するテストを含む)。ID のバイトの昇順。
+    /// その行を通るテストの ID(通過記録を取る実行で失敗したテストを含む)。ID のバイトの昇順。
     pub tests: Vec<String>,
     /// 読み込みの間にも実行された行か。
     pub also_in_load: bool,
     /// killed のとき、失敗したテストの ID と失敗の種別。
     pub killed_by: Option<(String, &'static str)>,
-    /// mutant のテストが1件も無いので、実行せずに survived にしたか。
+    /// survived で、判定に使えるテストの結果が1件も無いか。
     pub unexecuted: bool,
+    /// survived のとき、子の中で成功し、その mutant の演算子を1回も実行しなかったテストの ID。ID のバイトの
+    /// 昇順。
+    pub not_reaching: Vec<String>,
 }
 
 /// 結果の受け取り手。分かった順に呼ばれる。
 pub trait MutateReporter {
     /// 通過記録を取る実行で失敗したテスト1件。
     fn failed(&mut self, outcome: &TestOutcome);
+    /// 2回目に失敗するテスト1件(同じテストは1回だけ)。`failures` は mutant なしでの実行のもの。
+    fn repeated(&mut self, outcome: &TestOutcome);
     /// 状態が決まった mutant 1件。
     fn mutant(&mut self, outcome: &MutantOutcome);
     /// 実行の通知1件。
     fn notice(&mut self, notice: &Notice);
-    /// 結果が変わったテスト1件(同じテストの同じ変わり方は1回だけ)。
-    fn changed(&mut self, changed: &Changed);
 }
 
-/// 結果が変わったテストの変わり方。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    /// ファイル単位の子の中で失敗し、テスト1件の子で実行し直すと成功した。
-    FailedAfterOthers,
-    /// ファイル単位の子の中で、mutant の演算子を実行せずに成功し、テスト1件の子で実行し直すと失敗した。
-    PassedAfterOthers,
-}
-
-impl Change {
-    /// JSONL の `change` の値。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Change::FailedAfterOthers => "failed_after_others",
-            Change::PassedAfterOthers => "passed_after_others",
-        }
-    }
-}
-
-/// 結果が変わったテスト1件。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Changed {
-    /// テストの ID。
-    pub test: String,
-    pub change: Change,
-    /// 起きた mutant のうち1件の、[`MutateOptions::chosen`] の位置。
-    pub mutant: Option<usize>,
-}
-
-/// 実行の集計(状態ごとの件数は、受け取り手が数える)。
+/// 実行の集計(状態ごとの件数と、2回目に失敗するテストの件数は、受け取り手が数える)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MutateSummary {
     /// 通過記録を取る実行で失敗したテストの件数。
     pub tests_failed: usize,
-    /// 同時に動かした親の数の最大。
+    /// 同時に子を持っていた親の数の最大。
     pub workers: usize,
 }
 
@@ -144,8 +118,12 @@ struct Unit {
 
 /// 通過記録を取る実行の、テスト1件の結果。
 #[derive(Debug, Clone)]
-struct Alone {
+struct Recorded {
     unit: Unit,
+    /// 実行した親の位置(0 から)。
+    parent: usize,
+    /// その親が実行した順。
+    order: usize,
     passed: bool,
     /// 通った行の通過記録のキー(昇順)。タイムアウトか異常終了なら `None`。
     hits: Option<Vec<u32>>,
@@ -158,9 +136,9 @@ struct Alone {
 /// 作業のスレッドから、本体のスレッドへ届けるもの。
 enum Event {
     Failed(Box<TestOutcome>),
+    Repeated(Box<TestOutcome>),
     Mutant(MutantOutcome),
     Notice(Notice),
-    Changed(Changed),
 }
 
 /// スレッドの間で共有する、実行の状態。
@@ -180,8 +158,12 @@ struct Shared<'a> {
     unchecked: AtomicBool,
     /// 通知を、本体のスレッドに届ける。
     notices: Mutex<Vec<Notice>>,
-    /// 結果が変わったテスト(同じテストの同じ変わり方は1つだけ)。
-    changes: Mutex<Vec<Changed>>,
+    /// 2回目に失敗するテスト([`Recorded`] の位置)。
+    repeated: Mutex<HashSet<usize>>,
+    /// 今、子を持っている親の数。
+    busy: AtomicUsize,
+    /// 同時に子を持っていた親の数の最大。
+    peak: AtomicUsize,
 }
 
 /// 実行の通知1件(開いた接続について)。
@@ -213,20 +195,6 @@ impl Shared<'_> {
             });
     }
 
-    /// テスト `test` の結果が、mutant `chosen`([`MutateOptions::chosen`] の位置)で `change` のとおりに
-    /// 変わった。同じテストの同じ変わり方が既にあれば、何もしない。
-    fn changed(&self, test: &str, change: Change, chosen: Option<usize>) {
-        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
-        if changes.iter().any(|c| c.test == test && c.change == change) {
-            return;
-        }
-        changes.push(Changed {
-            test: test.to_owned(),
-            change,
-            mutant: chosen,
-        });
-    }
-
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
@@ -236,6 +204,26 @@ impl Shared<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(self.options.config.timeout_secs.get())
+    }
+
+    /// テスト `unit`([`Recorded`] の位置)が2回目に失敗するテストか。
+    fn is_repeated(&self, unit: usize) -> bool {
+        self.repeated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&unit)
+    }
+
+    /// テスト `unit` を2回目に失敗するテストとして覚える。初めてなら true。
+    fn mark_repeated(&self, unit: usize) -> bool {
+        self.repeated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(unit)
     }
 }
 
@@ -283,7 +271,9 @@ pub fn run(
         connected: Mutex::new(HashSet::new()),
         unchecked: AtomicBool::new(false),
         notices: Mutex::new(Vec::new()),
-        changes: Mutex::new(Vec::new()),
+        repeated: Mutex::new(HashSet::new()),
+        busy: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
     };
     let mut tests_failed = 0;
     let mut report = |event: Event| match event {
@@ -291,33 +281,37 @@ pub fn run(
             tests_failed += 1;
             reporter.failed(&outcome);
         }
+        Event::Repeated(outcome) => reporter.repeated(&outcome),
         Event::Mutant(outcome) => reporter.mutant(&outcome),
         Event::Notice(notice) => reporter.notice(&notice),
-        Event::Changed(changed) => reporter.changed(&changed),
     };
 
     // 通過記録を取る実行: 親が、配られたテストファイルのテストを自分で1回実行する。全ての親がこれを終えて
     // から、mutant を実行する
     let dealt = deal(files, options.workers);
-    let recorded = in_parents(&shared, &dealt, &mut report, |number, files, events| {
+    let finished = in_parents(&shared, &dealt, &mut report, |number, files, events| {
         record_parent(&shared, number, files, events)
     });
-    let mut workers = recorded.len();
-    let mut alone: Vec<Alone> = Vec::new();
+    let mut recorded: Vec<Recorded> = Vec::new();
     let mut load_hits: HashSet<u32> = HashSet::new();
-    let mut parents = Vec::new();
-    for parent in recorded.into_iter().flatten() {
-        alone.extend(parent.tests);
-        load_hits.extend(parent.load_hits);
-        parents.push(parent.worker);
+    let mut parents: Vec<Mutex<Option<Worker>>> = Vec::new();
+    // 親ごとの、通過記録を取る実行で読み込めたテストファイル(配った順)
+    let mut loaded: Vec<Vec<usize>> = Vec::new();
+    for parent in finished {
+        let (worker, files) = match parent {
+            Some(parent) => {
+                recorded.extend(parent.tests);
+                load_hits.extend(parent.load_hits);
+                (parent.worker, parent.loaded)
+            }
+            None => (None, Vec::new()),
+        };
+        parents.push(Mutex::new(worker));
+        loaded.push(files);
     }
     finish_phase(&shared, &mut report)?;
-    // mutant の実行は、まだテストファイルごとに起動した親で行うので、通過記録を取った親は使わない
-    for parent in parents.into_iter().flatten() {
-        let _ignored = parent.quit_unless(&|| shared.stopping());
-    }
     // 結果の順を、並列の数と順番によらないものにする
-    alone.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
+    recorded.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
 
     // テストで判定しない mutant の状態を決め、判定が要るものを集める
     let mut judged: Vec<Judged> = Vec::new();
@@ -327,29 +321,32 @@ pub fn run(
             continue;
         };
         let key = target.keys.base() + mutations.mutants[chosen.mutant].line;
-        let covering: Vec<usize> = alone
+        let covering: Vec<usize> = recorded
             .iter()
             .enumerate()
-            .filter(|(_, a)| {
-                a.hits
+            .filter(|(_, r)| {
+                r.hits
                     .as_ref()
                     .is_some_and(|hits| hits.binary_search(&key).is_ok())
             })
             .map(|(i, _)| i)
             .collect();
-        let tests = covering.iter().map(|&i| alone[i].unit.id.clone()).collect();
+        let tests = covering
+            .iter()
+            .map(|&i| recorded[i].unit.id.clone())
+            .collect();
         let passing: Vec<usize> = covering
             .iter()
             .copied()
-            .filter(|&i| alone[i].passed)
+            .filter(|&i| recorded[i].passed)
             .collect();
-        // mutant のテスト: 単独での実行で、その mutant の演算子を実行したもの
+        // mutant のテスト: 通過記録を取る実行で成功し、その mutant の演算子を実行したもの
         let mut units = Vec::new();
         for &i in &passing {
-            let Some(operators) = &alone[i].operators else {
+            let Some(operators) = &recorded[i].operators else {
                 return Err(internal(format!(
                     "通過記録を取る実行で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
-                    alone[i].unit.id
+                    recorded[i].unit.id
                 )));
             };
             if operators.binary_search(&chosen.number).is_ok() {
@@ -374,116 +371,111 @@ pub fn run(
                 also_in_load: status != MutantStatus::NoTests && also_in_load,
                 killed_by: None,
                 unexecuted: status == MutantStatus::Survived,
+                not_reaching: Vec::new(),
             })),
-            None => judged.push(Judged {
-                chosen: index,
-                number: chosen.number,
-                tests,
-                also_in_load,
-                units,
-                verdict: Mutex::new(Verdict::Pending),
-            }),
-        }
-    }
-
-    // mutant の実行: テストファイルごとに親を起動し、そのファイルのテストで mutant を順に実行する
-    let mut by_file: Vec<Vec<(usize, Vec<usize>)>> = vec![Vec::new(); files.len()];
-    for (j, mutant) in judged.iter().enumerate() {
-        for (file, list) in by_file.iter_mut().enumerate() {
-            let units = units_in(mutant, &alone, file);
-            if !units.is_empty() {
-                list.push((j, units));
+            None => {
+                // 子の中での順番は、親がテストを実行した順
+                units.sort_by_key(|&u| (recorded[u].parent, recorded[u].order));
+                judged.push(Judged {
+                    chosen: index,
+                    number: chosen.number,
+                    tests,
+                    also_in_load,
+                    units,
+                    state: Mutex::new(Judging::default()),
+                });
             }
         }
     }
-    let mutant_jobs: Vec<usize> = (0..files.len())
-        .filter(|&f| !by_file[f].is_empty())
-        .collect();
-    let used = in_threads(&shared, mutant_jobs.len(), &mut report, |number, job, _| {
-        let file = mutant_jobs[job];
-        run_mutants(
-            &shared,
-            number,
-            file,
-            &by_file[file],
-            &judged,
-            &alone,
-            false,
-        );
-    })?;
-    workers = workers.max(used);
+
+    // mutant の実行: 親ごとの作業のスレッドが、判定が要る mutant を順に見て、自分の親が mutant のテストを
+    // 持つものについて、その親から子を fork する
+    let finished = in_parents(&shared, &dealt, &mut report, |number, _, events| {
+        let index = number - 1;
+        let mut worker = parents[index]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut parent = Parent {
+            index,
+            worker: &mut worker,
+            loaded: &loaded[index],
+        };
+        for mutant in &judged {
+            if shared.stopping() {
+                break;
+            }
+            if run_mutant(&shared, &mut parent, mutant, &recorded, false, events).is_none() {
+                break;
+            }
+        }
+        Some(worker)
+    });
+    for (slot, worker) in parents.iter().zip(finished) {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = worker.flatten();
+    }
     finish_phase(&shared, &mut report)?;
 
-    // タイムアウトになった mutant を、1件ずつ順に、最初から実行し直す
-    for (j, mutant) in judged.iter().enumerate() {
-        let timed_out = matches!(
-            *mutant
-                .verdict
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-            Verdict::TimedOut
-        );
-        if !timed_out {
+    // タイムアウトになった mutant を、他の mutant が全て終わった後に1件ずつ順に、最初から実行し直す。
+    // mutant 1件の中でも、親ごとに順に実行する
+    let mut parents: Vec<Option<Worker>> = parents
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+        .collect();
+    for mutant in &judged {
+        if !mutant.timed_out() {
             continue;
         }
-        *mutant
-            .verdict
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Verdict::Pending;
-        for file in 0..files.len() {
-            let units = units_in(mutant, &alone, file);
-            if units.is_empty() {
-                continue;
+        mutant.again();
+        let (sender, receiver) = mpsc::channel();
+        for (index, worker) in parents.iter_mut().enumerate() {
+            let mut parent = Parent {
+                index,
+                worker,
+                loaded: &loaded[index],
+            };
+            let ran = run_mutant(&shared, &mut parent, mutant, &recorded, true, &sender);
+            for event in receiver.try_iter() {
+                report(event);
             }
-            run_mutants(&shared, 1, file, &[(j, units)], &judged, &alone, true);
-            if shared.stopping() || mutant.decided() {
+            if ran.is_none() || shared.stopping() || mutant.decided() {
                 break;
             }
         }
         finish_phase(&shared, &mut report)?;
     }
-
-    let changes = std::mem::take(
-        &mut *shared
-            .changes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner),
-    );
-    for changed in changes {
-        report(Event::Changed(changed));
+    for worker in parents.into_iter().flatten() {
+        let _ignored = worker.quit_unless(&|| shared.stopping());
     }
+
     for mutant in judged {
-        let verdict = mutant
-            .verdict
+        let state = mutant
+            .state
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        let (status, killed_by) = match verdict {
+        let (status, killed_by) = match state.verdict {
             Verdict::Killed(id, kind) => (MutantStatus::Killed, Some((id, kind))),
             Verdict::Pending | Verdict::TimedOut => (MutantStatus::Survived, None),
         };
+        let survived = status == MutantStatus::Survived;
         report(Event::Mutant(MutantOutcome {
             chosen: mutant.chosen,
             status,
             tests: mutant.tests,
             also_in_load: mutant.also_in_load,
             killed_by,
-            unexecuted: false,
+            unexecuted: survived && !state.usable,
+            not_reaching: if survived {
+                state.not_reaching.into_iter().collect()
+            } else {
+                Vec::new()
+            },
         }));
     }
     Ok(MutateSummary {
         tests_failed,
-        workers,
+        workers: shared.peak.load(Ordering::Relaxed),
     })
-}
-
-/// `mutant` の mutant のテストのうち、テストファイル `file` のもの。
-fn units_in(mutant: &Judged, alone: &[Alone], file: usize) -> Vec<usize> {
-    mutant
-        .units
-        .iter()
-        .copied()
-        .filter(|&u| alone[u].unit.file == file)
-        .collect()
 }
 
 /// 判定が要る mutant 1件。
@@ -492,29 +484,233 @@ struct Judged {
     number: u64,
     tests: Vec<String>,
     also_in_load: bool,
-    /// mutant のテスト: その行を通り、単独で成功し、その mutant の演算子を実行したテスト([`Alone`] の位置)。
+    /// mutant のテスト([`Recorded`] の位置)。親ごとに、親が実行した順。
     units: Vec<usize>,
-    verdict: Mutex<Verdict>,
+    state: Mutex<Judging>,
 }
 
-impl Judged {
-    /// 残りのテストを実行しなくてよいか(killed か、実行し直すことが決まった)。
-    fn decided(&self) -> bool {
-        !matches!(
-            *self.verdict.lock().unwrap_or_else(PoisonError::into_inner),
-            Verdict::Pending
-        )
-    }
+/// mutant 1件の判定の途中の状態。
+#[derive(Debug, Default)]
+struct Judging {
+    verdict: Verdict,
+    /// 判定に使えるテストの結果(子の中で成功したテスト)があったか。
+    usable: bool,
+    /// 子の中で成功し、mutant の演算子を1回も実行しなかったテストの ID。
+    not_reaching: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Verdict {
     /// まだ失敗したテストが無い。
+    #[default]
     Pending,
     /// 失敗したテストの ID と、失敗の種別。
     Killed(String, &'static str),
     /// タイムアウトになったので、最後に実行し直す。
     TimedOut,
+}
+
+impl Judged {
+    fn state(&self) -> std::sync::MutexGuard<'_, Judging> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 残りのテストを実行しなくてよいか(killed か、実行し直すことが決まった)。
+    fn decided(&self) -> bool {
+        self.state().verdict != Verdict::Pending
+    }
+
+    fn timed_out(&self) -> bool {
+        self.state().verdict == Verdict::TimedOut
+    }
+
+    /// 実行し直す前に、並列の実行での結果を捨てる。
+    fn again(&self) {
+        *self.state() = Judging::default();
+    }
+
+    /// テスト `id` が子の中で成功した。`executed` は、そのテストの間に mutant の演算子が実行された回数。
+    fn passed(&self, id: &str, executed: Option<u64>) {
+        let mut state = self.state();
+        state.usable = true;
+        if executed == Some(0) {
+            state.not_reaching.insert(id.to_owned());
+        }
+    }
+
+    /// テスト `id` の、mutant を有効にした子の中での失敗(種別 `kind`)で killed にする。他の親で決まった後なら
+    /// 何もしない。
+    fn kill(&self, id: &str, kind: FailureKind) {
+        let mut state = self.state();
+        if state.verdict == Verdict::Pending {
+            state.verdict = Verdict::Killed(id.to_owned(), kind.as_str());
+        }
+    }
+
+    /// タイムアウトになったので、最後に実行し直すことにする。他の親で決まった後なら何もしない。
+    fn time_out(&self) {
+        let mut state = self.state();
+        if state.verdict == Verdict::Pending {
+            state.verdict = Verdict::TimedOut;
+        }
+    }
+}
+
+/// 作業のスレッドが持つ親。
+struct Parent<'p> {
+    /// 親の位置(0 から)。`PTEST_WORKER` は、これに 1 を足した値。
+    index: usize,
+    /// 通過記録を取る実行を終えた親。作り直した後に起動していなければ `None`。
+    worker: &'p mut Option<Worker>,
+    /// 通過記録を取る実行で読み込めたテストファイル(配った順)。
+    loaded: &'p [usize],
+}
+
+impl Parent<'_> {
+    fn number(&self) -> usize {
+        self.index + 1
+    }
+
+    /// 子を fork させる親。通過記録を取る実行の最後のテストで止まり、作り直した後に起動していなければ、
+    /// テストを実行せずに、読み込めたテストファイルを読み込んだ親を起動する。続けられなければ、実行を中止して
+    /// `None`。
+    fn worker(&mut self, shared: &Shared<'_>) -> Option<&mut Worker> {
+        if self.worker.is_none() {
+            *self.worker = Some(start_loaded(shared, self.number(), self.loaded)?);
+        }
+        self.worker.as_mut()
+    }
+}
+
+/// mutant `mutant` を、親 `parent` が持つ mutant のテストについて実行する。`again` なら、タイムアウトになった
+/// mutant の最後の実行し直し。2回目に失敗するテストは `events` に送る。続けられなければ、実行を中止して
+/// `None`。
+fn run_mutant(
+    shared: &Shared<'_>,
+    parent: &mut Parent<'_>,
+    mutant: &Judged,
+    recorded: &[Recorded],
+    again: bool,
+    events: &Sender<Event>,
+) -> Option<()> {
+    let timeout = shared.timeout();
+    let mut remaining: Vec<usize> = mutant
+        .units
+        .iter()
+        .copied()
+        .filter(|&u| recorded[u].parent == parent.index)
+        .collect();
+    while !remaining.is_empty() {
+        if shared.stopping() {
+            return None;
+        }
+        if mutant.decided() {
+            break;
+        }
+        // 2回目に失敗すると分かったテストは、どの mutant でも実行しない
+        remaining.retain(|&u| !shared.is_repeated(u));
+        if remaining.is_empty() {
+            break;
+        }
+        let units: Vec<&Unit> = remaining.iter().map(|&u| &recorded[u].unit).collect();
+        let limits: Vec<Duration> = remaining
+            .iter()
+            .map(|&u| limit_of(timeout, &recorded[u]))
+            .collect();
+        let number = parent.number();
+        let worker = parent.worker(shared)?;
+        let ran = fork_tests(shared, worker, &units, mutant.number, &limits)?;
+        let (end, executed) = match read_unit(&ran, units.len()) {
+            Ok(read) => read,
+            Err(problem) => {
+                shared.abort(internal(format!(
+                    "php ワーカー {number} の子が、{problem}。実行中のテスト: {}。",
+                    units[0].id
+                )));
+                worker.kill();
+                return None;
+            }
+        };
+        // 他の親で killed が決まった後の結果は使わない
+        if mutant.decided() {
+            break;
+        }
+        for (i, count) in executed.iter().enumerate() {
+            mutant.passed(&recorded[remaining[i]].unit.id, *count);
+        }
+        match end {
+            UnitEnd::Passed => break,
+            UnitEnd::Restart { next } => {
+                remaining.drain(..next);
+            }
+            UnitEnd::Failed { at } => {
+                let unit = remaining[at];
+                let id = &recorded[unit].unit.id;
+                let kind = failure_kind(&ran);
+                if kind == FailureKind::Timeout {
+                    if again {
+                        // 最後の実行し直しでは、上限を超えたテストで killed にする
+                        mutant.kill(id, kind);
+                    } else {
+                        mutant.time_out();
+                    }
+                    break;
+                }
+                // 既に2回目に失敗すると分かったテストの失敗は、判定に使わない
+                if !shared.is_repeated(unit) {
+                    let (passed, result) =
+                        without_mutant(shared, worker, &recorded[unit], timeout)?;
+                    if passed {
+                        mutant.kill(id, kind);
+                        break;
+                    }
+                    if shared.mark_repeated(unit) {
+                        let _ignored = events.send(Event::Repeated(Box::new(repeated_outcome(
+                            shared,
+                            &recorded[unit].unit,
+                            number,
+                            &result,
+                        ))));
+                    }
+                }
+                remaining.drain(..=at);
+            }
+        }
+    }
+    Some(())
+}
+
+/// テスト `test` を、親 `worker` から fork した新しい子で、mutant を全て無効にして、上限 `limit` で実行する。
+/// 成功したかと、その結果を返す。続けられなければ、実行を中止して `None`。
+fn without_mutant(
+    shared: &Shared<'_>,
+    worker: &mut Worker,
+    test: &Recorded,
+    limit: Duration,
+) -> Option<(bool, CaseResult)> {
+    let ran = fork_tests(shared, worker, &[&test.unit], 0, &[limit])?;
+    let result = first_result(&ran, limit);
+    Some((result.failures.is_empty(), result))
+}
+
+/// 2回目に失敗するテスト `unit` の出力(mutant なしでの実行の結果 `result` を、親 `number` で実行したもの)。
+fn repeated_outcome(
+    shared: &Shared<'_>,
+    unit: &Unit,
+    number: usize,
+    result: &CaseResult,
+) -> TestOutcome {
+    let run_file = &shared.files[unit.file];
+    let test = &run_file.tests[unit.test];
+    let mut outcome = outcome_of(
+        &shared.paths,
+        unit.id.clone(),
+        (run_file, test),
+        number,
+        result,
+    );
+    outcome.status = Status::FailsWhenRepeated;
+    outcome
 }
 
 /// 段階の終わりに、その段階で起動した親が積んだ通知を `report` に渡し、中止する問題か、計装済みコードを
@@ -554,115 +750,9 @@ fn unavailable_problem(paths: &Paths, message: &[u8]) -> Problem {
     )
 }
 
-/// `jobs` 件の作業を、`--workers` までのスレッドで分けて行う。届いたものは、このスレッドで `report` に渡す。
-/// 使ったスレッドの数を返す。
-fn in_threads(
-    shared: &Shared<'_>,
-    jobs: usize,
-    report: &mut dyn FnMut(Event),
-    work: impl Fn(usize, usize, &Sender<Event>) + Sync,
-) -> Result<usize, Problem> {
-    if jobs == 0 {
-        return Ok(0);
-    }
-    let threads = shared.options.workers.get().min(jobs);
-    let next = AtomicUsize::new(0);
-    let (sender, receiver) = mpsc::channel();
-    let spawned = std::thread::scope(|scope| {
-        let mut spawned = 0;
-        for number in 1..=threads {
-            let sender = sender.clone();
-            let next = &next;
-            let work = &work;
-            let started = std::thread::Builder::new().spawn_scoped(scope, move || {
-                loop {
-                    if shared.stopping() {
-                        break;
-                    }
-                    let job = next.fetch_add(1, Ordering::Relaxed);
-                    if job >= jobs {
-                        break;
-                    }
-                    work(number, job, &sender);
-                }
-            });
-            match started {
-                Ok(_) => spawned += 1,
-                Err(error) => {
-                    if spawned == 0 {
-                        shared.abort(thread_problem(&error));
-                    }
-                    break;
-                }
-            }
-        }
-        drop(sender);
-        for event in receiver {
-            report(event);
-        }
-        spawned
-    });
-    Ok(spawned)
-}
-
-/// 親を起動し、準備ファイルとテストファイル `file` を読み込ませ、最初の fork の前に、読み込みが開いたまま
-/// 残した接続を調べる([`check_connections`])。読み込みに失敗したら、その失敗を返す。続けられなければ実行を
-/// 中止して `None`。
-fn start_parent(
-    shared: &Shared<'_>,
-    number: usize,
-    file: usize,
-) -> Option<Result<Worker, Failure>> {
-    let (mut worker, counts) = match start_counting(shared, number, file)? {
-        Ok(started) => started,
-        Err(failure) => return Some(Err(failure)),
-    };
-    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let loaded = sockets_now(shared, &mut worker, number, timeout)?;
-    let sockets = counts
-        .zip(loaded)
-        .map(|([before, _], loaded)| (before, loaded));
-    check_connections(shared, file, sockets);
-    Some(Ok(worker))
-}
-
-/// 親 `number` が今開いているソケットの数(調べられなければ `Some(None)`)。返事を上限時間 `timeout` まで
-/// 待つ。続けられなければ、実行を中止して `None`。
-fn sockets_now(
-    shared: &Shared<'_>,
-    worker: &mut Worker,
-    number: usize,
-    timeout: Duration,
-) -> Option<Option<i64>> {
-    worker.set_deadline(Instant::now().checked_add(timeout));
-    let answer = exchange(worker, &Command::Sockets);
-    worker.set_deadline(None);
-    match answer {
-        Ok(Reply::Sockets { count }) => Some(count),
-        Ok(reply) => {
-            shared.abort(internal(format!(
-                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
-            )));
-            worker.kill();
-            None
-        }
-        Err(error) => {
-            shared.abort(worker_problem(number, &error));
-            None
-        }
-    }
-}
-
-/// 起動した親と、準備ファイルの読み込みの前と後に開いていたソケットの数(調べられなければ `None`)。
-type Started = (Worker, Option<[i64; 2]>);
-
-/// [`start_parent`]。準備ファイルの読み込みの前と後に親が開いていたソケットの数も返す(調べられなければ
-/// `None`)。
-fn start_counting(
-    shared: &Shared<'_>,
-    number: usize,
-    file: usize,
-) -> Option<Result<Started, Failure>> {
+/// 親を起動し、準備ファイルと、テストファイル `files` を順に読み込ませる(テストは実行しない)。続けられなければ
+/// 実行を中止して `None`。
+fn start_loaded(shared: &Shared<'_>, number: usize, files: &[usize]) -> Option<Worker> {
     let config = shared.options.config;
     let abandon = || shared.stopping();
     let mut worker = match Worker::start_on(&shared.listener, &shared.worker, number, &abandon) {
@@ -671,21 +761,6 @@ fn start_counting(
             if !shared.stopping() {
                 shared.abort(worker_problem(number, &error));
             }
-            return None;
-        }
-    };
-    let sockets = |worker: &mut Worker| match exchange(worker, &Command::Sockets) {
-        Ok(Reply::Sockets { count }) => Ok(count),
-        Ok(reply) => Err(internal(format!(
-            "php ワーカー {number} が予期しない返事をしました({reply:?})。"
-        ))),
-        Err(error) => Err(worker_problem(number, &error)),
-    };
-    let before = match sockets(&mut worker) {
-        Ok(count) => count,
-        Err(problem) => {
-            shared.abort(problem);
-            worker.kill();
             return None;
         }
     };
@@ -698,7 +773,7 @@ fn start_counting(
         operators: false,
     };
     // 準備ファイルとテストファイルの読み込みにも、それぞれ設定の上限時間を使う(`ptest run` と同じ)
-    let timeout = Duration::from_secs(config.timeout_secs.get());
+    let timeout = shared.timeout();
     worker.set_deadline(Instant::now().checked_add(timeout));
     match exchange(&mut worker, &init) {
         Ok(Reply::Ready) => {}
@@ -746,60 +821,32 @@ fn start_counting(
             return None;
         }
     }
-    // 準備ファイルの後の親とのやり取りにも、上限を置く(準備ファイルが登録したシグナルハンドラの中で動き続ける
-    // 親がある)
-    worker.set_deadline(Instant::now().checked_add(timeout));
-    let booted = match sockets(&mut worker) {
-        Ok(count) => count,
-        Err(problem) => {
-            shared.abort(problem);
-            worker.kill();
-            return None;
-        }
-    };
-    let counts = before.zip(booted).map(|(b, a)| [b, a]);
-    let path = &shared.files[file].absolute;
-    worker.set_deadline(Instant::now().checked_add(timeout));
-    let loaded = exchange(&mut worker, &Command::Load(path.clone()));
-    // 子の上限時間は fork_run が持つ。親への後の指示には上限を残さない
-    worker.set_deadline(None);
-    match loaded {
-        Ok(Reply::Loaded) => Some(Ok((worker, counts))),
-        Ok(Reply::CoverageUnavailable { message }) => {
-            shared.abort(unavailable_problem(&shared.paths, &message));
-            worker.kill();
-            None
-        }
-        Ok(Reply::LoadFailed { failure, fatal, .. }) => {
-            worker.kill();
-            Some(Err(load_failure(&shared.paths, failure, fatal)))
-        }
-        Err(WorkerError::Exited { status, .. }) => Some(Err(simple_failure(
-            FailureKind::Load,
-            format!(
-                "テストファイルの読み込み中に、php ワーカーが終わりました({})",
-                status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
-            ),
-        ))),
-        Err(WorkerError::TimedOut) => Some(Err(simple_failure(
-            FailureKind::Load,
-            format!(
-                "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
-                duration_text(timeout)
-            ),
-        ))),
-        Ok(reply) => {
-            shared.abort(internal(format!(
-                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
-            )));
-            worker.kill();
-            None
-        }
-        Err(error) => {
-            shared.abort(worker_problem(number, &error));
-            None
+    for &file in files {
+        worker.set_deadline(Instant::now().checked_add(timeout));
+        let loaded = exchange(
+            &mut worker,
+            &Command::Load(shared.files[file].absolute.clone()),
+        );
+        match loaded {
+            Ok(Reply::Loaded) => {}
+            Ok(Reply::CoverageUnavailable { message }) => {
+                shared.abort(unavailable_problem(&shared.paths, &message));
+                worker.kill();
+                return None;
+            }
+            other => {
+                shared.abort(internal(format!(
+                    "通過記録を取る実行で読み込めたテストファイル {} を、起動し直した php ワーカー {number} が読み込めませんでした({other:?})。",
+                    path_text(&shared.files[file].path)
+                )));
+                worker.kill();
+                return None;
+            }
         }
     }
+    // 子の上限時間は fork_run が持つ。親への後の指示には上限を残さない
+    worker.set_deadline(None);
+    Some(worker)
 }
 
 /// 指示を送り、返事を1つ受け取る。通知は読み飛ばす。
@@ -877,11 +924,13 @@ type CasesLabels = HashMap<(usize, usize), Vec<Vec<u8>>>;
 
 /// 親1つの、通過記録を取る実行の結果。
 struct RecordedParent {
-    tests: Vec<Alone>,
+    tests: Vec<Recorded>,
     /// 親が、準備ファイルとテストファイルの読み込みの間に通った行。
     load_hits: Vec<u32>,
     /// 配られた全てのテストを実行し終えた親。作り直した後に起動していなければ `None`。
     worker: Option<Worker>,
+    /// 読み込めたテストファイル(配った順)。
+    loaded: Vec<usize>,
 }
 
 /// 番号 `number` の親に、テストファイル `files` を配った順に読み込ませ、そのテストを `ptest run` のワーカーと
@@ -900,7 +949,7 @@ fn record_parent(
         fail_on_warning: config.fail_on_warning,
         workers: shared.options.workers,
         spin: config.spin,
-        timeout: Duration::from_secs(config.timeout_secs.get()),
+        timeout: shared.timeout(),
         fail_fast: false,
         files_done: false,
     };
@@ -912,6 +961,7 @@ fn record_parent(
         shared,
         before: Cell::new(None),
         load_hits: RefCell::new(Vec::new()),
+        loaded: RefCell::new(Vec::new()),
     };
     let tests = RefCell::new(Vec::new());
     let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
@@ -951,8 +1001,12 @@ fn record_parent(
             if !passed {
                 send_failed(shared, events, &unit, worker, &result);
             }
-            tests.borrow_mut().push(Alone {
+            let mut tests = tests.borrow_mut();
+            let order = tests.len();
+            tests.push(Recorded {
                 unit,
+                parent: number - 1,
+                order,
                 passed,
                 hits,
                 elapsed,
@@ -965,7 +1019,6 @@ fn record_parent(
     let served = pool::serve_parent(
         &pool_config,
         number,
-        &shared.listener,
         jobs,
         &recorder,
         &shared.stop,
@@ -976,6 +1029,7 @@ fn record_parent(
             tests: tests.into_inner(),
             load_hits: recorder.load_hits.into_inner(),
             worker,
+            loaded: recorder.loaded.into_inner(),
         }),
         Err(stopped) => {
             shared.abort(stopped_problem(shared, &stopped));
@@ -1066,12 +1120,17 @@ struct Recorder<'s, 'a> {
     /// 最後に起動した親が、準備ファイルを読み込む前に開いていたソケットの数(調べられなければ `None`)。
     before: Cell<Option<i64>>,
     load_hits: RefCell<Vec<u32>>,
+    /// 読み込めたテストファイル(配った順。作り直した親が読み込み直したものは、もう1回足さない)。
+    loaded: RefCell<Vec<usize>>,
 }
 
 impl ParentHooks for Recorder<'_, '_> {
+    fn listener(&self) -> &Listener {
+        &self.shared.listener
+    }
+
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
-        let timeout = Duration::from_secs(self.shared.options.config.timeout_secs.get());
-        worker.set_deadline(Instant::now().checked_add(timeout));
+        worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
         let answer = exchange(worker, &Command::Sockets);
         worker.set_deadline(None);
         match answer {
@@ -1085,13 +1144,16 @@ impl ParentHooks for Recorder<'_, '_> {
     }
 
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason> {
-        let timeout = Duration::from_secs(self.shared.options.config.timeout_secs.get());
-        worker.set_deadline(Instant::now().checked_add(timeout));
+        worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
         let answer = exchange(worker, &Command::LoadHits);
         worker.set_deadline(None);
         match answer {
             Ok(Reply::LoadHits { hits, sockets }) => {
                 self.load_hits.borrow_mut().extend(hits);
+                let mut loaded = self.loaded.borrow_mut();
+                if !loaded.contains(&file) {
+                    loaded.push(file);
+                }
                 check_connections(self.shared, file, self.before.get().zip(sockets));
                 Ok(())
             }
@@ -1164,39 +1226,6 @@ fn check_connections(shared: &Shared<'_>, file: usize, sockets: Option<(i64, i64
     }
 }
 
-/// 開いた接続を持つ親で、子がタイムアウトか異常終了で止まったら、親を止めて起動し直す(子が接続に残した
-/// 状態を、後の子に持ち越さないため)。続けられなければ `None`。
-fn restart_if_connected(
-    shared: &Shared<'_>,
-    parent: &mut Worker,
-    number: usize,
-    file: usize,
-    ran: &ForkRun,
-) -> Option<()> {
-    let connected = shared
-        .connected
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&file);
-    if !connected || matches!(ran.end, ChildEnd::Done) {
-        return Some(());
-    }
-    parent.kill();
-    match start_parent(shared, number, file)? {
-        Ok(worker) => {
-            *parent = worker;
-            Some(())
-        }
-        Err(_) => {
-            shared.abort(internal(format!(
-                "php ワーカー {number} を起動し直した後に、テストファイル {} を読み込めませんでした。",
-                path_text(&shared.files[file].path)
-            )));
-            None
-        }
-    }
-}
-
 fn send_failed(
     shared: &Shared<'_>,
     events: &Sender<Event>,
@@ -1216,11 +1245,11 @@ fn send_failed(
     let _ignored = events.send(Event::Failed(Box::new(outcome)));
 }
 
-fn failed_result(failure: Failure, output: Vec<u8>) -> CaseResult {
+fn failed_result(failure: Failure, output: Vec<u8>, duration: Duration) -> CaseResult {
     CaseResult {
         case: None,
         failures: vec![failure],
-        duration_ns: 0,
+        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
         output,
         restart: false,
         handler: None,
@@ -1231,41 +1260,54 @@ fn failed_result(failure: Failure, output: Vec<u8>) -> CaseResult {
     }
 }
 
-/// 子1つの実行から、テスト1件の結果を作る。タイムアウトと異常終了は、その失敗にする。
-fn verdict_of(ran: &ForkRun, limit: Duration) -> CaseResult {
-    let result = ran.replies.iter().find_map(|reply| match reply {
-        Reply::Result(result) => Some(result.clone()),
-        _ => None,
-    });
-    // `#[CasesFrom]` の関数が、ptest の仕組みを元どおりにできない状態を残した。子はこの後使わないので、
-    // 実行を中止せずに、データの準備の失敗にする
-    let unrecoverable = ran.replies.iter().find_map(|reply| match reply {
-        Reply::Unrecoverable { message } => Some(message),
-        _ => None,
-    });
+/// 子1つの実行から、最初のテストの結果を作る。最後のテストの後の、省いた回収の失敗と出力は足す。結果が
+/// 届く前のタイムアウトと異常終了は、その失敗にする(時間は、fork を指示してから止めるまで)。
+fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
+    let mut result = None;
+    for reply in &ran.replies {
+        match reply {
+            Reply::Result(found) if result.is_none() => result = Some(found.clone()),
+            Reply::Collected(collected) => {
+                if let Some(result) = result.as_mut() {
+                    result.failures.extend(collected.failures.iter().cloned());
+                    result.output.extend_from_slice(&collected.output);
+                }
+            }
+            // `#[CasesFrom]` の関数が、ptest の仕組みを元どおりにできない状態を残した。子はこの後使わないので、
+            // 実行を中止せずに、データの準備の失敗にする
+            Reply::Unrecoverable { message } if result.is_none() => {
+                result = Some(failed_result(
+                    Failure {
+                        kind: FailureKind::Data,
+                        message: message.clone(),
+                        place: None,
+                        expected: None,
+                        actual: None,
+                        trace: None,
+                    },
+                    Vec::new(),
+                    ran.elapsed,
+                ));
+            }
+            _ => {}
+        }
+    }
     match (&ran.end, result) {
         (ChildEnd::Done, Some(result)) => result,
-        (ChildEnd::Done, None) => match unrecoverable {
-            Some(message) => failed_result(
-                Failure {
-                    kind: FailureKind::Data,
-                    message: message.clone(),
-                    place: None,
-                    expected: None,
-                    actual: None,
-                    trace: None,
-                },
-                Vec::new(),
+        // 結果を返した後に止まった子(省いた回収の途中など)
+        (ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. }, Some(result))
+            if !result.failures.is_empty() =>
+        {
+            result
+        }
+        (ChildEnd::Done, None) => failed_result(
+            simple_failure(
+                FailureKind::Crash,
+                "テストを実行した子が、結果を返さずに終わりを返しました".to_owned(),
             ),
-            // 結果を返さない子が無いことは、`fork` が確かめる
-            None => failed_result(
-                simple_failure(
-                    FailureKind::Crash,
-                    "テストを実行した子が、結果を返さずに終わりを返しました".to_owned(),
-                ),
-                Vec::new(),
-            ),
-        },
+            Vec::new(),
+            ran.elapsed,
+        ),
         (ChildEnd::TimedOut { output }, _) => failed_result(
             simple_failure(
                 FailureKind::Timeout,
@@ -1275,6 +1317,7 @@ fn verdict_of(ran: &ForkRun, limit: Duration) -> CaseResult {
                 ),
             ),
             output.clone(),
+            ran.elapsed,
         ),
         (
             ChildEnd::Crashed {
@@ -1295,8 +1338,29 @@ fn verdict_of(ran: &ForkRun, limit: Duration) -> CaseResult {
                     format!("テストを実行した子のプロセスが、結果を返さずに終わりました({status})"),
                 ),
                 output.clone(),
+                ran.elapsed,
             )
         }
+    }
+}
+
+/// 失敗したテストで終わった子([`read_unit`] が `UnitEnd::Failed` を返したもの)の、その失敗の種別(複数あれば
+/// 最初のもの)。
+fn failure_kind(ran: &ForkRun) -> FailureKind {
+    for reply in &ran.replies {
+        match reply {
+            Reply::Result(result) | Reply::Collected(result) => {
+                if let Some(failure) = result.failures.first() {
+                    return failure.kind;
+                }
+            }
+            Reply::Unrecoverable { .. } => return FailureKind::Data,
+            _ => {}
+        }
+    }
+    match ran.end {
+        ChildEnd::TimedOut { .. } => FailureKind::Timeout,
+        ChildEnd::Done | ChildEnd::Crashed { .. } => FailureKind::Crash,
     }
 }
 
@@ -1308,7 +1372,7 @@ fn duration_text(limit: Duration) -> String {
     }
 }
 
-/// `unit` を実行する、テスト1件の子への指示。
+/// `unit` を実行する子への指示。
 fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
     let test = &shared.files[unit.file].tests[unit.test];
     TestRequest {
@@ -1319,57 +1383,21 @@ fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
     }
 }
 
-/// 親にテスト1件の子を fork させて `unit` を実行させる。親が止まったら、新しい親で1回だけやり直す。続け
-/// られなければ、実行を中止して `None`。
-fn fork(
+/// 親 `worker` に子を fork させて、mutant `mutant`(0 なら無し)を有効にして `units` を順に実行させる。`limits`
+/// はテストごとの上限時間。子の返事が、テストの結果として扱えないものなら、実行を中止する。親が止まったか、
+/// fork できなかったら、実行を中止する。続けられなければ `None`。
+fn fork_tests(
     shared: &Shared<'_>,
-    parent: &mut Worker,
-    number: usize,
-    unit: &Unit,
-    mutant: u64,
-    limit: Duration,
-) -> Option<ForkRun> {
-    let child = ChildRequest::Single {
-        request: request_of(shared, unit),
-    };
-    let ran = fork_child(shared, parent, &child, mutant, &[unit], &[limit])?;
-    if let Some(problem) = unanswered_problem(number, unit, &ran) {
-        shared.abort(problem);
-        parent.kill();
-        return None;
-    }
-    Some(ran)
-}
-
-/// 親にファイル単位の子を fork させて、`units` を順に実行させる。`limits` はテストごとの上限時間。続け
-/// られなければ、実行を中止して `None`。
-fn fork_unit(
-    shared: &Shared<'_>,
-    parent: &mut Worker,
+    worker: &mut Worker,
     units: &[&Unit],
     mutant: u64,
     limits: &[Duration],
 ) -> Option<ForkRun> {
-    let child = ChildRequest::FileUnit {
+    let child = ChildRequest {
         requests: units.iter().map(|unit| request_of(shared, unit)).collect(),
-        isolated: units.first().is_some_and(|unit| isolated(shared, unit)),
+        isolated: false,
     };
-    fork_child(shared, parent, &child, mutant, units, limits)
-}
-
-/// 親に、`units`(テストファイル1つのもの)を実行する `child` の子を fork させる。親が止まったら、新しい親で
-/// 1回だけやり直す。子の返事が、テストの結果として扱えないものなら、実行を中止する。続けられなければ `None`。
-fn fork_child(
-    shared: &Shared<'_>,
-    parent: &mut Worker,
-    child: &ChildRequest,
-    mutant: u64,
-    units: &[&Unit],
-    limits: &[Duration],
-) -> Option<ForkRun> {
-    let file = units.first().map_or(0, |unit| unit.file);
-    let run_file = &shared.files[file];
-    let number = parent.number();
+    let number = worker.number();
     // 問題の説明に書く、実行中だったテスト: 結果を返していない最初のテスト
     let running = |ran: &ForkRun| {
         let returned = ran
@@ -1384,47 +1412,34 @@ fn fork_child(
     };
     // 親が返事をしないまま動き続ける(準備ファイルが登録したシグナルハンドラの中など)なら、設定の上限時間で
     // 止まったものとする
-    let answer = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let mut retried = false;
-    loop {
-        match parent.fork_run(&shared.listener, mutant, child, limits, answer) {
-            Ok(ran) => {
-                if let Some(message) = unavailable_in_child(shared, &ran) {
-                    shared.abort(unavailable_problem(&shared.paths, &message));
-                    parent.kill();
-                    return None;
-                }
-                let during = running(&ran);
-                if let Some(problem) = mismatch_problem(&during, &ran)
-                    .or_else(|| switching_problem(shared, &during, mutant, &ran))
-                {
-                    shared.abort(problem);
-                    parent.kill();
-                    return None;
-                }
-                return Some(ran);
-            }
-            Err(ForkError::Worker(_)) if !retried && !shared.stopping() => {
-                // 親そのものが止まった。mutant が効くのは子の中だけなので、判定には数えずにやり直す
-                retried = true;
-                match start_parent(shared, number, file)? {
-                    Ok(worker) => *parent = worker,
-                    Err(_) => {
-                        shared.abort(internal(format!(
-                            "php ワーカー {number} を起動し直した後に、テストファイル {} を読み込めませんでした。",
-                            path_text(&run_file.path)
-                        )));
-                        return None;
-                    }
-                }
-            }
-            Err(error) => {
-                if !shared.stopping() {
-                    shared.abort(fork_problem(number, &error));
-                }
-                parent.kill();
+    let answer = shared.timeout();
+    let busy = shared.busy.fetch_add(1, Ordering::Relaxed) + 1;
+    shared.peak.fetch_max(busy, Ordering::Relaxed);
+    let forked = worker.fork_run(&shared.listener, mutant, &child, limits, answer);
+    shared.busy.fetch_sub(1, Ordering::Relaxed);
+    match forked {
+        Ok(ran) => {
+            if let Some(message) = unavailable_in_child(shared, &ran) {
+                shared.abort(unavailable_problem(&shared.paths, &message));
+                worker.kill();
                 return None;
             }
+            let during = running(&ran);
+            if let Some(problem) = mismatch_problem(&during, &ran)
+                .or_else(|| switching_problem(shared, &during, mutant, &ran))
+            {
+                shared.abort(problem);
+                worker.kill();
+                return None;
+            }
+            Some(ran)
+        }
+        Err(error) => {
+            if !shared.stopping() {
+                shared.abort(fork_problem(number, &error));
+            }
+            worker.kill();
+            None
         }
     }
 }
@@ -1454,20 +1469,6 @@ fn mismatch_problem(during: &str, ran: &ForkRun) -> Option<Problem> {
         "{}。実行中のテスト: {during}。",
         bytes_text(message)
     )))
-}
-
-/// テスト1件の子が、テストの結果を返さずに終わりを返したなら、その問題。
-fn unanswered_problem(number: usize, unit: &Unit, ran: &ForkRun) -> Option<Problem> {
-    let answered = ran
-        .replies
-        .iter()
-        .any(|reply| matches!(reply, Reply::Result(_) | Reply::Unrecoverable { .. }));
-    (ran.end == ChildEnd::Done && !answered).then(|| {
-        internal(format!(
-            "php ワーカー {number} の子が、テストの結果を返さずに終わりを返しました。実行中のテスト: {}。",
-            unit.id
-        ))
-    })
 }
 
 /// 子が、mutant `mutant` を有効にできずに止まった(拡張がその演算子を見つけられなかった)なら、その問題。ptest の
@@ -1500,245 +1501,12 @@ fn switching_problem(
     )))
 }
 
-/// テストファイル `file` の親で、`mutants`(判定する mutant と、そのファイルの中の mutant のテスト)を実行する。
-/// mutant ごとに、mutant のテストをファイルに書いた順に並べて、ファイル単位の子で続けて実行する。子の中で
-/// 失敗したテストは、テスト1件の子で実行し直して判定に使い、そこで成功したら、残りのテストを新しい
-/// ファイル単位の子で続ける。`again` なら、タイムアウトになった mutant の実行し直しで、タイムアウトを killed
-/// にする。
-fn run_mutants(
-    shared: &Shared<'_>,
-    number: usize,
-    file: usize,
-    mutants: &[(usize, Vec<usize>)],
-    judged: &[Judged],
-    alone: &[Alone],
-    again: bool,
-) {
-    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let mut parents = Parents::default();
-    for (j, units) in mutants {
-        let mutant = &judged[*j];
-        let mut remaining = units.clone();
-        remaining.sort_by_key(|&u| run_order(&alone[u].unit));
-        while !remaining.is_empty() {
-            if shared.stopping() || mutant.decided() {
-                break;
-            }
-            // `#[Isolated]` のテスト関数の前後で、子を分ける
-            let units: Vec<&Unit> = remaining.iter().map(|&u| &alone[u].unit).collect();
-            let count = first_part(shared, &units);
-            let units = &units[..count];
-            let limits: Vec<Duration> = remaining[..count]
-                .iter()
-                .map(|&u| limit_of(timeout, &alone[u]))
-                .collect();
-            let Some(worker) = parents.get(shared, number, file) else {
-                return;
-            };
-            let Some(ran) = fork_unit(shared, worker, units, mutant.number, &limits) else {
-                return;
-            };
-            if restart_if_connected(shared, worker, number, file, &ran).is_none() {
-                return;
-            }
-            let (end, executed) = match read_unit(&ran, count) {
-                Ok(read) => read,
-                Err(problem) => {
-                    shared.abort(internal(format!(
-                        "php ワーカー {number} の子が、{problem}。実行中のテスト: {}。",
-                        units[0].id
-                    )));
-                    worker.kill();
-                    return;
-                }
-            };
-            // 子の中で、mutant の演算子を1回も実行せずに成功したテストを、実行し直す
-            let mut decided = false;
-            for (i, count) in executed.iter().enumerate() {
-                if *count != Some(0) {
-                    continue;
-                }
-                let test = &alone[remaining[i]];
-                match run_again(shared, &mut parents, number, file, test, mutant, again) {
-                    None => return,
-                    Some(Settled::Passed) => {}
-                    Some(Settled::Killed) => {
-                        shared.changed(
-                            &test.unit.id,
-                            Change::PassedAfterOthers,
-                            Some(mutant.chosen),
-                        );
-                        decided = true;
-                        break;
-                    }
-                    Some(Settled::TimedOut | Settled::Taken) => {
-                        decided = true;
-                        break;
-                    }
-                }
-            }
-            if decided {
-                break;
-            }
-            match end {
-                UnitEnd::Passed => {
-                    remaining.drain(..count);
-                }
-                UnitEnd::Restart { next } => {
-                    remaining.drain(..next);
-                }
-                UnitEnd::Failed { at } => {
-                    let test = &alone[remaining[at]];
-                    match run_again(shared, &mut parents, number, file, test, mutant, again) {
-                        None => return,
-                        Some(Settled::Passed) => {
-                            shared.changed(
-                                &test.unit.id,
-                                Change::FailedAfterOthers,
-                                Some(mutant.chosen),
-                            );
-                            remaining.drain(..=at);
-                        }
-                        Some(Settled::Killed | Settled::TimedOut | Settled::Taken) => break,
-                    }
-                }
-            }
-        }
-    }
-    parents.quit(shared);
-}
-
-/// mutant の実行で、テストファイル1つについて持つ親。
-#[derive(Default)]
-struct Parents {
-    plain: Option<Worker>,
-}
-
-impl Parents {
-    /// テストファイル `file` の親。まだなければ起動する。続けられなければ、実行を中止して `None`。
-    fn get(&mut self, shared: &Shared<'_>, number: usize, file: usize) -> Option<&mut Worker> {
-        if self.plain.is_none() {
-            match start_parent(shared, number, file)? {
-                Ok(worker) => self.plain = Some(worker),
-                Err(_) => {
-                    shared.abort(internal(format!(
-                        "単独での実行で読み込めたテストファイル {} を、mutant の実行で読み込めませんでした。",
-                        path_text(&shared.files[file].path)
-                    )));
-                    return None;
-                }
-            }
-        }
-        self.plain.as_mut()
-    }
-
-    fn quit(self, shared: &Shared<'_>) {
-        if let Some(parent) = self.plain {
-            let _ignored = parent.quit_unless(&|| shared.stopping());
-        }
-    }
-}
-
-/// `#[Isolated]` のテスト関数のテストか。
-fn isolated(shared: &Shared<'_>, unit: &Unit) -> bool {
-    shared.files[unit.file].tests[unit.test].isolated.is_some()
-}
-
-/// 1つのファイル単位の子で続けて実行する、`units` の先頭からのテストの数。先頭が `#[Isolated]` のテスト関数
-/// なら、そのテスト関数の組だけ。そうでなければ、次の `#[Isolated]` のテスト関数の前まで。
-fn first_part(shared: &Shared<'_>, units: &[&Unit]) -> usize {
-    let Some(first) = units.first() else {
-        return 0;
-    };
-    if isolated(shared, first) {
-        units
-            .iter()
-            .take_while(|unit| unit.test == first.test)
-            .count()
-    } else {
-        units
-            .iter()
-            .take_while(|unit| !isolated(shared, unit))
-            .count()
-    }
-}
-
 /// mutant を有効にしたテスト1件の上限時間。
-fn limit_of(timeout: Duration, test: &Alone) -> Duration {
+fn limit_of(timeout: Duration, test: &Recorded) -> Duration {
     timeout.min(test.elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA)
 }
 
-/// `ptest run` がテストを実行する順のキー: ファイルの中のテストの位置、組の位置。
-fn run_order(unit: &Unit) -> (usize, usize) {
-    let case = match &unit.cases {
-        CasesRequest::Listed { selected, .. } => selected.first().copied().unwrap_or(0),
-        CasesRequest::Pick { case, .. } => *case,
-        CasesRequest::None | CasesRequest::From(_) | CasesRequest::Again { .. } => 0,
-    };
-    (unit.test, case)
-}
-
-/// テスト `test` を、mutant `mutant` を有効にしたテスト1件の子で実行し直して、その結果で判定を決める。
-/// 子は、先読みしない親から fork する。続けられなければ、実行を中止して `None`。
-fn run_again(
-    shared: &Shared<'_>,
-    parents: &mut Parents,
-    number: usize,
-    file: usize,
-    test: &Alone,
-    mutant: &Judged,
-    again: bool,
-) -> Option<Settled> {
-    let parent = parents.get(shared, number, file)?;
-    let timeout = Duration::from_secs(shared.options.config.timeout_secs.get());
-    let limit = limit_of(timeout, test);
-    let ran = fork(shared, parent, number, &test.unit, mutant.number, limit)?;
-    restart_if_connected(shared, parent, number, file, &ran)?;
-    let result = verdict_of(&ran, limit);
-    Some(settle(
-        mutant,
-        &test.unit.id,
-        result.failures.first(),
-        again,
-    ))
-}
-
-/// 実行し直した結果で、判定がどうなったか。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Settled {
-    /// テストが成功した。判定はまだ決まっていない。
-    Passed,
-    /// テストが失敗し、mutant が killed になった。
-    Killed,
-    /// テストがタイムアウトになったので、最後に実行し直すことにした。
-    TimedOut,
-    /// 他のテストファイルで判定が決まった後だったので、結果を使わなかった。
-    Taken,
-}
-
-/// 実行し直したテスト `id` の失敗(`failure`)で、mutant の判定を決める。タイムアウトは、`again` でなければ、
-/// 最後に実行し直すことにする。
-fn settle(mutant: &Judged, id: &str, failure: Option<&Failure>, again: bool) -> Settled {
-    let mut verdict = mutant
-        .verdict
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    // 他のテストファイルで決まった後の結果は使わない
-    if *verdict != Verdict::Pending {
-        return Settled::Taken;
-    }
-    let Some(failure) = failure else {
-        return Settled::Passed;
-    };
-    if failure.kind == FailureKind::Timeout && !again {
-        *verdict = Verdict::TimedOut;
-        return Settled::TimedOut;
-    }
-    *verdict = Verdict::Killed(id.to_owned(), failure.kind.as_str());
-    Settled::Killed
-}
-
-/// ファイル単位の子の終わり方。
+/// 子の終わり方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnitEnd {
     /// 指示した全てのテストが成功した。
@@ -1751,9 +1519,8 @@ enum UnitEnd {
     Restart { next: usize },
 }
 
-/// ファイル単位の子(`count` 件のテストを指示した)の返事を読む。終わり方と、成功したテストごとの、有効な
-/// mutant の演算子が実行された回数(子の中で失敗にしたテストのものは含めない)を返す。テストの結果として
-/// 扱えなければ、その説明。
+/// 子(`count` 件のテストを指示した)の返事を読む。終わり方と、成功したテストごとの、有効な mutant の演算子が
+/// 実行された回数(子の中で失敗にしたテストのものは含めない)を返す。テストの結果として扱えなければ、その説明。
 fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
     let mut executed = Vec::new();
     // 作り直しを求めた結果を返した(子は、次のテストを始めずに終わる)
@@ -1774,7 +1541,7 @@ fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>),
                     break;
                 }
             }
-            // `#[CasesFrom]` の関数が、続けられない状態を残した(テスト1件の子では、データの準備の失敗)
+            // `#[CasesFrom]` の関数が、続けられない状態を残した(データの準備の失敗)
             Reply::Unrecoverable { .. } => {
                 let at = executed.len();
                 return Ok((UnitEnd::Failed { at }, executed));
@@ -1808,26 +1575,6 @@ fn read_unit(ran: &ForkRun, count: usize) -> Result<(UnitEnd, Vec<Option<u64>>),
             Ok((UnitEnd::Failed { at }, executed))
         }
     }
-}
-
-/// 読み込みの失敗を、テストの失敗の形にする(`ptest run` と同じ)。
-fn load_failure(paths: &Paths, mut failure: Failure, fatal: bool) -> Failure {
-    let mut message = "テストファイルの読み込みに失敗しました: "
-        .as_bytes()
-        .to_vec();
-    message.append(&mut paths.relative_in(&failure.message));
-    if fatal && let Some(place) = failure.place.take() {
-        message.extend_from_slice(
-            format!(
-                " ({}:{})",
-                path_text(&paths.display(&place.file)),
-                place.line
-            )
-            .as_bytes(),
-        );
-    }
-    failure.message = message;
-    failure
 }
 
 fn simple_failure(kind: FailureKind, message: String) -> Failure {
@@ -1913,7 +1660,7 @@ fn fork_problem(number: usize, error: &ForkError) -> Problem {
             "php ワーカー {number} がテストを実行する子の接続を、待ち受けられませんでした({error})。"
         )),
         ForkError::Worker(error) => internal(format!(
-            "php ワーカー {number} が、起動し直した後も、テストを実行する子の fork の途中で止まりました({error:?})。"
+            "php ワーカー {number} が、mutant の実行の間に終わりました({error:?})。"
         )),
     }
 }
@@ -1928,6 +1675,7 @@ mod tests {
             ..failed_result(
                 simple_failure(FailureKind::Assertion, String::new()),
                 Vec::new(),
+                Duration::ZERO,
             )
         })
     }
@@ -1939,6 +1687,7 @@ mod tests {
             ..failed_result(
                 simple_failure(FailureKind::Assertion, String::new()),
                 Vec::new(),
+                Duration::ZERO,
             )
         })
     }

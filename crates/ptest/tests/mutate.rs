@@ -1762,9 +1762,9 @@ fn a_mutant_that_changes_the_keys_cases_from_returns_is_killed_as_a_data_failure
 
 #[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
-    // 1回目(単独での実行)は 0.2 秒眠り、2回目(ファイル単位の子)と3回目(その実行し直し)は上限より長く眠り、
-    // 4回目(最後の実行し直しのファイル単位の子)は速い。上限は単独での実行の時間の 10倍 + 0.1 秒なので、
-    // 1回目が数ミリ秒だと、速い4回目も負荷で上限を超え得る。1回目を眠らせて、上限を設定の 2 秒にする
+    // 1回目(通過記録を取る実行)は 0.2 秒眠り、2回目(並列の実行の子)は上限より長く眠り、3回目(最後の実行し
+    // 直しの子)は速い。上限は通過記録を取る実行の時間の 10倍 + 0.1 秒なので、1回目が数ミリ秒だと、速い3回目も
+    // 負荷で上限を超え得る。1回目を眠らせて、上限を設定の 2 秒にする
     let project = source_project(
         "once",
         "<?php\nfunction once($n) {\n    return $n + 0;\n}\n",
@@ -1780,7 +1780,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
          $count = (int) @file_get_contents($file) + 1;\n\
          file_put_contents($file, (string) $count);\n\
          if ($count === 1) { usleep(200000); }\n\
-         if ($count === 2 || $count === 3) { sleep(3); }\n\
+         if ($count === 2) { sleep(3); }\n\
          assert_eq(4, \\once(4));\n}\n",
     );
     let run = project.mutate(&["src/once.php", "--verbose"]);
@@ -1789,7 +1789,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
     assert_eq!(
         fs::read_to_string(project.marks().join("count")).expect("読める"),
-        "4"
+        "3"
     );
 }
 
@@ -2484,6 +2484,165 @@ fn allow_inherited_connections_is_an_unknown_item_like_any_other() {
     }
 }
 
+// ---- mutant なしでの実行、子の中で演算子を実行しなかったテスト ----
+
+/// `twice($n)` は `$n + $n`、`thrice($n)` は `twice($n) + $n`。
+const TWICE: &str = "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfunction thrice($n) {\n    return twice($n) + $n;\n}\n";
+
+/// static の配列が空であることを検証してから、`call` の結果を足すテスト(結果は検証しない)。同じプロセスでの
+/// 2回目の実行では失敗する。実行されるたびに、目印のファイル `runs` に1行足す。
+fn filling_test(call: &str) -> String {
+    format!(
+        "final class Seen {{ public static array $items = []; }}\n\
+         #[Test]\nfunction a_fills(): void {{ file_put_contents(getenv('MARKS') . '/runs', \"x\\n\", FILE_APPEND); assert_eq([], Seen::$items); Seen::$items[] = {call}; }}\n"
+    )
+}
+
+impl Run {
+    /// `status` が `fails_when_repeated` の `test` の行。
+    fn repeated(&self) -> Vec<&Value> {
+        self.of_type("test")
+            .into_iter()
+            .filter(|t| t["status"] == "fails_when_repeated")
+            .collect()
+    }
+
+    /// 関数 `function` の mutant の行。
+    fn mutant_of(&self, function: &str) -> Value {
+        self.mutants()
+            .into_iter()
+            .find(|m| m["function"] == function)
+            .unwrap_or_else(|| panic!("{function} の mutant が無い: {}", self.stdout))
+            .clone()
+    }
+}
+
+#[test]
+fn a_test_that_fails_when_run_again_in_the_same_process_is_reported_and_its_mutant_survives() {
+    let project = source_project("twice", TWICE).tests("Fill", &filling_test("\\twice(2)"));
+    assert_eq!(failed_in_run(&project), Vec::<String>::new());
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert!(run.failed_tests().is_empty(), "{}", run.stdout);
+    let repeated = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\Fill\\a_fills");
+    assert_eq!(
+        repeated[0]["failures"][0]["kind"], "assertion",
+        "{}",
+        run.stdout
+    );
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
+}
+
+#[test]
+fn a_test_found_to_fail_when_repeated_is_reported_once_and_not_run_for_later_mutants() {
+    let project = source_project("twice", TWICE).tests("Fill", &filling_test("\\thrice(2)"));
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(run.repeated().len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+    for function in ["twice", "thrice"] {
+        let mutant = run.mutant_of(function);
+        assert_eq!(mutant["status"], "survived", "{}", run.stdout);
+        assert_eq!(mutant["unexecuted"], true, "{}", run.stdout);
+    }
+    // 通過記録を取る実行、最初の mutant の子、mutant なしでの実行の3回
+    let runs = fs::read_to_string(project.marks().join("runs")).expect("読める");
+    assert_eq!(runs.lines().count(), 3, "{}", run.stdout);
+}
+
+#[test]
+fn a_test_after_one_that_fails_when_repeated_still_runs_and_kills_the_mutant() {
+    let project = source_project("twice", TWICE).tests(
+        "Fill",
+        &(filling_test("\\twice(2)")
+            + "#[Test]\nfunction b_checks(): void { assert_eq(4, \\twice(2)); }\n"),
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_by"], "T\\Fill\\b_checks", "{}", run.stdout);
+}
+
+#[test]
+fn a_test_that_does_not_reach_the_operator_in_the_child_is_shown_on_its_survived_mutant() {
+    let project = source_project(
+        "cached",
+        "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfunction cached_twice($n) {\n    static $memo = [];\n    if (!isset($memo[$n])) {\n        $memo[$n] = twice($n);\n    }\n    return $memo[$n];\n}\nfunction same($n) {\n    return $n + 0;\n}\n",
+    )
+    .tests(
+        "Cache",
+        "#[Test]\nfunction caches(): void { \\same(1); assert_eq(8, \\cached_twice(4)); }\n",
+    );
+    let run = project.mutate(&["src/cached.php"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(
+        twice["tests_not_reaching"],
+        serde_json::json!(["T\\Cache\\caches"]),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(twice["tests_not_reaching_total"], 1, "{}", run.stdout);
+    let same = run.mutant_of("same");
+    assert_eq!(same["status"], "survived", "{}", run.stdout);
+    assert!(same.get("tests_not_reaching").is_none(), "{same}");
+    assert!(same.get("tests_not_reaching_total").is_none(), "{same}");
+}
+
+#[test]
+fn a_test_that_does_not_pass_the_line_of_a_mutant_is_run_only_in_the_pass_record_run() {
+    let project = source_project("twice", TWICE).tests(
+        "Two",
+        "#[Test]\nfunction a_checks(): void { assert_eq(4, \\twice(2)); }\n\
+         #[Test]\nfunction b_other(): void { file_put_contents(getenv('MARKS') . '/runs', \"x\\n\", FILE_APPEND); assert_true(true); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    let runs = fs::read_to_string(project.marks().join("runs")).expect("読める");
+    assert_eq!(runs.lines().count(), 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_parent_that_ends_while_mutants_run_stops_the_run_without_starting_it_again() {
+    // mutant を有効にした子の中でだけ、テストが自分の親を止める
+    let project = child_project()
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\n{CHILD_HELPERS}\
+                 function parent_pid(): int {{ $stat = (string) file_get_contents('/proc/self/stat'); return (int) explode(' ', substr($stat, strrpos($stat, ')') + 2))[1]; }}\n"
+            ),
+        )
+        .tests(
+            "Kill",
+            "#[Test]\nfunction kills(): void { if (\\flag() !== 2) { exec('kill -9 ' . \\parent_pid()); usleep(200000); } assert_true(true); }\n",
+        );
+    let run = project.mutate(&["--workers", "1"]);
+    run.assert_error("internal");
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        1,
+        "{}",
+        run.stderr
+    );
+}
+
 /// `if ($x > 10 && $y * 2 > 100)` を持つ関数。
 const GUARD: &str = "<?php\nfunction guard($x, $y) {\n    if ($x > 10 && $y * 2 > 100) {\n        return true;\n    }\n    return false;\n}\n";
 
@@ -2515,24 +2674,6 @@ fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_te
         "{}",
         run.stdout
     );
-}
-
-impl Run {
-    /// `changed` の行の (test, change) を並べたもの。
-    fn changes(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
-            .of_type("changed")
-            .iter()
-            .map(|c| {
-                (
-                    c["test"].as_str().expect("文字列").to_owned(),
-                    c["change"].as_str().expect("文字列").to_owned(),
-                )
-            })
-            .collect();
-        out.sort();
-        out
-    }
 }
 
 #[test]
@@ -2618,39 +2759,5 @@ fn the_tests_after_one_whose_boundary_asks_for_a_new_worker_still_run_with_the_m
         mutants[0]["killed_by"], "T\\Break\\b_checks",
         "{}",
         run.stdout
-    );
-}
-
-#[test]
-fn a_collection_skipped_in_a_file_unit_child_is_made_at_its_end_and_counts_for_its_last_test() {
-    // 境界の回収を省く設定で、b_leaves が残した循環参照のデストラクタは、子の終わりの回収で動く。mutant を
-    // 有効にした子でだけ失敗する
-    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
-        "Late",
-        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { if (\\inc(1) !== 2) { fail('from destructor'); } } }\n\
-         #[Test]\nfunction a_warm(): void { \\inc(1); assert_true(true); }\n\
-         #[Test]\nfunction b_leaves(): void { \\inc(1); new Loop(); assert_true(true); }\n\
-         #[Test]\nfunction c_last(): void { \\inc(1); assert_true(true); }\n",
-    );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
-    command
-        .args(["mutate", "--format", "jsonl", "src/inc.php", "--verbose"])
-        .env("PTEST_COLLECT_LIMITS", "0:0:1");
-    let run = project.execute(command);
-    assert!(
-        run.failed_tests().is_empty(),
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
-    assert_eq!(
-        run.changes(),
-        vec![(
-            "T\\Late\\c_last".to_owned(),
-            "failed_after_others".to_owned()
-        )],
-        "{}{}",
-        run.stdout,
-        run.stderr
     );
 }

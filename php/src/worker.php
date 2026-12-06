@@ -720,9 +720,8 @@ final class Worker
     /**
      * fork した子: 本体への自分の接続を開き、指示された mutant を有効にして、テストを実行し、結果を返して、
      * PHP の終了処理を通らずに終わる。fatal error と `exit()` でも、最初に登録する shutdown 関数で終わる
-     * (拡張が、親から受け継いだ shutdown 関数を外してある)。テスト1件の子は `tests` の1件を実行する。
-     * ファイル単位の子(`unit`)は `tests` を順に実行し、成功した結果を返して続けられるテストの後だけ、次の
-     * テストに進む。
+     * (拡張が、親から受け継いだ shutdown 関数を外してある)。子は `tests` を順に実行し、成功した結果を返して
+     * 続けられるテストの後だけ、次のテストに進む。
      *
      * @param array<string, mixed> $message
      */
@@ -747,21 +746,19 @@ final class Worker
         // 通過記録を取る実行の親の子は、結果に演算子を入れる設定を受け継ぐので、外す(拡張は記録を続けるが、
         // 読まれない)
         TestFunction::$operators = false;
-        if ($message['unit']) {
-            // ファイル単位の子: テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
-            TestFunction::$executed = true;
-        }
+        // テストごとに、有効な mutant の演算子が実行された回数を結果に入れる
+        TestFunction::$executed = true;
         if ($message['isolated']) {
             // `#[Isolated]` のテスト関数だけの子は、`ptest run` の `#[Isolated]` のプロセスと同じく回収を省かない
             Cycles::neverSkip();
         }
         foreach ($message['tests'] as $request) {
             $test = new TestFunction($request);
-            if (!$test->run(self::$channel) || !$message['unit'] || !$test->passed()) {
+            if (!$test->run(self::$channel) || !$test->passed()) {
                 break;
             }
         }
-        if ($message['unit'] && Cycles::pending()) {
+        if (Cycles::pending()) {
             // 子の終わりにデストラクタが動かないので、省いた回収を、最後に実行したテストの後に行う
             TestFunction::collectPending(self::$channel, 'collected');
         }
@@ -1246,7 +1243,7 @@ final class TestFunction
 
     /**
      * 結果に、そのテスト(前準備、本体、片付け)の間に、有効な mutant の演算子が実行された回数を入れるか
-     * (`ptest mutate` のファイル単位の子)。区間は通過記録と同じにする。
+     * (`ptest mutate` の子)。区間は通過記録と同じにする。
      */
     public static bool $executed = false;
 
@@ -1721,7 +1718,7 @@ final class TestFunction
     /**
      * 本体の `collect` の指示: ワーカーに次のファイルが無いので、回収を省いたテストがあれば回収する。
      * 本体は、この結果の失敗と出力を、そのワーカーの最後のテストの結果に足す。デストラクタは、テストの
-     * 片付けの区間と同じく扱う。`ptest mutate` のファイル単位の子は、最後のテストの後に、返事の種類
+     * 片付けの区間と同じく扱う。`ptest mutate` の子は、最後のテストの後に、返事の種類
      * `collected` で使う。
      */
     public static function collectPending(Channel $channel, string $type = 'result'): void

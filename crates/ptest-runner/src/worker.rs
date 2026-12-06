@@ -510,9 +510,9 @@ impl Worker {
 
     /// `ptest mutate` の親に、`child` のテストを実行する子を fork させ、mutant `mutant`(0 なら無し)を有効に
     /// して実行させる。子の返事は、子が `listener` に開く自分の接続で受け取る。`limits` は、テスト1件ごとの
-    /// 上限時間(`child` のテストの順)。テスト1件の子では、指示を送ってから `limits[0]` を過ぎても子が終わりを
-    /// 返さなければ、本体が子を止める。ファイル単位の子では、結果が届くたびに、次のテストの上限を数え始める
-    /// (最後のテストの結果の後は、最後のテストの上限で終わりを待つ)。子が終わった後に、親に回収させる
+    /// 上限時間(`child` のテストの順)。指示を送ってから `limits[0]` を過ぎても最初の結果が届かなければ、本体が
+    /// 子を止める。結果が届くたびに、次のテストの上限を数え始める(最後のテストの結果の後は、最後のテストの
+    /// 上限で終わりを待つ)。子が終わった後に、親に回収させる
     /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。親が fork と回収の
     /// 返事をそれぞれ `answer` までに返さなければ、親を止め、親とのやり取りが続けられないものとして扱う。
     pub fn fork_run(
@@ -528,11 +528,6 @@ impl Worker {
         let started = Instant::now();
         let first = limits.first().copied().unwrap_or_default();
         let deadline = started + first;
-        // ファイル単位の子だけが、結果ごとに上限を数え直す
-        let limits = match child {
-            ChildRequest::Single { .. } => &[],
-            ChildRequest::FileUnit { .. } => limits,
-        };
         self.send(&Command::Fork {
             token,
             mutant,

@@ -404,15 +404,11 @@ impl MutateReporter for MutateOutput<'_> {
         write_all(&mut std::io::stdout().lock(), &text);
     }
 
-    fn changed(&mut self, changed: &mutate::Changed) {
-        self.summary.tests_changed += 1;
-        let mutant = changed
-            .mutant
-            .map(|chosen| mutant_of(self.plan, self.chosen[chosen]).0.id.as_str());
-        let change = changed.change.as_str();
+    fn repeated(&mut self, outcome: &TestOutcome) {
+        self.summary.tests_fail_when_repeated += 1;
         let text = match self.format {
-            Format::Jsonl => output::changed_line(&changed.test, change, mutant) + "\n",
-            Format::Text => output::changed_text(&changed.test, change, mutant),
+            Format::Jsonl => output::run_test_line(outcome) + "\n",
+            Format::Text => output::failed_test_text(outcome) + "\n",
         };
         write_all(&mut std::io::stdout().lock(), &text);
     }
@@ -489,6 +485,16 @@ impl MutateOutput<'_> {
             tests_total: outcome.tests.len(),
             also_in_load: outcome.also_in_load,
             unexecuted: outcome.unexecuted,
+            tests_not_reaching: (!outcome.not_reaching.is_empty()).then(|| {
+                outcome
+                    .not_reaching
+                    .iter()
+                    .take(MUTANT_TESTS_SHOWN)
+                    .cloned()
+                    .collect()
+            }),
+            tests_not_reaching_total: (!outcome.not_reaching.is_empty())
+                .then_some(outcome.not_reaching.len()),
             killed_by: outcome.killed_by.as_ref().map(|(id, _)| id.clone()),
             killed_kind: outcome.killed_by.as_ref().map(|(_, kind)| *kind),
         };
