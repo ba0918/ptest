@@ -554,6 +554,8 @@ final class Worker
             return;
         }
         self::$loading = false;
+        // fatal error でも `exit()` でも、そのテストファイルの読み込みの間に通った行は、読み込みの間に通った行
+        self::sendLoadHits();
         $error = error_get_last();
         if ($error === null || ($error['type'] & self::FATAL) === 0) {
             return;
@@ -563,6 +565,19 @@ final class Worker
             'failure' => ['kind' => 'load', 'message' => "Fatal error: {$error['message']}", 'file' => $error['file'], 'line' => $error['line']],
             'fatal' => true,
         ]);
+    }
+
+    /**
+     * `ptest mutate` の通過記録を取る親で、テストファイルの読み込みが失敗で終わるとき、その読み込みの間(準備
+     * ファイルを含む、まだ渡していない分)に通った行を、読み込みの失敗の前に本体に渡す。準備ファイルの読み込みの
+     * 失敗では渡さない(実行を中止する)。
+     */
+    private static function sendLoadHits(): void
+    {
+        if (self::$loadingBootstrap || !self::$coverage || !TestFunction::$operators) {
+            return;
+        }
+        self::$channel->send(['type' => 'load_hits', 'hits' => true]);
     }
 
     /** テストのコードから戻ったところで呼ぶ。fork した子なら、片付けなどを実行せずに終わる。 */
@@ -794,6 +809,7 @@ final class Worker
     public static function fileFailed(\Throwable $error): void
     {
         self::$loading = false;
+        self::sendLoadHits();
         $note = '';
         if (!self::$loadingBootstrap) {
             Cycles::forget($error);

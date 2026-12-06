@@ -475,8 +475,9 @@ pub trait ParentHooks {
     fn started(&self, worker: &mut Worker) -> Result<(), StopReason>;
     /// テストファイル `file`(渡したファイルの位置)を読み込ませた後に行う。続けられなければ、その理由。
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason>;
-    /// テストファイル `file` の読み込みに失敗し、まだ返事のできるワーカーを終わらせる前に行う。
-    fn load_failed(&self, file: usize, worker: &mut Worker);
+    /// テストファイルの読み込みが失敗で終わる(例外、fatal error、`exit()`)ときにワーカーが送った、その読み込みの
+    /// 間に通った行 `hits` を受け取る。
+    fn load_hits(&self, hits: Vec<u32>);
     /// `#[Isolated]` のテスト関数(ファイル `file` のテスト `test`)を、ワーカーの外で実行する。その間、ワーカー
     /// は何もしない。返したもの(組の一覧と結果)を、起きた順に呼び出し側に渡す。続けられなければ、その理由。
     fn isolated(
@@ -1152,10 +1153,17 @@ impl Driver<'_> {
             // 持っておいた結果は、読み込みの返事の後で渡す(読み込みの間に動いた、前のテストのデストラクタの
             // 失敗を足すことがある)
             self.limit(&mut current.worker, Instant::now());
-            let reply = current
+            let mut reply = current
                 .worker
                 .send(&Command::Load(path.to_path_buf()))
                 .and_then(|()| self.receive(&mut current.worker, None));
+            // `ptest mutate` の親は、読み込みが失敗で終わるとき、その前に読み込みの間に通った行を送る
+            while let Ok(Reply::LoadHits { hits, .. }) = &mut reply
+                && let Some(parent) = self.parent
+            {
+                parent.load_hits(std::mem::take(hits));
+                reply = self.receive(&mut current.worker, None);
+            }
             match reply {
                 Ok(Reply::Loaded) => {
                     self.release();
@@ -1196,12 +1204,6 @@ impl Driver<'_> {
                 Ok(Reply::LoadFailed { failure, fatal, .. }) => {
                     // 読み込みの間に待たせていた結果は、そのまま渡す
                     self.release();
-                    // fatal error のワーカーは、もう返事をしない
-                    if let Some(parent) = self.parent
-                        && !fatal
-                    {
-                        parent.load_failed(file, &mut current.worker);
-                    }
                     current.worker.read_outside();
                     let deferred = current.worker.deferred();
                     current.worker.retire();

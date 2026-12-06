@@ -1195,6 +1195,55 @@ fn lines_run_while_loading_count_for_load_only_even_when_the_test_file_fails_to_
     );
 }
 
+/// 準備ファイルが `prepare()` と `dup()` を定義し、A が読み込みの間に `prepare()` を呼んでから `ending` で
+/// 読み込みを終わらせるプロジェクトで、`prepare()` の mutant の状態。B は成功するテストを持つ。
+fn prepare_status_after_a_load_ending_with(ending: &str) -> String {
+    let project = marked_project()
+        .file(
+            "src/setup.php",
+            "<?php\nfunction prepare($n) {\n    return $n + 1;\n}\nfunction dup() {\n    return 1;\n}\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/setup.php';\n",
+        )
+        .file("tests/dup.php", "<?php\nfunction dup() {\n    return 2;\n}\n")
+        .tests(
+            "A",
+            &format!(
+                "\\prepare(1);\n{ending}\n#[Test]\nfunction a(): void {{ assert_true(true); }}\n"
+            ),
+        )
+        .tests("B", "#[Test]\nfunction b(): void { assert_true(true); }\n");
+    let run = project.mutate(&["src/setup.php", "--workers", "1", "--verbose"]);
+    assert!(
+        run.of_type("error").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    run.mutant_of("prepare")["status"]
+        .as_str()
+        .expect("文字列")
+        .to_owned()
+}
+
+#[test]
+fn lines_run_while_loading_count_for_load_only_even_when_the_load_ends_in_a_fatal_error() {
+    assert_eq!(
+        prepare_status_after_a_load_ending_with("require __DIR__ . '/dup.php';"),
+        "load_only"
+    );
+}
+
+#[test]
+fn lines_run_while_loading_count_for_load_only_even_when_the_load_calls_exit() {
+    assert_eq!(
+        prepare_status_after_a_load_ending_with("exit(3);"),
+        "load_only"
+    );
+}
+
 #[test]
 fn a_mutant_whose_line_only_failed_tests_pass_is_excluded_tests_even_if_also_run_while_loading() {
     let project = marked_project()
