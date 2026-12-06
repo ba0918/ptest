@@ -3096,3 +3096,27 @@ fn a_parent_without_tests_run_that_has_a_connection_is_started_again_after_an_is
         run.stderr
     );
 }
+
+#[test]
+fn the_cases_from_function_and_each_case_of_an_isolated_test_get_their_own_limit_in_the_pass_record_run()
+ {
+    // 組を返す関数と組の本体は、それぞれ 0.7 秒かかる。どちらも上限(1 秒)の中だが、合わせると超える
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { usleep(700000); return ['a' => [1]]; }\n\
+             #[Test]\n#[Isolated]\n#[CasesFrom('rows')]\nfunction slow(int $n): void { usleep(700000); assert_eq(1, $n); }\n",
+        );
+    assert_eq!(failed_in_run(&project), Vec::<String>::new());
+    let run = project.mutate(&[]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}

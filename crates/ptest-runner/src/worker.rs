@@ -606,7 +606,7 @@ impl Worker {
 
     /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `received` に足す。
     /// `limits` が空でなければ、`Result` が届くたびに、`deadline` を、その時から次のテストの上限(`limits` の
-    /// 次の要素。無ければ最後の要素)の後にする。
+    /// 次の要素。無ければ最後の要素)の後にする。`Cases` が届いたら、同じテストの上限を、その時から数え直す。
     fn talk_to_child(
         &mut self,
         stream: TcpStream,
@@ -653,12 +653,19 @@ impl Worker {
                 }
                 _ => {}
             }
-            // 最後のテストの後の回収は、最後のテストの上限の中で行う
-            if let Reply::Result(_) = reply {
-                results += 1;
-                if let Some(next) = limits.get(results).or(limits.last()) {
-                    deadline = Instant::now() + *next;
+            // 最後のテストの後の回収は、最後のテストの上限の中で行う。`#[CasesFrom]` の関数の後の組には、
+            // 関数とは別に、同じテストの上限を数え始める(`ptest run` と同じ。組の一覧を返すのは、組の一覧を
+            // まだ知らない子だけである)
+            let restarts = match reply {
+                Reply::Result(_) => {
+                    results += 1;
+                    true
                 }
+                Reply::Cases { .. } => true,
+                _ => false,
+            };
+            if restarts && let Some(next) = limits.get(results).or(limits.last()) {
+                deadline = Instant::now() + *next;
             }
             received.replies.push(reply);
             received.arrivals.push(received.started.elapsed());
