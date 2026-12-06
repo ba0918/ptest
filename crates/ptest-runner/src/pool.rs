@@ -90,16 +90,12 @@ pub enum Event {
     /// テスト1件の結果。`worker` は実行したワーカーの `PTEST_WORKER` の値。`elapsed` は、本体が測った
     /// そのテストの時間: テスト関数の実行を指示した時(同じ指示の2件目からは、前の結果が届いた時)から、
     /// 結果が届くまで。`#[CasesFrom]` のテストでは、指示から組の一覧が届くまでの時間を足す。
-    ///
-    /// `stopped` は、テストの途中でワーカーが終わったか本体がワーカーを止めたので、本体が作った結果であること
-    /// (異常終了、上限時間の超過、`#[CasesFrom]` の関数の呼び出しの途中で止まった)。そのワーカーでは続けない。
     Result {
         worker: usize,
         file: usize,
         test: usize,
         result: CaseResult,
         elapsed: Duration,
-        stopped: bool,
     },
     /// deprecation か、失敗にしなかった warning と notice。`running` は、そのとき実行していたテスト。
     Notice {
@@ -487,6 +483,27 @@ pub trait ParentHooks {
         test: usize,
         request: &TestRequest,
     ) -> Result<Vec<Event>, StopReason>;
+    /// ワーカーを終わらせて取り替えることにした(次のテストは新しいワーカーで実行する。最後のテストの後なら、
+    /// 新しいワーカーは起動しない)。取り替えるたびに1回、その原因 `cause` を渡す。
+    fn replaced(&self, cause: Replacement);
+}
+
+/// `ptest mutate` の親のワーカーを取り替えた原因。
+#[derive(Debug, Clone)]
+pub enum Replacement {
+    /// ファイル `file` のテスト `test` が、ワーカーを止めたか、作り直しを求めた。`case` はその組(組の無い
+    /// テストと、`#[CasesFrom]` の関数の呼び出しか呼び直しの途中で止まったテストでは `None`)。`result` は、
+    /// そのことを示す、そのテストの結果。
+    Test {
+        file: usize,
+        test: usize,
+        case: Option<usize>,
+        result: CaseResult,
+    },
+    /// テストファイル `file` を読み込めなかった。`failure` はその失敗。
+    Load { file: usize, failure: Failure },
+    /// 原因のテストが無い(テストの指示を受け取る前に、ワーカーが終わった)。
+    Unknown,
 }
 
 /// 準備ファイルを読み込ませたワーカーと、読み込ませたテストファイル。
@@ -558,6 +575,13 @@ impl Driver<'_> {
         self.stop.load(Ordering::SeqCst)
     }
 
+    /// `ptest mutate` の親なら、ワーカーを取り替える原因を知らせる(`ptest run` では何もせず、`cause` も作らない)。
+    fn replaced(&self, cause: impl FnOnce() -> Replacement) {
+        if let Some(parent) = self.parent {
+            parent.replaced(cause());
+        }
+    }
+
     /// `--fail-fast` で、新しいテストを始めないことになったか。
     fn halted(&self) -> bool {
         self.halt.load(Ordering::SeqCst)
@@ -581,14 +605,9 @@ impl Driver<'_> {
     /// テスト1件の結果を呼び出し側に渡す。回収を省いたままの結果は、次の指示を送るまで持っておく。
     /// `elapsed` は、本体が測ったそのテストの時間([`Event::Result`])。
     fn result(&self, file: usize, test: usize, result: CaseResult, elapsed: Duration) {
-        self.give(file, test, result, elapsed, false);
-    }
-
-    /// [`Driver::result`]。`stopped` は [`Event::Result`] のもの(止まったワーカーの結果は、持っておかない)。
-    fn give(&self, file: usize, test: usize, result: CaseResult, elapsed: Duration, stopped: bool) {
         self.release();
         self.noticed(&result);
-        if result.deferred && !stopped {
+        if result.deferred {
             *self.held.borrow_mut() = Some((file, test, result, elapsed));
         } else {
             self.event(Event::Result {
@@ -597,7 +616,6 @@ impl Driver<'_> {
                 test,
                 result,
                 elapsed,
-                stopped,
             });
         }
     }
@@ -615,7 +633,6 @@ impl Driver<'_> {
                     test,
                     result,
                     elapsed,
-                    stopped: false,
                 });
                 self.tell_done();
             }
@@ -642,7 +659,6 @@ impl Driver<'_> {
                 test,
                 result,
                 elapsed,
-                stopped: false,
             });
             self.tell_done();
         }
@@ -743,6 +759,15 @@ impl Driver<'_> {
                     *live = None;
                 }
             }
+            // 回収で止まったか、作り直しを求めたワーカーは終わらせた
+            if live.is_none() {
+                self.replaced(|| Replacement::Test {
+                    file,
+                    test,
+                    case: result.case,
+                    result: result.clone(),
+                });
+            }
         }
         self.event(Event::Result {
             worker: self.number,
@@ -750,7 +775,6 @@ impl Driver<'_> {
             test,
             result,
             elapsed,
-            stopped: false,
         });
         self.tell_done();
         Ok(())
@@ -962,6 +986,10 @@ impl Driver<'_> {
                 break;
             };
             if let Loaded::Failed(unloaded) = self.ready(config, live, index, &job.file, false)? {
+                self.replaced(|| Replacement::Load {
+                    file: index,
+                    failure: unloaded.failure.clone(),
+                });
                 self.unloaded(index, &job.tests, 0, None, &unloaded);
                 self.file_done(index);
                 continue;
@@ -1136,7 +1164,20 @@ impl Driver<'_> {
                 }
                 Ok(Reply::LoadFailed { failures, .. }) if !failures.is_empty() && !reloaded => {
                     // 前のテストのデストラクタが読み込みを止めたのかもしれない。その失敗を前の結果に足し、
-                    // そのデストラクタの無い新しいワーカーで読み込み直す
+                    // そのデストラクタの無い新しいワーカーで読み込み直す。取り替えの原因は、その前のテスト
+                    self.replaced(|| match &*self.held.borrow() {
+                        Some((file, test, result, _)) => {
+                            let mut result = result.clone();
+                            result.failures.extend(failures.iter().cloned());
+                            Replacement::Test {
+                                file: *file,
+                                test: *test,
+                                case: result.case,
+                                result,
+                            }
+                        }
+                        None => Replacement::Unknown,
+                    });
                     self.attach(config, failures);
                     current.worker.retire();
                     reloaded = true;
@@ -1236,7 +1277,13 @@ impl Driver<'_> {
         loop {
             let worker = match self.ready(config, live, file, path, isolated)? {
                 Loaded::Worker(worker) => worker,
-                Loaded::Failed(unloaded) => return Ok(Some((progress.take_pending(), unloaded))),
+                Loaded::Failed(unloaded) => {
+                    self.replaced(|| Replacement::Load {
+                        file,
+                        failure: unloaded.failure.clone(),
+                    });
+                    return Ok(Some((progress.take_pending(), unloaded)));
+                }
             };
             let running = Running {
                 file,
@@ -1306,6 +1353,7 @@ impl Driver<'_> {
             };
             let lost = match progress.ended(received) {
                 AfterEnd::Retry => {
+                    self.replaced(|| Replacement::Unknown);
                     if deferred {
                         self.lost_skipped(config);
                     }
@@ -1335,6 +1383,11 @@ impl Driver<'_> {
             {
                 self.lost_skipped(config);
             }
+            // `#[CasesFrom]` の関数の呼び出しか呼び直しの途中で止まったら、取り替えの原因はテスト関数全体
+            let whole = lost
+                .iter()
+                .any(|l| matches!(l, Lost::Provider | Lost::Data(_)));
+            let mut told = false;
             for lost in lost {
                 let (case, failure, duration, output) = match lost {
                     Lost::Crash(case) => (
@@ -1373,24 +1426,34 @@ impl Driver<'_> {
                         Vec::new(),
                     ),
                 };
-                self.give(
-                    file,
-                    test,
-                    CaseResult {
+                let result = lost_result(case, failure, duration, output);
+                if !told {
+                    told = true;
+                    self.replaced(|| Replacement::Test {
+                        file,
+                        test,
+                        case: if whole { None } else { case },
+                        result: result.clone(),
+                    });
+                }
+                self.result(file, test, result, duration);
+            }
+            // 全ての組の結果を返した後に終わった。原因は、最後に結果を返した組
+            if !told {
+                self.replaced(|| {
+                    let case = progress.last_case();
+                    let failure = if timed_out {
+                        self.timeout_failure(deferred)
+                    } else {
+                        crash_failure(status, deferred)
+                    };
+                    Replacement::Test {
+                        file,
+                        test,
                         case,
-                        failures: vec![failure],
-                        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-                        output,
-                        restart: false,
-                        handler: None,
-                        deferred: false,
-                        hits: Vec::new(),
-                        operators: None,
-                        executed: None,
-                    },
-                    duration,
-                    true,
-                );
+                        result: lost_result(case, failure, elapsed, Vec::new()),
+                    }
+                });
             }
             if progress.finished() || self.halted() {
                 return Ok(None);
@@ -1558,8 +1621,17 @@ impl Driver<'_> {
                         .result(result.case)
                         .map_err(|reason| mismatch(progress, reason))?;
                     last_failed = !result.failures.is_empty();
+                    let restart = worker.needs_restart();
+                    if restart {
+                        self.replaced(|| Replacement::Test {
+                            file,
+                            test,
+                            case: result.case,
+                            result: result.clone(),
+                        });
+                    }
                     self.result(file, test, result, elapsed);
-                    if worker.needs_restart() {
+                    if restart {
                         return Ok(Attempt::Restart);
                     }
                 }
@@ -1669,6 +1741,27 @@ fn exit_status_text(status: Option<ExitStatus>) -> String {
     }
 }
 
+/// ワーカーが返さなかった、組 `case` の結果(失敗 `failure`)。
+fn lost_result(
+    case: Option<usize>,
+    failure: Failure,
+    duration: Duration,
+    output: Vec<u8>,
+) -> CaseResult {
+    CaseResult {
+        case,
+        failures: vec![failure],
+        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        output,
+        restart: false,
+        handler: None,
+        deferred: false,
+        hits: Vec::new(),
+        operators: None,
+        executed: None,
+    }
+}
+
 fn failure(kind: FailureKind, message: String) -> Failure {
     Failure {
         kind,
@@ -1754,6 +1847,8 @@ struct Progress {
     phase: Phase,
     /// 直前に終わったワーカーが、指示を受け取る前に終わっていたか。
     retried: bool,
+    /// 最後に結果が届いた組。
+    last: Option<usize>,
 }
 
 /// ワーカーが終わったときに、テスト関数をどう続けるか。
@@ -1843,6 +1938,7 @@ impl Progress {
             pending,
             phase,
             retried: false,
+            last: None,
         }
     }
 
@@ -1920,7 +2016,13 @@ impl Progress {
         }
         self.pending.pop_front();
         self.phase = Phase::Between;
+        self.last = case;
         Ok(())
+    }
+
+    /// 最後に結果が届いた組。
+    fn last_case(&self) -> Option<usize> {
+        self.last
     }
 
     fn done(&self) -> Result<(), String> {

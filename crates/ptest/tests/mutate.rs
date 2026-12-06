@@ -3284,11 +3284,16 @@ fn a_parent_recreated_to_load_a_file_again_after_a_destructor_stopped_its_loadin
         .env("PTEST_COLLECT_LIMITS", "0:0:1");
     let run = project.execute(command);
     assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
-    // 起動し直した親でも同じく読み込みが止まるので、読み込みを止めた結果のテストを2回目に失敗するテストにして、
-    // もう一度起動し直す
-    let repeated: Vec<&Value> = run.repeated();
-    assert_eq!(repeated.len(), 1, "{}", run.stdout);
-    assert_eq!(repeated[0]["id"], "T\\A\\b_leaves", "{}", run.stdout);
+    // 読み込みを止めたのは b_leaves が残したものなので、起動し直した親は b_leaves を実行しない。b_leaves は、
+    // 通過記録を取る実行の失敗として1回だけ出る
+    assert!(run.repeated().is_empty(), "{}", run.stdout);
+    let leaves: Vec<&Value> = run
+        .of_type("test")
+        .into_iter()
+        .filter(|t| t["id"] == "T\\A\\b_leaves")
+        .collect();
+    assert_eq!(leaves.len(), 1, "{}", run.stdout);
+    assert_eq!(leaves[0]["status"], "failed", "{}", run.stdout);
     assert_eq!(
         marks_named(&project, "saw-"),
         vec!["saw-a".to_owned()],
