@@ -105,6 +105,7 @@ fn tests_of_a_file_all_run_on_the_same_worker_in_the_order_written() {
             file,
             test,
             result,
+            ..
         } = event
         {
             assert_eq!(result.failures, Vec::new());

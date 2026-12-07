@@ -30,10 +30,6 @@ pub struct Config {
     pub timeout_secs: NonZeroU64,
     pub fail_on_warning: bool,
     pub spin: Spin,
-    /// `ptest mutate` で、親が fork の前に開いたままにした接続があっても、止めずに実行するか。
-    pub allow_inherited_connections: bool,
-    /// `ptest mutate` で、mutant の実行の親が、fork の前に宣言だけのファイルを読み込んでおく(先読み)か。
-    pub preload: bool,
 }
 
 /// 返事を待つとき、眠る前に短い間だけスピン待ちするか(`spin`)。眠ったプロセスを起こすには時間が
@@ -78,12 +74,10 @@ enum Key {
     Timeout,
     FailOnWarning,
     Spin,
-    AllowInheritedConnections,
-    Preload,
 }
 
 impl Key {
-    const ALL: [Key; 10] = [
+    const ALL: [Key; 8] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -92,8 +86,6 @@ impl Key {
         Key::Timeout,
         Key::FailOnWarning,
         Key::Spin,
-        Key::AllowInheritedConnections,
-        Key::Preload,
     ];
 
     fn name(self) -> &'static str {
@@ -106,8 +98,6 @@ impl Key {
             Key::Timeout => "timeout",
             Key::FailOnWarning => "fail_on_warning",
             Key::Spin => "spin",
-            Key::AllowInheritedConnections => "allow_inherited_connections",
-            Key::Preload => "preload",
         }
     }
 
@@ -127,8 +117,6 @@ impl Config {
             timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
             fail_on_warning: true,
             spin: Spin::Auto,
-            allow_inherited_connections: false,
-            preload: false,
         }
     }
 }
@@ -320,14 +308,6 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
             DeValue::Boolean(b) => config.fail_on_warning = *b,
             _ => return Err("真偽値(true か false)"),
         },
-        Key::AllowInheritedConnections => match value {
-            DeValue::Boolean(b) => config.allow_inherited_connections = *b,
-            _ => return Err("真偽値(true か false)"),
-        },
-        Key::Preload => match value {
-            DeValue::Boolean(b) => config.preload = *b,
-            _ => return Err("真偽値(true か false)"),
-        },
         Key::Spin => {
             config.spin = string(value)
                 .and_then(Spin::from_name)
@@ -403,28 +383,25 @@ mod tests {
                 timeout_secs: NonZeroU64::new(60).unwrap(),
                 fail_on_warning: true,
                 spin: Spin::Auto,
-                allow_inherited_connections: false,
-                preload: false,
             }
         );
     }
 
     #[test]
-    fn allow_inherited_connections_takes_a_boolean() {
-        let dir = project();
-        write_config(&dir, "allow_inherited_connections = true\n");
-        assert!(load(dir.path(), CPUS).unwrap().allow_inherited_connections);
-        write_config(&dir, "allow_inherited_connections = 1\n");
-        assert!(load(dir.path(), CPUS).is_err());
-    }
+    fn the_former_mutate_items_are_unknown_items() {
+        for text in ["preload = false\n", "allow_inherited_connections = true\n"] {
+            let dir = project();
+            write_config(&dir, text);
 
-    #[test]
-    fn preload_takes_a_boolean() {
-        let dir = project();
-        write_config(&dir, "preload = true\n");
-        assert!(load(dir.path(), CPUS).unwrap().preload);
-        write_config(&dir, "preload = 1\n");
-        assert!(load(dir.path(), CPUS).is_err());
+            let problems = problems(&dir);
+
+            assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+            assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
+            assert!(
+                problems[0].message.contains("知らない項目"),
+                "{text}: {problems:?}"
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub enum Status {
     Passed,
     Failed,
     Skipped,
+    /// `ptest mutate` の2回目に失敗するテスト(mutant が無くても、子の中で失敗した)。
+    FailsWhenRepeated,
 }
 
 impl Status {
@@ -38,6 +40,7 @@ impl Status {
             Status::Passed => "passed",
             Status::Failed => "failed",
             Status::Skipped => "skipped",
+            Status::FailsWhenRepeated => "fails_when_repeated",
         }
     }
 }
@@ -557,6 +560,7 @@ impl State<'_> {
                 file,
                 test,
                 result,
+                ..
             } => {
                 let running = Running {
                     file,
@@ -590,7 +594,8 @@ impl State<'_> {
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
                 match outcome.status {
                     Status::Passed => self.passed += 1,
-                    Status::Failed => self.failed += 1,
+                    // `ptest run` は作らない
+                    Status::Failed | Status::FailsWhenRepeated => self.failed += 1,
                     Status::Skipped => self.skipped += 1,
                 }
                 self.reporter.test(&outcome);

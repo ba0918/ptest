@@ -18,12 +18,11 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
 - [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
 - [ptest の拡張](spec/extension.md):計装済みのコードを php に読み込ませる拡張
-- [mutation](spec/mutation.md):`ptest mutate` での mutant の実行と判定、確認済みの記録、差分の実行
-- [mutation の先読み](spec/mutation-preload.md):設定で有効にしたときだけ、mutant の実行の親が宣言だけのファイルを先に読み込む
+- [mutation](spec/mutation.md):`ptest mutate` での mutant の実行と判定、確認済みの記録、差分の実行、速さの基準
 
 ### PoC
 
 - [PoC の仕様](spec/poc.md):設計の前提になっている4つの仮説を、試作と測定で確認する
 - [PoC のレポート](notes/poc/report.md):4つの仮説の合否と測定値。生データは [measurements.json](notes/poc/measurements.json)
-- [mutation の仕様を決めるときに取った計測](notes/mutation-measurements.md):Laravel のサンプルでの時間、開いたソケットの検知、子の終了処理、行数を変えない切り替え、ファイル単位の子と先読みの計測
+- [mutation の仕様を決めるときに取った計測](notes/mutation-measurements.md):Laravel のサンプルでの時間、開いたソケットの検知、子の終了処理、行数を変えない切り替え、ファイル単位の子と先読みの計測、実行済みの親から fork する形の計測
 - [用語集](../CONTEXT.md)

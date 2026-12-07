@@ -179,6 +179,33 @@ fn marked_project() -> Project {
         .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
 }
 
+/// 準備ファイルの、`flag()`(`1 + 1` を返す。mutant が1件で、有効にすると 0 を返す)を読み込み、`in_child()`
+/// (準備ファイルを読み込んだ親から fork した子の中か)を定義する部分。
+const CHILD_HELPERS: &str = "require __DIR__ . '/../src/flag.php';\n\
+     define('TEST_PARENT_PID', getmypid());\n\
+     function in_child(): bool { return getmypid() !== TEST_PARENT_PID; }\n";
+
+/// `flag()` を返す関数のソース。
+const FLAG: &str = "<?php\nfunction flag() {\n    return 1 + 1;\n}\n";
+
+/// 準備ファイルが読み込まれるたびに目印 `bootstrap-<pid>` を作り、`flag()` と `in_child()` を用意する
+/// プロジェクト([`CHILD_HELPERS`])。
+fn child_project() -> Project {
+    Project::new()
+        .file("src/flag.php", FLAG)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\n{CHILD_HELPERS}"
+            ),
+        )
+        .file("ptest.toml", "bootstrap = \"tests/bootstrap.php\"\n")
+}
+
+/// 親から fork した子の中でだけ、テストの子の pid を目印 `child-<pid>` で残すコード。
+const MARK_IN_CHILD: &str =
+    "if (\\in_child()) { file_put_contents(getenv('MARKS') . '/child-' . getmypid(), ''); }";
+
 /// 目印のファイルのうち、名前が `prefix` で始まるものの名前。
 fn marks_named(project: &Project, prefix: &str) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(project.marks())
@@ -205,11 +232,12 @@ fn failed_in_run(project: &Project) -> Vec<String> {
 }
 
 impl Run {
-    /// 単独で失敗したテストの ID(並べたもの)。
-    fn failed_alone(&self) -> Vec<String> {
+    /// 通過記録を取る実行で失敗したテストの ID(並べたもの)。
+    fn failed_tests(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .of_type("test")
             .iter()
+            .filter(|t| t["status"] == "failed")
             .map(|t| t["id"].as_str().expect("文字列").to_owned())
             .collect();
         ids.sort();
@@ -218,7 +246,7 @@ impl Run {
 }
 
 #[test]
-fn a_test_that_reads_what_an_earlier_test_left_fails_alone_in_mutate_and_passes_in_run() {
+fn a_test_that_reads_what_an_earlier_test_of_its_file_left_passes_in_the_pass_record_run() {
     let project = marked_project().tests(
         "State",
         "final class Box { public static int $value = 0; }\n\
@@ -227,28 +255,9 @@ fn a_test_that_reads_what_an_earlier_test_left_fails_alone_in_mutate_and_passes_
     );
     assert_eq!(failed_in_run(&project), Vec::<String>::new());
     let run = project.mutate(&[]);
-    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.failed_alone(), vec!["T\\State\\b_reads".to_owned()]);
-    let line = run.of_type("test")[0];
-    assert_eq!(line["status"], "failed");
-    assert_eq!(line["failures"][0]["kind"], "assertion");
-    assert_eq!(run.summary()["tests_failed_alone"], 1);
-}
-
-#[test]
-fn a_test_that_checks_a_static_property_is_initial_passes_after_one_that_sets_it() {
-    let project = marked_project().tests(
-        "State",
-        "final class Box { public static int $value = 0; }\n\
-         #[Test]\nfunction a_sets(): void { Box::$value = 5; assert_eq(5, Box::$value); }\n\
-         #[Test]\nfunction b_initial(): void {\n\
-             file_put_contents(getenv('MARKS') . '/ran-b', '');\n\
-             assert_eq(0, Box::$value);\n}\n",
-    );
-    let run = project.mutate(&[]);
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
     assert!(run.of_type("test").is_empty(), "{}", run.stdout);
-    assert_eq!(marks_named(&project, "ran-"), vec!["ran-b".to_owned()]);
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
 }
 
 #[test]
@@ -616,7 +625,7 @@ function escaping($a, $b) {
     );
 }
 
-// ---- fork での実行と、単独での実行 ----
+// ---- fork での実行と、通過記録を取る実行 ----
 
 /// 準備ファイルと `auto_prepend_file` が、shutdown 関数と、終わりまで残るオブジェクトのデストラクタで、
 /// 目印 `<名前>-<pid>` を作るプロジェクト。
@@ -625,7 +634,10 @@ fn shutdown_project(body: &str) -> Project {
         register_shutdown_function(function () { file_put_contents(getenv('MARKS') . '/prepend-shutdown-' . getmypid(), ''); });\n\
         final class PrependKeeper { public function __destruct() { file_put_contents(getenv('MARKS') . '/prepend-destruct-' . getmypid(), ''); } }\n\
         $GLOBALS['prepend_keeper'] = new PrependKeeper();\n";
-    let project = marked_project();
+    let project = child_project().file(
+        "src/flags.php",
+        "<?php\nfunction dying_flag() {\n    return 2 + 2;\n}\nfunction exiting_flag() {\n    return 3 + 3;\n}\n",
+    );
     let prepend_path = project.root().join("prepend.php");
     project
         .file("prepend.php", prepend)
@@ -638,11 +650,15 @@ fn shutdown_project(body: &str) -> Project {
         )
         .file(
             "tests/bootstrap.php",
-            "<?php\n\
-             file_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\n\
-             register_shutdown_function(function () { file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); });\n\
-             final class Keeper { public function __destruct() { file_put_contents(getenv('MARKS') . '/destruct-' . getmypid(), ''); } }\n\
-             $GLOBALS['keeper'] = new Keeper();\n",
+            &format!(
+                "<?php\n\
+                 file_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\n\
+                 {CHILD_HELPERS}\
+                 require __DIR__ . '/../src/flags.php';\n\
+                 register_shutdown_function(function () {{ file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); }});\n\
+                 final class Keeper {{ public function __destruct() {{ file_put_contents(getenv('MARKS') . '/destruct-' . getmypid(), ''); }} }}\n\
+                 $GLOBALS['keeper'] = new Keeper();\n"
+            ),
         )
         .tests("Ends", body)
 }
@@ -665,23 +681,33 @@ fn write_php_with_prepend(prepend: &Path) -> PathBuf {
     script
 }
 
-/// テストの子の pid を、目印 `child-<pid>` で残すコード。
+/// テストを実行したプロセス(通過記録を取る実行の親か、親から fork した子)の pid を、目印 `child-<pid>` で
+/// 残すコード。
 const MARK_CHILD: &str = "file_put_contents(getenv('MARKS') . '/child-' . getmypid(), '');";
 
 #[test]
 fn shutdown_functions_and_destructors_of_the_parent_never_run_in_a_child_however_it_ends() {
+    // dies と exits は、それぞれの mutant を有効にした子の中でだけ、fatal error と exit() を起こす。passes は、
+    // どちらの mutant のテストでもあり、子の中で shutdown 関数を登録する
     let project = shutdown_project(&format!(
-        "#[Test]\nfunction passes(): void {{ {MARK_CHILD} register_shutdown_function(function () {{ file_put_contents(getenv('MARKS') . '/test-shutdown-' . getmypid(), ''); }}); assert_true(true); }}\n\
-         #[Test]\nfunction dies(): void {{ {MARK_CHILD} \\undefined_function_here(); }}\n\
-         #[Test]\nfunction exits(): void {{ {MARK_CHILD} exit(3); }}\n"
+        "#[Test]\nfunction passes(): void {{ {MARK_IN_CHILD} \\dying_flag(); \\exiting_flag(); if (\\in_child()) {{ register_shutdown_function(function () {{ file_put_contents(getenv('MARKS') . '/test-shutdown-' . getmypid(), ''); }}); }} assert_true(true); }}\n\
+         #[Test]\nfunction dies(): void {{ {MARK_IN_CHILD} if (\\dying_flag() !== 4) {{ ini_set('memory_limit', '4M'); $kept = str_repeat('x', 16 * 1024 * 1024); }} assert_true(true); }}\n\
+         #[Test]\nfunction exits(): void {{ {MARK_IN_CHILD} if (\\exiting_flag() !== 6) {{ exit(3); }} assert_true(true); }}\n"
     ));
-    let run = project.mutate(&[]);
-    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let run = project.mutate(&["src/flags.php", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(run.failed_tests().is_empty(), "{}", run.stdout);
+    let crashed = run
+        .mutants()
+        .into_iter()
+        .filter(|m| m["killed_kind"] == "crash")
+        .count();
+    assert_eq!(crashed, 2, "{}", run.stdout);
     let children: Vec<String> = marks_named(&project, "child-")
         .iter()
         .map(|name| name.trim_start_matches("child-").to_owned())
         .collect();
-    assert_eq!(children.len(), 3, "{children:?}");
+    assert!(!children.is_empty(), "{children:?}");
     for prefix in [
         "shutdown-",
         "destruct-",
@@ -697,109 +723,206 @@ fn shutdown_functions_and_destructors_of_the_parent_never_run_in_a_child_however
             );
         }
     }
-    assert_eq!(
-        run.failed_alone(),
-        vec!["T\\Ends\\dies".to_owned(), "T\\Ends\\exits".to_owned()]
-    );
     // 親は終わるときに、自分の shutdown 関数を実行する
     assert!(!marks_named(&project, "shutdown-").is_empty());
 }
 
 #[test]
 fn a_class_the_parent_did_not_use_is_loaded_in_the_child_when_used() {
-    let project = marked_project()
+    // 親はクラス Later を使わず、子の中でだけ使う
+    let project = child_project()
         .file(
             "tests/bootstrap.php",
-            "<?php\nspl_autoload_register(function ($class) { if ($class === 'Later') { require __DIR__ . '/Later.inc'; } });\n",
+            &format!(
+                "<?php\n{CHILD_HELPERS}spl_autoload_register(function ($class) {{ if ($class === 'Later') {{ require __DIR__ . '/Later.inc'; }} }});\n"
+            ),
         )
         .file("tests/Later.inc", "<?php\nfinal class Later { public const V = 7; }\n")
         .tests(
             "Lazy",
-            "#[Test]\nfunction loads_on_use(): void { assert_false(class_exists('Later', false)); assert_eq(7, \\Later::V); }\n",
+            "#[Test]\nfunction loads_on_use(): void {\n\
+             \\flag();\n\
+             if (\\in_child()) {\n\
+                 assert_false(class_exists('Later', false));\n\
+                 assert_eq(7, \\Later::V);\n\
+                 file_put_contents(getenv('MARKS') . '/loaded-in-child', '');\n\
+             }\n\
+             assert_true(true);\n}\n",
         );
     let run = project.mutate(&[]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        marks_named(&project, "loaded-"),
+        vec!["loaded-in-child".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
 }
 
 #[test]
 fn cleanup_runs_in_the_child_before_the_result_and_its_failure_is_reported() {
-    let project = marked_project().tests(
+    // 片付けは、mutant を有効にした子の中でだけ失敗する
+    let project = child_project().tests(
         "Clean",
-        "#[Test]\nfunction cleans(): void { \\Ptest\\cleanup(function () { throw new \\RuntimeException('cleanup broke'); }); assert_true(true); }\n",
+        "#[Test]\nfunction cleans(): void { \\Ptest\\cleanup(function () { if (\\flag() !== 2) { throw new \\RuntimeException('cleanup broke'); } }); assert_true(true); }\n",
     );
-    let run = project.mutate(&[]);
-    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    let line = run.of_type("test")[0];
-    assert_eq!(line["failures"][0]["kind"], "cleanup", "{line}");
+    let run = project.mutate(&["--verbose"]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
+    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
+    assert_eq!(mutants[0]["killed_kind"], "cleanup", "{}", run.stdout);
 }
 
 #[test]
 fn an_isolated_test_runs_in_a_child_without_starting_a_new_process() {
-    let body = |isolated: &str| {
-        format!(
-            "#[Test]{isolated}\nfunction one(): void {{ assert_true(true); }}\n#[Test]\nfunction two(): void {{ assert_true(true); }}\n"
-        )
-    };
-    let plain = marked_project().tests("Iso", &body(""));
-    let isolated = marked_project().tests("Iso", &body("\n#[Isolated]"));
-    let run = plain.mutate(&[]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    let run = isolated.mutate(&[]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(
-        marks_named(&plain, "bootstrap-").len(),
-        marks_named(&isolated, "bootstrap-").len()
+    // 2つの #[Isolated] のテスト関数は、どちらも2件の mutant に届く(結果は検証しないので survived)
+    let project = source_project("twice", TWICE).tests(
+        "Iso",
+        "#[Test]\n#[Isolated]\nfunction one(): void { \\thrice(1); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction two(): void { \\thrice(2); assert_true(true); }\n\
+         #[Test]\nfunction three(): void { assert_true(true); }\n",
     );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert!(
+        run.of_type("test").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["survived"], 2, "{}", run.stdout);
+    // テストを実行した親 1 つと、#[Isolated] のテストのあるファイルの、テストを実行していない親 1 つ
+    let loads = marks_named(&project, "bootstrap-").len();
+    assert!(loads <= 2, "{loads}");
 }
 
 #[test]
-fn cases_from_is_called_once_per_case_and_once_more_in_children_and_never_in_the_parent() {
-    let project = marked_project().tests(
-        "Rows",
-        "function rows(): array { file_put_contents(getenv('MARKS') . '/rows-' . getmypid() . '-' . uniqid(), ''); return ['a' => [1], 'b' => [2], 'c' => [3]]; }\n\
-         #[Test]\n#[CasesFrom('rows')]\nfunction positive(int $n): void { assert_true($n > 0); }\n",
+fn a_test_and_an_isolated_test_of_one_file_both_pass_in_the_pass_record_run() {
+    let project = source_project("twice", TWICE).tests(
+        "Iso",
+        "final class Box { public static int $value = 0; }\n\
+         #[Test]\nfunction a_sets(): void { Box::$value = 5; assert_eq(4, \\twice(2)); }\n\
+         #[Test]\n#[Isolated]\nfunction b_initial(): void { assert_eq(0, Box::$value); }\n",
     );
-    let run = project.mutate(&[]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    let calls = marks_named(&project, "rows-");
-    assert_eq!(calls.len(), 4, "{calls:?}");
-    let parents: Vec<String> = marks_named(&project, "bootstrap-")
-        .iter()
-        .map(|name| name.trim_start_matches("bootstrap-").to_owned())
-        .collect();
-    for call in &calls {
-        let pid = call.split('-').nth(1).expect("pid");
-        assert!(!parents.iter().any(|p| p == pid), "親で呼ばれた: {call}");
+    let run = project.mutate(&["src/twice.php"]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
+}
+
+#[test]
+fn ptest_worker_of_an_isolated_child_is_that_of_the_parent_its_file_was_dealt_to() {
+    let test = |name: &str| {
+        format!(
+            "#[Test]\nfunction a_plain(): void {{ file_put_contents(getenv('MARKS') . '/plain-{name}-' . getenv('PTEST_WORKER'), ''); assert_true(true); }}\n\
+             #[Test]\n#[Isolated]\nfunction b_isolated(): void {{ file_put_contents(getenv('MARKS') . '/isolated-{name}-' . getenv('PTEST_WORKER'), ''); assert_true(true); }}\n"
+        )
+    };
+    let project = marked_project()
+        .tests("A", &test("A"))
+        .tests("B", &test("B"));
+    let run = project.mutate(&["--workers", "2"]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    for name in ["A", "B"] {
+        let worker = |kind: &str| {
+            marks_named(&project, &format!("{kind}-{name}-"))
+                .iter()
+                .map(|m| m.rsplit('-').next().expect("番号").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(worker("plain").len(), 1);
+        assert_eq!(worker("plain"), worker("isolated"), "{name}");
     }
 }
 
 #[test]
+fn cases_from_is_called_once_per_test_function_in_the_parent_and_once_per_case_in_children() {
+    // 3つの組は、どれも mutant の演算子を実行する(結果は検証しないので、mutant は survived)
+    let project = child_project().tests(
+        "Rows",
+        "function rows(): array { file_put_contents(getenv('MARKS') . '/rows-' . getmypid() . '-' . uniqid(), ''); return ['a' => [1], 'b' => [2], 'c' => [3]]; }\n\
+         #[Test]\n#[CasesFrom('rows')]\nfunction positive(int $n): void { \\flag(); assert_true($n > 0); }\n",
+    );
+    let run = project.mutate(&["--workers", "1"]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["survived"], 1, "{}", run.stdout);
+    let parents: Vec<String> = marks_named(&project, "bootstrap-")
+        .iter()
+        .map(|name| name.trim_start_matches("bootstrap-").to_owned())
+        .collect();
+    let calls = marks_named(&project, "rows-");
+    let (in_parents, in_children): (Vec<&String>, Vec<&String>) = calls.iter().partition(|call| {
+        let pid = call.split('-').nth(1).expect("pid");
+        parents.iter().any(|p| p == pid)
+    });
+    assert_eq!(in_parents.len(), 1, "{calls:?} / {parents:?}");
+    assert_eq!(in_children.len(), 3, "{calls:?} / {parents:?}");
+}
+
+#[test]
 fn ptest_worker_of_a_child_is_its_parents_and_differs_between_tests_running_at_once() {
-    let project = marked_project()
+    // 目印と待ち合わせは、mutant を有効にした子の中でだけ行う(mutant は survived)
+    let project = child_project()
         .file(
             "tests/bootstrap.php",
-            "<?php\nfile_put_contents(getenv('MARKS') . '/parent-' . getenv('PTEST_WORKER') . '-' . getmypid(), '');\n\
-             function parent_pid(): int { $stat = (string) file_get_contents('/proc/self/stat'); return (int) explode(' ', substr($stat, strrpos($stat, ')') + 2))[1]; }\n\
-             function mark_worker(): void { file_put_contents(getenv('MARKS') . '/worker-' . getenv('PTEST_WORKER') . '-' . parent_pid(), ''); }\n\
-             function meet(string $me, string $other): void {\n\
-                 file_put_contents(getenv('MARKS') . '/running-' . $me . '-' . getenv('PTEST_WORKER'), '');\n\
-                 $until = microtime(true) + 10;\n\
-                 while (glob(getenv('MARKS') . '/running-' . $other . '-*') === []) {\n\
-                     if (microtime(true) > $until) { \\Ptest\\fail(\"{$other} が同時に実行されなかった\"); }\n\
-                     usleep(1000);\n\
-                 }\n\
-             }\n",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/parent-' . getenv('PTEST_WORKER') . '-' . getmypid(), '');\n\
+                 {CHILD_HELPERS}\
+                 function parent_pid(): int {{ $stat = (string) file_get_contents('/proc/self/stat'); return (int) explode(' ', substr($stat, strrpos($stat, ')') + 2))[1]; }}\n\
+                 function mark_worker(): void {{ file_put_contents(getenv('MARKS') . '/worker-' . getenv('PTEST_WORKER') . '-' . parent_pid(), ''); }}\n\
+                 function meet(string $me, string $other): void {{\n\
+                     if (\\flag() === 2) {{ return; }}\n\
+                     \\mark_worker();\n\
+                     file_put_contents(getenv('MARKS') . '/running-' . $me . '-' . getenv('PTEST_WORKER'), '');\n\
+                     $until = microtime(true) + 10;\n\
+                     while (glob(getenv('MARKS') . '/running-' . $other . '-*') === []) {{\n\
+                         if (microtime(true) > $until) {{ \\Ptest\\fail(\"{{$other}} が同時に実行されなかった\"); }}\n\
+                         usleep(1000);\n\
+                     }}\n\
+                 }}\n"
+            ),
         )
         .tests(
             "A",
-            "#[Test]\nfunction a(): void { \\mark_worker(); \\meet('a', 'b'); assert_true(true); }\n",
+            "#[Test]\nfunction a(): void { \\meet('a', 'b'); assert_true(true); }\n",
         )
         .tests(
             "B",
-            "#[Test]\nfunction b(): void { \\mark_worker(); \\meet('b', 'a'); assert_true(true); }\n",
+            "#[Test]\nfunction b(): void { \\meet('b', 'a'); assert_true(true); }\n",
         );
     let run = project.mutate(&["--workers", "2"]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["survived"], 1, "{}{}", run.stdout, run.stderr);
     // 2件は互いを待つので、同時に実行中だった
     let running = marks_named(&project, "running-");
     assert_eq!(running.len(), 2, "{running:?}");
@@ -820,6 +943,31 @@ fn ptest_worker_of_a_child_is_its_parents_and_differs_between_tests_running_at_o
             "子 {child} の PTEST_WORKER が親({parents:?})と違う"
         );
     }
+}
+
+#[test]
+fn test_files_are_dealt_to_the_parents_in_path_order_one_by_one_in_turn() {
+    let test = |name: &str, wait: &str| {
+        format!(
+            "#[Test]\nfunction runs(): void {{ {wait} file_put_contents(getenv('MARKS') . '/ran-{name}-' . getmypid() . '-' . getenv('PTEST_WORKER'), ''); assert_true(true); }}\n"
+        )
+    };
+    // A が遅いので、手の空いた親が次のファイルを取る配り方なら、C は B の親に配られる
+    let project = marked_project()
+        .tests("A", &test("A", "usleep(500000);"))
+        .tests("B", &test("B", ""))
+        .tests("C", &test("C", ""));
+    let run = project.mutate(&["--workers", "2"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let parent_of = |name: &str| -> String {
+        let marks = marks_named(&project, &format!("ran-{name}-"));
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        marks[0]
+            .trim_start_matches(&format!("ran-{name}-"))
+            .to_owned()
+    };
+    assert_eq!(parent_of("A"), parent_of("C"));
+    assert_ne!(parent_of("A"), parent_of("B"));
 }
 
 #[test]
@@ -852,7 +1000,7 @@ fn a_php_without_pcntl_and_posix_that_loads_only_the_extension_runs_mutate() {
 }
 
 #[test]
-fn tests_of_a_file_that_fails_to_load_and_a_test_whose_cases_from_throws_fail_alone() {
+fn tests_of_a_file_that_fails_to_load_and_a_test_whose_cases_from_throws_fail() {
     let project = marked_project()
         .tests(
             "Broken",
@@ -866,7 +1014,7 @@ fn tests_of_a_file_that_fails_to_load_and_a_test_whose_cases_from_throws_fail_al
     let run = project.mutate(&[]);
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
     assert_eq!(
-        run.failed_alone(),
+        run.failed_tests(),
         vec!["T\\Broken\\never".to_owned(), "T\\Data\\uses".to_owned()]
     );
     let kinds: Vec<&Value> = run
@@ -893,7 +1041,7 @@ fn a_skipped_test_is_not_run_nor_reported() {
 }
 
 #[test]
-fn filtering_mutants_by_path_or_id_still_runs_every_test_alone() {
+fn filtering_mutants_by_path_or_id_still_runs_every_test_in_the_pass_record_run() {
     let project = adding_project().tests(
         "Other",
         &format!("#[Test]\nfunction elsewhere(): void {{ {MARK_CHILD} assert_true(true); }}\n"),
@@ -904,7 +1052,8 @@ fn filtering_mutants_by_path_or_id_still_runs_every_test_alone() {
 }
 
 #[test]
-fn tests_that_fail_alone_are_the_tests_that_fail_in_run_when_no_test_depends_on_another() {
+fn tests_that_fail_in_the_pass_record_run_are_the_tests_that_fail_in_run_when_no_test_depends_on_another_file()
+ {
     let project = marked_project()
         .file(
             "src/calc.php",
@@ -916,16 +1065,19 @@ fn tests_that_fail_alone_are_the_tests_that_fail_in_run_when_no_test_depends_on_
         )
         .tests(
             "Kinds",
-            "#[Test]\nfunction asserts(): void { assert_eq(3, \\half(4)); }\n\
+            "final class Box { public static int $value = 0; }\n\
+             #[Test]\nfunction asserts(): void { assert_eq(3, \\half(4)); }\n\
              #[Test]\nfunction throws(): void { throw new \\LogicException('x'); }\n\
              #[Test]\nfunction warns(): void { $a = []; $a['missing']; assert_true(true); }\n\
              #[Test]\nfunction nothing(): void { }\n\
-             #[Test]\nfunction passes(): void { assert_eq(2, \\half(4)); }\n",
+             #[Test]\nfunction passes(): void { assert_eq(2, \\half(4)); }\n\
+             #[Test]\nfunction sets(): void { Box::$value = 5; assert_eq(5, Box::$value); }\n\
+             #[Test]\nfunction reads_what_sets_left(): void { assert_eq(5, Box::$value); }\n",
         );
     let run = project.mutate(&[]);
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.failed_alone(), failed_in_run(&project));
-    assert_eq!(run.failed_alone().len(), 4);
+    assert_eq!(run.failed_tests(), failed_in_run(&project));
+    assert_eq!(run.failed_tests().len(), 4);
 }
 
 #[test]
@@ -1005,8 +1157,46 @@ fn a_mutant_of_a_function_only_the_bootstrap_calls_is_load_only_and_keeps_the_ex
 }
 
 #[test]
-fn a_mutant_whose_line_only_tests_that_fail_alone_pass_is_excluded_tests_even_if_also_run_while_loading()
- {
+fn lines_run_while_loading_count_for_load_only_even_when_the_test_file_fails_to_load() {
+    // 準備ファイルが呼ぶ関数と、読み込みに失敗するテストファイルが失敗の前に呼ぶ関数。後者は、別のテスト
+    // ファイルが読み込めても、その読み込みの間には通らない
+    let project = marked_project()
+        .file(
+            "src/setup.php",
+            "<?php\nfunction configure($n) {\n    return $n * 2;\n}\nfunction prepare($n) {\n    return $n + 1;\n}\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/setup.php';\n$GLOBALS['configured'] = configure(2);\n",
+        )
+        .tests(
+            "A",
+            "\\prepare(1);\nthrow new \\RuntimeException('broken');\n#[Test]\nfunction a(): void { assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/setup.php", "--workers", "1"]);
+    for function in ["configure", "prepare"] {
+        assert_eq!(
+            run.mutant_of(function)["status"],
+            "load_only",
+            "{}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+    let run = project
+        .tests("B", "#[Test]\nfunction b(): void { assert_true(true); }\n")
+        .mutate(&["src/setup.php", "--workers", "1"]);
+    assert_eq!(
+        run.mutant_of("prepare")["status"],
+        "load_only",
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_mutant_whose_line_only_failed_tests_pass_is_excluded_tests_even_if_also_run_while_loading() {
     let project = marked_project()
         .file(
             "src/twice.php",
@@ -1043,7 +1233,10 @@ fn mutants_on_lines_no_test_passes_are_no_tests_and_keep_the_exit_code_zero() {
 }
 
 #[test]
-fn a_test_that_does_not_end_times_out_alone_and_the_next_test_runs_in_the_same_parent() {
+fn a_test_that_does_not_end_times_out_and_the_next_test_runs_in_a_new_parent() {
+    let mark = |name: &str| {
+        format!("file_put_contents(getenv('MARKS') . '/ran-{name}-' . getmypid(), '');")
+    };
     let project = marked_project()
         .file(
             "ptest.toml",
@@ -1052,15 +1245,25 @@ fn a_test_that_does_not_end_times_out_alone_and_the_next_test_runs_in_the_same_p
         .tests(
             "Slow",
             &format!(
-                "#[Test]\nfunction a_hangs(): void {{ while (true) {{ usleep(1000); }} }}\n#[Test]\nfunction b_next(): void {{ {MARK_CHILD} assert_true(true); }}\n"
+                "#[Test]\nfunction a_hangs(): void {{ {} while (true) {{ usleep(1000); }} }}\n#[Test]\nfunction b_next(): void {{ {} assert_true(true); }}\n",
+                mark("a"),
+                mark("b")
             ),
         );
     let run = project.mutate(&[]);
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.failed_alone(), vec!["T\\Slow\\a_hangs".to_owned()]);
+    assert_eq!(run.failed_tests(), vec!["T\\Slow\\a_hangs".to_owned()]);
     assert_eq!(run.of_type("test")[0]["failures"][0]["kind"], "timeout");
-    assert_eq!(marks_named(&project, "child-").len(), 1);
-    assert_eq!(marks_named(&project, "bootstrap-").len(), 1);
+    let pid_of = |name: &str| -> Vec<String> {
+        marks_named(&project, &format!("ran-{name}-"))
+            .iter()
+            .map(|mark| mark.trim_start_matches(&format!("ran-{name}-")).to_owned())
+            .collect()
+    };
+    // b_next は、通過記録を取る実行の新しい親と、起動し直した親で実行される(止まったテストは実行し直さない)
+    assert_eq!(pid_of("a").len(), 1, "{}", run.stderr);
+    assert!(!pid_of("b").is_empty(), "{}", run.stderr);
+    assert!(!pid_of("b").contains(&pid_of("a")[0]), "{}", run.stderr);
 }
 
 #[test]
@@ -1104,8 +1307,9 @@ fn a_bootstrap_that_does_not_end_stops_the_run_at_the_timeout() {
 
 #[test]
 fn a_parent_that_stops_answering_after_a_child_ends_stops_the_run_at_the_timeout() {
-    // 準備ファイルが登録したシグナルハンドラの中で、親が子の終わりの後に動き続ける
-    let project = marked_project()
+    // 準備ファイルが登録したシグナルハンドラの中で、親が子の終わりの後に動き続ける。テストは mutant に届く
+    // ので、子が1つ以上 fork される
+    let project = child_project()
         .file(
             "ptest.toml",
             "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
@@ -1113,12 +1317,12 @@ fn a_parent_that_stops_answering_after_a_child_ends_stops_the_run_at_the_timeout
         .file(
             "tests/bootstrap.php",
             &format!(
-                "<?php\n$parent = getmypid();\npcntl_async_signals(true);\npcntl_signal(SIGCHLD, function () use ($parent) {{ if (getmypid() === $parent) {{ {BUSY} }} }});\n"
+                "<?php\n{CHILD_HELPERS}$parent = getmypid();\npcntl_async_signals(true);\npcntl_signal(SIGCHLD, function () use ($parent) {{ if (getmypid() === $parent) {{ {BUSY} }} }});\n"
             ),
         )
         .tests(
             "A",
-            "#[Test]\nfunction a(): void { assert_true(true); }\n",
+            "#[Test]\nfunction a(): void { \\flag(); assert_true(true); }\n",
         );
     let started = Instant::now();
     let run = project.mutate(&[]);
@@ -1127,7 +1331,7 @@ fn a_parent_that_stops_answering_after_a_child_ends_stops_the_run_at_the_timeout
 }
 
 #[test]
-fn tests_of_a_file_whose_loading_does_not_end_fail_alone_at_the_timeout() {
+fn tests_of_a_file_whose_loading_does_not_end_fail_at_the_timeout() {
     let project = marked_project()
         .file(
             "ptest.toml",
@@ -1141,12 +1345,12 @@ fn tests_of_a_file_whose_loading_does_not_end_fail_alone_at_the_timeout() {
     let run = project.mutate(&[]);
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.failed_alone(), vec!["T\\Slow\\a".to_owned()]);
+    assert_eq!(run.failed_tests(), vec!["T\\Slow\\a".to_owned()]);
     assert_eq!(run.of_type("test")[0]["failures"][0]["kind"], "load");
 }
 
 #[test]
-fn a_test_that_closes_its_connection_and_keeps_running_fails_alone_without_waiting_for_it() {
+fn a_test_that_closes_its_connection_and_keeps_running_fails_without_waiting_for_it() {
     let project = marked_project()
         .file(
             "ptest.toml",
@@ -1163,7 +1367,7 @@ fn a_test_that_closes_its_connection_and_keeps_running_fails_alone_without_waiti
     let run = project.mutate(&[]);
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.failed_alone(), vec!["T\\Closing\\a_closes".to_owned()]);
+    assert_eq!(run.failed_tests(), vec!["T\\Closing\\a_closes".to_owned()]);
 }
 
 #[test]
@@ -1177,7 +1381,7 @@ fn instrumented_code_deleted_during_the_run_stops_the_run() {
         );
     let run = project.mutate(&["--workers", "1"]);
     run.assert_error("internal");
-    // 読めなかった子のテストは、単独で失敗したテストとして出さない
+    // 計装済みコードを読めなかったテストは、失敗したテストとして出さない
     assert!(run.of_type("test").is_empty(), "{}", run.stdout);
 }
 
@@ -1221,7 +1425,7 @@ impl Run {
 const ARITH: &str = "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\nfunction sub($a, $b) {\n    return $a - $b;\n}\nfunction mul($a, $b) {\n    return $a * $b;\n}\n";
 
 #[test]
-fn a_project_whose_mutants_are_all_killed_and_whose_tests_all_pass_alone_ends_with_zero() {
+fn a_project_whose_mutants_are_all_killed_and_whose_tests_all_pass_ends_with_zero() {
     let project = source_project("arith", ARITH).tests(
         "All",
         "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n\
@@ -1300,7 +1504,7 @@ fn a_mutant_line_shows_the_first_ten_of_eleven_tests_in_id_order_and_where_it_is
 }
 
 #[test]
-fn the_summary_counts_tests_failed_alone_and_at_most_the_workers_asked_for() {
+fn the_summary_counts_tests_failed_and_at_most_the_workers_asked_for() {
     let project = source_project("arith", ARITH).tests(
         "Mixed",
         "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n\
@@ -1309,7 +1513,7 @@ fn the_summary_counts_tests_failed_alone_and_at_most_the_workers_asked_for() {
     );
     let run = project.mutate(&["--workers", "2"]);
     let summary = run.summary();
-    assert_eq!(summary["tests_failed_alone"], 2);
+    assert_eq!(summary["tests_failed"], 2);
     assert!(summary["workers"].as_u64().expect("数") <= 2);
     let total: u64 = [
         "killed",
@@ -1326,7 +1530,7 @@ fn the_summary_counts_tests_failed_alone_and_at_most_the_workers_asked_for() {
 }
 
 #[test]
-fn text_output_shows_the_survived_mutant_and_the_test_failed_alone() {
+fn text_output_shows_the_survived_mutant_and_the_failed_test() {
     let project = source_project("arith", ARITH).tests(
         "Text",
         "#[Test]\nfunction adds(): void { assert_eq(0, \\add(0, 0)); }\n\
@@ -1346,8 +1550,7 @@ fn text_output_shows_the_survived_mutant_and_the_test_failed_alone() {
 }
 
 #[test]
-fn a_mutant_only_a_test_failing_alone_in_the_last_file_passes_is_excluded_tests_with_four_workers()
-{
+fn a_mutant_only_a_failed_test_in_the_last_file_passes_is_excluded_tests_with_four_workers() {
     let mut project = source_project("arith", ARITH);
     for n in 1..=5 {
         project = project.tests(
@@ -1370,16 +1573,15 @@ fn a_mutant_only_a_test_failing_alone_in_the_last_file_passes_is_excluded_tests_
 }
 
 #[test]
-fn a_test_failing_alone_does_not_stop_mutants_from_running_and_survived_ones_are_reported() {
+fn a_failed_test_does_not_stop_mutants_from_running_and_survived_ones_are_reported() {
     let project = source_project("arith", ARITH).tests(
         "Both",
-        "final class Box { public static int $v = 0; }\n\
-         #[Test]\nfunction a_sets(): void { Box::$v = 1; assert_eq(0, \\add(0, 0)); }\n\
-         #[Test]\nfunction b_reads(): void { assert_eq(1, Box::$v); }\n",
+        "#[Test]\nfunction a_adds(): void { assert_eq(0, \\add(0, 0)); }\n\
+         #[Test]\nfunction b_fails(): void { fail('always'); }\n",
     );
     let run = project.mutate(&["src/arith.php"]);
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.failed_alone(), vec!["T\\Both\\b_reads".to_owned()]);
+    assert_eq!(run.failed_tests(), vec!["T\\Both\\b_fails".to_owned()]);
     assert!(
         run.mutants().iter().any(|m| m["status"] == "survived"),
         "{}",
@@ -1507,19 +1709,22 @@ fn a_mutant_that_makes_the_child_die_is_killed_as_a_crash_without_running_parent
         "deep",
         "<?php\nfunction depth($n) {\n    return $n <= 0 ? 0 : 1 + depth($n - 1);\n}\n",
     )
+    .file("src/flag.php", FLAG)
     .file(
         "tests/bootstrap.php",
-        "<?php\nrequire __DIR__ . '/../src/deep.php';\n\
-         register_shutdown_function(function () { file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); });\n",
+        &format!(
+            "<?php\nrequire __DIR__ . '/../src/deep.php';\n{CHILD_HELPERS}\
+             register_shutdown_function(function () {{ file_put_contents(getenv('MARKS') . '/shutdown-' . getmypid(), ''); }});\n"
+        ),
     )
-    // 上限は単独での実行の時間の 10倍 + 0.1 秒で、数ミリ秒のテストでは、メモリを使い切るまでの再帰
-    // (約 0.1 秒)と変わらない。1回目(単独での実行)だけ 0.2 秒眠って、上限を約 2 秒にする
+    // 上限は通過記録を取る実行の時間の 10倍 + 0.1 秒で、数ミリ秒のテストでは、メモリを使い切るまでの再帰
+    // (約 0.1 秒)と変わらない。1回目(通過記録を取る実行)だけ 0.2 秒眠って、上限を約 2 秒にする
     .tests(
         "Deep",
         &format!(
-            "#[Test]\nfunction depth3(): void {{ {MARK_CHILD}\n\
-             $solo = getenv('MARKS') . '/solo';\n\
-             if (!file_exists($solo)) {{ touch($solo); usleep(200000); }}\n\
+            "#[Test]\nfunction depth3(): void {{ {MARK_IN_CHILD}\n\
+             $first = getenv('MARKS') . '/first';\n\
+             if (!file_exists($first)) {{ touch($first); usleep(200000); }}\n\
              assert_eq(3, \\depth(3)); }}\n"
         ),
     );
@@ -1541,21 +1746,29 @@ fn a_mutant_that_makes_the_child_die_is_killed_as_a_crash_without_running_parent
 }
 
 #[test]
-fn the_bootstrap_is_loaded_fewer_times_than_tests_run_with_a_mutant() {
+fn the_bootstrap_is_loaded_as_many_times_as_there_are_parents_and_fewer_than_mutants_are_run() {
     let mut body = String::new();
     for n in 1..=6 {
         body.push_str(&format!(
-            "#[Test]\nfunction t{n}(): void {{ {MARK_CHILD} assert_eq(5, \\add(2, 3)); assert_eq(1, \\sub(3, 2)); assert_eq(6, \\mul(2, 3)); }}\n"
+            "#[Test]\nfunction t{n}(): void {{ {MARK_IN_CHILD} assert_eq(5, \\add(2, 3)); assert_eq(1, \\sub(3, 2)); assert_eq(6, \\mul(2, 3)); }}\n"
         ));
     }
-    let project = source_project("arith", ARITH).tests("Runs", &body);
+    let project = source_project("arith", ARITH)
+        .file("src/flag.php", FLAG)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/arith.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .tests("Runs", &body);
     let run = project.mutate(&["src/arith.php", "--workers", "1"]);
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    // mutant 3件は、それぞれ子の最初のテストで killed になる
     let children = marks_named(&project, "child-").len();
     let bootstraps = marks_named(&project, "bootstrap-").len();
-    // 単独での実行で 6件、mutant 3件はそれぞれ最初のテストで killed になる
-    assert!(children > 6, "{children}");
-    assert!(bootstraps < children - 6, "{bootstraps} / {children}");
+    assert_eq!(bootstraps, 1, "{bootstraps} / {children}");
+    assert!(bootstraps < children, "{bootstraps} / {children}");
 }
 
 #[test]
@@ -1640,9 +1853,9 @@ fn a_mutant_that_changes_the_keys_cases_from_returns_is_killed_as_a_data_failure
 
 #[test]
 fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
-    // 1回目(単独での実行)は 0.2 秒眠り、2回目(ファイル単位の子)と3回目(その実行し直し)は上限より長く眠り、
-    // 4回目(最後の実行し直しのファイル単位の子)は速い。上限は単独での実行の時間の 10倍 + 0.1 秒なので、
-    // 1回目が数ミリ秒だと、速い4回目も負荷で上限を超え得る。1回目を眠らせて、上限を設定の 2 秒にする
+    // 1回目(通過記録を取る実行)は 0.2 秒眠り、2回目(並列の実行の子)は上限より長く眠り、3回目(最後の実行し
+    // 直しの子)は速い。上限は通過記録を取る実行の時間の 10倍 + 0.1 秒なので、1回目が数ミリ秒だと、速い3回目も
+    // 負荷で上限を超え得る。1回目を眠らせて、上限を設定の 2 秒にする
     let project = source_project(
         "once",
         "<?php\nfunction once($n) {\n    return $n + 0;\n}\n",
@@ -1658,7 +1871,7 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
          $count = (int) @file_get_contents($file) + 1;\n\
          file_put_contents($file, (string) $count);\n\
          if ($count === 1) { usleep(200000); }\n\
-         if ($count === 2 || $count === 3) { sleep(3); }\n\
+         if ($count === 2) { sleep(3); }\n\
          assert_eq(4, \\once(4));\n}\n",
     );
     let run = project.mutate(&["src/once.php", "--verbose"]);
@@ -1667,8 +1880,68 @@ fn a_mutant_that_timed_out_once_is_judged_by_running_it_again() {
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
     assert_eq!(
         fs::read_to_string(project.marks().join("count")).expect("読める"),
-        "4"
+        "3"
     );
+}
+
+#[test]
+fn a_mutant_that_only_makes_a_test_wait_about_a_second_survives() {
+    let project = source_project(
+        "wait",
+        "<?php\nfunction wait_for($a, $b) {\n    usleep(($a - $b) * 1000);\n    return true;\n}\n",
+    )
+    .tests(
+        "Wait",
+        "#[Test]\nfunction waits(): void { assert_true(\\wait_for(500, 499)); }\n",
+    );
+    let run = project.mutate(&["src/wait.php", "--verbose"]);
+    let minus = run
+        .mutants()
+        .into_iter()
+        .find(|m| m["original"] == "$a - $b")
+        .expect("- の mutant")
+        .clone();
+    assert_eq!(minus["status"], "survived", "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_test_that_waits_from_its_second_run_in_a_process_fails_when_repeated_and_its_mutant_survives()
+{
+    let project = source_project("twice", TWICE).tests(
+        "Slow",
+        "function slow_after_first(): void { static $seen = false; if ($seen) { sleep(5); } $seen = true; }\n\
+         #[Test]\nfunction waits(): void { slow_after_first(); \\twice(2); assert_true(true); }\n",
+    );
+    assert_eq!(failed_in_run(&project), Vec::<String>::new());
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
+    let repeated = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\Slow\\waits");
+}
+
+#[test]
+fn the_time_of_the_cases_from_function_counts_in_the_limit_of_each_case() {
+    // 組を返す関数は 3.5 秒かかり、組の本体は数ミリ秒で終わる。関数の時間を組の時間に足さないと、上限が約
+    // 0.1 秒になり、子の中で関数を呼び直すだけで上限を超える
+    let project = source_project("twice", TWICE)
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 60\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { usleep(3500000); return ['a' => [2]]; }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction doubles(int $n): void { assert_eq(4, \\twice($n)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_kind"], "assertion", "{}", run.stdout);
+    assert!(run.repeated().is_empty(), "{}", run.stdout);
 }
 
 #[test]
@@ -1690,22 +1963,6 @@ fn a_mutant_on_a_line_run_while_loading_and_by_tests_is_run_and_marked() {
     assert_eq!(mutants.len(), 1, "{}", run.stdout);
     assert_eq!(mutants[0]["status"], "killed");
     assert_eq!(mutants[0]["also_in_load"], true);
-}
-
-#[test]
-fn states_do_not_depend_on_the_number_of_workers() {
-    let mut project = source_project("arith", ARITH);
-    for n in 1..=4 {
-        project = project.tests(
-            &format!("W{n}"),
-            "#[Test]\nfunction a(): void { assert_eq(0, \\add(0, 0)); }\n\
-             #[Test]\nfunction s(): void { assert_eq(1, \\sub(3, 2)); }\n",
-        );
-    }
-    let one = project.mutate(&["--workers", "1", "--verbose"]);
-    let four = project.mutate(&["--workers", "4", "--verbose"]);
-    assert_eq!(one.statuses(), four.statuses());
-    assert_eq!(one.statuses().len(), 4, "{}", one.stdout);
 }
 
 #[test]
@@ -2273,63 +2530,14 @@ fn connecting_project(server: &Server, config: &str) -> Project {
 }
 
 #[test]
-fn a_connection_the_bootstrap_leaves_open_stops_the_run_before_any_mutant() {
+fn a_connection_the_bootstrap_leaves_open_neither_stops_the_run_nor_is_told_about() {
     let server = Server::new();
     let project = connecting_project(&server, "");
     let run = project.mutate(&["src/arith.php", "--verbose"]);
-    run.assert_error("connection");
-    let error = run.of_type("error")[0];
-    let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains("tests/bootstrap.php"), "{message}");
-    assert!(message.contains('1'), "{message}");
-    // 確認は最初の fork の前に行うので、テストを実行した子は(mutant を有効にした子も)1つも無い
-    assert!(marks_named(&project, "child-").is_empty());
-}
-
-#[test]
-fn allowing_inherited_connections_runs_to_the_end_and_tells_about_them() {
-    let server = Server::new();
-    let project = connecting_project(&server, "allow_inherited_connections = true\n");
-    let run = project.mutate(&["src/arith.php"]);
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    let notices = run.of_type("notice");
-    assert!(
-        notices.iter().any(|n| n["kind"] == "inherited_connections"),
-        "{}",
-        run.stdout
-    );
-    assert_eq!(run.summary()["killed"], 1);
-}
-
-#[test]
-fn allowing_inherited_connections_tells_about_a_connection_only_a_later_parent_opens() {
-    let server = Server::new();
-    // 単独での実行の親の読み込みでは接続を開かず、mutant の実行の親の読み込みで初めて開く
-    let project = source_project("arith", ARITH)
-        .file(
-            "tests/bootstrap.php",
-            &format!(
-                "<?php\n$earlier = glob(getenv('MARKS') . '/bootstrap-*') !== [];\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/arith.php';\nif ($earlier) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}\n",
-                server.address()
-            ),
-        )
-        .file(
-            "ptest.toml",
-            "bootstrap = \"tests/bootstrap.php\"\nallow_inherited_connections = true\n",
-        )
-        .tests(
-            "Conn",
-            "#[Test]\nfunction adds(): void { assert_eq(5, \\add(2, 3)); }\n",
-        );
-    let run = project.mutate(&["src/arith.php"]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert!(
-        run.of_type("notice")
-            .iter()
-            .any(|n| n["kind"] == "inherited_connections"),
-        "{}",
-        run.stdout
-    );
+    assert!(run.of_type("error").is_empty(), "{}", run.stdout);
+    assert!(run.of_type("notice").is_empty(), "{}", run.stdout);
+    assert_eq!(run.summary()["killed"], 1, "{}", run.stdout);
 }
 
 #[test]
@@ -2348,25 +2556,6 @@ fn a_connection_opened_in_setup_and_closed_in_cleanup_does_not_stop_the_run() {
 }
 
 #[test]
-fn a_connection_a_test_file_leaves_open_stops_the_run_naming_that_file() {
-    let server = Server::new();
-    let project = source_project("arith", ARITH).tests(
-        "Conn",
-        &format!(
-            "$GLOBALS['conn'] = stream_socket_client('tcp://{}');\n#[Test]\nfunction adds(): void {{ assert_eq(5, \\add(2, 3)); }}\n",
-            server.address()
-        ),
-    );
-    let run = project.mutate(&["src/arith.php"]);
-    run.assert_error("connection");
-    let message = run.of_type("error")[0]["message"]
-        .as_str()
-        .expect("文字列")
-        .to_owned();
-    assert!(message.contains("tests/Conn.php"), "{message}");
-}
-
-#[test]
 fn a_file_the_bootstrap_leaves_open_does_not_stop_the_run() {
     let project = source_project("arith", ARITH)
         .file(
@@ -2381,67 +2570,361 @@ fn a_file_the_bootstrap_leaves_open_does_not_stop_the_run() {
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
 }
 
-#[test]
-fn a_parent_with_inherited_connections_is_started_again_after_a_child_times_out() {
-    let server = Server::new();
-    let project = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
-        .tests(
-            "Hang",
-            "#[Test]\nfunction a_hangs(): void { while (true) { usleep(1000); } }\n#[Test]\nfunction b_next(): void { assert_true(true); }\n",
-        );
-    let plain = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
-        .tests(
-            "Hang",
-            "#[Test]\nfunction a_quick(): void { assert_true(true); }\n#[Test]\nfunction b_next(): void { assert_true(true); }\n",
-        );
-    let _ = plain.mutate(&["src/arith.php"]);
-    let run = project.mutate(&["src/arith.php"]);
-    assert_eq!(run.failed_alone(), vec!["T\\Hang\\a_hangs".to_owned()]);
-    assert!(
-        marks_named(&project, "bootstrap-").len() > marks_named(&plain, "bootstrap-").len(),
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
-}
-
-#[test]
-fn a_parent_with_inherited_connections_is_started_again_after_a_child_listing_cases_times_out() {
-    let server = Server::new();
-    let project = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
-        .tests(
-            "Hang",
-            "function rows(): array { while (true) { usleep(1000); } }\n\
-             #[Test]\n#[CasesFrom('rows')]\nfunction a_hangs(int $n): void { assert_true(true); }\n\
-             #[Test]\nfunction b_next(): void { assert_true(true); }\n",
-        );
-    let plain = connecting_project(&server, "allow_inherited_connections = true\ntimeout = 1\n")
-        .tests(
-            "Hang",
-            "function rows(): array { return ['a' => [1]]; }\n\
-             #[Test]\n#[CasesFrom('rows')]\nfunction a_quick(int $n): void { assert_true(true); }\n\
-             #[Test]\nfunction b_next(): void { assert_true(true); }\n",
-        );
-    let _ = plain.mutate(&["src/arith.php"]);
-    let run = project.mutate(&["src/arith.php"]);
-    assert_eq!(run.failed_alone(), vec!["T\\Hang\\a_hangs".to_owned()]);
-    assert!(
-        marks_named(&project, "bootstrap-").len() > marks_named(&plain, "bootstrap-").len(),
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
-}
-
-#[test]
-fn allow_inherited_connections_that_is_not_a_boolean_is_a_config_error() {
-    weak_project()
-        .file(
-            "ptest.toml",
-            "bootstrap = \"tests/bootstrap.php\"\nallow_inherited_connections = \"yes\"\n",
+/// 準備ファイルが読み込まれるたびに目印 `bootstrap-<pid>-...` を作り(`connect` なら、`server` への接続を
+/// 開いて残し)、mutant を有効にした子の中でだけ fatal error で止まるテストを持つプロジェクト。`test_prefix` は、
+/// そのテストの最初に置く文。
+fn crashing_project(server: &Server, connect: bool, test_prefix: &str) -> Project {
+    let open = if connect {
+        format!(
+            "$GLOBALS['conn'] = stream_socket_client('tcp://{}');\n",
+            server.address()
         )
-        .mutate(&[])
-        .assert_error("config");
+    } else {
+        String::new()
+    };
+    source_project("crash", "<?php\nfunction step($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid() . '-' . uniqid(), '');\nrequire __DIR__ . '/../src/crash.php';\n{open}"
+            ),
+        )
+        .tests(
+            "Crash",
+            &format!(
+                "#[Test]\nfunction dies_with_the_mutant(): void {{ {test_prefix} if (\\step(1) !== 2) {{ ini_set('memory_limit', '4M'); $kept = str_repeat('x', 16 * 1024 * 1024); }} assert_true(true); }}\n"
+            ),
+        )
+}
+
+#[test]
+fn a_parent_with_a_connection_its_bootstrap_left_open_is_started_again_after_a_child_crashes() {
+    let server = Server::new();
+    let project = crashing_project(&server, true, "");
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(run.of_type("notice").is_empty(), "{}", run.stdout);
+    assert!(run.of_type("error").is_empty(), "{}", run.stdout);
+    assert_eq!(
+        run.mutant_of("step")["killed_kind"],
+        "crash",
+        "{}",
+        run.stdout
+    );
+    assert!(
+        marks_named(&project, "bootstrap-").len() > 1,
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_parent_without_open_connections_is_not_started_again_after_a_child_crashes() {
+    let server = Server::new();
+    let project = crashing_project(&server, false, "");
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.mutant_of("step")["killed_kind"],
+        "crash",
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        1,
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_parent_with_a_connection_a_test_left_open_is_started_again_after_a_child_crashes() {
+    let server = Server::new();
+    let open = format!(
+        "if (!isset($GLOBALS['conn'])) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}",
+        server.address()
+    );
+    let project = crashing_project(&server, false, &open);
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.mutant_of("step")["killed_kind"],
+        "crash",
+        "{}",
+        run.stdout
+    );
+    assert!(
+        marks_named(&project, "bootstrap-").len() > 1,
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn allow_inherited_connections_is_an_unknown_item_like_any_other() {
+    for item in ["allow_inherited_connections = true\n", "bogus = true\n"] {
+        let run = weak_project()
+            .file(
+                "ptest.toml",
+                &format!("bootstrap = \"tests/bootstrap.php\"\n{item}"),
+            )
+            .mutate(&[]);
+        run.assert_error("config");
+        let message = run.of_type("error")[0]["message"].as_str().expect("文字列");
+        assert!(message.contains("知らない項目"), "{item}: {message}");
+    }
+}
+
+// ---- mutant なしでの実行、子の中で演算子を実行しなかったテスト ----
+
+/// `twice($n)` は `$n + $n`、`thrice($n)` は `twice($n) + $n`。
+const TWICE: &str = "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfunction thrice($n) {\n    return twice($n) + $n;\n}\n";
+
+/// static の配列が空であることを検証してから、`call` の結果を足すテスト(結果は検証しない)。同じプロセスでの
+/// 2回目の実行では失敗する。実行されるたびに、目印のファイル `runs` に1行足す。
+fn filling_test(call: &str) -> String {
+    format!(
+        "final class Seen {{ public static array $items = []; }}\n\
+         #[Test]\nfunction a_fills(): void {{ file_put_contents(getenv('MARKS') . '/runs', \"x\\n\", FILE_APPEND); assert_eq([], Seen::$items); Seen::$items[] = {call}; }}\n"
+    )
+}
+
+impl Run {
+    /// `status` が `fails_when_repeated` の `test` の行。
+    fn repeated(&self) -> Vec<&Value> {
+        self.of_type("test")
+            .into_iter()
+            .filter(|t| t["status"] == "fails_when_repeated")
+            .collect()
+    }
+
+    /// 関数 `function` の mutant の行。
+    fn mutant_of(&self, function: &str) -> Value {
+        self.mutants()
+            .into_iter()
+            .find(|m| m["function"] == function)
+            .unwrap_or_else(|| panic!("{function} の mutant が無い: {}", self.stdout))
+            .clone()
+    }
+}
+
+#[test]
+fn a_test_that_fails_when_run_again_in_the_same_process_is_reported_and_its_mutant_survives() {
+    let project = source_project("twice", TWICE).tests("Fill", &filling_test("\\twice(2)"));
+    assert_eq!(failed_in_run(&project), Vec::<String>::new());
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert!(run.failed_tests().is_empty(), "{}", run.stdout);
+    let repeated = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\Fill\\a_fills");
+    assert_eq!(
+        repeated[0]["failures"][0]["kind"], "assertion",
+        "{}",
+        run.stdout
+    );
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
+}
+
+#[test]
+fn a_test_found_to_fail_when_repeated_is_reported_once_and_not_run_for_later_mutants() {
+    let project = source_project("twice", TWICE).tests("Fill", &filling_test("\\thrice(2)"));
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(run.repeated().len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+    for function in ["twice", "thrice"] {
+        let mutant = run.mutant_of(function);
+        assert_eq!(mutant["status"], "survived", "{}", run.stdout);
+        assert_eq!(mutant["unexecuted"], true, "{}", run.stdout);
+    }
+    // 通過記録を取る実行、最初の mutant の子、mutant なしでの実行の3回
+    let runs = fs::read_to_string(project.marks().join("runs")).expect("読める");
+    assert_eq!(runs.lines().count(), 3, "{}", run.stdout);
+}
+
+#[test]
+fn a_test_after_one_that_fails_when_repeated_still_runs_and_kills_the_mutant() {
+    let project = source_project("twice", TWICE).tests(
+        "Fill",
+        &(filling_test("\\twice(2)")
+            + "#[Test]\nfunction b_checks(): void { assert_eq(4, \\twice(2)); }\n"),
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_by"], "T\\Fill\\b_checks", "{}", run.stdout);
+}
+
+#[test]
+fn a_test_that_does_not_reach_the_operator_in_the_child_is_shown_on_its_survived_mutant() {
+    let project = source_project(
+        "cached",
+        "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfunction cached_twice($n) {\n    static $memo = [];\n    if (!isset($memo[$n])) {\n        $memo[$n] = twice($n);\n    }\n    return $memo[$n];\n}\nfunction same($n) {\n    return $n + 0;\n}\n",
+    )
+    .tests(
+        "Cache",
+        "#[Test]\nfunction caches(): void { \\same(1); assert_eq(8, \\cached_twice(4)); }\n",
+    );
+    let run = project.mutate(&["src/cached.php"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(
+        twice["tests_not_reaching"],
+        serde_json::json!(["T\\Cache\\caches"]),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(twice["tests_not_reaching_total"], 1, "{}", run.stdout);
+    let same = run.mutant_of("same");
+    assert_eq!(same["status"], "survived", "{}", run.stdout);
+    assert!(same.get("tests_not_reaching").is_none(), "{same}");
+    assert!(same.get("tests_not_reaching_total").is_none(), "{same}");
+}
+
+#[test]
+fn a_test_that_does_not_pass_the_line_of_a_mutant_is_run_only_in_the_pass_record_run() {
+    let project = source_project("twice", TWICE).tests(
+        "Two",
+        "#[Test]\nfunction a_checks(): void { assert_eq(4, \\twice(2)); }\n\
+         #[Test]\nfunction b_other(): void { file_put_contents(getenv('MARKS') . '/runs', \"x\\n\", FILE_APPEND); assert_true(true); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--verbose"]);
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    let runs = fs::read_to_string(project.marks().join("runs")).expect("読める");
+    assert_eq!(runs.lines().count(), 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_parent_recreated_in_the_pass_record_run_is_started_again_and_runs_the_tests_before_it() {
+    // a_sets が静的プロパティに入れた値は、b_exits で作り直した親には無い。起動し直した親は a_sets を実行
+    // するので、その子の c_checks には見える。d_once は2回目に実行されると(どのプロセスでも)exit() を呼ぶので、
+    // 起動し直しの中で親を止め、2回目に失敗するテストになる
+    let project = child_project()
+        .file("src/twice.php", TWICE)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .tests(
+            "Restart",
+            "final class Box { public static int $value = 0; }\n\
+             #[Test]\nfunction a_sets(): void { Box::$value = 7; assert_true(true); }\n\
+             #[Test]\nfunction b_exits(): void { exit(3); }\n\
+             #[Test]\nfunction c_checks(): void { if (\\in_child() && Box::$value === 7) { file_put_contents(getenv('MARKS') . '/saw-a', ''); } assert_eq(4, \\twice(2)); }\n\
+             #[Test]\nfunction d_once(): void { $ran = getenv('MARKS') . '/d-ran'; if (file_exists($ran)) { exit(4); } touch($ran); assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Restart\\b_exits".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        marks_named(&project, "saw-"),
+        vec!["saw-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let repeated = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\Restart\\d_once");
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_running_child_of_another_parent_ends_after_its_current_test_once_the_mutant_is_killed() {
+    // A のテストは、B の子が1件目を始めるのを待ってから印 stop-a を書き、mutant で失敗する。B の1件目は、子の
+    // 中で印 stop-a ができるのを待ってから 1 秒眠る(その間に A で killed が決まる)。B の2件目は、子の中で実行
+    // されたら印 stop-b を書く(どのテストも、通過記録を取る実行で mutant の演算子を実行する)
+    let project = child_project()
+        .tests(
+            "A",
+            "#[Test]\nfunction kills(): void {\n\
+             $flag = \\flag();\n\
+             if (\\in_child() && $flag !== 2) {\n\
+                 $until = microtime(true) + 10;\n\
+                 while (!file_exists(getenv('MARKS') . '/waiting-b') && microtime(true) < $until) { usleep(1000); }\n\
+                 touch(getenv('MARKS') . '/stop-a');\n\
+             }\n\
+             assert_eq(2, $flag);\n}\n",
+        )
+        .tests(
+            "B",
+            "#[Test]\nfunction a_waits(): void {\n\
+             $flag = \\flag();\n\
+             // 通過記録を取る実行で 0.3 秒かかるので、子の中での上限は約 3 秒になる\n\
+             if (!\\in_child()) { usleep(300000); }\n\
+             if (\\in_child() && $flag !== 2) {\n\
+                 touch(getenv('MARKS') . '/waiting-b');\n\
+                 $until = microtime(true) + 10;\n\
+                 while (!file_exists(getenv('MARKS') . '/stop-a') && microtime(true) < $until) { usleep(1000); }\n\
+                 sleep(1);\n\
+             }\n\
+             assert_true(true);\n}\n\
+             #[Test]\nfunction b_marks(): void { $flag = \\flag(); if (\\in_child() && $flag !== 2) { touch(getenv('MARKS') . '/stop-b'); } assert_true(true); }\n",
+        );
+    let run = project.mutate(&["--workers", "2", "--verbose"]);
+    let flag = run.mutant_of("flag");
+    assert_eq!(flag["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(flag["tests_total"], 3, "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "stop-"),
+        vec!["stop-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_parent_that_ends_while_mutants_run_stops_the_run_without_starting_it_again() {
+    // mutant を有効にした子の中でだけ、テストが自分の親を止める
+    let project = child_project()
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\n{CHILD_HELPERS}\
+                 function parent_pid(): int {{ $stat = (string) file_get_contents('/proc/self/stat'); return (int) explode(' ', substr($stat, strrpos($stat, ')') + 2))[1]; }}\n"
+            ),
+        )
+        .tests(
+            "Kill",
+            "#[Test]\nfunction kills(): void { if (\\flag() !== 2) { exec('kill -9 ' . \\parent_pid()); usleep(200000); } assert_true(true); }\n",
+        );
+    let run = project.mutate(&["--workers", "1"]);
+    run.assert_error("internal");
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        1,
+        "{}",
+        run.stderr
+    );
 }
 
 /// `if ($x > 10 && $y * 2 > 100)` を持つ関数。
@@ -2477,92 +2960,15 @@ fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_te
     );
 }
 
-/// 静的プロパティを true にして `call` を呼ぶテスト a1 と、`call` を呼んでからその静的プロパティが false で
-/// あることを検証するテスト a2(どちらも `call` の結果は検証しない)。
-fn flag_tests(call: &str) -> String {
-    format!(
-        "final class Flag {{ public static bool $on = false; }}\n\
-         #[Test]\nfunction a1(): void {{ Flag::$on = true; {call}; assert_true(true); }}\n\
-         #[Test]\nfunction a2(): void {{ {call}; assert_false(Flag::$on); }}\n"
-    )
-}
-
-impl Run {
-    /// `changed` の行の (test, change) を並べたもの。
-    fn changes(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = self
-            .of_type("changed")
-            .iter()
-            .map(|c| {
-                (
-                    c["test"].as_str().expect("文字列").to_owned(),
-                    c["change"].as_str().expect("文字列").to_owned(),
-                )
-            })
-            .collect();
-        out.sort();
-        out
-    }
-}
-
 #[test]
-fn a_test_that_fails_only_after_another_in_the_same_child_is_run_again_and_reported_as_failed_after_others()
- {
-    let project = source_project(
-        "add",
-        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\n",
-    )
-    .tests("Flag", &flag_tests("\\add(1, 2)"));
-    let run = project.mutate(&["src/add.php", "--verbose"]);
-    let mutants = run.mutants();
-    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
-    assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
-    assert_eq!(run.code, Some(1));
-    assert_eq!(
-        run.changes(),
-        vec![("T\\Flag\\a2".to_owned(), "failed_after_others".to_owned())],
-        "{}",
-        run.stdout
-    );
-    let changed = run.of_type("changed")[0];
-    assert_eq!(changed["mutant"], mutants[0]["id"], "{changed}");
-}
-
-#[test]
-fn a_test_that_changes_with_two_mutants_is_reported_once_and_counted_in_the_summary() {
-    let project = source_project(
-        "add",
-        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\nfunction both($a, $b) {\n    return add($a, $b) - 0;\n}\n",
-    )
-    .tests("Flag", &flag_tests("\\both(1, 2)"));
-    let run = project.mutate(&["src/add.php", "--verbose"]);
-    assert_eq!(
-        run.statuses()
-            .iter()
-            .filter(|(_, s)| s == "survived")
-            .count(),
-        2,
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
-    assert_eq!(
-        run.changes(),
-        vec![("T\\Flag\\a2".to_owned(), "failed_after_others".to_owned())],
-        "{}",
-        run.stdout
-    );
-    assert_eq!(run.summary()["tests_changed"], 1, "{}", run.stdout);
-}
-
-#[test]
-fn each_test_in_a_file_unit_child_gets_its_own_time_limit() {
-    // a_slow は単独で約 0.5 秒、b_quick は約 10 ミリ秒。mutant を有効にすると b_quick だけが 1.5 秒かかる。
-    // 上限をテストごとの上限の合計にすると、b_quick は合計の中に収まってしまう
+fn each_test_in_a_child_gets_its_own_time_limit() {
+    // a_slow は通過記録を取る実行で約 0.5 秒(上限は約 5.1 秒)、b_quick は数ミリ秒(最後の実行し直しの上限は
+    // 下限の 3 秒)。mutant を有効にすると b_quick だけが 3.5 秒かかる。上限をテストごとの上限の合計にすると、
+    // b_quick は合計の中に収まってしまう
     let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
         "Limit",
         "#[Test]\nfunction a_slow(): void { usleep(500000); \\inc(1); assert_true(true); }\n\
-         #[Test]\nfunction b_quick(): void { if (\\inc(1) !== 2) { usleep(1500000); } assert_true(true); }\n",
+         #[Test]\nfunction b_quick(): void { if (\\inc(1) !== 2) { usleep(3500000); } assert_true(true); }\n",
     );
     let run = project.mutate(&["src/inc.php", "--verbose"]);
     let mutants = run.mutants();
@@ -2574,38 +2980,6 @@ fn each_test_in_a_file_unit_child_gets_its_own_time_limit() {
         "{}",
         run.stdout
     );
-}
-
-#[test]
-fn a_test_that_passes_without_running_the_operator_after_another_is_run_again_and_kills_the_mutant()
-{
-    // b1 は twice を呼んでからメモの 4 番に 8 を入れる。b2 は、メモに無ければ twice を呼ぶ lookup の結果を
-    // 検証する
-    let project = source_project(
-        "twice",
-        "<?php\nfunction twice($n) {\n    return $n + $n;\n}\nfinal class Memo { public static array $values = []; }\nfunction lookup($n) {\n    if (!isset(Memo::$values[$n])) {\n        Memo::$values[$n] = twice($n);\n    }\n    return Memo::$values[$n];\n}\n",
-    )
-    .tests(
-        "Memo",
-        "#[Test]\nfunction b1(): void { \\twice(4); \\Memo::$values[4] = 8; assert_true(true); }\n\
-         #[Test]\nfunction b2(): void { assert_eq(8, \\lookup(4)); }\n",
-    );
-    let run = project.mutate(&["src/twice.php", "--verbose"]);
-    let mutants = run.mutants();
-    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
-    assert_eq!(mutants[0]["status"], "killed", "{}", run.stdout);
-    assert_eq!(mutants[0]["killed_by"], "T\\Memo\\b2", "{}", run.stdout);
-    assert_eq!(
-        run.changes(),
-        vec![("T\\Memo\\b2".to_owned(), "passed_after_others".to_owned())],
-        "{}",
-        run.stdout
-    );
-    // 結果が変わったテストがあったことだけでは、終了コードを変えない
-    let id = mutants[0]["id"].as_str().expect("文字列").to_owned();
-    let only = project.mutate(&["--id", &id]);
-    assert_eq!(only.code, Some(0), "{}{}", only.stdout, only.stderr);
-    assert_eq!(only.of_type("changed").len(), 1, "{}", only.stdout);
 }
 
 /// 静的プロパティに値を入れて `touch` を呼ぶテストと、`touch` を呼んでから静的プロパティが初期値であることを
@@ -2628,24 +3002,38 @@ fn an_isolated_test_does_not_see_what_an_earlier_test_of_its_file_left_while_mut
          #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
     );
     let run = project.mutate(&["src/touch.php", "--verbose"]);
+    // #[Isolated] のテストは、通過記録を取る実行で成功して mutant のテストになり、mutant の実行でも、
+    // mutant なしでの実行でも、前のテストが入れた値を読まない
+    assert!(
+        run.of_type("test").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
     let mutants = run.mutants();
-    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
-    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
+    assert_eq!(mutants[0]["unexecuted"], false, "{}", run.stdout);
 }
 
 #[test]
-fn a_test_after_an_isolated_one_does_not_see_what_a_test_before_it_left_while_mutants_run() {
+fn a_test_after_an_isolated_one_does_not_see_what_the_isolated_test_left() {
     let project = touching_project(
-        "#[Test]\nfunction a_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
-         #[Test]\n#[Isolated]\nfunction b_isolated(): void { \\touch_it(1); assert_true(true); }\n\
-         #[Test]\nfunction c_after(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
+        "#[Test]\n#[Isolated]\nfunction a_isolated_sets(): void { Box::$value = 5; \\touch_it(1); assert_true(true); }\n\
+         #[Test]\nfunction b_after(): void { \\touch_it(1); assert_eq(0, Box::$value); }\n",
     );
     let run = project.mutate(&["src/touch.php", "--verbose"]);
+    assert!(
+        run.of_type("test").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.summary()["tests_failed"], 0, "{}", run.stdout);
     let mutants = run.mutants();
-    assert_eq!(mutants.len(), 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
     assert_eq!(mutants[0]["status"], "survived", "{}", run.stdout);
-    assert!(run.of_type("changed").is_empty(), "{}", run.stdout);
 }
 
 #[test]
@@ -2674,275 +3062,535 @@ fn the_tests_after_one_whose_boundary_asks_for_a_new_worker_still_run_with_the_m
 }
 
 #[test]
-fn a_collection_skipped_in_a_file_unit_child_is_made_at_its_end_and_counts_for_its_last_test() {
-    // 境界の回収を省く設定で、b_leaves が残した循環参照のデストラクタは、子の終わりの回収で動く。mutant を
-    // 有効にした子でだけ失敗する
-    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n").tests(
-        "Late",
-        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { if (\\inc(1) !== 2) { fail('from destructor'); } } }\n\
-         #[Test]\nfunction a_warm(): void { \\inc(1); assert_true(true); }\n\
-         #[Test]\nfunction b_leaves(): void { \\inc(1); new Loop(); assert_true(true); }\n\
-         #[Test]\nfunction c_last(): void { \\inc(1); assert_true(true); }\n",
+fn an_isolated_test_that_ends_its_child_does_not_start_the_parent_of_its_file_again() {
+    // b_exits は、テストを実行していない親の子で exit() を呼ぶ。止まったのはその子で、ファイルを配られた親は
+    // 止まっていないので、起動し直さない(準備ファイルを読み込むのは、その2つの親だけ)
+    let project = source_project("twice", TWICE).tests(
+        "Iso",
+        "#[Test]\nfunction a_checks(): void { assert_eq(4, \\twice(2)); }\n\
+         #[Test]\n#[Isolated]\nfunction b_exits(): void { exit(3); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Iso\\b_exits".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        2,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn the_cases_after_one_of_an_isolated_test_whose_boundary_asks_for_a_new_worker_still_run() {
+    // 組 a は、準備ファイルが置いたエラーハンドラを含めて全て外す。結果は成功のまま、テストの境界がワーカーの
+    // 作り直しを求める。組 b は失敗する
+    let project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/inc.php';\nset_error_handler(static fn (): bool => false);\n",
+        )
+        .tests(
+            "Break",
+            "#[Test]\n#[Isolated]\n#[Cases(['a' => [true], 'b' => [false]])]\nfunction each(bool $breaks): void { \\inc(1); if ($breaks) { while (get_error_handler() !== null) { restore_error_handler(); } } assert_true($breaks); }\n",
+        );
+    let failed = vec!["T\\Break\\each[b]".to_owned()];
+    assert_eq!(failed_in_run(&project), failed);
+    let run = project.mutate(&["src/inc.php", "--verbose"]);
+    assert_eq!(run.failed_tests(), failed, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_parent_without_tests_run_that_has_a_connection_is_started_again_after_an_isolated_child_ends_in_the_pass_record_run()
+ {
+    // 準備ファイルが接続を開いて残す。組 a は、テストを実行していない親の子で exit() を呼ぶので、その親は
+    // 起動し直され、組 b はその新しい親の子で実行される。準備ファイルを読み込むのは、ファイルを配られた親と、
+    // テストを実行していない親の2回(起動し直しの分で 3回)
+    let server = Server::new();
+    let project = crashing_project(&server, true, "").tests(
+        "Crash",
+        "#[Test]\n#[Isolated]\n#[Cases(['a' => [true], 'b' => [false]])]\nfunction each(bool $exits): void { if ($exits) { exit(3); } assert_eq(2, \\step(1)); }\n",
+    );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Crash\\each[a]".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("step")["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "bootstrap-").len(),
+        3,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn the_cases_from_function_and_each_case_of_an_isolated_test_get_their_own_limit_in_the_pass_record_run()
+ {
+    // 組を返す関数と組の本体は、それぞれ 0.7 秒かかる。どちらも上限(1 秒)の中だが、合わせると超える
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { usleep(700000); return ['a' => [1]]; }\n\
+             #[Test]\n#[Isolated]\n#[CasesFrom('rows')]\nfunction slow(int $n): void { usleep(700000); assert_eq(1, $n); }\n",
+        );
+    assert_eq!(failed_in_run(&project), Vec::<String>::new());
+    let run = project.mutate(&[]);
+    assert!(
+        run.failed_tests().is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn every_case_of_a_cases_from_test_whose_function_stops_a_parent_started_again_fails_when_repeated()
+{
+    // a_exits が親を止めるので、親を起動し直す。b_rows の組を返す関数は、2回目の呼び出し(起動し直した親での
+    // 呼び出し)でだけ exit() を呼び、組の一覧が届く前に親を止める
+    let project = source_project("twice", TWICE).tests(
+        "Rows",
+        "function rows(): array { $calls = getenv('MARKS') . '/calls'; file_put_contents($calls, \"x\\n\", FILE_APPEND); if (count(file($calls)) === 2) { exit(4); } return ['a' => [1], 'b' => [2]]; }\n\
+         #[Test]\nfunction a_exits(): void { exit(3); }\n\
+         #[Test]\n#[CasesFrom('rows')]\nfunction b_rows(int $n): void { assert_eq(2 * $n, \\twice($n)); }\n",
+    );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Rows\\a_exits".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let mut repeated: Vec<&str> = run
+        .repeated()
+        .iter()
+        .map(|t| t["id"].as_str().expect("文字列"))
+        .collect();
+    repeated.sort_unstable();
+    assert_eq!(
+        repeated,
+        vec!["T\\Rows\\b_rows[a]", "T\\Rows\\b_rows[b]"],
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        2,
+        "{}",
+        run.stdout
+    );
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "survived", "{}", run.stdout);
+    assert_eq!(twice["unexecuted"], true, "{}", run.stdout);
+}
+
+#[test]
+fn a_parent_recreated_by_a_cases_from_function_that_times_out_is_started_again_and_runs_the_tests_before_it()
+ {
+    // b_rows の組を返す関数は上限時間(1 秒)を超えるので、親は作り直される。a_sets が静的プロパティに入れた値は、
+    // 作り直した親には無い。起動し直した親は a_sets を実行するので、その子の c_checks には見える
+    let project = child_project()
+        .file("src/twice.php", TWICE)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Slow",
+            "final class Box { public static int $value = 0; }\n\
+             function rows(): array { usleep(2000000); return ['a' => [1]]; }\n\
+             #[Test]\nfunction a_sets(): void { Box::$value = 7; assert_true(true); }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction b_rows(int $n): void { assert_true(true); }\n\
+             #[Test]\nfunction c_checks(): void { if (\\in_child() && Box::$value === 7) { file_put_contents(getenv('MARKS') . '/saw-a', ''); } assert_eq(4, \\twice(2)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\Slow\\b_rows".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "saw-"),
+        vec!["saw-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn every_case_of_a_cases_from_test_whose_function_times_out_in_a_parent_started_again_fails_when_repeated()
+ {
+    // a_exits が親を止めるので、親を起動し直す。b_rows の組を返す関数は、2回目の呼び出し(起動し直した親での
+    // 呼び出し)でだけ上限時間(1 秒)を超え、組の一覧が届く前に親を止める
+    let project = source_project("twice", TWICE)
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { $calls = getenv('MARKS') . '/calls'; file_put_contents($calls, \"x\\n\", FILE_APPEND); if (count(file($calls)) === 2) { usleep(2000000); } return ['a' => [1], 'b' => [2]]; }\n\
+             #[Test]\nfunction a_exits(): void { exit(3); }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction b_rows(int $n): void { assert_eq(2 * $n, \\twice($n)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    let mut repeated: Vec<&str> = run
+        .repeated()
+        .iter()
+        .map(|t| t["id"].as_str().expect("文字列"))
+        .collect();
+    repeated.sort_unstable();
+    assert_eq!(
+        repeated,
+        vec!["T\\Rows\\b_rows[a]", "T\\Rows\\b_rows[b]"],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(
+        run.mutant_of("twice")["status"],
+        "survived",
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_parent_recreated_to_load_a_file_again_after_a_destructor_stopped_its_loading_is_started_again()
+{
+    // 境界の回収を省くので、A の b_leaves が残した循環参照は、B の読み込みの間の回収で壊され、そのデストラクタが
+    // 投げた例外で読み込みが止まる。本体は新しいワーカーで B を読み込み直すので、その親は a_sets を実行して
+    // いない。起動し直した親は a_sets を実行するので、その子の B\checks には a_sets が入れた値が見える
+    let project = child_project()
+        .file("src/twice.php", TWICE)
+        .file(
+            "tests/bootstrap.php",
+            &format!(
+                "<?php\nfile_put_contents(getenv('MARKS') . '/bootstrap-' . getmypid(), '');\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"
+            ),
+        )
+        .tests(
+            "A",
+            "final class Box { public static int $value = 0; }\n\
+             final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { throw new \\RuntimeException('loop'); } }\n\
+             #[Test]\nfunction a_sets(): void { Box::$value = 7; assert_true(true); }\n\
+             #[Test]\nfunction b_leaves(): void { new Loop(); assert_true(true); }\n",
+        )
+        .tests(
+            "B",
+            "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; unset($o); }\n\
+             #[Test]\nfunction checks(): void { if (\\in_child() && \\T\\A\\Box::$value === 7) { file_put_contents(getenv('MARKS') . '/saw-a', ''); } assert_eq(4, \\twice(2)); }\n",
+        );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args([
+            "mutate",
+            "--format",
+            "jsonl",
+            "src/twice.php",
+            "--workers",
+            "1",
+            "--verbose",
+        ])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    let run = project.execute(command);
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+    // 読み込みを止めたのは b_leaves が残したものなので、起動し直した親は b_leaves を実行しない。b_leaves は、
+    // 通過記録を取る実行の失敗として1回だけ出る
+    assert!(run.repeated().is_empty(), "{}", run.stdout);
+    let leaves: Vec<&Value> = run
+        .of_type("test")
+        .into_iter()
+        .filter(|t| t["id"] == "T\\A\\b_leaves")
+        .collect();
+    assert_eq!(leaves.len(), 1, "{}", run.stdout);
+    assert_eq!(leaves[0]["status"], "failed", "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "saw-"),
+        vec!["saw-a".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+/// 失敗した `test` の行の (ID, 最初の失敗の種別)。ID の順。
+fn failure_kinds(run: &Run) -> Vec<(String, String)> {
+    let mut kinds: Vec<(String, String)> = run
+        .of_type("test")
+        .iter()
+        .filter(|t| t["status"] == "failed")
+        .map(|t| {
+            (
+                t["id"].as_str().expect("文字列").to_owned(),
+                t["failures"][0]["kind"]
+                    .as_str()
+                    .expect("文字列")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+#[test]
+fn a_cases_from_function_of_an_isolated_test_that_times_out_fails_as_in_run() {
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { usleep(2000000); return ['a' => [1]]; }\n\
+             #[Test]\n#[Isolated]\n#[CasesFrom('rows')]\nfunction slow(int $n): void { assert_eq(1, $n); }\n",
+        );
+    let expected = vec![("T\\Rows\\slow".to_owned(), "data".to_owned())];
+    assert_eq!(
+        failure_kinds(&project.command(&["run", "--format", "jsonl"])),
+        expected
+    );
+    let run = project.mutate(&[]);
+    assert_eq!(
+        failure_kinds(&run),
+        expected,
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_cases_from_function_of_an_isolated_test_that_times_out_when_called_again_fails_as_in_run() {
+    // 組 a は exit() を呼ぶので、残りの組は関数を呼び直して続ける。関数は、2回目の呼び出しでだけ上限時間
+    // (1 秒)を超える
+    let project = marked_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\ntimeout = 1\n",
+        )
+        .tests(
+            "Rows",
+            "function rows(): array { $calls = getenv('MARKS') . '/calls'; file_put_contents($calls, \"x\\n\", FILE_APPEND); if (count(file($calls)) === 2) { usleep(2000000); } return ['a' => [true], 'b' => [false]]; }\n\
+             #[Test]\n#[Isolated]\n#[CasesFrom('rows')]\nfunction each(bool $exits): void { if ($exits) { exit(3); } assert_true(true); }\n",
+        );
+    let in_run = failure_kinds(&project.command(&["run", "--format", "jsonl"]));
+    assert_eq!(
+        in_run,
+        vec![
+            ("T\\Rows\\each[a]".to_owned(), "crash".to_owned()),
+            ("T\\Rows\\each[b]".to_owned(), "data".to_owned()),
+        ]
+    );
+    fs::remove_file(project.marks().join("calls")).expect("消せる");
+    let run = project.mutate(&[]);
+    assert_eq!(failure_kinds(&run), in_run, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn a_file_that_loaded_and_failed_to_load_again_after_its_test_stopped_the_parent_is_loaded_in_the_restart()
+ {
+    // B は読み込みの間に A の関数を呼ぶ。b2 が親を止めると、新しいワーカーは A を読み込まずに B を読み込み直す
+    // ので失敗する。B は通過記録を取る実行で読み込めて、b1 が成功したので、起動し直した親は B を読み込む
+    let project = source_project("twice", TWICE)
+        .tests(
+            "A",
+            "function helper(): int { return 1; }\n#[Test]\nfunction a(): void { assert_true(true); }\n",
+        )
+        .tests(
+            "B",
+            "\\T\\A\\helper();\n\
+             #[Test]\nfunction b1(): void { assert_eq(4, \\twice(2)); }\n\
+             #[Test]\nfunction b2(): void { exit(3); }\n\
+             #[Test]\nfunction b3(): void { assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert!(
+        run.of_type("error").is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.mutant_of("twice")["status"], "killed", "{}", run.stdout);
+}
+
+#[test]
+fn a_test_that_failed_in_the_pass_record_run_is_not_also_output_as_failing_when_repeated_when_its_file_fails_to_load()
+ {
+    // 起動し直した親では、a_defines が残した値のために B を読み込めない。B の y_crashes は、通過記録を取る
+    // 実行で失敗として出たので、2回目に失敗するテストとしては出ない。成功していた z_checks だけが出る
+    let project = source_project("twice", TWICE)
+        .tests(
+            "A",
+            "#[Test]\nfunction a_defines(): void { $GLOBALS['poison'] = true; assert_true(true); }\n\
+             #[Test]\nfunction x_crashes(): void { exit(3); }\n",
+        )
+        .tests(
+            "B",
+            "if (isset($GLOBALS['poison'])) { throw new \\RuntimeException('poisoned'); }\n\
+             #[Test]\nfunction y_crashes(): void { exit(4); }\n\
+             #[Test]\nfunction z_checks(): void { assert_eq(4, \\twice(2)); }\n",
+        );
+    let run = project.mutate(&["src/twice.php", "--workers", "1", "--verbose"]);
+    assert_eq!(
+        run.failed_tests(),
+        vec!["T\\A\\x_crashes".to_owned(), "T\\B\\y_crashes".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let repeated: Vec<&Value> = run.repeated();
+    assert_eq!(repeated.len(), 1, "{}", run.stdout);
+    assert_eq!(repeated[0]["id"], "T\\B\\z_checks", "{}", run.stdout);
+    assert_eq!(run.summary()["tests_failed"], 2, "{}", run.stdout);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        1,
+        "{}",
+        run.stdout
+    );
+}
+
+/// 境界の回収を省かせて(`PTEST_COLLECT_LIMITS=0:0:1`)、`--workers 1` で `src/twice.php` の mutant を実行する。
+/// A の b_leaves は、デストラクタが `destructor` を実行する循環参照を残す。c_checks は `twice` を検証する。
+/// `more` は、A の後ろに置くテストファイル(無ければ空)。
+fn leaving_garbage_run(destructor: &str, more: &str) -> Run {
+    let mut project = child_project().file("src/twice.php", TWICE).file(
+        "tests/bootstrap.php",
+        &format!("<?php\nrequire __DIR__ . '/../src/twice.php';\n{CHILD_HELPERS}"),
+    );
+    project = project.tests(
+        "A",
+        &format!(
+            "final class Loop {{ public ?Loop $self = null; public function __construct() {{ $this->self = $this; }} public function __destruct() {{ {destructor} }} }}\n\
+             #[Test]\nfunction a_first(): void {{ assert_true(true); }}\n\
+             #[Test]\nfunction b_leaves(): void {{ new Loop(); assert_true(true); }}\n\
+             #[Test]\nfunction c_checks(): void {{ assert_eq(4, \\twice(2)); }}\n\
+             #[Test]\nfunction d_plain(): void {{ assert_true(true); }}\n"
+        ),
+    );
+    if !more.is_empty() {
+        project = project.tests("B", more);
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command
+        .args([
+            "mutate",
+            "--format",
+            "jsonl",
+            "src/twice.php",
+            "--workers",
+            "1",
+            "--verbose",
+        ])
+        .env("PTEST_COLLECT_LIMITS", "0:0:1");
+    project.execute(command)
+}
+
+impl Run {
+    /// fails_when_repeated の行のテストの ID。
+    fn repeated_ids(&self) -> Vec<String> {
+        self.repeated()
+            .iter()
+            .map(|t| t["id"].as_str().expect("文字列").to_owned())
+            .collect()
+    }
+}
+
+#[test]
+fn a_destructor_left_while_collections_are_skipped_that_stops_the_next_load_in_a_restart_blames_no_later_test()
+ {
+    // B の読み込みの間の回収で、b_leaves が残した循環参照のデストラクタが例外を投げて、読み込みが止まる。
+    // 起動し直した親は境界の回収を省かないので、デストラクタは b_leaves の境界で動き、後のテストを止めた
+    // テストにしない
+    let run = leaving_garbage_run(
+        "throw new \\RuntimeException('loop');",
+        "for ($i = 0; $i < 30000; $i++) { $o = new \\stdClass(); $o->self = $o; unset($o); }\n\
+         #[Test]\nfunction checks(): void { assert_true(true); }\n",
+    );
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_by"], "T\\A\\c_checks", "{}", run.stdout);
+    assert!(
+        !run.repeated_ids().contains(&"T\\A\\c_checks".to_owned()),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_destructor_left_while_collections_are_skipped_that_exits_in_the_last_collection_of_a_restart_blames_no_later_test()
+ {
+    let run = leaving_garbage_run("exit(3);", "");
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["status"], "killed", "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["killed_by"], "T\\A\\c_checks", "{}", run.stdout);
+    assert!(
+        !run.repeated_ids().contains(&"T\\A\\c_checks".to_owned()),
+        "{}",
+        run.stdout
+    );
+}
+
+/// 境界の回収を省かせて(`PTEST_COLLECT_LIMITS=0:0:1`)、`--workers 1` で `src/twice.php` の mutant を実行する。
+/// 最後のテスト b_leaves は、デストラクタが `twice` の結果を検証する循環参照を残す(`twice` を呼ぶのは
+/// そのデストラクタだけ)。
+fn destructor_checking_run() -> Run {
+    let project = source_project("twice", TWICE).tests(
+        "A",
+        "final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { assert_eq(4, \\twice(2)); } }\n\
+         #[Test]\nfunction a_first(): void { assert_true(true); }\n\
+         #[Test]\nfunction b_leaves(): void { new Loop(); assert_true(true); }\n",
     );
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
     command
-        .args(["mutate", "--format", "jsonl", "src/inc.php", "--verbose"])
+        .args([
+            "mutate",
+            "--format",
+            "jsonl",
+            "src/twice.php",
+            "--workers",
+            "1",
+            "--verbose",
+        ])
         .env("PTEST_COLLECT_LIMITS", "0:0:1");
-    let run = project.execute(command);
-    assert!(
-        run.failed_alone().is_empty(),
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
-    assert_eq!(
-        run.changes(),
-        vec![(
-            "T\\Late\\c_last".to_owned(),
-            "failed_after_others".to_owned()
-        )],
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
+    project.execute(command)
 }
 
 #[test]
-fn a_connection_the_bootstrap_leaves_open_only_in_a_parent_running_mutants_stops_the_run() {
-    let server = Server::new();
-    // 準備ファイルは、2回目に読み込まれたとき(mutant の実行の親)だけ接続を開いたままにする
-    let project = adding_project().file(
-        "tests/bootstrap.php",
-        &format!(
-            "<?php\nrequire __DIR__ . '/../src/math.php';\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads === 2) {{ $GLOBALS['conn'] = stream_socket_client('tcp://{}'); }}\n",
-            server.address()
-        ),
-    );
-    let run = project.mutate(&["--workers", "1", "--verbose"]);
-    run.assert_error("connection");
-    assert!(run.mutants().is_empty(), "{}", run.stdout);
-}
-
-/// mutant ごとの (id, status)、`changed` の行の (test, change)、集計の件数。
-type Outcome = (Vec<(String, String)>, Vec<(String, String)>, Value);
-
-impl Run {
-    /// mutant ごとの (id, status)、`changed` の行の (test, change)、集計の件数(時間を除く)。
-    fn outcome(&self) -> Outcome {
-        let mut summary = self.summary().clone();
-        summary
-            .as_object_mut()
-            .expect("集計は JSON のオブジェクト")
-            .remove("duration_ms");
-        (self.statuses(), self.changes(), summary)
-    }
-}
-
-#[test]
-fn a_run_without_preload_is_the_same_as_one_with_preload_set_to_false() {
-    let project = source_project(
-        "add",
-        "<?php\nfunction add($a, $b) {\n    return $a + $b;\n}\n",
-    )
-    .tests("Flag", &flag_tests("\\add(1, 2)"));
-    let unset = project.mutate(&["src/add.php", "--verbose"]);
-    let project = project.file(
-        "ptest.toml",
-        "bootstrap = \"tests/bootstrap.php\"\npreload = false\n",
-    );
-    let off = project.mutate(&["src/add.php", "--verbose"]);
-    assert_eq!(off.code, unset.code, "{}{}", off.stdout, off.stderr);
-    assert_eq!(off.outcome(), unset.outcome());
-    assert!(!unset.changes().is_empty(), "{}", unset.stdout);
-    for run in [&unset, &off] {
-        assert!(
-            run.of_type("changed")
-                .iter()
-                .all(|c| c["change"] != "differs_with_preload"),
-            "{}",
-            run.stdout
-        );
-    }
-}
-
-/// `src/inc.php` の関数 `inc` と、`lib/` のクラスを読み込むオートローダーを持つ準備ファイルのプロジェクト。
-/// `lib` は (ファイル名, 中身) の並び。`preload` は設定の値。
-fn preloading_project(lib: &[(&str, &str)], preload: bool, tests: &str) -> Project {
-    let mut project = source_project("inc", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
-        .file(
-            "tests/bootstrap.php",
-            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../lib/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n",
-        )
-        .file(
-            "ptest.toml",
-            &format!("bootstrap = \"tests/bootstrap.php\"\npreload = {preload}\n"),
-        );
-    for (name, text) in lib {
-        project = project.file(&format!("lib/{name}"), text);
-    }
-    project.tests("Pre", tests)
-}
-
-/// `differs_with_preload` の `changed` の行のテストの ID(並べたもの)。
-fn differing(run: &Run) -> Vec<String> {
-    let mut ids: Vec<String> = run
-        .of_type("changed")
-        .iter()
-        .filter(|c| c["change"] == "differs_with_preload")
-        .map(|c| {
-            assert!(c.get("mutant").is_none(), "{c}");
-            c["test"].as_str().expect("文字列").to_owned()
-        })
-        .collect();
-    ids.sort();
-    ids
-}
-
-const CHECKS_FOO: &str = "#[Test]\nfunction a_checks(): void { \\inc(1); assert_false(class_exists(\\Foo::class, false)); }\n\
-     #[Test]\nfunction b_uses(): void { assert_true(new \\Foo() instanceof \\Foo); }\n";
-
-#[test]
-fn a_test_that_checks_a_class_is_not_declared_yet_differs_with_preload_only_when_its_file_declares_only()
- {
-    let declaring = preloading_project(&[("Foo.php", "<?php\nclass Foo {}\n")], true, CHECKS_FOO);
-    let run = declaring.mutate(&["src/inc.php"]);
-    assert_eq!(
-        differing(&run),
-        vec!["T\\Pre\\a_checks".to_owned()],
-        "{}{}",
-        run.stdout,
-        run.stderr
-    );
-    assert_eq!(run.summary()["tests_changed"], 1, "{}", run.stdout);
-
-    let running = preloading_project(
-        &[("Foo.php", "<?php\nclass Foo {}\nstrlen('x');\n")],
-        true,
-        CHECKS_FOO,
-    );
-    let run = running.mutate(&["src/inc.php"]);
-    assert!(differing(&run).is_empty(), "{}{}", run.stdout, run.stderr);
-}
-
-#[test]
-fn a_test_that_requires_a_file_another_test_uses_differs_with_preload_and_keeps_the_statuses() {
-    let tests = "#[Test]\nfunction a_requires(): void { require __DIR__ . '/../lib/Bar.php'; assert_eq(2, \\inc(1)); }\n\
-         #[Test]\nfunction b_uses(): void { \\inc(1); assert_true(new \\Bar() instanceof \\Bar); }\n";
-    let lib = [("Bar.php", "<?php\nclass Bar {}\n")];
-    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
-    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
-    assert_eq!(
-        differing(&on),
-        vec!["T\\Pre\\a_requires".to_owned()],
-        "{}{}",
-        on.stdout,
-        on.stderr
-    );
-    assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
-    assert_eq!(on.statuses().len(), 1, "{}", on.stdout);
-    assert!(differing(&off).is_empty(), "{}", off.stdout);
-}
-
-#[test]
-fn mutants_run_in_children_of_a_preloading_parent_so_a_check_on_an_undeclared_class_lets_one_survive()
- {
-    // mutant だけが通る経路で、Foo が宣言済みでないことを調べる。先読みしなければ killed、先読みすると
-    // survived になる(このことを示す出力は無い)
-    let tests = "#[Test]\nfunction a_checks(): void { if (\\inc(1) !== 2 && !class_exists('Foo', false)) { fail('Foo is not declared'); } assert_true(true); }\n\
-         #[Test]\nfunction b_uses(): void { assert_true(new \\Foo() instanceof \\Foo); }\n";
-    let lib = [("Foo.php", "<?php\nclass Foo {}\n")];
-    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
-    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
-    assert_eq!(
-        off.mutants()[0]["status"],
-        "killed",
-        "{}{}",
-        off.stdout,
-        off.stderr
-    );
-    assert_eq!(
-        on.mutants()[0]["status"],
-        "survived",
-        "{}{}",
-        on.stdout,
-        on.stderr
-    );
-    assert!(differing(&on).is_empty(), "{}", on.stdout);
-}
-
-#[test]
-fn a_parent_whose_preload_fails_is_not_used_and_every_test_of_its_file_differs_with_preload() {
-    // One.php と Two.php は同じ名前のクラスを宣言する。単独での実行では別々の子が読み込むが、先読みでは
-    // 2つ目の読み込みが fatal error になる
-    let tests = "#[Test]\nfunction a_one(): void { require __DIR__ . '/../lib/One.php'; assert_eq(2, \\inc(1)); }\n\
-         #[Test]\nfunction b_two(): void { require __DIR__ . '/../lib/Two.php'; \\inc(1); assert_true(true); }\n\
-         #[Test]\n#[Skip('理由')]\nfunction c_skipped(): void { assert_true(true); }\n";
-    let lib = [
-        ("One.php", "<?php\nclass Same {}\n"),
-        ("Two.php", "<?php\nclass Same {}\n"),
-    ];
-    let on = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
-    let off = preloading_project(&lib, false, tests).mutate(&["src/inc.php", "--verbose"]);
-    assert_eq!(on.code, off.code, "{}{}", on.stdout, on.stderr);
-    assert_eq!(
-        differing(&on),
-        vec!["T\\Pre\\a_one".to_owned(), "T\\Pre\\b_two".to_owned()],
-        "{}{}",
-        on.stdout,
-        on.stderr
-    );
-    assert_eq!(on.statuses(), off.statuses(), "{}{}", on.stdout, off.stdout);
-    // 先読みの fatal error の文は、利用者の標準エラー出力に出さない
-    assert!(!on.stderr.contains("Fatal"), "{}", on.stderr);
-}
-
-#[test]
-fn a_connection_preloading_leaves_open_stops_the_run_naming_the_preload() {
-    let server = Server::new();
-    // Holder.php は最上位に宣言と `const` だけを持つ。その `new` が、接続を開く Conn を作る
-    let conn = format!(
-        "<?php\nclass Conn {{ public $socket; public function __construct() {{ $this->socket = stream_socket_client('tcp://{}'); }} }}\n",
-        server.address()
-    );
-    let lib = [
-        ("Conn.php", conn.as_str()),
-        (
-            "Holder.php",
-            "<?php\nclass Holder {}\nconst HELD = new Conn();\n",
-        ),
-    ];
-    let tests = "#[Test]\nfunction a_holds(): void { assert_true(new \\Holder() instanceof \\Holder); assert_eq(2, \\inc(1)); }\n";
-    let run = preloading_project(&lib, true, tests).mutate(&["src/inc.php", "--verbose"]);
-    run.assert_error("connection");
-    let error = run.of_type("error")[0];
-    let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains("先読み"), "{message}");
-    assert!(message.contains("tests/Pre.php"), "{message}");
-}
-
-#[test]
-fn instrumented_code_deleted_before_preloading_stops_the_run_naming_the_file() {
-    // 準備ファイルは、2回目より後に読み込まれたとき(単独での実行より後の親)に、計装済みコードを消す。
-    // 先読みする Foo.php は sources の中にあるので、計装済みコードを使えない
-    let project = Project::new()
-        .file("src/inc.php", "<?php\nfunction inc($n) {\n    return $n + 1;\n}\n")
-        .file("src/Foo.php", "<?php\nclass Foo {}\n")
-        .file(
-            "tests/bootstrap.php",
-            "<?php\nrequire __DIR__ . '/../src/inc.php';\nspl_autoload_register(static function (string $class): void {\n    $file = __DIR__ . '/../src/' . $class . '.php';\n    if (is_file($file)) { require $file; }\n});\n$count = getenv('MARKS') . '/loads';\n$loads = (int) @file_get_contents($count) + 1;\nfile_put_contents($count, (string) $loads);\nif ($loads >= 2) { foreach (glob(dirname(__DIR__) . '/.ptest/mutate/code/*.php') as $f) { unlink($f); } }\n",
-        )
-        .file(
-            "ptest.toml",
-            "bootstrap = \"tests/bootstrap.php\"\npreload = true\n",
-        )
-        .tests(
-            "Pre",
-            "#[Test]\nfunction a_uses(): void { assert_true(new \\Foo() instanceof \\Foo); assert_eq(2, \\inc(1)); }\n",
-        );
-    let run = project.mutate(&["--workers", "1"]);
-    run.assert_error("internal");
-    let error = run.of_type("error")[0];
-    let message = error["message"].as_str().expect("文字列");
-    // エラーは、読めなかったファイルを示す
-    assert!(message.contains("src/Foo.php"), "{message}");
+fn a_mutant_only_a_destructor_run_in_the_last_skipped_collection_reaches_is_run() {
+    let run = destructor_checking_run();
+    let twice = run.mutant_of("twice");
+    assert_eq!(twice["unexecuted"], false, "{}{}", run.stdout, run.stderr);
+    assert_eq!(twice["status"], "killed", "{}", run.stdout);
+    assert_eq!(twice["killed_by"], "T\\A\\b_leaves", "{}", run.stdout);
 }

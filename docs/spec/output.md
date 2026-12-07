@@ -76,7 +76,7 @@
 | `name` | 文字列 | 表示名(省略されていれば関数名) |
 | `file` | 文字列 | テスト関数のあるファイル |
 | `line` | 整数 | テスト関数の `function` キーワードのある行 |
-| `status` | 文字列 | `"failed"`、`"passed"`、`"skipped"` のどれか |
+| `status` | 文字列 | `"failed"`、`"passed"`、`"skipped"` のどれか。`ptest mutate` だけが出す値は、mutation の[出力](mutation.md#出力)にある |
 | `duration_ms` | 数値 | 前準備、本体、片付けを合わせた実行時間(ミリ秒)。スキップでは 0 |
 | `worker` | 整数 | 実行したワーカーの `PTEST_WORKER` の値。スキップでは省く |
 | `failures` | 配列 | `status` が `"failed"` のときだけ。[失敗の内容](#失敗の内容)を、起きた順に1つ以上 |

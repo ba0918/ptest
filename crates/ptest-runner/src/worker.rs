@@ -510,11 +510,13 @@ impl Worker {
 
     /// `ptest mutate` の親に、`child` のテストを実行する子を fork させ、mutant `mutant`(0 なら無し)を有効に
     /// して実行させる。子の返事は、子が `listener` に開く自分の接続で受け取る。`limits` は、テスト1件ごとの
-    /// 上限時間(`child` のテストの順)。テスト1件の子では、指示を送ってから `limits[0]` を過ぎても子が終わりを
-    /// 返さなければ、本体が子を止める。ファイル単位の子では、結果が届くたびに、次のテストの上限を数え始める
-    /// (最後のテストの結果の後は、最後のテストの上限で終わりを待つ)。子が終わった後に、親に回収させる
+    /// 上限時間(`child` のテストの順)。指示を送ってから `limits[0]` を過ぎても最初の結果が届かなければ、本体が
+    /// 子を止める。結果が届くたびに、次のテストの上限を数え始める(最後のテストの結果の後は、最後のテストの
+    /// 上限で終わりを待つ)。子が終わった後に、親に回収させる
     /// (回収するまで子の pid は手放されないので、止めるシグナルが別のプロセスに届かない)。親が fork と回収の
     /// 返事をそれぞれ `answer` までに返さなければ、親を止め、親とのやり取りが続けられないものとして扱う。
+    ///
+    /// 子が接続したら、その接続を `connected` に渡す(子に終わりを指示できるように)。
     pub fn fork_run(
         &mut self,
         listener: &Listener,
@@ -522,17 +524,13 @@ impl Worker {
         child: &ChildRequest,
         limits: &[Duration],
         answer: Duration,
+        connected: &dyn Fn(&TcpStream),
     ) -> Result<ForkRun, ForkError> {
         let token = new_token();
         let expected = listener.expect(token.clone().into_bytes());
         let started = Instant::now();
         let first = limits.first().copied().unwrap_or_default();
         let deadline = started + first;
-        // ファイル単位の子だけが、結果ごとに上限を数え直す
-        let limits = match child {
-            ChildRequest::Single { .. } => &[],
-            ChildRequest::FileUnit { .. } => limits,
-        };
         self.send(&Command::Fork {
             token,
             mutant,
@@ -545,9 +543,18 @@ impl Worker {
             other => return Err(ForkError::Unexpected(Box::new(other))),
         };
         let mut replies = Vec::new();
+        let mut arrivals = Vec::new();
         // 子が接続する前に終わったら、接続は届かない。上限まで待ったら、上限を過ぎたものとして扱う
         let talk = match expected.wait(&mut || Ok(Instant::now() >= deadline)) {
-            Ok(Some(stream)) => self.talk_to_child(stream, deadline, limits, &mut replies),
+            Ok(Some(stream)) => {
+                connected(&stream);
+                let mut received = Received {
+                    started,
+                    replies: &mut replies,
+                    arrivals: &mut arrivals,
+                };
+                self.talk_to_child(stream, deadline, limits, &mut received)
+            }
             Ok(None) => ChildTalk::TimedOut,
             Err(error) => {
                 kill_process(pid);
@@ -583,6 +590,7 @@ impl Worker {
         };
         Ok(ForkRun {
             replies,
+            arrivals,
             end,
             elapsed,
         })
@@ -596,15 +604,15 @@ impl Worker {
         reply
     }
 
-    /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `replies` に足す。
+    /// 子の接続から、`Done` か、接続が切れるか、`deadline` を過ぎるまで読む。返事は `received` に足す。
     /// `limits` が空でなければ、`Result` が届くたびに、`deadline` を、その時から次のテストの上限(`limits` の
-    /// 次の要素。無ければ最後の要素)の後にする。
+    /// 次の要素。無ければ最後の要素)の後にする。`Cases` が届いたら、同じテストの上限を、その時から数え直す。
     fn talk_to_child(
         &mut self,
         stream: TcpStream,
         mut deadline: Instant,
         limits: &[Duration],
-        replies: &mut Vec<Reply>,
+        received: &mut Received<'_>,
     ) -> ChildTalk {
         let mut reader = BufReader::new(stream);
         let mut results = 0;
@@ -645,14 +653,22 @@ impl Worker {
                 }
                 _ => {}
             }
-            // 最後のテストの後の回収は、最後のテストの上限の中で行う
-            if let Reply::Result(_) = reply {
-                results += 1;
-                if let Some(next) = limits.get(results).or(limits.last()) {
-                    deadline = Instant::now() + *next;
+            // 最後のテストの後の回収は、最後のテストの上限の中で行う。`#[CasesFrom]` の関数の後の組には、
+            // 関数とは別に、同じテストの上限を数え始める(`ptest run` と同じ。組の一覧を返すのは、組の一覧を
+            // まだ知らない子だけである)
+            let restarts = match reply {
+                Reply::Result(_) => {
+                    results += 1;
+                    true
                 }
+                Reply::Cases { .. } => true,
+                _ => false,
+            };
+            if restarts && let Some(next) = limits.get(results).or(limits.last()) {
+                deadline = Instant::now() + *next;
             }
-            replies.push(reply);
+            received.replies.push(reply);
+            received.arrivals.push(received.started.elapsed());
         }
     }
 
@@ -664,11 +680,20 @@ impl Worker {
     }
 }
 
+/// 子から受け取っている返事と、それぞれが届いた時(fork を指示してからの時間)。
+struct Received<'r> {
+    started: Instant,
+    replies: &'r mut Vec<Reply>,
+    arrivals: &'r mut Vec<Duration>,
+}
+
 /// [`Worker::fork_run`] で、子1つが実行した結果。
 #[derive(Debug)]
 pub struct ForkRun {
     /// 子が返した組の一覧、テストの結果、通知(届いた順)。
     pub replies: Vec<Reply>,
+    /// `replies` のそれぞれが届いた時(fork を指示してからの時間)。
+    pub arrivals: Vec<Duration>,
     pub end: ChildEnd,
     /// fork を指示してから、子が終わりを返すか、本体が止めるまでの時間。
     pub elapsed: Duration,

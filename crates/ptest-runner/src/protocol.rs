@@ -13,12 +13,16 @@ pub enum Command {
         fail_on_warning: bool,
         /// 組が失敗したら、同じテスト関数の残りの組を始めずに `Done` を返すか(`--fail-fast`)。
         fail_fast: bool,
-        /// `#[Isolated]` のテスト用のプロセスか。テストの境界の循環参照の回収を省かない(テスト関数1つで
-        /// 終わるので、省いた回収を持ち越す先が無い)。
+        /// テストの境界の循環参照の回収を省かないか。`#[Isolated]` のテスト用のプロセス(テスト関数1つで
+        /// 終わるので、省いた回収を持ち越す先が無い)と、`ptest mutate` の起動し直す親(デストラクタを、
+        /// ごみを残したテストの境界で動かす)。
         isolated: bool,
         /// `--coverage` の実行で、ptest の拡張が用意した通過記録の置き場の長さ。ワーカーは、置き場が無いか
         /// 長さが違えば `CoverageUnavailable` を返す。`--coverage` でなければ `None`。
         coverage: Option<u32>,
+        /// `ptest mutate` の通過記録を取る実行の親か。テストごとの結果に、そのテストが実行した mutant の
+        /// 演算子を入れる([`CaseResult::operators`])。
+        operators: bool,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -41,41 +45,20 @@ pub enum Command {
     },
     /// fork した子を回収する(`Forked` の後に1回送る)。返事は `Reaped` か `WaitFailed`。
     Reap,
-    /// `ptest mutate` の親(テストファイルを読み込んだ後)に、宣言だけのファイルを先読みさせる。返事は
-    /// `Preloaded` か `PreloadFailed`。
-    Preload(Vec<PreloadFile>),
     /// 終了する。
     Quit,
 }
 
-/// `ptest mutate` の子に実行させるテスト。
+/// `ptest mutate` の子に実行させるテスト。子は `requests` を順に実行し、テスト1件ごとに結果(有効な mutant の
+/// 演算子が実行された回数を含む)を返す。失敗した結果か、作り直しを求める結果を返したら、残りを実行しない。
+/// 省いた循環参照の回収が残っていれば、最後のテストの後に行い、その結果を `Collected` で返してから `Done` を
+/// 返す。`isolated` なら、`#[Isolated]` のテスト関数だけの子で、テストの境界の回収を省かない。`record` なら、
+/// 結果に、そのテストが実行した mutant の演算子を入れる(通過記録を取る実行の `#[Isolated]` のテスト)。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ChildRequest {
-    /// テスト1件の子。`record` なら、結果に、そのテストが実行した mutant の演算子を入れる
-    /// ([`CaseResult::operators`]。単独での実行の子)。`included` なら、`Done` の前に、子が読み込んだ
-    /// ファイル(fork した時点で親が読み込み済みだったものを除く)を `Included` で返す(先読みを有効にした
-    /// 実行の、単独での実行の子)。
-    Single {
-        request: TestRequest,
-        record: bool,
-        included: bool,
-    },
-    /// ファイル単位の子。`requests` を順に実行し、テスト1件ごとに結果を返す。失敗した結果か、作り直しを
-    /// 求める結果を返したら、残りを実行しない。省いた循環参照の回収が残っていれば、最後のテストの後に行い、
-    /// その結果を `Collected` で返してから `Done` を返す。`isolated` なら、`#[Isolated]` のテスト関数だけの
-    /// 子で、テストの境界の回収を省かない。
-    FileUnit {
-        requests: Vec<TestRequest>,
-        isolated: bool,
-    },
-}
-
-/// 先読みするファイル1つ。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PreloadFile {
-    pub path: PathBuf,
-    /// 読み込む前に宣言済みになっている必要がある、クラス・インターフェース・トレイトの完全修飾名。
-    pub needs: Vec<String>,
+pub struct ChildRequest {
+    pub requests: Vec<TestRequest>,
+    pub isolated: bool,
+    pub record: bool,
 }
 
 /// 実行するテスト関数1つ。
@@ -110,8 +93,6 @@ pub enum CasesRequest {
         labels: Vec<Vec<u8>>,
         remaining: Vec<usize>,
     },
-    /// `ptest mutate` の子で、`#[CasesFrom]` の関数を呼んで組の一覧(`Cases`)だけを返す。テストは実行しない。
-    Provide(String),
     /// `ptest mutate` の子で、`#[CasesFrom]` の関数をもう1回呼び、組の `[キー]` の中身の並びが `labels` と
     /// 同じなら `Cases` を返して、組 `case`(`labels` の中での位置)だけを実行する。
     Pick {
@@ -134,6 +115,7 @@ impl Command {
                 fail_fast,
                 isolated,
                 coverage,
+                operators,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -147,6 +129,7 @@ impl Command {
                     "coverage",
                     coverage.map_or(Value::Null, |records| Value::Int(i64::from(records))),
                 ),
+                ("operators", Value::Bool(*operators)),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),
@@ -164,66 +147,27 @@ impl Command {
                 token,
                 mutant,
                 child,
-            } => {
-                let (requests, unit, record, included, isolated) = match child {
-                    ChildRequest::Single {
-                        request,
-                        record,
-                        included,
-                    } => (
-                        std::slice::from_ref(request),
-                        false,
-                        *record,
-                        *included,
-                        false,
-                    ),
-                    ChildRequest::FileUnit { requests, isolated } => {
-                        (requests.as_slice(), true, false, false, *isolated)
-                    }
-                };
-                Value::map(vec![
-                    ("type", Value::str("fork")),
-                    ("token", Value::str(token)),
-                    (
-                        "mutant",
-                        Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
-                    ),
-                    (
-                        "tests",
-                        Value::list(
-                            requests
-                                .iter()
-                                .map(|r| Value::map(request_entries(r)))
-                                .collect(),
-                        ),
-                    ),
-                    ("unit", Value::Bool(unit)),
-                    ("record", Value::Bool(record)),
-                    ("included", Value::Bool(included)),
-                    ("isolated", Value::Bool(isolated)),
-                ])
-            }
-            Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
-            Command::Preload(files) => Value::map(vec![
-                ("type", Value::str("preload")),
+            } => Value::map(vec![
+                ("type", Value::str("fork")),
+                ("token", Value::str(token)),
                 (
-                    "files",
+                    "mutant",
+                    Value::Int(i64::try_from(*mutant).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "tests",
                     Value::list(
-                        files
+                        child
+                            .requests
                             .iter()
-                            .map(|file| {
-                                Value::map(vec![
-                                    ("path", path_value(&file.path)),
-                                    (
-                                        "needs",
-                                        Value::list(file.needs.iter().map(Value::str).collect()),
-                                    ),
-                                ])
-                            })
+                            .map(|r| Value::map(request_entries(r)))
                             .collect(),
                     ),
                 ),
+                ("isolated", Value::Bool(child.isolated)),
+                ("record", Value::Bool(child.record)),
             ]),
+            Command::Reap => Value::map(vec![("type", Value::str("reap"))]),
             Command::Quit => Value::map(vec![("type", Value::str("quit"))]),
         }
     }
@@ -282,10 +226,6 @@ fn cases_value(cases: &CasesRequest) -> Value {
             ),
             ("remaining", positions(remaining)),
         ]),
-        CasesRequest::Provide(function) => Value::map(vec![
-            ("kind", Value::str("provide")),
-            ("function", Value::str(function)),
-        ]),
         CasesRequest::Pick {
             function,
             labels,
@@ -325,7 +265,7 @@ pub enum Reply {
     Cases { labels: Vec<Vec<u8>> },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
-    /// `ptest mutate` のファイル単位の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
+    /// `ptest mutate` の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
     /// 出力は、最後のテストの結果に足す。
     Collected(CaseResult),
     /// 指示されたテスト関数の全ての結果を返した。
@@ -361,13 +301,6 @@ pub enum Reply {
     },
     /// 子を回収できなかった。
     WaitFailed { errno: i64 },
-    /// `ptest mutate` の単独での実行の子が読み込んだファイル(fork した時点で親が読み込み済みだったものを
-    /// 除く)。
-    Included { files: Vec<Vec<u8>> },
-    /// 親が先読みを終えた。
-    Preloaded,
-    /// 親が先読みの途中で例外を受け取った。`message` はその説明。親は、この後に fork しない。
-    PreloadFailed { message: Vec<u8> },
 }
 
 /// テスト1件の結果。
@@ -392,10 +325,10 @@ pub struct CaseResult {
     pub deferred: bool,
     /// `--coverage` の実行で、テスト1件の間に通った行の、通過記録のキー。
     pub hits: Vec<u32>,
-    /// `ptest mutate` の単独での実行の子で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
+    /// `ptest mutate` の通過記録を取る実行の親で、テスト1件の間に実行した mutant の演算子の番号(届いた順)。
     /// 記録していない結果では `None`。
     pub operators: Option<Vec<u64>>,
-    /// `ptest mutate` のファイル単位の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
+    /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
 }
@@ -732,22 +665,6 @@ impl Reply {
                 message: bytes(value, "message")?,
             }),
             b"unrecoverable" => Ok(Reply::Unrecoverable {
-                message: bytes(value, "message")?,
-            }),
-            b"included" => Ok(Reply::Included {
-                files: value
-                    .get("files")
-                    .and_then(Value::items)
-                    .ok_or_else(|| invalid("files"))?
-                    .map(|file| {
-                        file.as_bytes()
-                            .map(<[u8]>::to_vec)
-                            .ok_or_else(|| invalid("files"))
-                    })
-                    .collect::<Result<_, _>>()?,
-            }),
-            b"preloaded" => Ok(Reply::Preloaded),
-            b"preload_failed" => Ok(Reply::PreloadFailed {
                 message: bytes(value, "message")?,
             }),
             b"switch_failed" => Ok(Reply::SwitchFailed {

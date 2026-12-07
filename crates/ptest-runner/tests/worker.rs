@@ -60,6 +60,7 @@ impl Project {
                 fail_fast: false,
                 isolated: false,
                 coverage: None,
+                operators: false,
             })
             .expect("指示を送れる");
         let deadline = deadline(&worker);
@@ -614,6 +615,7 @@ fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
             fail_fast: false,
             isolated: false,
             coverage: None,
+            operators: false,
         })
         .expect("指示を送れる");
     let reply = worker.receive().expect("返事がある");
@@ -1543,6 +1545,7 @@ fn exception_thrown_while_loading_is_reported() {
             fail_fast: false,
             isolated: false,
             coverage: None,
+            operators: false,
         })
         .unwrap();
     assert_eq!(worker.receive().unwrap(), Reply::Ready);

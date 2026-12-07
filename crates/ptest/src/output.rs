@@ -179,7 +179,7 @@ fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
 
 /// `ptest run` のテスト1件の結果を、JSONL の `test` の行にする(改行なし)。
 pub fn run_test_line(outcome: &TestOutcome) -> String {
-    let failed = outcome.status == Status::Failed;
+    let failed = matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated);
     let line = RunTestLine {
         line_type: "test",
         id: &outcome.id,
@@ -271,9 +271,25 @@ pub fn deprecation_line(deprecation: &Deprecation) -> String {
     serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
 }
 
+/// `ptest mutate` の2回目に失敗するテスト1件を、text 形式にする(末尾に改行を含む)。mutant が無くても子の中で
+/// 失敗したことを書き、原因は断定しない。`isolated` なら `#[Isolated]` のテスト(子の中での実行は2回目ではない)。
+pub fn repeated_test_text(outcome: &TestOutcome, isolated: bool) -> String {
+    let what = if isolated {
+        "mutant が無くても、子の中で失敗しました"
+    } else {
+        "mutant が無くても、親が1回実行した後の子の中で失敗しました"
+    };
+    format!("2回目に失敗: {}\n  {what}\n", outcome.id) + &failure_details(outcome)
+}
+
 /// 失敗したテスト1件を、text 形式にする(末尾に改行を含む)。
 pub fn failed_test_text(outcome: &TestOutcome) -> String {
-    let mut text = format!("失敗: {}\n", outcome.id);
+    format!("失敗: {}\n", outcome.id) + &failure_details(outcome)
+}
+
+/// 失敗したテスト1件の、見出しの行の後ろ(表示名、場所、失敗の内容、出力)。
+fn failure_details(outcome: &TestOutcome) -> String {
+    let mut text = String::new();
     if outcome.name != outcome.id && !outcome.id.ends_with(&format!("\\{}", outcome.name)) {
         text.push_str(&format!("  表示名: {}\n", outcome.name));
     }
@@ -324,6 +340,7 @@ pub fn test_status_text(outcome: &TestOutcome) -> String {
         Status::Passed => "成功",
         Status::Failed => "失敗",
         Status::Skipped => "スキップ",
+        Status::FailsWhenRepeated => "2回目に失敗",
     };
     match &outcome.skip_reason {
         Some(reason) => format!("{label}  {} ({reason})\n", outcome.id),
@@ -389,11 +406,12 @@ pub struct MutateSummary {
     pub excluded_tests: usize,
     pub load_only: usize,
     pub no_tests: usize,
-    pub tests_failed_alone: usize,
-    /// `changed` の行の数。
-    pub tests_changed: usize,
+    /// 通過記録を取る実行で失敗したテストの件数。
+    pub tests_failed: usize,
+    /// 2回目に失敗するテストの件数。
+    pub tests_fail_when_repeated: usize,
     pub duration_ms: u64,
-    /// 同時に動かした親の数の最大。
+    /// 同時に子を持っていた親の数の最大。
     pub workers: usize,
 }
 
@@ -417,7 +435,7 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
 /// `ptest mutate` の集計の text の行。
 pub fn mutate_summary_text(summary: &MutateSummary) -> String {
     format!(
-        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed alone: {}, tests changed: {}, {} ms, workers: {}\n",
+        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed: {}, tests failing when repeated: {}, {} ms, workers: {}\n",
         summary.mutants,
         summary.killed,
         summary.survived,
@@ -425,8 +443,8 @@ pub fn mutate_summary_text(summary: &MutateSummary) -> String {
         summary.excluded_tests,
         summary.load_only,
         summary.no_tests,
-        summary.tests_failed_alone,
-        summary.tests_changed,
+        summary.tests_failed,
+        summary.tests_fail_when_repeated,
         summary.duration_ms,
         summary.workers
     )
@@ -447,8 +465,14 @@ pub struct MutantLine {
     pub tests: Vec<String>,
     pub tests_total: usize,
     pub also_in_load: bool,
-    /// mutant のテストが1件も無いので、実行せずに survived にしたか。
+    /// 判定に使えるテストの結果が1件も無いまま survived にしたか。
     pub unexecuted: bool,
+    /// 子の中で演算子を実行しなかったテストの ID の、先頭から10件まで(survived と accepted で、ある
+    /// ときだけ)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests_not_reaching: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests_not_reaching_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -497,7 +521,16 @@ pub fn mutant_text(mutant: &MutantLine) -> String {
         text.push_str(", also run while loading");
     }
     if mutant.unexecuted {
-        text.push_str(", not run (no test ran its operator alone)");
+        text.push_str(", no test result to judge it");
+    }
+    if let (Some(tests), Some(total)) =
+        (&mutant.tests_not_reaching, mutant.tests_not_reaching_total)
+    {
+        let more = if total > tests.len() { ", ..." } else { "" };
+        text.push_str(&format!(
+            "\n  tests not reaching the operator in the child: {total} ({}{more})",
+            tests.join(", ")
+        ));
     }
     if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
         text.push_str(&format!(", killed by {by} ({kind})"));
@@ -524,35 +557,6 @@ pub fn record_line(id: &str, reason: &str, state: &str) -> String {
         state,
     };
     serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
-}
-
-#[derive(Serialize)]
-struct ChangedLine<'a> {
-    #[serde(rename = "type")]
-    line_type: &'static str,
-    test: &'a str,
-    change: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mutant: Option<&'a str>,
-}
-
-/// 結果が変わったテスト1件の JSONL の行(改行なし)。`mutant` は、起きた mutant のうち1件の ID。
-pub fn changed_line(test: &str, change: &'static str, mutant: Option<&str>) -> String {
-    let line = ChangedLine {
-        line_type: "changed",
-        test,
-        change,
-        mutant,
-    };
-    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
-}
-
-/// 結果が変わったテスト1件の text の行。
-pub fn changed_text(test: &str, change: &'static str, mutant: Option<&str>) -> String {
-    match mutant {
-        Some(mutant) => format!("changed {test}: {change} (mutant {mutant})\n"),
-        None => format!("changed {test}: {change}\n"),
-    }
 }
 
 #[derive(Serialize)]
