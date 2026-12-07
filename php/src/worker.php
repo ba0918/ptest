@@ -554,9 +554,12 @@ final class Worker
             return;
         }
         self::$loading = false;
+        $error = error_get_last();
+        // メモリの上限で終わるなら空きが残っていないので、行と失敗を渡す間に、ワーカー自身が上限に達する。
+        // このワーカーはここで終わるので、上限を外す
+        ini_set('memory_limit', '-1');
         // fatal error でも `exit()` でも、そのテストファイルの読み込みの間に通った行は、読み込みの間に通った行
         self::sendLoadHits();
-        $error = error_get_last();
         if ($error === null || ($error['type'] & self::FATAL) === 0) {
             return;
         }
@@ -678,6 +681,7 @@ final class Worker
         }
         $left = Output::settle();
         if ($left !== null) {
+            self::sendLoadHits();
             self::$channel->send(['type' => 'load_failed', 'failure' => ['kind' => 'load', 'message' => $left]]);
             return;
         }
