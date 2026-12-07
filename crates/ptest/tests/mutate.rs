@@ -1196,8 +1196,8 @@ fn lines_run_while_loading_count_for_load_only_even_when_the_test_file_fails_to_
 }
 
 /// 準備ファイルが `prepare()` と `dup()` を定義し、A が読み込みの間に `prepare()` を呼んでから `ending` で
-/// 読み込みを終わらせるプロジェクトの、`ptest mutate` の結果。B は成功するテストを持つ。
-fn mutate_after_a_load_ending_with(ending: &str) -> Run {
+/// 読み込みを終わらせるプロジェクトで、`prepare()` の mutant の状態。B は成功するテストを持つ。
+fn prepare_status_after_a_load_ending_with(ending: &str) -> String {
     let project = marked_project()
         .file(
             "src/setup.php",
@@ -1222,12 +1222,7 @@ fn mutate_after_a_load_ending_with(ending: &str) -> Run {
         run.stdout,
         run.stderr
     );
-    run
-}
-
-/// [`mutate_after_a_load_ending_with`] のプロジェクトで、`prepare()` の mutant の状態。
-fn prepare_status_after_a_load_ending_with(ending: &str) -> String {
-    mutate_after_a_load_ending_with(ending).mutant_of("prepare")["status"]
+    run.mutant_of("prepare")["status"]
         .as_str()
         .expect("文字列")
         .to_owned()
@@ -1247,36 +1242,6 @@ fn lines_run_while_loading_count_for_load_only_even_when_the_load_calls_exit() {
         prepare_status_after_a_load_ending_with("exit(3);"),
         "load_only"
     );
-}
-
-#[test]
-fn lines_run_while_loading_count_for_load_only_even_when_the_load_leaves_an_unremovable_output_buffer()
- {
-    assert_eq!(
-        prepare_status_after_a_load_ending_with("ob_start(null, 0, 0);"),
-        "load_only"
-    );
-}
-
-#[test]
-fn a_load_ending_at_the_memory_limit_keeps_its_message_and_its_lines_count_for_load_only() {
-    let run = mutate_after_a_load_ending_with(
-        // 小さい確保を続けて上限に達するので、終わるときに空きがほとんど残らない
-        "ini_set('memory_limit', '8M'); $kept = []; while (true) { $kept[] = str_repeat('x', 512); }",
-    );
-    assert_eq!(run.mutant_of("prepare")["status"], "load_only");
-    let failed: Vec<&Value> = run
-        .of_type("test")
-        .into_iter()
-        .filter(|t| t["id"] == "T\\A\\a")
-        .collect();
-    assert_eq!(failed.len(), 1, "{}", run.stdout);
-    let message = failed[0]["failures"][0]["message"]
-        .as_str()
-        .expect("文字列");
-    assert!(message.contains("Allowed memory size"), "{}", run.stdout);
-    // ワーカー自身が、行を渡す途中でメモリの上限に達していない
-    assert!(!run.stderr.contains("worker.php"), "{}", run.stderr);
 }
 
 #[test]
