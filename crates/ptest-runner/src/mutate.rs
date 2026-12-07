@@ -1696,7 +1696,7 @@ impl ParentHooks for Restarter<'_, '_> {
         Ok(())
     }
 
-    fn load_hits(&self, _hits: Vec<u32>) {}
+    fn load_failed(&self, _file: usize, _worker: &mut Worker) {}
 
     fn isolated(
         &self,
@@ -2096,9 +2096,14 @@ impl ParentHooks for Recorder<'_, '_> {
         }
     }
 
-    fn load_hits(&self, hits: Vec<u32>) {
-        // 読み込みに失敗したファイルの読み込みの間(準備ファイルを含む)に通った行も、読み込みの間に通った行
-        self.load_hits.borrow_mut().extend(hits);
+    fn load_failed(&self, _file: usize, worker: &mut Worker) {
+        // 読み込みに失敗したファイルの読み込みの間(準備ファイルを含む)に通った行も、読み込みの間に通った行で
+        // ある。取れなければ(ワーカーが返事をしない)、その分は無いものとする。このワーカーはこの後使わない
+        worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
+        if let Ok(Reply::LoadHits { hits, .. }) = exchange(worker, &Command::LoadHits) {
+            self.load_hits.borrow_mut().extend(hits);
+        }
+        worker.set_deadline(None);
     }
 }
 
