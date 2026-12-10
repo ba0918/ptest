@@ -1349,6 +1349,25 @@ fn mutants_on_lines_no_test_passes_are_no_tests_and_keep_the_exit_code_zero() {
 }
 
 #[test]
+fn a_line_run_only_by_a_forked_child_of_a_test_is_not_recorded_for_the_test() {
+    // テストが自分で fork した子の中で通った行は、そのテストの通過の記録に入らない。子が記録を親と共有すると、
+    // `helper()` の mutant はこのテストに割り当てられ、テストが何も確かめないので survived になる
+    let project = source_project(
+        "helper",
+        "<?php\nfunction helper($n) {\n    return $n + 1;\n}\n",
+    )
+    .tests(
+        "Forks",
+        "#[Test]\nfunction forks(): void {\n    $pid = \\Ptest\\Internal\\fork();\n    if ($pid === 0) {\n        \\helper(1);\n        \\Ptest\\Internal\\exit_now(0);\n    }\n    \\Ptest\\Internal\\wait($pid);\n    assert_true(true);\n}\n",
+    );
+    let run = project.mutate(&["src/helper.php", "--workers", "1"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 1, "{}", run.stdout);
+    assert_eq!(mutants[0]["status"], "no_tests", "{}", run.stdout);
+}
+
+#[test]
 fn a_test_that_does_not_end_times_out_and_the_next_test_runs_in_a_new_parent() {
     let mark = |name: &str| {
         format!("file_put_contents(getenv('MARKS') . '/ran-{name}-' . getmypid(), '');")
