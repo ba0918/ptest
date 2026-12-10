@@ -81,17 +81,20 @@ command -v ptest   # 置いたものが出ること
    php -r 'echo PHP_VERSION, "\n";'
    ```
 
-3. プロジェクトの外の一時ディレクトリでビルドし、できたものだけをプロジェクトに置く。`cc` が無ければ、
-   利用者に伝えて止める。
+3. プロジェクトの外の一時ディレクトリでビルドし、テストを実行する php で読み込めたものだけをプロジェクトに
+   置く。`cc` が無ければ、利用者に伝えて止める。
 
    ```sh
    build="$(mktemp -d)"
    cc -shared -fPIC -O2 -DCOMPILE_DL_PTEST=1 -DZEND_COMPILE_DL_EXT=1 \
-     $("$PHP_CONFIG" --includes) -o "$build/ptest.so" "$PTEST_REPO/ext/ptest.c"
-   php -d "extension=$build/ptest.so" -r 'exit(extension_loaded("ptest") ? 0 : 1);' && echo 読み込める
-   mkdir -p "$PROJECT/.ptest/ext"
-   cp "$build/ptest.so" "$PROJECT/.ptest/ext/ptest.so"
+     $("$PHP_CONFIG" --includes) -o "$build/ptest.so" "$PTEST_REPO/ext/ptest.c" &&
+     php -d "extension=$build/ptest.so" -r 'exit(extension_loaded("ptest") ? 0 : 1);' &&
+     mkdir -p "$PROJECT/.ptest/ext" &&
+     cp "$build/ptest.so" "$PROJECT/.ptest/ext/ptest.so"
    ```
+
+   ビルドか読み込みの確認が失敗すると(終了コードが 0 でない)、`ptest.so` はプロジェクトに置かれない。
+   そのときは先に進まず、出たエラーを利用者に伝えて止める。
 
    `phpize`、`./configure`、`make` でもビルドできる(`ext/config.m4` がある)が、`autoconf` が要るので、
    ここでは `cc` で直接ビルドする。
