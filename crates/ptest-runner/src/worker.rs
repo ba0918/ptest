@@ -503,10 +503,14 @@ impl Worker {
         Ok(quit)
     }
 
-    /// ワーカーを止めて(止まるまで待ち)、置き場のファイルに残った通過記録のキーを返す。置き場がファイルに
-    /// 無いか、読めなければ空。ワーカーが返事をせずに終わった後に、それまでに通った行を取るのに使う。
+    /// ワーカーが終わるのを待ち(`retire` と同じく、一定時間で終わらなければ止め、その間の出力は渡さない)、
+    /// 置き場のファイルに残った通過記録のキーを返す。置き場がファイルに無いか、読めなければ空。ワーカーが
+    /// 返事をせずに終わった後に、それまでに通った行を取るのに使う。
     pub fn left_hits(&mut self) -> Vec<u32> {
-        self.process.kill();
+        self.process.stdout.lock().discard = true;
+        if self.process.wait_exit(&|| false).is_none() {
+            self.process.kill();
+        }
         let Some(bytes) = self
             .process
             .hits_file
