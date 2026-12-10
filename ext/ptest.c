@@ -1453,14 +1453,23 @@ static zend_string *ptest_map_hits(const char *path)
  * at the same address, so that the child never writes into the parent's file. It starts empty instead of as a copy
  * of the parent's: copying took about 0.75 ms per MB of records on every fork, and ptest clears the store before
  * each test anyway (the records of the parent's lines are the parent's, not the child's).
+ * When the remap fails, the child ends at once with 70 (the worker's code for "cannot continue"): going on would
+ * write into the parent's file, or fault if the old range is already gone.
  */
 static void ptest_hits_after_fork(void)
 {
+	static const char message[] = "ptest: a forked child cannot give the record store its own memory; it ends with 70\n";
+
 	if (!ptest_shared_base) {
 		return;
 	}
-	mmap(ptest_shared_base + ptest_shared_page, ptest_shared_length, PROT_READ | PROT_WRITE,
-		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+	if (mmap(ptest_shared_base + ptest_shared_page, ptest_shared_length, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+		ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+
+		(void) ignored;
+		_exit(70);
+	}
 }
 
 static bool ptest_hit_writes_installed;
