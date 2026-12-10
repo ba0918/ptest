@@ -71,8 +71,8 @@ command -v ptest   # 置いたものが出ること
    - `php` の実体と同じディレクトリの `php-config`(`dirname "$(readlink -f "$(command -v php)")"`)
    - `PATH` の `php-config`
    - どちらにも無ければ、利用者に聞く。nix の php は、`php-config` が別の出力(名前が `-dev` で終わる、
-     `/nix/store` の下のディレクトリの `bin/`)にある。Debian / Ubuntu の php は `php<版>-dev` のパッケージにある
-     (入れるには利用者の確認が要る)。
+     `/nix/store` の下のディレクトリの `bin/`)にある。OS のパッケージの php では、`php-config` が開発用の別の
+     パッケージに分かれていることがある。入れるかどうかは利用者が決める。
 2. その `php-config` が、テストを実行する php のものかを確かめる。2つの出力が同じでなければ、別の php の
    `php-config` なので使わない。
 
@@ -130,8 +130,10 @@ ptest run --coverage
    install -m 0755 "$PTEST_REPO/target/x86_64-unknown-linux-musl/release/ptest" "<コンテキスト>/.ptest/bin/ptest"
    ```
 
-   コンテキストの `.dockerignore` が `.ptest` を除いているなら、`!.ptest/bin/ptest` を足すか、別の置き場所を
-   利用者と決める。
+   コンテキストの `.dockerignore` が `.ptest` を除いているなら、コンテキストの中の別の置き場所を利用者と決め、
+   次の `COPY` の行のパスもそれに合わせる。
+   置いた本体はバージョン管理に入らないので、別の機械や CI でイメージをビルドするときも、この手順で置いてから
+   ビルドする。
 2. 利用者の Dockerfile の、テストを実行するステージに次の行を足す。
 
    ```dockerfile
@@ -157,8 +159,9 @@ ls -l "$PROJECT/.ptest/ext/ptest.so"
 - `<php のイメージ>` は、本体を入れた後の利用者のイメージを使う(テストを実行する php と同じ php にするため)。
   `PHP_IMAGE` には既定値を置いていないので(渡し忘れたときに別の php でビルドしないため)、docker が
   `InvalidDefaultArgInFrom` の warning を出す。値を渡していれば問題ない。
-- イメージのビルドの中で、`apt-get`(Debian 系)か `apk`(Alpine)で gcc を取ってくる。ネットワークに出るので、
-  実行する前に利用者に確認する。
+- イメージのビルドの中で、`apt-get` で gcc を取ってくる。ネットワークに出るので、実行する前に利用者に確認する。
+  確かめたのは Debian 系の公式の php イメージ(`php:8.5-cli`)だけである。`apt-get` の無いイメージ(Alpine など)
+  では、ビルドがエラーで止まるので、gcc と C のヘッダを入れる行を利用者と決めて書き換える。
 - プロジェクトをマウントせず `COPY` するイメージでは、`.ptest/ext/ptest.so` もコンテキストに入るように、
   拡張をビルドしてからイメージをビルドし直す。
 
@@ -177,7 +180,6 @@ ls -l "$PROJECT/.ptest/ext/ptest.so"
 docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app "<イメージ>" ptest run --coverage
 ```
 
-compose を使う利用者なら、`docker compose run --rm <サービス> ptest run --coverage` で同じことを確かめる。
 テストが実行され、終わりにカバレッジの集計が出れば完了である。
 
 ## うまくいかないとき

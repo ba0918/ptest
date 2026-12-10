@@ -8,10 +8,8 @@ FROM ${PHP_IMAGE} AS build
 USER root
 RUN if command -v apt-get >/dev/null; then \
         apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev; \
-    elif command -v apk >/dev/null; then \
-        apk add --no-cache gcc musl-dev; \
     else \
-        echo "apt-get も apk も無いイメージです。gcc を入れる手順を足してください" >&2; exit 1; \
+        echo "apt-get の無いイメージです。gcc と C のヘッダを入れる手順を足してください" >&2; exit 1; \
     fi
 COPY ptest.c php_ptest.h /ptest-ext/
 RUN cc -shared -fPIC -O2 -DCOMPILE_DL_PTEST=1 -DZEND_COMPILE_DL_EXT=1 \
