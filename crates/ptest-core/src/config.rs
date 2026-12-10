@@ -26,6 +26,8 @@ pub struct Config {
     pub php: String,
     /// 準備ファイル。`None` は準備ファイルなし。
     pub bootstrap: Option<PathBuf>,
+    /// `--coverage` の実行と `ptest mutate` で、ワーカーに読み込ませる ptest の拡張のファイル(書かれたまま)。
+    pub extension: Option<PathBuf>,
     pub workers: NonZeroUsize,
     pub timeout_secs: NonZeroU64,
     pub fail_on_warning: bool,
@@ -70,6 +72,7 @@ enum Key {
     Sources,
     Php,
     Bootstrap,
+    Extension,
     Workers,
     Timeout,
     FailOnWarning,
@@ -77,11 +80,12 @@ enum Key {
 }
 
 impl Key {
-    const ALL: [Key; 8] = [
+    const ALL: [Key; 9] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
         Key::Bootstrap,
+        Key::Extension,
         Key::Workers,
         Key::Timeout,
         Key::FailOnWarning,
@@ -94,6 +98,7 @@ impl Key {
             Key::Sources => "sources",
             Key::Php => "php",
             Key::Bootstrap => "bootstrap",
+            Key::Extension => "extension",
             Key::Workers => "workers",
             Key::Timeout => "timeout",
             Key::FailOnWarning => "fail_on_warning",
@@ -113,6 +118,7 @@ impl Config {
             sources: vec![PathBuf::from("src")],
             php: "php".to_owned(),
             bootstrap: None,
+            extension: None,
             workers: cpu_count,
             timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
             fail_on_warning: true,
@@ -121,17 +127,28 @@ impl Config {
     }
 }
 
-/// プロジェクトのルート `root` の設定を読む。`cpu_count` は `workers` の既定値。
-pub fn load(root: &Path, cpu_count: NonZeroUsize) -> Result<Config, Vec<Problem>> {
-    load_for(root, cpu_count, false)
+/// 設定を何に使うか。使い方によって、無いと誤りになるものが増える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// 計装しない(`ptest list` と、`--coverage` を付けない `ptest run`)。
+    Plain,
+    /// 計装するが、テストを実行しない(`ptest accept`)。`sources` のディレクトリが要る。
+    Instrument,
+    /// 計装したコードでテストを実行する(`--coverage` の実行と `ptest mutate`)。`sources` のディレクトリと、
+    /// `extension` を書いていればそのファイルが要る。
+    InstrumentedRun,
 }
 
-/// `load` と同じく読む。`coverage`(`--coverage` の実行)なら、`sources` のディレクトリが無いことも
-/// 設定の誤りにする。
+/// プロジェクトのルート `root` の設定を読む。`cpu_count` は `workers` の既定値。
+pub fn load(root: &Path, cpu_count: NonZeroUsize) -> Result<Config, Vec<Problem>> {
+    load_for(root, cpu_count, Purpose::Plain)
+}
+
+/// `load` と同じく読み、`purpose` に要るものが無いことも設定の誤りにする。
 pub fn load_for(
     root: &Path,
     cpu_count: NonZeroUsize,
-    coverage: bool,
+    purpose: Purpose,
 ) -> Result<Config, Vec<Problem>> {
     let config = Config::defaults(cpu_count);
     let path = root.join(CONFIG_FILE);
@@ -151,8 +168,11 @@ pub fn load_for(
         }
     };
     problems.extend(check_tests_dirs(root, &config, &written));
-    if coverage {
+    if purpose != Purpose::Plain {
         problems.extend(check_sources_dirs(root, &config, &written));
+    }
+    if purpose == Purpose::InstrumentedRun {
+        problems.extend(check_extension(root, &config, &written));
     }
     match &config.bootstrap {
         Some(bootstrap) => problems.extend(check_bootstrap(root, bootstrap, &written)),
@@ -199,6 +219,23 @@ fn check_sources_dirs(root: &Path, config: &Config, written: &Written) -> Vec<Pr
             Problem::new(ProblemKind::Config, message, written.location(Key::Sources))
         })
         .collect()
+}
+
+/// 設定ファイルに書かれた ptest の拡張のファイルがあるかを確かめる。
+fn check_extension(root: &Path, config: &Config, written: &Written) -> Option<Problem> {
+    let extension = config.extension.as_ref()?;
+    if root.join(extension).is_file() {
+        return None;
+    }
+    let message = format!(
+        "ptest の拡張のファイル {} がありません。ext/ をビルドした ptest.so を置くか、{CONFIG_FILE} の extension を直してください。",
+        extension.display()
+    );
+    Some(Problem::new(
+        ProblemKind::Config,
+        message,
+        written.location(Key::Extension),
+    ))
 }
 
 /// 設定ファイルに書かれた準備ファイルがあるかを確かめる。
@@ -292,6 +329,9 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         Key::Bootstrap => {
             config.bootstrap = Some(PathBuf::from(string(value).ok_or("文字列")?));
         }
+        Key::Extension => {
+            config.extension = Some(PathBuf::from(string(value).ok_or("文字列")?));
+        }
         Key::Workers => {
             config.workers = positive_integer(value)
                 .and_then(|n| usize::try_from(n).ok())
@@ -379,6 +419,7 @@ mod tests {
                 sources: vec![PathBuf::from("src")],
                 php: "php".to_owned(),
                 bootstrap: None,
+                extension: None,
                 workers: CPUS,
                 timeout_secs: NonZeroU64::new(60).unwrap(),
                 fail_on_warning: true,
