@@ -1404,6 +1404,8 @@ static char *ptest_shared_base;
 static size_t ptest_shared_page;
 static size_t ptest_shared_length;
 static zend_string *ptest_shared_hits;
+/* The property's own slot, which ptest_assign_hit writes through: any other zval holding the store is a copy. */
+static zval *ptest_shared_slot;
 
 static zend_string *ptest_map_hits(const char *path)
 {
@@ -1481,9 +1483,10 @@ static int ptest_assign_hit(zend_execute_data *execute_data)
 		|| !(opline->op2_type & (IS_CONST | IS_CV)) || (opline + 1)->op1_type != IS_CONST) {
 		goto other;
 	}
-	/* The property, as the fetch of a static property for writing leaves it. */
+	/* The property itself, as the fetch of a static property for writing leaves it: an element or a property of
+	 * the user's holding the store is a copy, which php separates as before. */
 	container = EX_VAR(opline->op1.var);
-	if (Z_TYPE_P(container) != IS_INDIRECT) {
+	if (Z_TYPE_P(container) != IS_INDIRECT || Z_INDIRECT_P(container) != ptest_shared_slot) {
 		goto other;
 	}
 	container = Z_INDIRECT_P(container);
@@ -1557,6 +1560,14 @@ static PHP_RINIT_FUNCTION(ptest)
 	ZVAL_STR(&value, hits);
 	zend_update_static_property(ptest_coverage_ce, "hits", sizeof("hits") - 1, &value);
 	zval_ptr_dtor(&value);
+	ptest_shared_slot = NULL;
+	if (hits == ptest_shared_hits) {
+		zend_string *name = zend_string_init("hits", sizeof("hits") - 1, 0);
+
+		/* The class's static properties live until the request ends, so the slot stays where it is. */
+		ptest_shared_slot = zend_std_get_static_property(ptest_coverage_ce, name, BP_VAR_R);
+		zend_string_release(name);
+	}
 	return SUCCESS;
 }
 
