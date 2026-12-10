@@ -1253,9 +1253,9 @@ fn lines_run_while_loading_count_for_load_only_when_the_load_exceeds_the_timeout
 
 #[test]
 fn lines_run_while_loading_count_for_load_only_when_the_worker_crashes_while_loading() {
-    // php の終了処理を通らずに終わる(SIGSEGV と同じく、shutdown 関数もデストラクタも動かない)。SIGKILL に
-    // するのは、コアダンプを作らないため
-    assert_load_only_after_the_load_ends_with("posix_kill(getmypid(), SIGKILL);", "");
+    // php の終了処理を通らずに終わる(SIGSEGV と同じく、shutdown 関数もデストラクタも動かない)。ptest の拡張の
+    // _exit() で終わらせるのは、コアダンプを作らず、ptest mutate が頼らない posix 拡張を使わないため
+    assert_load_only_after_the_load_ends_with("\\Ptest\\Internal\\exit_now(1);", "");
 }
 
 #[test]
