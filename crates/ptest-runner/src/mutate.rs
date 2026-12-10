@@ -792,7 +792,7 @@ fn restart_cold(
 fn started_or_abort(shared: &Shared<'_>, number: usize, files: &[usize]) -> Option<Loaded> {
     match start_loaded(shared, number, files)? {
         Ok(loaded) => Some(loaded),
-        Err(failure) => {
+        Err(Unloadable { failure, .. }) => {
             shared.abort(internal(format!(
                 "通過記録を取る実行で読み込めたテストファイルを、起動した php ワーカー {number} が読み込めませんでした: {}",
                 bytes_text(&failure.message)
@@ -1028,7 +1028,7 @@ fn start_loaded(
     shared: &Shared<'_>,
     number: usize,
     files: &[usize],
-) -> Option<Result<Loaded, Failure>> {
+) -> Option<Result<Loaded, Unloadable>> {
     let config = shared.options.config;
     let abandon = || shared.stopping();
     let mut worker = match Worker::start_on(&shared.listener, &shared.worker, number, &abandon) {
@@ -1112,26 +1112,38 @@ fn start_loaded(
                 return None;
             }
             Ok(Reply::LoadFailed { failure, fatal, .. }) => {
-                worker.kill();
-                return Some(Err(load_failure(&shared.paths, failure, fatal)));
+                // fatal error のワーカーは、終わるまで(shutdown 関数の間も)通過記録を書く
+                if !fatal {
+                    worker.kill();
+                }
+                return Some(Err(Unloadable {
+                    failure: load_failure(&shared.paths, failure, fatal),
+                    hits: worker.left_hits(),
+                }));
             }
             Err(WorkerError::Exited { status, .. }) => {
-                return Some(Err(simple_failure(
-                    FailureKind::Load,
-                    format!(
-                        "テストファイルの読み込み中に、php ワーカーが終わりました({})",
-                        status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
+                return Some(Err(Unloadable {
+                    failure: simple_failure(
+                        FailureKind::Load,
+                        format!(
+                            "テストファイルの読み込み中に、php ワーカーが終わりました({})",
+                            status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
+                        ),
                     ),
-                )));
+                    hits: worker.left_hits(),
+                }));
             }
             Err(WorkerError::TimedOut) => {
-                return Some(Err(simple_failure(
-                    FailureKind::Load,
-                    format!(
-                        "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
-                        duration_text(timeout)
+                return Some(Err(Unloadable {
+                    failure: simple_failure(
+                        FailureKind::Load,
+                        format!(
+                            "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
+                            duration_text(timeout)
+                        ),
                     ),
-                )));
+                    hits: worker.left_hits(),
+                }));
             }
             Ok(reply) => {
                 shared.abort(internal(format!(
@@ -1151,6 +1163,13 @@ fn start_loaded(
     // テストを実行していない親は、読み込みの後が、最初の子を fork する直前である
     let connected = connected_now(shared, before, &mut worker)?;
     Some(Ok(Loaded { worker, connected }))
+}
+
+/// [`start_loaded`] の親が読み込めなかったテストファイルの、読み込みの失敗。
+struct Unloadable {
+    failure: Failure,
+    /// その親で、準備ファイルとテストファイルの読み込みの間に通った行(拡張が置き場にしたファイルに残ったもの)。
+    hits: Vec<u32>,
 }
 
 /// テストを実行せずに読み込んだ親。
@@ -2036,8 +2055,9 @@ impl ParentHooks for Recorder<'_, '_> {
                 None => return Err(StopReason::Requested),
                 Some(Ok(worker)) => entry.insert(worker),
                 // そのプロセスでだけ読み込めなかったら、その `#[Isolated]` のテスト(全ての組)だけを、
-                // 読み込みの失敗にする
-                Some(Err(failure)) => {
+                // 読み込みの失敗にする。その読み込みの間に通った行も、読み込みの間に通った行である
+                Some(Err(Unloadable { failure, hits })) => {
+                    self.load_hits.borrow_mut().extend(hits);
                     let cases: Vec<Option<usize>> = match &request.cases {
                         CasesRequest::Listed { selected, .. } => {
                             selected.iter().copied().map(Some).collect()

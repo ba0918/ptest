@@ -1259,6 +1259,35 @@ fn lines_run_while_loading_count_for_load_only_when_the_worker_crashes_while_loa
 }
 
 #[test]
+fn lines_run_while_loading_count_for_load_only_when_only_the_load_for_isolated_tests_ends() {
+    // テストファイルは、読み込みの間にロックを取る。`#[Isolated]` のテストのために別のプロセスがこのファイルを
+    // 読み込むときは、先に読み込んだワーカーがロックを持っているので取れず、`prepare()` を呼んで終わる
+    let project = marked_project()
+        .file(
+            "src/setup.php",
+            "<?php\nfunction prepare($n) {\n    return $n + 1;\n}\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/setup.php';\n",
+        )
+        .tests(
+            "B",
+            "$GLOBALS['lock'] = fopen(getenv('MARKS') . '/lock', 'c');\nif (!flock($GLOBALS['lock'], LOCK_EX | LOCK_NB)) {\n    \\prepare(1);\n    exit(3);\n}\n#[Test]\nfunction b(): void { assert_true(true); }\n#[Test]\n#[Isolated]\nfunction alone(): void { assert_true(true); }\n",
+        );
+    let run = project.mutate(&["src/setup.php", "--workers", "1"]);
+    assert_eq!(
+        run.mutant_of("prepare")["status"],
+        "load_only",
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.failed_tests(), vec!["T\\B\\alone".to_owned()]);
+}
+
+#[test]
 fn a_test_that_backs_up_every_static_property_passes_as_in_ptest_run() {
     // 静的プロパティを退避して戻すテストやライブラリと同じく、宣言された全てのクラスの静的プロパティを
     // 写し取り、`sources` のコードを通ってから手放す
