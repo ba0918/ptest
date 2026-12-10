@@ -61,6 +61,10 @@ pub struct CoverageProcess {
     pub settings: Vec<OsString>,
     /// 通過記録の置き場の長さ(拡張に `ptest.records` で渡したもの)。
     pub records: u32,
+    /// 通過記録の置き場をファイルに置かせるときの、そのファイルを作るディレクトリ(プロジェクトのルートからの
+    /// 相対パス)。ワーカーが返事をせずに終わった後も、本体が通過記録を読めるようにする(`ptest mutate`)。
+    /// ワーカーを起動するたびに、そのワーカーだけのファイルを、拡張に `ptest.hits_file` で渡す。
+    pub hits_dir: Option<String>,
     /// 拡張が差し替えなかったことの、実行全体の知らせ。
     pub reports: Reports,
 }
@@ -161,6 +165,8 @@ pub struct Worker {
 struct Process {
     /// `PTEST_WORKER` の値。
     number: usize,
+    /// 拡張が通過記録の置き場を置くファイル(`CoverageProcess::hits_dir`)。プロセスと一緒に消す。
+    hits_file: Option<PathBuf>,
     child: Child,
     tail: Arc<Mutex<Vec<u8>>>,
     /// 標準エラー出力を読むスレッド。
@@ -205,7 +211,12 @@ impl Worker {
         let nonce = new_token();
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう
         let expected = listener.expect(token.clone().into_bytes());
-        let mut command = Process::command(config);
+        let hits_file = config
+            .coverage
+            .as_ref()
+            .and_then(|c| c.hits_dir.as_deref())
+            .map(|dir| format!("{dir}/{}", new_token()));
+        let mut command = Process::command(config, hits_file.as_deref());
         let mut child = command
             .env("PTEST_WORKER", number.to_string())
             .env("PTEST_CONNECT", listener.address().to_string())
@@ -250,6 +261,7 @@ impl Worker {
         });
         let mut process = Process {
             number,
+            hits_file: hits_file.map(|file| config.root.join(file)),
             child,
             tail,
             forwarders,
@@ -489,6 +501,30 @@ impl Worker {
         }
         self.process.read_rest();
         Ok(quit)
+    }
+
+    /// ワーカーが終わるのを待ち(`retire` と同じく、一定時間で終わらなければ止め、その間の出力は渡さない)、
+    /// 置き場のファイルに残った通過記録のキーを返す。置き場がファイルに無いか、読めなければ空。ワーカーが
+    /// 返事をせずに終わった後に、それまでに通った行を取るのに使う。
+    pub fn left_hits(&mut self) -> Vec<u32> {
+        self.process.stdout.lock().discard = true;
+        if self.process.wait_exit(&|| false).is_none() {
+            self.process.kill();
+        }
+        let Some(bytes) = self
+            .process
+            .hits_file
+            .as_ref()
+            .and_then(|file| std::fs::read(file).ok())
+        else {
+            return Vec::new();
+        };
+        bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte != 0)
+            .filter_map(|(key, _)| u32::try_from(key).ok())
+            .collect()
     }
 
     /// ワーカーを止める。止まるまで待つ。
@@ -823,16 +859,20 @@ pub(crate) fn php_command(
 }
 
 impl Process {
-    fn command(config: &WorkerConfig) -> ProcessCommand {
-        let settings = config
+    fn command(config: &WorkerConfig, hits_file: Option<&str>) -> ProcessCommand {
+        let mut settings = config
             .coverage
             .as_ref()
-            .map_or(&[][..], |c| c.settings.as_slice());
+            .map_or_else(Vec::new, |c| c.settings.clone());
+        // 値はトークンだけを名前にした、ルートからの相対パスで、ini として読まれても形が変わらない
+        if let Some(file) = hits_file {
+            settings.push(OsString::from(format!("ptest.hits_file={file}")));
+        }
         let mut command = php_command(
             &config.php,
             &config.root,
             config.xdebug_mode.as_deref(),
-            settings,
+            &settings,
         );
         command
             .arg(config.library.join(WORKER))
@@ -1216,6 +1256,9 @@ impl Drop for Process {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
             self.kill();
+        }
+        if let Some(file) = &self.hits_file {
+            let _ignored = std::fs::remove_file(file);
         }
     }
 }

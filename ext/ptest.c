@@ -33,6 +33,8 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -74,10 +76,15 @@ static zend_class_entry *ptest_coverage_ce;
 static zend_op_array *(*ptest_next_compile_file)(zend_file_handle *file_handle, int type);
 static zend_result (*ptest_next_stream_open)(zend_file_handle *handle);
 
+static void ptest_hits_after_fork(void);
+static void ptest_install_hit_writes(void);
+static void ptest_remove_hit_writes(void);
+
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.map", "", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.records", "0", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.mutate", "0", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("ptest.hits_file", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptest_entry_free(zval *zv)
@@ -1307,6 +1314,7 @@ static bool ptest_config_bool(const char *name, bool fallback)
 static PHP_MINIT_FUNCTION(ptest)
 {
 	const char *map;
+	const char *hits_file;
 
 	(void) type;
 	REGISTER_INI_ENTRIES();
@@ -1341,6 +1349,11 @@ static PHP_MINIT_FUNCTION(ptest)
 		return FAILURE;
 	}
 	ptest_register_coverage_class();
+	pthread_atfork(NULL, NULL, ptest_hits_after_fork);
+	hits_file = INI_STR("ptest.hits_file");
+	if (hits_file && *hits_file) {
+		ptest_install_hit_writes();
+	}
 	if (INI_INT("ptest.mutate")) {
 		ptest_install_operators();
 	}
@@ -1366,6 +1379,7 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 		zend_stream_open_function = ptest_next_stream_open;
 	}
 	ptest_remove_operators();
+	ptest_remove_hit_writes();
 	if (ptest_map_ready) {
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
@@ -1375,12 +1389,167 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 }
 
 /*
+ * The record store in a file (ptest.hits_file), so that ptest reads the lines a worker ran after the worker ended
+ * without answering (a fatal error, exit(), killed at the timeout, a crash). The mapping is one anonymous page
+ * followed by the file: the string's header ends at the page's end, and its bytes, the records, are the file
+ * from offset 0. NULL while the store is php's own memory.
+ *
+ * php must never free the store, which is not its memory, nor copy it away from the property when the string is
+ * shared (a test backing up every static property shares it): instrumented code would then write into the copy,
+ * which is not in the file. So the extension holds a reference to the store that it never releases, and writes
+ * through the property into the store in place whoever else holds it (ptest_assign_hit). The mapping stays until
+ * the process ends.
+ */
+static char *ptest_shared_base;
+static size_t ptest_shared_page;
+static size_t ptest_shared_length;
+static zend_string *ptest_shared_hits;
+/* The property's own slot, which ptest_assign_hit writes through: any other zval holding the store is a copy. */
+static zval *ptest_shared_slot;
+
+static zend_string *ptest_map_hits(const char *path)
+{
+	size_t page = (size_t) sysconf(_SC_PAGESIZE);
+	size_t size = (size_t) ptest_records + 1;
+	size_t length = (size + page - 1) / page * page;
+	char *base;
+	zend_string *hits;
+	int fd;
+
+	fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		return NULL;
+	}
+	if (ftruncate(fd, (off_t) size) != 0) {
+		close(fd);
+		return NULL;
+	}
+	base = mmap(NULL, page + length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (base == MAP_FAILED) {
+		close(fd);
+		return NULL;
+	}
+	if (mmap(base + page, length, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
+		munmap(base, page + length);
+		close(fd);
+		return NULL;
+	}
+	close(fd);
+	hits = (zend_string *) (base + page - XtOffsetOf(zend_string, val));
+	/* The property's reference and the extension's. */
+	GC_SET_REFCOUNT(hits, 2);
+	GC_TYPE_INFO(hits) = GC_STRING;
+	ZSTR_H(hits) = 0;
+	ZSTR_LEN(hits) = (size_t) ptest_records;
+	ptest_shared_base = base;
+	ptest_shared_page = page;
+	ptest_shared_length = length;
+	ptest_shared_hits = hits;
+	return hits;
+}
+
+/*
+ * In a forked child (ptest's own fork and the tests' pcntl_fork() alike), the store becomes the child's own memory
+ * at the same address, so that the child never writes into the parent's file. It starts empty instead of as a copy
+ * of the parent's: copying took about 0.75 ms per MB of records on every fork, and ptest clears the store before
+ * each test anyway (the records of the parent's lines are the parent's, not the child's).
+ * When the remap fails, the child ends at once with 70 (the worker's code for "cannot continue"): going on would
+ * write into the parent's file, or fault if the old range is already gone.
+ */
+static void ptest_hits_after_fork(void)
+{
+	static const char message[] = "ptest: a forked child cannot give the record store its own memory; it ends with 70\n";
+
+	if (!ptest_shared_base) {
+		return;
+	}
+	if (mmap(ptest_shared_base + ptest_shared_page, ptest_shared_length, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+		ssize_t ignored = write(STDERR_FILENO, message, sizeof(message) - 1);
+
+		(void) ignored;
+		_exit(70);
+	}
+}
+
+static bool ptest_hit_writes_installed;
+static user_opcode_handler_t ptest_previous_assign_dim;
+
+/*
+ * Writes a record into the store in place: `Coverage::$hits[key] = 1` of instrumented code, and `= "\0"` of ptest's
+ * PHP library clearing it, with the key a constant or a variable holding an integer within the store. php would
+ * copy the store first, as it always holds the extension's reference too. Anything else goes to php as before.
+ */
+static int ptest_assign_hit(zend_execute_data *execute_data)
+{
+	const zend_op *opline = EX(opline);
+	zval *container;
+	zval *key;
+	zval *value;
+	char byte;
+
+	if (opline->op1_type != IS_VAR || opline->result_type != IS_UNUSED
+		|| !(opline->op2_type & (IS_CONST | IS_CV)) || (opline + 1)->op1_type != IS_CONST) {
+		goto other;
+	}
+	/* The property itself, as the fetch of a static property for writing leaves it: an element or a property of
+	 * the user's holding the store is a copy, which php separates as before. */
+	container = EX_VAR(opline->op1.var);
+	if (Z_TYPE_P(container) != IS_INDIRECT || Z_INDIRECT_P(container) != ptest_shared_slot) {
+		goto other;
+	}
+	container = Z_INDIRECT_P(container);
+	ZVAL_DEREF(container);
+	if (Z_TYPE_P(container) != IS_STRING || Z_STR_P(container) != ptest_shared_hits) {
+		goto other;
+	}
+	key = opline->op2_type == IS_CONST ? RT_CONSTANT(opline, opline->op2) : EX_VAR(opline->op2.var);
+	ZVAL_DEREF(key);
+	if (Z_TYPE_P(key) != IS_LONG || Z_LVAL_P(key) < 0 || (zend_ulong) Z_LVAL_P(key) >= ZSTR_LEN(ptest_shared_hits)) {
+		goto other;
+	}
+	value = RT_CONSTANT(opline + 1, (opline + 1)->op1);
+	if (Z_TYPE_P(value) == IS_LONG && Z_LVAL_P(value) >= 0 && Z_LVAL_P(value) <= 9) {
+		byte = (char) ('0' + Z_LVAL_P(value));
+	} else if (Z_TYPE_P(value) == IS_STRING && Z_STRLEN_P(value) == 1) {
+		byte = Z_STRVAL_P(value)[0];
+	} else {
+		goto other;
+	}
+	ZSTR_VAL(ptest_shared_hits)[Z_LVAL_P(key)] = byte;
+	zend_string_forget_hash_val(ptest_shared_hits);
+	/* Past the OP_DATA that carries the value. */
+	EX(opline) = opline + 2;
+	return ZEND_USER_OPCODE_CONTINUE;
+other:
+	return ptest_previous_assign_dim ? ptest_previous_assign_dim(execute_data) : ZEND_USER_OPCODE_DISPATCH;
+}
+
+static void ptest_install_hit_writes(void)
+{
+	ptest_previous_assign_dim = zend_get_user_opcode_handler(ZEND_ASSIGN_DIM);
+	zend_set_user_opcode_handler(ZEND_ASSIGN_DIM, ptest_assign_hit);
+	ptest_hit_writes_installed = true;
+}
+
+/* Only when still ours, as ptest_remove_operators. */
+static void ptest_remove_hit_writes(void)
+{
+	if (ptest_hit_writes_installed && zend_get_user_opcode_handler(ZEND_ASSIGN_DIM) == ptest_assign_hit) {
+		zend_set_user_opcode_handler(ZEND_ASSIGN_DIM, ptest_previous_assign_dim);
+	}
+	ptest_hit_writes_installed = false;
+}
+
+/*
  * The record store exists before any PHP file runs, the user's auto_prepend_file included. It is a string of
  * NUL bytes allocated once, so that instrumented code writing "1" at an offset does not grow php's memory.
+ * When the file cannot be mapped, the store is php's memory and ptest gets only the lines the worker sends.
  */
 static PHP_RINIT_FUNCTION(ptest)
 {
-	zend_string *hits;
+	zend_string *hits = NULL;
+	const char *path;
 	zval value;
 
 	(void) type;
@@ -1389,11 +1558,25 @@ static PHP_RINIT_FUNCTION(ptest)
 		return SUCCESS;
 	}
 	ptest_compiling = NULL;
-	hits = zend_string_alloc((size_t) ptest_records, 0);
-	memset(ZSTR_VAL(hits), 0, (size_t) ptest_records + 1);
+	path = INI_STR("ptest.hits_file");
+	if (path && *path) {
+		hits = ptest_map_hits(path);
+	}
+	if (!hits) {
+		hits = zend_string_alloc((size_t) ptest_records, 0);
+		memset(ZSTR_VAL(hits), 0, (size_t) ptest_records + 1);
+	}
 	ZVAL_STR(&value, hits);
 	zend_update_static_property(ptest_coverage_ce, "hits", sizeof("hits") - 1, &value);
 	zval_ptr_dtor(&value);
+	ptest_shared_slot = NULL;
+	if (hits == ptest_shared_hits) {
+		zend_string *name = zend_string_init("hits", sizeof("hits") - 1, 0);
+
+		/* The class's static properties live until the request ends, so the slot stays where it is. */
+		ptest_shared_slot = zend_std_get_static_property(ptest_coverage_ce, name, BP_VAR_R);
+		zend_string_release(name);
+	}
 	return SUCCESS;
 }
 

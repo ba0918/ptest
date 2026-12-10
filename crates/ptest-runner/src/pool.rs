@@ -477,6 +477,9 @@ pub trait ParentHooks {
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason>;
     /// テストファイル `file` の読み込みに失敗し、まだ返事のできるワーカーを終わらせる前に行う。
     fn load_failed(&self, file: usize, worker: &mut Worker);
+    /// テストファイル `file` の読み込みが、ワーカーが返事をしないまま終わった(fatal error、`exit()`、
+    /// 上限時間、異常終了、読めない返事)後に行う。ワーカーは、もう使わない。
+    fn load_ended(&self, file: usize, worker: &mut Worker);
     /// `#[Isolated]` のテスト関数(ファイル `file` のテスト `test`)を、ワーカーの外で実行する。その間、ワーカー
     /// は何もしない。返したもの(組の一覧と結果)を、起きた順に呼び出し側に渡す。続けられなければ、その理由。
     fn isolated(
@@ -1203,6 +1206,11 @@ impl Driver<'_> {
                         parent.load_failed(file, &mut current.worker);
                     }
                     current.worker.read_outside();
+                    if let Some(parent) = self.parent
+                        && fatal
+                    {
+                        parent.load_ended(file, &mut current.worker);
+                    }
                     let deferred = current.worker.deferred();
                     current.worker.retire();
                     return Ok(Loaded::Failed(Unloaded {
@@ -1212,6 +1220,9 @@ impl Driver<'_> {
                 }
                 Err(WorkerError::Exited { status, .. }) if !self.stopping() => {
                     self.release();
+                    if let Some(parent) = self.parent {
+                        parent.load_ended(file, &mut current.worker);
+                    }
                     return Ok(Loaded::Failed(Unloaded {
                         failure: failure(
                             FailureKind::Load,
@@ -1225,6 +1236,9 @@ impl Driver<'_> {
                 }
                 Err(WorkerError::Unreadable { .. }) if !self.stopping() => {
                     self.release();
+                    if let Some(parent) = self.parent {
+                        parent.load_ended(file, &mut current.worker);
+                    }
                     return Ok(Loaded::Failed(Unloaded {
                         failure: failure(
                             FailureKind::Load,
@@ -1236,6 +1250,9 @@ impl Driver<'_> {
                 }
                 Err(WorkerError::TimedOut) if !self.stopping() => {
                     self.release();
+                    if let Some(parent) = self.parent {
+                        parent.load_ended(file, &mut current.worker);
+                    }
                     return Ok(Loaded::Failed(Unloaded {
                         failure: failure(
                             FailureKind::Load,

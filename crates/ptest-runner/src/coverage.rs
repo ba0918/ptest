@@ -322,6 +322,9 @@ fn unavailable_message(report: &[u8]) -> Vec<u8> {
 /// `php -l` の1回の起動で確かめるファイルの数の上限(コマンドラインの長さに収めるため)。
 const LINT_BATCH: usize = 500;
 
+/// `ptest mutate` のワーカーごとの通過記録の置き場のファイルを置く、計装済みコードのディレクトリの中の名前。
+const HITS_DIR: &str = "hits";
+
 /// 通過記録の置き場の長さの上限(ptest の拡張が受け付ける `ptest.records` の最大値)。
 const MAX_RECORDS: u64 = i32::MAX as u64;
 
@@ -427,14 +430,21 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     // 値に入れない。ワーカーはプロジェクトのルートで起動するので、ルートからの相対パスで渡す
     settings.push(OsString::from(format!("ptest.map={PTEST_DIR}/{name}/map")));
     settings.push(OsString::from(format!("ptest.records={records}")));
+    let mut hits_dir = None;
     if setup.mutate {
         settings.push(OsString::from("ptest.mutate=1"));
+        // 読み込みが返事をせずに終わったワーカー(fatal error、`exit()`、上限時間、異常終了)の、読み込みの間に
+        // 通った行を、本体が読むため
+        let hits = dir.join(HITS_DIR);
+        fs::create_dir_all(&hits).map_err(|e| unwritable(&hits, e))?;
+        hits_dir = Some(format!("{PTEST_DIR}/{name}/{HITS_DIR}"));
     }
     Ok(Prepared {
         process: CoverageProcess {
             settings,
             records,
             reports: Reports::default(),
+            hits_dir,
         },
         keys: KeyMap::new(setup.plan, &left_out),
         left_out: left_out
