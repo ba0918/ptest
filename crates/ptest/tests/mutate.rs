@@ -1259,6 +1259,30 @@ fn lines_run_while_loading_count_for_load_only_when_the_worker_crashes_while_loa
 }
 
 #[test]
+fn a_test_that_backs_up_every_static_property_passes_as_in_ptest_run() {
+    // 静的プロパティを退避して戻すテストやライブラリと同じく、宣言された全てのクラスの静的プロパティを
+    // 写し取り、`sources` のコードを通ってから手放す
+    let project = marked_project()
+        .file(
+            "src/setup.php",
+            "<?php\nfunction prepare($n) {\n    return $n + 1;\n}\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/setup.php';\n",
+        )
+        .tests(
+            "A",
+            "#[Test]\nfunction a(): void {\n    $backup = [];\n    foreach (get_declared_classes() as $class) {\n        $backup[$class] = (new \\ReflectionClass($class))->getStaticProperties();\n    }\n    assert_eq(2, \\prepare(1));\n    unset($backup);\n    assert_eq(3, \\prepare(2));\n}\n",
+        );
+    let run = project.command(&["run", "--format", "jsonl"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let run = project.mutate(&["src/setup.php", "--workers", "1"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["killed"], 1, "{}", run.stdout);
+}
+
+#[test]
 fn a_mutant_whose_line_only_failed_tests_pass_is_excluded_tests_even_if_also_run_while_loading() {
     let project = marked_project()
         .file(

@@ -77,6 +77,8 @@ static zend_op_array *(*ptest_next_compile_file)(zend_file_handle *file_handle, 
 static zend_result (*ptest_next_stream_open)(zend_file_handle *handle);
 
 static void ptest_hits_after_fork(void);
+static void ptest_install_hit_writes(void);
+static void ptest_remove_hit_writes(void);
 
 PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.map", "", PHP_INI_SYSTEM, NULL)
@@ -1312,6 +1314,7 @@ static bool ptest_config_bool(const char *name, bool fallback)
 static PHP_MINIT_FUNCTION(ptest)
 {
 	const char *map;
+	const char *hits_file;
 
 	(void) type;
 	REGISTER_INI_ENTRIES();
@@ -1347,6 +1350,10 @@ static PHP_MINIT_FUNCTION(ptest)
 	}
 	ptest_register_coverage_class();
 	pthread_atfork(NULL, NULL, ptest_hits_after_fork);
+	hits_file = INI_STR("ptest.hits_file");
+	if (hits_file && *hits_file) {
+		ptest_install_hit_writes();
+	}
 	if (INI_INT("ptest.mutate")) {
 		ptest_install_operators();
 	}
@@ -1372,6 +1379,7 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 		zend_stream_open_function = ptest_next_stream_open;
 	}
 	ptest_remove_operators();
+	ptest_remove_hit_writes();
 	if (ptest_map_ready) {
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
@@ -1385,6 +1393,12 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
  * without answering (a fatal error, exit(), killed at the timeout, a crash). The mapping is one anonymous page
  * followed by the file: the string's header ends at the page's end, and its bytes, the records, are the file
  * from offset 0. NULL while the store is php's own memory.
+ *
+ * php must never free the store, which is not its memory, nor copy it away from the property when the string is
+ * shared (a test backing up every static property shares it): instrumented code would then write into the copy,
+ * which is not in the file. So the extension holds a reference to the store that it never releases, and writes
+ * through the property into the store in place whoever else holds it (ptest_assign_hit). The mapping stays until
+ * the process ends.
  */
 static char *ptest_shared_base;
 static size_t ptest_shared_page;
@@ -1420,7 +1434,8 @@ static zend_string *ptest_map_hits(const char *path)
 	}
 	close(fd);
 	hits = (zend_string *) (base + page - XtOffsetOf(zend_string, val));
-	GC_SET_REFCOUNT(hits, 1);
+	/* The property's reference and the extension's. */
+	GC_SET_REFCOUNT(hits, 2);
 	GC_TYPE_INFO(hits) = GC_STRING;
 	ZSTR_H(hits) = 0;
 	ZSTR_LEN(hits) = (size_t) ptest_records;
@@ -1444,6 +1459,74 @@ static void ptest_hits_after_fork(void)
 	}
 	mmap(ptest_shared_base + ptest_shared_page, ptest_shared_length, PROT_READ | PROT_WRITE,
 		MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+}
+
+static bool ptest_hit_writes_installed;
+static user_opcode_handler_t ptest_previous_assign_dim;
+
+/*
+ * Writes a record into the store in place: `Coverage::$hits[key] = 1` of instrumented code, and `= "\0"` of ptest's
+ * PHP library clearing it, with the key a constant or a variable holding an integer within the store. php would
+ * copy the store first, as it always holds the extension's reference too. Anything else goes to php as before.
+ */
+static int ptest_assign_hit(zend_execute_data *execute_data)
+{
+	const zend_op *opline = EX(opline);
+	zval *container;
+	zval *key;
+	zval *value;
+	char byte;
+
+	if (opline->op1_type != IS_VAR || opline->result_type != IS_UNUSED
+		|| !(opline->op2_type & (IS_CONST | IS_CV)) || (opline + 1)->op1_type != IS_CONST) {
+		goto other;
+	}
+	/* The property, as the fetch of a static property for writing leaves it. */
+	container = EX_VAR(opline->op1.var);
+	if (Z_TYPE_P(container) != IS_INDIRECT) {
+		goto other;
+	}
+	container = Z_INDIRECT_P(container);
+	ZVAL_DEREF(container);
+	if (Z_TYPE_P(container) != IS_STRING || Z_STR_P(container) != ptest_shared_hits) {
+		goto other;
+	}
+	key = opline->op2_type == IS_CONST ? RT_CONSTANT(opline, opline->op2) : EX_VAR(opline->op2.var);
+	ZVAL_DEREF(key);
+	if (Z_TYPE_P(key) != IS_LONG || Z_LVAL_P(key) < 0 || (zend_ulong) Z_LVAL_P(key) >= ZSTR_LEN(ptest_shared_hits)) {
+		goto other;
+	}
+	value = RT_CONSTANT(opline + 1, (opline + 1)->op1);
+	if (Z_TYPE_P(value) == IS_LONG && Z_LVAL_P(value) >= 0 && Z_LVAL_P(value) <= 9) {
+		byte = (char) ('0' + Z_LVAL_P(value));
+	} else if (Z_TYPE_P(value) == IS_STRING && Z_STRLEN_P(value) == 1) {
+		byte = Z_STRVAL_P(value)[0];
+	} else {
+		goto other;
+	}
+	ZSTR_VAL(ptest_shared_hits)[Z_LVAL_P(key)] = byte;
+	zend_string_forget_hash_val(ptest_shared_hits);
+	/* Past the OP_DATA that carries the value. */
+	EX(opline) = opline + 2;
+	return ZEND_USER_OPCODE_CONTINUE;
+other:
+	return ptest_previous_assign_dim ? ptest_previous_assign_dim(execute_data) : ZEND_USER_OPCODE_DISPATCH;
+}
+
+static void ptest_install_hit_writes(void)
+{
+	ptest_previous_assign_dim = zend_get_user_opcode_handler(ZEND_ASSIGN_DIM);
+	zend_set_user_opcode_handler(ZEND_ASSIGN_DIM, ptest_assign_hit);
+	ptest_hit_writes_installed = true;
+}
+
+/* Only when still ours, as ptest_remove_operators. */
+static void ptest_remove_hit_writes(void)
+{
+	if (ptest_hit_writes_installed && zend_get_user_opcode_handler(ZEND_ASSIGN_DIM) == ptest_assign_hit) {
+		zend_set_user_opcode_handler(ZEND_ASSIGN_DIM, ptest_previous_assign_dim);
+	}
+	ptest_hit_writes_installed = false;
 }
 
 /*
@@ -1474,34 +1557,6 @@ static PHP_RINIT_FUNCTION(ptest)
 	ZVAL_STR(&value, hits);
 	zend_update_static_property(ptest_coverage_ce, "hits", sizeof("hits") - 1, &value);
 	zval_ptr_dtor(&value);
-	return SUCCESS;
-}
-
-/*
- * The mapped store is not php's memory, so php must not free it with the static property: the property gets the
- * empty string in its place, without releasing the store. Runs after the shutdown functions and destructors (they
- * may still run instrumented code) and before php frees the static properties. If the property no longer holds the
- * store, something still points at it, so the mapping stays.
- */
-static PHP_RSHUTDOWN_FUNCTION(ptest)
-{
-	zval *slot;
-
-	(void) type;
-	(void) module_number;
-	if (!ptest_shared_hits) {
-		return SUCCESS;
-	}
-	slot = zend_read_static_property(ptest_coverage_ce, "hits", sizeof("hits") - 1, true);
-	if (slot) {
-		ZVAL_DEREF(slot);
-		if (Z_TYPE_P(slot) == IS_STRING && Z_STR_P(slot) == ptest_shared_hits) {
-			ZVAL_EMPTY_STRING(slot);
-			munmap(ptest_shared_base, ptest_shared_page + ptest_shared_length);
-		}
-	}
-	ptest_shared_base = NULL;
-	ptest_shared_hits = NULL;
 	return SUCCESS;
 }
 
@@ -1597,7 +1652,7 @@ zend_module_entry ptest_module_entry = {
 	PHP_MINIT(ptest),
 	PHP_MSHUTDOWN(ptest),
 	PHP_RINIT(ptest),
-	PHP_RSHUTDOWN(ptest),
+	NULL,
 	NULL,
 	PHP_PTEST_VERSION,
 	STANDARD_MODULE_PROPERTIES
