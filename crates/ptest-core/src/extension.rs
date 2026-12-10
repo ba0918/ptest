@@ -131,7 +131,7 @@ pub fn check(php: &str, root: &Path, file: Option<&Path>) -> Result<ExtensionUse
             file.display()
         ))),
         _ if !found.loaded => problems.push(problem(format!(
-            "設定の php に ptest の拡張が入っていません。--coverage には ptest の拡張が要ります。ptest のリポジトリの ext/ をビルドして(phpize、./configure、make)、できた ptest.so を php の拡張のディレクトリ({})に置くか、php の設定で読み込んでください(extension=<ptest.so のパス>)。",
+            "設定の php に ptest の拡張が入っていません。--coverage には ptest の拡張が要ります。ptest のリポジトリの ext/ をビルドして(phpize、./configure、make)、できた ptest.so を php の拡張のディレクトリ({})に置くか、php の設定で読み込むか(extension=<ptest.so のパス>)、ptest.toml の extension にそのパスを書いてください。",
             found.extension_dir
         ))),
         Some(required) if found.version == required => {}
