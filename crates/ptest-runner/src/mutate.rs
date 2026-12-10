@@ -1698,6 +1698,8 @@ impl ParentHooks for Restarter<'_, '_> {
 
     fn load_failed(&self, _file: usize, _worker: &mut Worker) {}
 
+    fn load_ended(&self, _file: usize, _worker: &mut Worker) {}
+
     fn isolated(
         &self,
         _file: usize,
@@ -2104,6 +2106,12 @@ impl ParentHooks for Recorder<'_, '_> {
             self.load_hits.borrow_mut().extend(hits);
         }
         worker.set_deadline(None);
+    }
+
+    fn load_ended(&self, _file: usize, worker: &mut Worker) {
+        // 返事をしないワーカーの通過記録は、拡張が置き場にしたファイルに残っている。準備ファイルとこの
+        // ファイルの読み込みの間に通った行である(前に読み込んだファイルの分とテストの分は、送られて消えている)
+        self.load_hits.borrow_mut().extend(worker.left_hits());
     }
 }
 
