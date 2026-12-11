@@ -53,12 +53,14 @@ const CASES = [
     'entities3000', 'sharedmapFirst', 'wideMapNested', 'firstThenDates', 'firstThenObjects', 'firstThenArrayObjects',
     'firstThenDeep', 'firstThenLinked30000', 'firstThenSmallArrays', 'trimNested30000', 'trimNested30000Deep',
     'trimLinked7000', 'trimBig', 'recMissing5000', 'wideObjectAll20k', 'wideObjectAll200k', 'wideObjectFirst200k',
-    'sharedWideObject20k', 'sharedWideObject200k',
+    'sharedWideObject20k', 'sharedWideObject200k', 'distinctSharedObjects', 'distinctSharedLongObjects',
+    'distinctSharedWideObjects', 'distinctSharedWiderObjects', 'distinctSharedDeepObjects', 'distinctSharedLongStrings',
+    'distinctThenObjects', 'mismatchedClasses', 'mismatchedDense',
 ];
 
 /**
  * 値 `$case` の、期待した値(`$actual` が false)か実際の値。それぞれの側を別に作り、2つの間で何も共有しない
- * (`sharedWideObject` だけは、両方の側で同じインスタンスを共有する)。`$equal` なら、実際の値も期待した値と
+ * (`sharedWideObject` と `distinct` で始まる値だけは、両方の側で同じインスタンスを共有する)。`$equal` なら、実際の値も期待した値と
  * 等しく作る。
  */
 function corpus(string $case, bool $actual, bool $equal = false): mixed
@@ -194,6 +196,56 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
                 $out[] = $i % 7 === 3 ? $i + $d : $shared[$n];
             }
             return $out;
+        case 'distinctSharedObjects':
+        case 'distinctSharedLongObjects':
+        case 'distinctSharedWideObjects':
+        case 'distinctSharedWiderObjects':
+        case 'distinctSharedDeepObjects':
+        case 'distinctSharedLongStrings':
+        case 'distinctThenObjects':
+            // 7 件ごとの1件が違う整数で、他は両方の側で同じインスタンス(か同じ文字列)の、別々の値のリスト
+            // (等しさの判定は同じインスタンスなので中を見ない)。text 形式の前後の行は、要素ごとに別の値を書く。
+            // `distinctThenObjects` は、違いが 40 件で、その後に等しい別々のオブジェクトが 2 万件続く(違いを
+            // 探す予算を使い切る)
+            static $distinct = [];
+            $n = match ($case) {
+                'distinctSharedWiderObjects' => 40,
+                'distinctThenObjects' => 280,
+                default => 400,
+            };
+            $distinct[$case] ??= distinct($case, $n);
+            $out = [];
+            for ($i = 0; $i < $n; $i++) {
+                $out[] = $i % 7 === 3 ? $i + $d : $distinct[$case][$i];
+            }
+            if ($case === 'distinctThenObjects') {
+                for ($i = 0; $i < 20000; $i++) {
+                    $out[] = new Node($i);
+                }
+            }
+            return $out;
+        case 'mismatchedClasses':
+            // 50 件の、期待した値は大きい配列、実際の値は同じ中身のオブジェクト(クラスが違うので中は比べない)
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $row = [];
+                for ($f = 0; $f < 50; $f++) {
+                    $row['field' . $f] = str_repeat(chr(97 + $f % 26), 390) . $i;
+                }
+                $out[] = $d === 1 ? (object) $row : $row;
+            }
+            return $out;
+        case 'mismatchedDense':
+            // 50 件の、期待した値は小さい整数の入れ子のリスト、実際の値は同じ中身のオブジェクト
+            $row = [];
+            for ($f = 0; $f < 50; $f++) {
+                $row[] = range(1, 50);
+            }
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = $d === 1 ? (object) [$i, $row] : [$i, $row];
+            }
+            return $out;
         case 'recMissing5000':
             // 5000 件のレコードから1件抜けた
             $out = [];
@@ -206,6 +258,48 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
             return $out;
     }
     throw new \InvalidArgumentException($case);
+}
+
+/**
+ * 両方の側で共有する、要素ごとに別の値 `$n` 件: 50 個の整数のプロパティ(`distinctSharedObjects` と
+ * `distinctThenObjects`)、50 個の長い文字列のプロパティ、2000 個か 2 万個のプロパティ、6 段の入れ子の
+ * オブジェクト、100 KiB の文字列。
+ *
+ * @return list<mixed>
+ */
+function distinct(string $case, int $n): array
+{
+    $out = [];
+    for ($i = 0; $i < $n; $i++) {
+        switch ($case) {
+            case 'distinctSharedLongStrings':
+                $out[] = str_repeat('s', 100_000) . $i;
+                break;
+            case 'distinctSharedDeepObjects':
+                $o = null;
+                for ($depth = 0; $depth < 6; $depth++) {
+                    $next = new \stdClass();
+                    for ($p = 0; $p < 8; $p++) {
+                        $next->{'p' . $p} = $o ?? $p;
+                    }
+                    $o = $next;
+                }
+                $out[] = $o;
+                break;
+            default:
+                $o = new \stdClass();
+                $width = match ($case) {
+                    'distinctSharedWideObjects' => 2000,
+                    'distinctSharedWiderObjects' => 20_000,
+                    default => 50,
+                };
+                for ($p = 0; $p < $width; $p++) {
+                    $o->{'p' . $p} = $case === 'distinctSharedLongObjects' ? str_repeat('v', 60) . $i : $p;
+                }
+                $out[] = $o;
+        }
+    }
+    return $out;
 }
 
 /** 最初の違いの後に続ける、同じ種類の値の並び。 */
