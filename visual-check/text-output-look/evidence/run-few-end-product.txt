@@ -36,7 +36,7 @@
  21 |   tests/Unit/MoneyTest.php:27 Tests\Unit\Money\add_sums_the_amounts
     4-68 灰
  22 |
- 23 | 21 件  19 成功  1 失敗  1 スキップ  0 未実行   85.1 ms  ワーカー 5
+ 23 | 21 件  19 成功  1 失敗  1 スキップ  0 未実行   91.0 ms  ワーカー 5
     2-6 既定 太字、9-15 緑、18-23 赤 太字、26-35 黄、38-45 灰、49-67 灰
  24 | deprecation 0  失敗にしなかった warning と notice 0
     2-52 灰

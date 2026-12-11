@@ -40,7 +40,7 @@
     2-2 シアン、11-31 緑、32-40 灰、52-61 緑、64-73 赤、76-103 灰
  22 |     0.0s src/Domain/Order/Export22.php:31  + → -
     6-9 灰
- 23 |     0.0s src/Domain/Order/Invoice2.php:31  + → -
+ 23 |     0.0s src/Domain/Order/Invoice2.php:31  - → +
     6-9 灰
  24 |     0.0s src/Domain/Order/Login12.php:31  + → -
     6-9 灰
@@ -52,7 +52,7 @@
     6-9 灰
  28 |     0.0s src/Mail/Refund39.php:31  + → -
     6-9 灰
- 29 |     0.0s src/Support/Import35.php:31  + → -
+ 29 |     0.0s src/Support/Import35.php:31  - → +
     6-9 灰
  30 |
  31 |
