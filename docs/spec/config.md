@@ -24,7 +24,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 | 項目 | 型 | 既定値 | 内容 |
 |---|---|---|---|
 | `tests` | 文字列の配列 | `["tests"]` | テストのディレクトリ |
-| `sources` | 文字列の配列 | `["src"]` | [カバレッジ](coverage.md)と [mutation](mutation.md) で計装の対象にするディレクトリ |
+| `sources` | 文字列の配列 | `["src"]` | [カバレッジ](coverage.md)と [mutation](mutation.md) で計装の対象にするディレクトリ。テストのディレクトリとの[名前の重複](test-run.md#実行前のエラー)の検査にも使う |
 | `php` | 文字列 | `"php"` | php ワーカーの起動に使うコマンド |
 | `bootstrap` | 文字列 | `"vendor/autoload.php"` | [準備ファイル](#準備ファイル) |
 | `extension` | 文字列 | なし | `--coverage` を付けた実行と `ptest mutate` で、ワーカーに読み込ませる [ptest の拡張](extension.md#入れ方)のファイル |

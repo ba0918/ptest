@@ -327,7 +327,7 @@ enum Outcome {
 /// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。解析に十分なスタックを持つスレッドを
 /// `threads` 個まで作り、残っている位置を順に取り合う(どのスレッドがどの位置を行っても、結果の順は同じ)。
 /// OS が全てのスレッドを作らせなければ、作れたスレッドで行う。1つも作れなければ、そのエラー。
-fn on_threads<R: Send>(
+pub(crate) fn on_threads<R: Send>(
     threads: NonZeroUsize,
     count: usize,
     work: impl Fn(&Instrumenter, usize) -> R + Sync,

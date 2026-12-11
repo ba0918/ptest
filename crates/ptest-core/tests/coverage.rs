@@ -163,7 +163,15 @@ fn test_files_the_bootstrap_vendor_and_the_ptest_directory_in_the_sources_are_no
     config(dir.path(), "sources = [\".\"]\nbootstrap = \"boot.php\"\n");
     write(dir.path(), "boot.php", FUNCTION);
     write(dir.path(), "lib.php", FUNCTION);
-    write(dir.path(), "tests/helper.php", FUNCTION);
+    // テストのディレクトリと sources で同じ関数を宣言すると名前の重複になるので、名前空間を分ける
+    write(
+        dir.path(),
+        "tests/helper.php",
+        format!(
+            "<?php\nnamespace Helper;\n{}",
+            FUNCTION.trim_start_matches("<?php\n")
+        ),
+    );
     write(dir.path(), "vendor/pkg/v.php", FUNCTION);
     write(dir.path(), ".ptest/lib/x/ptest.php", FUNCTION);
 
