@@ -1,0 +1,67 @@
+  1 |
+  2 | ✗ tests/Feature/Billing/InvoiceTest.php       8 件  ✗ 1
+    2-2 赤、48-51 灰、54-56 赤
+  3 | ✗ tests/Unit/Domain/Money/ShowTest.php        11 件  ✗ 1
+    2-2 赤、48-52 灰、55-57 赤
+  4 | ✓ tests/Feature/Auth/RefundTest.php           6 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  5 | ✓ tests/Feature/Billing/ExportTest.php        12 件  ○ 1
+    2-2 緑、48-52 灰、55-57 黄
+  6 | ✓ tests/Feature/Api/Users/RefundTest.php      11 件  ○ 1
+    2-2 緑、48-52 灰、55-57 黄
+  7 | ✓ tests/Feature/Admin/IndexTest.php           5 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  8 | ✓ tests/Unit/Domain/Cart/UpdateTest.php       8 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  9 | 他の 113 ファイルは全て成功
+    2-28 灰
+ 10 |
+ 11 |── 失敗 ─────────────────────────────────────────────────
+    1-57 赤 太字
+ 12 |
+ 13 | ✗ Tests\Feature\Billing\total_includes_tax  tests/Feature/Billing/InvoiceTest.php:40
+    2-2 赤 太字、4-43 既定 太字、46-85 灰
+ 14 |   assert_same: 2つの値が === で同じではありません
+    4-14 黄
+ 15 |   - 期待 1100
+    4-14 緑
+ 16 |   + 実際 1000
+    4-14 赤
+ 17 |
+ 18 |   at tests/Feature/Billing/InvoiceTest.php:42
+    4-5 灰
+ 19 |      41 │ {
+    4-8 灰、10-10 灰
+ 20 |   ➜  42 │     assert_same(1100, $invoice->total());
+    4-8 赤、10-10 灰
+ 21 |      43 │ }
+    4-8 灰、10-10 灰
+ 22 |
+ 23 | ✗ Tests\Unit\Domain\Cart\valid_input_is_saved  tests/Unit/Domain/Money/ShowTest.php:25
+    2-2 赤 太字、4-46 既定 太字、49-87 灰
+ 24 |   assert_same: 2つの値が === で同じではありません
+    4-14 黄
+ 25 |   - 期待 3
+    4-11 緑
+ 26 |   + 実際 2
+    4-11 赤
+ 27 |
+ 28 |   at tests/Unit/Domain/Money/ShowTest.php:27
+    4-5 灰
+ 29 |      26 │ {
+    4-8 灰、10-10 灰
+ 30 |   ➜  27 │     assert_same(3, $invoice->total());
+    4-8 赤、10-10 灰
+ 31 |      28 │ }
+    4-8 灰、10-10 灰
+ 32 |
+ 33 |
+ 34 | 912 件  905 成功  2 失敗  5 スキップ  0 未実行   5.1 s  ワーカー 10
+    2-7 既定 太字、10-17 緑、20-25 赤 太字、28-37 黄、40-47 灰、51-68 灰
+ 35 | deprecation 3  失敗にしなかった warning と notice 0
+    2-52 灰
+ 36 |
+ 37 |
+ 38 |
+ 39 |
+ 40 |

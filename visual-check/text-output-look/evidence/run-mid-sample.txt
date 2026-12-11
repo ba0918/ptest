@@ -1,0 +1,51 @@
+  1 | ◒ 実行中 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 419/912  418 成功  1 失敗  2.3s  残り約 3s  ワーカー 10
+    2-2 シアン、11-23 緑、24-40 灰、51-58 緑、61-66 赤、69-96 灰
+  2 |     0.8s Tests\Unit\Mail\missing_record_returns_404
+    6-9 灰
+  3 |     0.3s Tests\Feature\Auth\missing_record_returns_404
+    6-9 灰
+  4 |     0.7s Tests\Feature\Billing\missing_record_returns_404
+    6-9 灰
+  5 |     0.2s Tests\Unit\Domain\Order\missing_record_returns_404
+    6-9 灰
+  6 |     0.6s Tests\Unit\Domain\Money\missing_record_returns_404
+    6-9 灰
+  7 |     0.1s Tests\Feature\Api\Users\missing_record_returns_404
+    6-9 灰
+  8 |     0.5s Tests\Unit\Support\missing_record_returns_404
+    6-9 灰
+  9 |     0.0s Tests\Feature\Admin\missing_record_returns_404
+    6-9 灰
+ 10 |     0.4s Tests\Unit\Domain\Cart\missing_record_returns_404
+    6-9 灰
+ 11 |     0.8s Tests\Feature\Api\Orders\missing_record_returns_404
+    6-9 灰
+ 12 |
+ 13 |
+ 14 |
+ 15 |
+ 16 |
+ 17 |
+ 18 |
+ 19 |
+ 20 |
+ 21 |
+ 22 |
+ 23 |
+ 24 |
+ 25 |
+ 26 |
+ 27 |
+ 28 |
+ 29 |
+ 30 |
+ 31 |
+ 32 |
+ 33 |
+ 34 |
+ 35 |
+ 36 |
+ 37 |
+ 38 |
+ 39 |
+ 40 |

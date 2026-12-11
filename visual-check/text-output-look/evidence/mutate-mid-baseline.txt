@@ -1,0 +1,1 @@
+描き直した見本は sample/scale-mutate-mid.png と違う(この環境の基準は mutate-mid-sample.png)

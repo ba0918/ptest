@@ -1,0 +1,67 @@
+  1 |      28 │ {
+    4-8 灰、10-10 灰
+  2 |   -  29 │     return $this->amount > 1000;
+    4-8 赤、10-10 灰、12-43 緑
+  3 |   +  29 │     return $this->amount >= 1000;
+    4-8 赤、10-10 灰、12-44 赤
+  4 |      30 │ }
+    4-8 灰、10-10 灰
+  5 |      31 │
+    4-8 灰、10-10 灰
+  6 |   テスト 1 件: Tests\Unit\Domain\Money\large_amount_is_large
+    4-61 灰
+  7 |   ID src/Domain/Money.php#App\Domain\Money::isLarge#…#1
+    4-56 灰
+  8 |
+  9 | ✗ no_tests  src/Billing/Invoice.php:88  App\Billing\Invoice::roundDown
+    2-11 黄 太字、14-39 既定 太字、42-71 灰
+ 10 |      86 │     $fraction = $total % 100;
+    4-8 灰、10-10 灰
+ 11 |      87 │
+    4-8 灰、10-10 灰
+ 12 |   -  88 │     return $total - $fraction;
+    4-8 赤、10-10 灰、12-41 緑
+ 13 |   +  88 │     return $total + $fraction;
+    4-8 赤、10-10 灰、12-41 赤
+ 14 |      89 │ }
+    4-8 灰、10-10 灰
+ 15 |      90 │
+    4-8 灰、10-10 灰
+ 16 |   通るテストが無い
+    4-19 灰
+ 17 |   ID src/Billing/Invoice.php#App\Billing\Invoice::roundDown#…#1
+    4-64 灰
+ 18 |
+ 19 | ✗ survived  src/Http/Controllers/OrderController.php:51  App\Http\Controllers\OrderController::index
+    2-11 赤 太字、14-56 既定 太字、59-101 灰
+ 20 |      49 │     $perPage = $request->integer('per_page');
+    4-8 灰、10-10 灰
+ 21 |      50 │
+    4-8 灰、10-10 灰
+ 22 |   -  51 │     return Order::paginate($perPage ?? 20);
+    4-8 赤、10-10 灰、12-54 緑
+ 23 |   +  51 │     return Order::paginate($perPage ?? 21);
+    4-8 赤、10-10 灰、12-54 赤
+ 24 |      52 │ }
+    4-8 灰、10-10 灰
+ 25 |      53 │
+    4-8 灰、10-10 灰
+ 26 |   テスト 4 件: Tests\Feature\Api\Orders\page_is_paginated 他 3 件
+    4-66 灰
+ 27 |   ID src/Http/Controllers/OrderController.php#App\Http\Controllers\OrderController::index#…#1
+    4-94 灰
+ 28 |
+ 29 |
+ 30 | mutant 1240 件  1201 killed  2 survived  30 accepted  0 excluded_tests  6 load_only  1 no_tests
+    2-15 既定 太字、18-28 緑、31-40 赤 太字、43-84 灰、87-96 黄
+ 31 | 失敗したテスト 0  2回目に失敗するテスト 0   2 分 14 秒  ワーカー 10
+    2-68 灰
+ 32 |
+ 33 |
+ 34 |
+ 35 |
+ 36 |
+ 37 |
+ 38 |
+ 39 |
+ 40 |
