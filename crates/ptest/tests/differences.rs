@@ -249,6 +249,7 @@ fn the_81st_of_100_items_and_the_deepest_of_12_levels_are_shown_with_their_place
 fn values_whose_difference_is_beyond_the_length_limit_are_not_shown_the_same() {
     let project = Project::with_tests(
         "#[Test] function long_string(): void { assert_eq(['s' => str_repeat('a', 5000) . 'X'], ['s' => str_repeat('a', 5000) . 'Y']); }\n\
+         #[Test] function long_binary_string(): void { assert_eq(['s' => str_repeat(\"\\x80\", 5000) . 'X'], ['s' => str_repeat(\"\\x80\", 5000) . 'Y']); }\n\
          #[Test] function nan(): void { assert_eq([NAN], [NAN]); }\n\
          #[Test] function long_lists(): void { assert_eq(['l' => range(0, 999)], ['l' => [...range(0, 998), -1, 0]]); }\n\
          function deep(string $leaf): array { $v = str_repeat('a', 1700) . $leaf; for ($i = 0; $i < 12; $i++) { $v = [str_repeat('k', 300) => $v]; } return $v; }\n\
@@ -262,6 +263,7 @@ fn values_whose_difference_is_beyond_the_length_limit_are_not_shown_the_same() {
 
     for id in [
         "long_string",
+        "long_binary_string",
         "nan",
         "long_lists",
         "deep_long_line",
@@ -302,6 +304,14 @@ fn values_whose_difference_is_beyond_the_length_limit_are_not_shown_the_same() {
             .as_str()
             .is_some_and(|e| e.contains("aX'")),
         "{long_string}"
+    );
+    // UTF-8 として正しくないバイトが続く文字列でも、最初に違うバイトの前後を出す
+    let long_binary_string = failure_of(&lines, "long_binary_string");
+    assert!(
+        long_binary_string["differences"][0]["expected"]
+            .as_str()
+            .is_some_and(|e| e.contains("\\x80X\"")),
+        "{long_binary_string}"
     );
 }
 
