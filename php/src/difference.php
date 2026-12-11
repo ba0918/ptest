@@ -419,7 +419,7 @@ final class Difference
             // このリストを閉じ、親の中の1件の違いにする。親の、このリストから後ろは比べていない
             $d = $this->d--;
             if (!$this->full) {
-                $this->record($this->key[$d], true, $this->ve[$d], true, $this->va[$d]);
+                $this->record($this->key[$d], true, $this->ve[$d], true, $this->va[$d], ['trimmed' => [$s, $na, $nb]]);
             }
             $this->halt($this->key[$d] ?? 0);
         }

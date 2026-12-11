@@ -511,3 +511,32 @@ fn failures_that_make_no_diff_keep_expected_and_actual() {
         );
     }
 }
+
+#[test]
+fn a_list_whose_equal_tail_cannot_be_removed_within_the_budget_is_one_difference() {
+    let project = Project::with_tests(
+        "function nest(): array { $x = 0; for ($i = 0; $i < 30000; $i++) { $x = ['k' => $x]; } return $x; }\n\
+         #[Test] function deep_tail(): void { assert_eq(['l' => [1, nest()], 'z' => 1], ['l' => [nest()], 'z' => 1]); }\n",
+    );
+
+    let failure = project.failure("deep_tail");
+    let text = project.text();
+
+    let differences = failure["differences"]
+        .as_array()
+        .expect("differences がある");
+    assert_eq!(differences.len(), 1, "{failure}");
+    assert_eq!(differences[0]["path"], "['l']", "{failure}");
+    assert_eq!(failure["differences_stopped"], true, "{failure}");
+    let part = diff_of(text_of(&text, "deep_tail"));
+    assert!(
+        part.contains(
+            &"    ... (このリストの [0] 〜 [1] は比べていません。実際の側では [0])".to_owned()
+        ),
+        "{part:?}"
+    );
+    assert!(
+        part.contains(&"    ... (['z'] は比べていません)".to_owned()),
+        "{part:?}"
+    );
+}

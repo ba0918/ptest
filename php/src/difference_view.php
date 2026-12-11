@@ -486,12 +486,45 @@ final class DifferenceView
                 [$x, $y] = self::pair($entry['e'], $entry['a'], self::CELL);
                 $E[] = $pad . $label . $x . $end;
                 $A[] = $pad . $label . $y . $end;
+                if (isset($entry['trimmed'])) {
+                    self::trimmed($entry['trimmed'], $E, $A, $pad);
+                }
             } elseif ($entry['hasE']) {
                 $E[] = $pad . $label . self::cell($entry['e']) . $end;
             } else {
                 $A[] = $pad . $label . self::cell($entry['a']) . $end;
             }
         }
+    }
+
+    /**
+     * 長さの違うリストの、後ろの等しい部分を取り除き切れずにやめたときの、比べた範囲と比べていない範囲の行。
+     * 後ろから `$same` 件は同じで、その前は比べていない。
+     *
+     * @param array{int, int, int} $trimmed
+     * @param list<string> $E
+     * @param list<string> $A
+     */
+    private static function trimmed(array $trimmed, array &$E, array &$A, string $pad): void
+    {
+        [$same, $na, $nb] = $trimmed;
+        $range = static fn (int $from, int $count): string
+            => $count === 1 ? "[{$from}]" : "[{$from}] 〜 [" . ($from + $count - 1) . ']';
+        $line = static function (?string $expected, ?string $actual, string $what) use ($pad): string {
+            if ($expected === null) {
+                return "{$pad}... (このリストの実際の側の {$actual}{$what})";
+            }
+            if ($actual === null || $actual === $expected) {
+                return "{$pad}... (このリストの {$expected}{$what})";
+            }
+            return "{$pad}... (このリストの {$expected}{$what}。実際の側では {$actual})";
+        };
+        if ($same > 0) {
+            $E[] = $A[] = $line($range($na - $same, $same), $range($nb - $same, $same), ' は同じ');
+        }
+        $restE = $na - $same;
+        $restA = $nb - $same;
+        $E[] = $A[] = $line($restE > 0 ? $range(0, $restE) : null, $restA > 0 ? $range(0, $restA) : null, ' は比べていません');
     }
 
     /**
