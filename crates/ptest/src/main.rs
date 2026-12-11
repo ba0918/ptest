@@ -577,6 +577,12 @@ impl MutateOutput<'_> {
                 .then_some(outcome.not_reaching.len()),
             killed_by: outcome.killed_by.as_ref().map(|(id, _)| id.clone()),
             killed_kind: outcome.killed_by.as_ref().map(|(_, kind)| *kind),
+            place: output::MutantPlace {
+                operator: mutant.place.operator,
+                original: mutant.operator.clone(),
+                replacement: mutant.replacement_operator.clone(),
+                wrapped: mutant.place.wrapped.clone(),
+            },
         };
         let text = match self.format {
             Format::Jsonl => output::mutant_line(&line) + "\n",

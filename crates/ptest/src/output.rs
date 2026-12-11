@@ -7,7 +7,7 @@ use ptest_core::problem::{Location, Problem, path_text};
 use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
 use serde::Serialize;
 
-use crate::code::Sources;
+use crate::code::{Sources, shown_line};
 use crate::style::{self, Paint};
 
 #[derive(Serialize)]
@@ -710,6 +710,22 @@ pub struct MutantLine {
     pub killed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_kind: Option<&'static str>,
+    /// text 形式で前後のコードを添えるための、ソースの中の場所。JSONL には出さない。
+    #[serde(skip)]
+    pub place: MutantPlace,
+}
+
+/// mutant の、ソースの中の場所(バイトの位置)と演算子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutantPlace {
+    /// 元の演算子の範囲。
+    pub operator: (u32, u32),
+    /// 元の演算子(ソースに書かれたとおり)。
+    pub original: String,
+    /// 置き換え後の演算子。
+    pub replacement: String,
+    /// 置き換え後に括弧で包む被演算子の範囲。
+    pub wrapped: Vec<(u32, u32)>,
 }
 
 #[derive(Serialize)]
@@ -805,36 +821,58 @@ fn listed(tests: &[String], total: usize) -> String {
     text
 }
 
-/// mutant のある行の前後のコードと、元の行と置き換え後の行。元のコードを、文の始まりの行から下に探して、
-/// それがある行を元の行にする。ファイルを読めないか、元のコードが見つからなければ `None`。
+/// mutant のある行の前後のコードと、元の行と置き換え後の行。元の行は、演算子(と、置き換えで括弧を足す
+/// 被演算子)のある行である。ファイルを読めないか、その場所に元の演算子が無ければ(実行の間にファイルが
+/// 変わったなど)`None`。
 fn mutant_code(
     paint: Paint,
     sources: &mut Sources,
     source: &Path,
     mutant: &MutantLine,
 ) -> Option<String> {
-    /// 元のコードを探す、文の始まりの行からの行の数。
-    const SEARCH: usize = 50;
-    let lines = sources.lines(source)?;
-    // 読んだ行と同じく、行末の CR を除き、タブを空白にしてから探す
-    let shown = |code: &str| code.replace("\r\n", "\n").replace('\t', "    ");
-    let (wanted, replacement) = (shown(&mutant.original), shown(&mutant.replacement));
-    let start = usize::try_from(mutant.line).ok()?.checked_sub(1)?;
-    let end = lines.len().min(start + SEARCH);
-    let region = lines.get(start..end)?.join("\n");
-    let at = region.find(&wanted)?;
-    let first = start + region[..at].matches('\n').count();
-    let last = first + wanted.matches('\n').count();
-    let line_start = region[..at].rfind('\n').map_or(0, |n| n + 1);
-    let original = lines[first..=last].join("\n");
-    let column = at - line_start;
-    let replaced = format!(
-        "{}{replacement}{}",
-        &original[..column],
-        &original[column + wanted.len()..]
-    );
-    let first = u32::try_from(first + 1).ok()?;
-    let last = u32::try_from(last + 1).ok()?;
+    let place = &mutant.place;
+    let bytes = sources.bytes(source)?;
+    let at = |(from, to): (u32, u32)| (from as usize, to as usize);
+    let (from, to) = at(place.operator);
+    if bytes.get(from..to)? != place.original.as_bytes() {
+        return None;
+    }
+    // 書き換え(範囲と、そこに置くテキスト)を、位置の順に並べる
+    let mut edits = vec![(from, to, place.replacement.as_str())];
+    for &span in &place.wrapped {
+        let (start, end) = at(span);
+        edits.push((start, start, "("));
+        edits.push((end, end, ")"));
+    }
+    edits.sort_by_key(|&(start, end, _)| (start, end));
+    let begin = edits.first()?.0;
+    let finish = edits.iter().map(|&(_, end, _)| end).max()?;
+    if finish > bytes.len() {
+        return None;
+    }
+    let line_start = bytes[..begin]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1);
+    let line_end = bytes[finish..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |n| finish + n);
+    let original = &bytes[line_start..line_end];
+    let mut replaced = Vec::with_capacity(original.len());
+    let mut copied = line_start;
+    for (start, end, text) in edits {
+        replaced.extend_from_slice(&bytes[copied..start]);
+        replaced.extend_from_slice(text.as_bytes());
+        copied = end;
+    }
+    replaced.extend_from_slice(&bytes[copied..line_end]);
+    let first = bytes[..line_start].iter().filter(|&&b| b == b'\n').count() + 1;
+    let first = u32::try_from(first).ok()?;
+    let lines =
+        |code: &[u8]| -> Vec<String> { code.split(|&b| b == b'\n').map(shown_line).collect() };
+    let (original, replaced) = (lines(original), lines(&replaced));
+    let last = first + u32::try_from(original.len()).ok()? - 1;
     let around = sources.around(source, first, last)?;
     let digits = around
         .iter()
@@ -845,10 +883,10 @@ fn mutant_code(
     for (number, code) in &around {
         if (first..=last).contains(number) {
             if *number == first {
-                for (n, line) in (first..).zip(original.split('\n')) {
+                for (n, line) in (first..).zip(&original) {
                     text.push_str(&code_line(paint, digits, n, line, Some(Mark::Original)));
                 }
-                for (n, line) in (first..).zip(replaced.split('\n')) {
+                for (n, line) in (first..).zip(&replaced) {
                     text.push_str(&code_line(paint, digits, n, line, Some(Mark::Replaced)));
                 }
             }
@@ -924,15 +962,20 @@ pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
 mod tests {
     use super::*;
 
-    fn survived(original: &str, replacement: &str) -> MutantLine {
-        MutantLine {
+    #[test]
+    fn a_mutant_whose_operator_was_edited_away_shows_the_original_and_the_replacement() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let path = dir.path().join("a.php");
+        // mutant を作った後に、`$a + 1` が `$a * 1` に書き換えられたファイル
+        std::fs::write(&path, "<?php\nfunction f($a) {\n    return $a * 1;\n}\n").expect("書ける");
+        let mutant = MutantLine {
             id: "m".to_owned(),
             status: "survived",
             file: "src/a.php".to_owned(),
-            line: 2,
+            line: 3,
             function: "f".to_owned(),
-            original: original.to_owned(),
-            replacement: replacement.to_owned(),
+            original: "$a + 1".to_owned(),
+            replacement: "$a - 1".to_owned(),
             tests: vec![],
             tests_total: 0,
             also_in_load: false,
@@ -941,30 +984,15 @@ mod tests {
             tests_not_reaching_total: None,
             killed_by: None,
             killed_kind: None,
-        }
-    }
-
-    fn text_of(source: &str, mutant: &MutantLine) -> String {
-        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
-        let path = dir.path().join("a.php");
-        std::fs::write(&path, source).expect("書ける");
+            place: MutantPlace {
+                operator: (37, 38),
+                original: "+".to_owned(),
+                replacement: "-".to_owned(),
+                wrapped: vec![],
+            },
+        };
         let mut sources = Sources::default();
-        mutant_text(Paint { color: false }, &mut sources, mutant, &path, true)
-    }
-
-    #[test]
-    fn a_survived_mutant_over_lines_with_tabs_and_crlf_shows_the_code_with_the_lines_replaced() {
-        let source = "<?php\r\nfunction f($a) {\r\n\treturn $a\r\n\t\t+ 1;\r\n}\r\n";
-        let text = text_of(source, &survived("$a\r\n\t\t+ 1", "$a\r\n\t\t- 1"));
-        assert!(
-            text.contains("   -  3 │     return $a\n   -  4 │         + 1;\n   +  3 │     return $a\n   +  4 │         - 1;\n"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn a_survived_mutant_whose_code_is_not_in_the_file_shows_the_original_and_the_replacement() {
-        let text = text_of("<?php\nfunction f() {}\n", &survived("$a + 1", "$a - 1"));
+        let text = mutant_text(Paint { color: false }, &mut sources, &mutant, &path, true);
         assert!(
             text.contains("- $a + 1\n") && text.contains("+ $a - 1\n"),
             "{text}"

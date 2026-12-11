@@ -241,6 +241,97 @@ fn verbose_killed_mutants_are_shown_without_the_code_around_them() {
     assert!(survived.contains('│'), "{stdout}");
 }
 
+#[test]
+fn each_survived_mutant_shows_its_own_operator_replaced_in_the_code() {
+    let php = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php-with-ptest");
+    let project = Project::new()
+        .file(
+            "ptest.toml",
+            &format!(
+                "php = \"{}\"\nsources = [\"src\"]\nbootstrap = \"tests/bootstrap.php\"\n",
+                php.display()
+            ),
+        )
+        .file(
+            "src/lib.php",
+            "<?php\n\
+             function tight($a) {\n    return $a+1;\n}\n\
+             function spaced($a) {\n    return $a + 1;\n}\n\
+             function pair($a) {\n    return [$a - 1, $a - 1];\n}\n\
+             function split($a) {\n\treturn $a\n\t\t* 2;\n}\n\
+             function either($a, $b, $c) {\n    return $a || $b && $c;\n}\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/lib.php';\n",
+        )
+        .tests(
+            "Calls",
+            "#[Test] function calls(): void { \\tight(1); \\spaced(1); \\pair(1); \\split(1); \
+             \\either(true, true, true); assert_true(true); }\n",
+        );
+
+    let stdout = piped(project.mutate_command(&[]));
+
+    // `head` の行で始まり、ID に `#{change}#` を含み、`#{ordinal}` で終わる mutant の、元の行と置き換え後の行
+    let code_of = |head: &str, change: &str, ordinal: u32| -> Vec<String> {
+        let block = stdout
+            .split("\n\n")
+            .find(|b| {
+                b.contains(head)
+                    && b.lines().any(|l| {
+                        let l = l.trim_end();
+                        l.contains(&format!("#{change}#")) && l.ends_with(&format!("#{ordinal}"))
+                    })
+            })
+            .unwrap_or_else(|| panic!("{head} {change} {ordinal}: {stdout}"));
+        block
+            .lines()
+            .filter(|l| l.starts_with("   -") || l.starts_with("   +"))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    assert_eq!(
+        code_of("survived  src/lib.php:3", "+>-", 1),
+        ["- 3 │ return $a+1;", "+ 3 │ return $a-1;"],
+        "{stdout}"
+    );
+    assert_eq!(
+        code_of("survived  src/lib.php:6", "+>-", 1),
+        ["- 6 │ return $a + 1;", "+ 6 │ return $a - 1;"],
+        "{stdout}"
+    );
+    assert_eq!(
+        code_of("survived  src/lib.php:9", "->+", 1),
+        [
+            "- 9 │ return [$a - 1, $a - 1];",
+            "+ 9 │ return [$a + 1, $a - 1];"
+        ],
+        "{stdout}"
+    );
+    assert_eq!(
+        code_of("survived  src/lib.php:9", "->+", 2),
+        [
+            "- 9 │ return [$a - 1, $a - 1];",
+            "+ 9 │ return [$a - 1, $a + 1];"
+        ],
+        "{stdout}"
+    );
+    assert_eq!(
+        code_of("survived  src/lib.php:12", "*>/", 1),
+        ["- 13 │ * 2;", "+ 13 │ / 2;"],
+        "{stdout}"
+    );
+    assert_eq!(
+        code_of("survived  src/lib.php:16", "||>&&", 1),
+        [
+            "- 16 │ return $a || $b && $c;",
+            "+ 16 │ return $a && ($b && $c);"
+        ],
+        "{stdout}"
+    );
+}
+
 /// 標準出力をパイプにして実行した、標準出力。
 fn piped(mut command: Command) -> String {
     let output = command.output().expect("ptest を実行できる");

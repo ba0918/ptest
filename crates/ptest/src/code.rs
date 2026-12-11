@@ -11,16 +11,32 @@ pub const AROUND: u32 = 2;
 /// 読んだソースのファイル。同じファイルを何度も読まない。読めなかったファイルも覚える。
 #[derive(Default)]
 pub struct Sources {
-    files: HashMap<PathBuf, Option<Vec<String>>>,
+    files: HashMap<PathBuf, Option<File>>,
+}
+
+/// 読んだファイル1つ。
+struct File {
+    bytes: Vec<u8>,
+    lines: Vec<String>,
 }
 
 impl Sources {
-    /// `path`(プロジェクトのルートからの相対パスか、絶対パス)の全ての行。読めなければ `None`。
-    pub fn lines(&mut self, path: &Path) -> Option<&[String]> {
+    fn file(&mut self, path: &Path) -> Option<&File> {
         self.files
             .entry(path.to_path_buf())
-            .or_insert_with(|| read_lines(path))
-            .as_deref()
+            .or_insert_with(|| read(path))
+            .as_ref()
+    }
+
+    /// `path`(プロジェクトのルートからの相対パスか、絶対パス)の全ての行([`shown_line`] にしたもの)。
+    /// 読めなければ `None`。
+    pub fn lines(&mut self, path: &Path) -> Option<&[String]> {
+        self.file(path).map(|file| file.lines.as_slice())
+    }
+
+    /// `path` の中身(読んだとおりのバイト)。読めなければ `None`。
+    pub fn bytes(&mut self, path: &Path) -> Option<&[u8]> {
+        self.file(path).map(|file| file.bytes.as_slice())
     }
 
     /// `path` の `first` 行目から `last` 行目までに、前後 [`AROUND`] 行を足した範囲の行(行番号と中身)。
@@ -41,20 +57,20 @@ impl Sources {
     }
 }
 
-fn read_lines(path: &Path) -> Option<Vec<String>> {
+/// ソースの1行(改行を除いたバイト)の、出力に出す形。行末の CR を除き、タブを空白にする。
+pub fn shown_line(line: &[u8]) -> String {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    bytes_text(line).replace('\t', "    ")
+}
+
+fn read(path: &Path) -> Option<File> {
     let bytes = std::fs::read(path).ok()?;
-    let mut lines: Vec<String> = bytes
-        .split(|&b| b == b'\n')
-        .map(|line| {
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            bytes_text(line).replace('\t', "    ")
-        })
-        .collect();
+    let mut lines: Vec<String> = bytes.split(|&b| b == b'\n').map(shown_line).collect();
     // 最後の改行の後の、空の行は数えない
     if bytes.ends_with(b"\n") {
         lines.pop();
     }
-    Some(lines)
+    Some(File { bytes, lines })
 }
 
 #[cfg(test)]
