@@ -193,7 +193,7 @@ impl Shared {
     /// 他の内容と表示が同じ行に続かないよう、改行を足す。
     fn flush_and_redraw(&self, screen: &mut Screen) {
         let mut out = Self::clear(screen).into_bytes();
-        // 改行で終わらずに出した内容の出す先
+        // 改行で終わらずに出したワーカーの出力の出す先(標準出力に出す行は、改行で終わる)
         let mut open: Option<Stream> = None;
         for (stream, bytes) in std::mem::take(&mut screen.held) {
             if open.is_some_and(|o| o != stream) {
@@ -207,7 +207,8 @@ impl Shared {
                     write_err(&bytes);
                 }
             }
-            open = (!bytes.ends_with(b"\n")).then_some(stream);
+            open =
+                (matches!(stream, Stream::Stderr(_)) && !bytes.ends_with(b"\n")).then_some(stream);
         }
         if open.is_some() {
             write_err(b"\n");
