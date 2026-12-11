@@ -101,10 +101,14 @@ final class Difference
     private int $at = -1;
     /** @var list<int> 入れ物を開いたときに記録していた違いの数 */
     private array $tot = [];
-    /** @var array<int, string> 段の、親の中の場所の書き方(`sgId` が同じ入れ物の間だけ有効) */
+    /** @var array<int, string> 段の、親の中の場所の `path` での書き方(`sgId` が同じ入れ物の間だけ有効) */
     private array $sg = [];
     /** @var array<int, int> */
     private array $sgId = [];
+    /** @var array<int, string> 同じく、text 形式での書き方(キーを短く切る) */
+    private array $tg = [];
+    /** @var array<int, int> */
+    private array $tgId = [];
 
     private function __construct(private int $budget, private bool $probe)
     {
@@ -142,7 +146,8 @@ final class Difference
             // 何も記録せずにやめた。最初に見つけた等しくない組を、そのまま違いとして示す
             $difference->entries[] = $difference->site;
         }
-        $difference->ce = $difference->ca = $difference->keys = $difference->sg = $difference->sgId = $difference->shadowed = [];
+        $difference->ce = $difference->ca = $difference->keys = $difference->sg = $difference->sgId = $difference->tg
+            = $difference->tgId = $difference->shadowed = [];
         return $difference;
     }
 
@@ -534,12 +539,12 @@ final class Difference
         $from = $d - self::CHAIN + 1;
         for ($i = 0; $i <= $d; $i++) {
             if ($i >= self::CHAIN && $i < $from) {
-                $out[] = ['skip' => true, 'depth' => $i, 'o' => $this->ord[$i], 'id' => $this->id[$i], 'key' => $this->key[$i], 'seg' => $this->seg($i)];
-                $before = $this->seg($from - 1);
+                $out[] = ['skip' => true, 'depth' => $i, 'o' => $this->ord[$i], 'id' => $this->id[$i], 'key' => $this->key[$i], 'seg' => $this->textSeg($i)];
+                $before = $this->textSeg($from - 1);
                 $i = $from - 1;
                 continue;
             }
-            $level = ['id' => $this->id[$i], 'depth' => $i, 'o' => $this->ord[$i], 'key' => $this->key[$i], 'seg' => $this->seg($i),
+            $level = ['id' => $this->id[$i], 'depth' => $i, 'o' => $this->ord[$i], 'key' => $this->key[$i], 'seg' => $this->textSeg($i),
                 'e' => $this->ve[$i], 'a' => $this->va[$i], 'shift' => $this->shifts[$this->id[$i]] ?? null,
                 'shadowed' => $this->shadowed[$i]];
             if (isset($before)) {
@@ -551,34 +556,63 @@ final class Difference
         return $out;
     }
 
-    /** 段 `$i` の、親の中の場所の書き方(同じ入れ物の間は、作ったものを使う)。 */
+    /** 段 `$i` の、親の中の場所の `path` での書き方(同じ入れ物の間は、作ったものを使う)。 */
     private function seg(int $i): string
     {
         if (($this->sgId[$i] ?? 0) === $this->id[$i]) {
             return $this->sg[$i];
         }
         $this->sgId[$i] = $this->id[$i];
-        return $this->sg[$i] = $this->segment($i - 1, $this->key[$i], $i === 0 ? '' : $this->kindAt($i));
+        return $this->sg[$i] = $this->segment($i - 1, $this->key[$i], $i === 0 ? '' : $this->kindAt($i), DifferenceView::LINE);
+    }
+
+    /** 同じく、text 形式での書き方。 */
+    private function textSeg(int $i): string
+    {
+        if (($this->tgId[$i] ?? 0) === $this->id[$i]) {
+            return $this->tg[$i];
+        }
+        $this->tgId[$i] = $this->id[$i];
+        return $this->tg[$i] = $this->segment($i - 1, $this->key[$i], $i === 0 ? '' : $this->kindAt($i), DifferenceView::KEY);
     }
 
     /**
-     * 入れ物 `$p` までの場所に `$last` を続けたもの。`DifferenceView::LINE` バイトに収まる間は全ての段を書き、
-     * 長ければ、根元と末尾からそれぞれ半分まで段を残し、間を `/* N 段を省略 *\/` にする。
+     * 入れ物 `$p` までの場所に `$last` を続けたもの。`DifferenceView::LINE` バイトに収まれば全ての段を書き、
+     * 超えるときだけ、根元と末尾からそれぞれ半分まで段を残し、間を `/* N 段を省略 *\/` にする。そのとき、半分に
+     * 入らない長い段は、キーを短く切った text 形式の書き方(`$lastShort` は `$last` のそれ)にする。
      */
-    private function pathTo(int $p, string $last): string
+    private function pathTo(int $p, string $last, string $lastShort): string
     {
+        // 全体の長さ。超えたと分かったところで数えるのをやめる(1段は 3 バイト以上なので、数える段にも上限がある)
+        $length = strlen($last);
+        for ($i = 0; $i <= $p && $length <= DifferenceView::LINE; $i++) {
+            $length += strlen($this->seg($i));
+        }
+        if ($length <= DifferenceView::LINE) {
+            $path = '';
+            for ($i = 0; $i <= $p; $i++) {
+                $path .= $this->seg($i);
+            }
+            return $path . $last;
+        }
         $half = intdiv(DifferenceView::LINE - 40, 2);   // 40: 間に書く注記の分
         $head = '';
         for ($i = 0; $i <= $p; $i++) {
             $s = $this->seg($i);
+            if (strlen($s) > $half) {
+                $s = $this->textSeg($i);
+            }
             if (strlen($head) + strlen($s) > $half) {
                 break;
             }
             $head .= $s;
         }
-        $tail = $last;
+        $tail = strlen($last) > $half ? $lastShort : $last;
         for ($j = $p; $j >= $i; $j--) {
             $s = $this->seg($j);
+            if (strlen($s) > $half) {
+                $s = $this->textSeg($j);
+            }
             if (strlen($tail) + strlen($s) > $half) {
                 break;
             }
@@ -593,13 +627,14 @@ final class Difference
         return is_object($this->ve[$i - 1]) ? ($this->ord[$i] === -1 ? 's' : 'p') : 'k';
     }
 
-    private function segment(int $p, int|string|null $k, string $kind): string
+    /** 入れ物 `$p` の中のキー `$k` の書き方。キーとプロパティの名前は `$max` バイトで切る。 */
+    private function segment(int $p, int|string|null $k, string $kind, int $max): string
     {
         return match ($kind) {
             '' => '',
             's' => '->__serialize()',
-            'p' => '->' . DifferenceView::propertyName($k, $this->shadowed[$p]),
-            default => '[' . DifferenceView::keyText($k) . ']',
+            'p' => '->' . DifferenceView::propertyName($k, $this->shadowed[$p], $max),
+            default => '[' . DifferenceView::keyText($k, $max) . ']',
         };
     }
 
@@ -614,12 +649,14 @@ final class Difference
         if ($k === null) {
             // 入れ物そのもの: その親の中の場所
             $levels = $p > 0 ? $this->levels($p - 1) : [];
-            $path = $p > 0 ? $this->pathTo($p - 1, $this->seg($p)) : '';
+            $path = $p > 0 ? $this->pathTo($p - 1, $this->seg($p), $this->textSeg($p)) : '';
             return ['levels' => $levels, 'path' => $path, 'key' => $p > 0 ? $this->key[$p] : null,
                 'o' => $p > 0 ? $this->ord[$p] : -1, 'hasE' => $hasE, 'e' => $e, 'hasA' => $hasA, 'a' => $a] + $extra;
         }
         $kind = is_object($this->ve[$p]) ? 'p' : 'k';
-        return ['levels' => $this->levels($p), 'path' => $this->pathTo($p, $this->segment($p, $k, $kind)), 'key' => $k,
+        $last = $this->segment($p, $k, $kind, DifferenceView::LINE);
+        $path = $this->pathTo($p, $last, strlen($last) > DifferenceView::KEY ? $this->segment($p, $k, $kind, DifferenceView::KEY) : $last);
+        return ['levels' => $this->levels($p), 'path' => $path, 'key' => $k,
             'o' => $this->at, 'hasE' => $hasE, 'e' => $e, 'hasA' => $hasA, 'a' => $a] + $extra;
     }
 

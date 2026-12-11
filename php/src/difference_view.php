@@ -33,14 +33,14 @@ final class DifferenceView
 
     // ---------------------------------------------------------------- 場所と値
 
-    /** 配列のキーの書き方。長いキーは KEY バイトで切り、長さを添える。 */
-    public static function keyText(int|string $key): string
+    /** 配列のキーの書き方。`$max` バイトより長いキーは `$max` バイトで切り、長さを添える。 */
+    public static function keyText(int|string $key, int $max = self::KEY): string
     {
         if (is_int($key)) {
             return (string) $key;
         }
-        $text = self::cut(Export::key(substr($key, 0, self::KEY)), self::KEY);
-        return strlen($key) > self::KEY ? $text . ' /* 長さ ' . strlen($key) . ' */' : $text;
+        $text = self::cut(Export::key(substr($key, 0, $max)), $max);
+        return strlen($key) > $max ? $text . ' /* 長さ ' . strlen($key) . ' */' : $text;
     }
 
     /** プロパティのキーの、宣言したクラスを除いた名前。 */
@@ -52,14 +52,15 @@ final class DifferenceView
     /**
      * プロパティの名前。親と子のクラスに同じ名前の private プロパティがあるときだけ(`$shadowed` にある名前)、
      * 宣言したクラスを含む PHP の内部の名前をエスケープして書き、違うプロパティが同じ場所に見えないようにする。
+     * `$max` バイトより長い名前は切る。
      *
      * @param array<string, true> $shadowed
      */
-    public static function propertyName(int|string $key, array $shadowed): string
+    public static function propertyName(int|string $key, array $shadowed, int $max = self::KEY): string
     {
         $name = self::shortName($key);
         $shown = isset($shadowed[$name]) ? (string) $key : $name;
-        return self::cut(Export::name(substr($shown, 0, self::KEY)), self::KEY);
+        return self::cut(Export::name(substr($shown, 0, $max)), $max);
     }
 
     /**

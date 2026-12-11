@@ -296,6 +296,32 @@ fn values_whose_difference_is_beyond_the_length_limit_are_not_shown_the_same() {
 }
 
 #[test]
+fn paths_up_to_2000_bytes_are_not_shortened() {
+    let project = Project::with_tests(
+        "function key(int $i): string { return str_repeat('k', 259) . $i; }\n\
+         function seven(int $leaf): array { $v = $leaf; for ($i = 7; $i >= 1; $i--) { $v = [key($i) => $v]; } return $v; }\n\
+         #[Test] function seven_long_keys(): void { assert_eq(seven(1), seven(2)); }\n\
+         #[Test] function one_longer_key(): void { assert_eq([str_repeat('q', 1000) => ['a' => 1]], [str_repeat('q', 1000) => ['a' => 2]]); }\n",
+    );
+
+    let lines = project.lines();
+
+    let seven: String = (1..=7)
+        .map(|i| format!("['{}{i}']", "k".repeat(259)))
+        .collect();
+    assert_eq!(seven.len(), 1848);
+    let one = format!("['{}']['a']", "q".repeat(1000));
+    for (id, path) in [("seven_long_keys", seven), ("one_longer_key", one)] {
+        let failure = failure_of(&lines, id);
+        assert_eq!(
+            failure["differences"][0]["path"].as_str(),
+            Some(path.as_str()),
+            "{id}: {failure}"
+        );
+    }
+}
+
+#[test]
 fn an_item_missing_from_a_list_is_one_difference_without_the_actual_side() {
     let project = Project::with_tests(
         "function records(?int $skip): array { $out = []; for ($i = 0; $i < 1000; $i++) { if ($i !== $skip) { $out[] = ['id' => $i, 'name' => \"n{$i}\"]; } } return $out; }\n\
