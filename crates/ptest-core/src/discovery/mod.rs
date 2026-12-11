@@ -149,9 +149,13 @@ pub fn discover_with_sources(
         })
         .collect();
     let parsed = crate::coverage::on_threads(threads, contents.len(), |_, index| {
-        contents[index]
-            .as_deref()
-            .map(|bytes| content_of(bytes, syntax))
+        // 計装と同じく、UTF-8 でないファイルも解析する(宣言の名前は ASCII のことがほとんどなので)
+        contents[index].as_deref().map(|bytes| {
+            match collect::collect(&crate::instrument::parsable(bytes), syntax) {
+                Ok(facts) => FileContent::Parsed(facts),
+                Err(error) => FileContent::Syntax(error),
+            }
+        })
     })
     .map_err(|error| thread_problem(&error))?;
     let parsed = sources

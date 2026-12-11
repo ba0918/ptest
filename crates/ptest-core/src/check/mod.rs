@@ -607,6 +607,25 @@ mod tests {
     }
 
     #[test]
+    fn function_in_a_source_file_that_is_not_utf8_is_checked_for_duplicates() {
+        let project = Project::new().file("tests/a.php", "<?php\nfunction helper(): void {}\n");
+        fs::create_dir_all(project.root().join("src")).unwrap();
+        fs::write(
+            project.root().join("src/latin1.php"),
+            b"<?php\n// caf\xE9\nfunction helper(): void {}\n",
+        )
+        .unwrap();
+
+        let problems = project.check_with_sources(&["src"]).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::DuplicateName]);
+        assert_eq!(
+            problems[0].locations,
+            vec![at("tests/a.php", 2), at("src/latin1.php", 3)]
+        );
+    }
+
+    #[test]
     fn duplicates_only_within_sources_are_not_checked() {
         let project = Project::new()
             .file("tests/a.php", TEST)
