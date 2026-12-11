@@ -92,6 +92,8 @@ final class Difference
     private array $miss = [];
     /** @var list<int> 入れ物の番号 */
     private array $id = [];
+    /** @var list<array<string, true>> オブジェクトで、宣言したクラスを含めて書くプロパティの名前 */
+    private array $shadowed = [];
     /** @var list<int> 親の中の位置(組み込みのクラスの状態は -1) */
     private array $ord = [];
     private int $ids = 0;
@@ -140,7 +142,7 @@ final class Difference
             // 何も記録せずにやめた。最初に見つけた等しくない組を、そのまま違いとして示す
             $difference->entries[] = $difference->site;
         }
-        $difference->ce = $difference->ca = $difference->keys = $difference->sg = $difference->sgId = [];
+        $difference->ce = $difference->ca = $difference->keys = $difference->sg = $difference->sgId = $difference->shadowed = [];
         return $difference;
     }
 
@@ -381,6 +383,7 @@ final class Difference
         $this->pos[$d] = 0;
         $this->keys[$d] = null;
         $this->id[$d] = ++$this->ids;
+        $this->shadowed[$d] = is_object($v) ? DifferenceView::shadowed($v, $e, $a) : [];
         $this->ord[$d] = $state ? -1 : $this->at;
         $this->tot[$d] = count($this->entries);
         $na = count($e);
@@ -537,7 +540,8 @@ final class Difference
                 continue;
             }
             $level = ['id' => $this->id[$i], 'depth' => $i, 'o' => $this->ord[$i], 'key' => $this->key[$i], 'seg' => $this->seg($i),
-                'e' => $this->ve[$i], 'a' => $this->va[$i], 'shift' => $this->shifts[$this->id[$i]] ?? null];
+                'e' => $this->ve[$i], 'a' => $this->va[$i], 'shift' => $this->shifts[$this->id[$i]] ?? null,
+                'shadowed' => $this->shadowed[$i]];
             if (isset($before)) {
                 $level['before'] = $before;
                 unset($before);
@@ -594,7 +598,7 @@ final class Difference
         return match ($kind) {
             '' => '',
             's' => '->__serialize()',
-            'p' => '->' . DifferenceView::propertyName(ObjectState::properties($this->ve[$p]), $k),
+            'p' => '->' . DifferenceView::propertyName($k, $this->shadowed[$p]),
             default => '[' . DifferenceView::keyText($k) . ']',
         };
     }

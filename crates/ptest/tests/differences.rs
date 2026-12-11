@@ -417,29 +417,41 @@ fn control_characters_in_lines_are_escaped_in_the_text_output() {
 
 #[test]
 fn private_properties_of_the_same_name_in_a_parent_and_a_child_have_distinct_paths() {
+    // 子の id が期待した値の側だけで未初期化でも、2つの id は別の場所になる
     let project = Project::with_tests(
         "class Base { public function __construct(private int $id) {} }\n\
          final class Derived extends Base { public function __construct(private int $id, int $base) { parent::__construct($base); } }\n\
-         #[Test] function shadowed(): void { assert_eq(new Derived(1, 1), new Derived(2, 2)); }\n",
+         class Holder { private int $id; public function setBase(int $id): void { $this->id = $id; } }\n\
+         final class HolderChild extends Holder { private int $id; public function setChild(int $id): void { $this->id = $id; } }\n\
+         function holder(int $base, ?int $child): HolderChild { $o = new HolderChild(); $o->setBase($base); if ($child !== null) { $o->setChild($child); } return $o; }\n\
+         #[Test] function shadowed(): void { assert_eq(new Derived(1, 1), new Derived(2, 2)); }\n\
+         #[Test] function uninitialized(): void { assert_eq(holder(1, null), holder(2, 3)); }\n",
     );
 
-    let failure = project.failure("shadowed");
+    let lines = project.lines();
 
-    let mut paths: Vec<&str> = failure["differences"]
-        .as_array()
-        .unwrap_or_else(|| panic!("differences が無い: {failure}"))
-        .iter()
-        .map(|d| d["path"].as_str().unwrap_or_default())
-        .collect();
-    paths.sort_unstable();
-    assert_eq!(
-        paths,
-        vec![
+    for (id, first, second) in [
+        (
+            "shadowed",
             "->\"\\x00T\\\\Base\\x00id\"",
-            "->\"\\x00T\\\\Derived\\x00id\""
-        ],
-        "{failure}"
-    );
+            "->\"\\x00T\\\\Derived\\x00id\"",
+        ),
+        (
+            "uninitialized",
+            "->\"\\x00T\\\\HolderChild\\x00id\"",
+            "->\"\\x00T\\\\Holder\\x00id\"",
+        ),
+    ] {
+        let failure = failure_of(&lines, id);
+        let mut paths: Vec<&str> = failure["differences"]
+            .as_array()
+            .unwrap_or_else(|| panic!("differences が無い: {failure}"))
+            .iter()
+            .map(|d| d["path"].as_str().unwrap_or_default())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, vec![first, second], "{id}: {failure}");
+    }
 }
 
 #[test]

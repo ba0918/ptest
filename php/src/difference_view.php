@@ -26,6 +26,8 @@ final class DifferenceView
 
     /** @var array<int, array<int, true>> 入れ物の番号 => 違いを含んだ子の位置 */
     private static array $marked = [];
+    /** @var array<string, array<string, list<string>>> クラス => そのクラスと親の private プロパティ(`privates()`) */
+    private static array $privates = [];
 
     // ---------------------------------------------------------------- 場所と値
 
@@ -46,22 +48,61 @@ final class DifferenceView
     }
 
     /**
-     * プロパティの名前。親と子のクラスに同じ名前の private プロパティがあるときだけ、宣言したクラスを含む
-     * PHP の内部の名前をエスケープして書き、違うプロパティが同じ場所に見えないようにする。
+     * プロパティの名前。親と子のクラスに同じ名前の private プロパティがあるときだけ(`$shadowed` にある名前)、
+     * 宣言したクラスを含む PHP の内部の名前をエスケープして書き、違うプロパティが同じ場所に見えないようにする。
      *
-     * @param array<array-key, mixed> $properties
+     * @param array<string, true> $shadowed
      */
-    public static function propertyName(array $properties, int|string $key): string
+    public static function propertyName(int|string $key, array $shadowed): string
     {
         $name = self::shortName($key);
-        $same = 0;
-        foreach ($properties as $other => $_) {
-            if (self::shortName($other) === $name && ++$same > 1) {
-                break;
+        $shown = isset($shadowed[$name]) ? (string) $key : $name;
+        return self::cut(Export::name(substr($shown, 0, self::KEY)), self::KEY);
+    }
+
+    /**
+     * 期待した値と実際の値のオブジェクトの組で、宣言したクラスを含めて書くプロパティの名前。どちらかの側に、
+     * 同じ名前のプロパティが2つ以上あるもの。同じ名前が2つ以上になるのは、クラスかその親に同じ名前の private
+     * プロパティがあるときだけなので、それらの内部の名前だけを確かめる(プロパティの数によらない手間で)。
+     *
+     * @param array<array-key, mixed> $e 期待した値のプロパティ
+     * @param array<array-key, mixed> $a 実際の値のプロパティ
+     * @return array<string, true>
+     */
+    public static function shadowed(object $object, array $e, array $a): array
+    {
+        $privates = self::$privates[$object::class] ??= self::privates($object);
+        $shadowed = [];
+        foreach ($privates as $name => $keys) {
+            $found = 0;
+            foreach ([$name, "\0*\0" . $name, ...$keys] as $key) {
+                if (array_key_exists($key, $e) || array_key_exists($key, $a)) {
+                    $found++;
+                }
+            }
+            if ($found > 1) {
+                $shadowed[$name] = true;
             }
         }
-        $shown = $same > 1 ? (string) $key : $name;
-        return self::cut(Export::name(substr($shown, 0, self::KEY)), self::KEY);
+        return $shadowed;
+    }
+
+    /**
+     * クラスとその親が宣言した private プロパティの、名前ごとの内部の名前("\0クラス名\0名前")。
+     *
+     * @return array<string, list<string>>
+     */
+    private static function privates(object $object): array
+    {
+        $privates = [];
+        for ($class = new \ReflectionClass($object); $class !== false; $class = $class->getParentClass()) {
+            foreach ($class->getProperties(\ReflectionProperty::IS_PRIVATE) as $property) {
+                if (!$property->isStatic() && $property->getDeclaringClass()->name === $class->name) {
+                    $privates[$property->name][] = "\0" . $class->name . "\0" . $property->name;
+                }
+            }
+        }
+        return $privates;
     }
 
     /** text 形式の1行に入れる値。 */
@@ -259,13 +300,13 @@ final class DifferenceView
                 }
             }
             self::block(ObjectState::properties($item['e']), ObjectState::properties($item['a']), true, $properties,
-                $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath, null, self::$marked[$item['id']] ?? []);
+                $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath, null, self::$marked[$item['id']] ?? [], $item['shadowed']);
             $E[] = $A[] = $pad . '}';
             return;
         }
         $E[] = $A[] = $pad . $label . '[';
         self::block($item['e'], $item['a'], false, $tree['kids'], $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath,
-            $item['shift'], self::$marked[$item['id']] ?? []);
+            $item['shift'], self::$marked[$item['id']] ?? [], []);
         $E[] = $A[] = $pad . ']';
     }
 
@@ -334,15 +375,16 @@ final class DifferenceView
      * @param array<int, array{int, bool}> $stopPath
      * @param array{int, int}|null $shift
      * @param array<int, true> $marked
+     * @param array<string, true> $shadowed 宣言したクラスを含めて書くプロパティの名前(`shadowed()`)
      */
     private static function block(array $cE, array $cA, bool $isProperties, array $kids, array $leaves, array &$E, array &$A,
-        int $indent, ?array $stop, array $stopPath, ?array $shift, array $marked): void
+        int $indent, ?array $stop, array $stopPath, ?array $shift, array $marked, array $shadowed): void
     {
         $pad = str_repeat('  ', $indent);
         $isList = !$isProperties && array_is_list($cE) && array_is_list($cA);
         $label = $isList
             ? fn ($k) => ''
-            : ($isProperties ? fn ($k) => '->' . self::propertyName($cE, $k) . ' => ' : fn ($k) => self::keyText($k) . ' => ');
+            : ($isProperties ? fn ($k) => '->' . self::propertyName($k, $shadowed) . ' => ' : fn ($k) => self::keyText($k) . ' => ');
         // 違いのある要素を位置ごとに: 期待した値の順、その後に実際の値の側にだけあるキー
         $focus = [];
         foreach ($kids as $kid) {
@@ -397,7 +439,7 @@ final class DifferenceView
                 }
             }
         }
-        $range = function (int $from, int $to, string $what) use ($isList, $isProperties, $cE, $cA, $shift, &$keyAt): string {
+        $range = function (int $from, int $to, string $what) use ($isList, $isProperties, $cE, $cA, $shift, $shadowed, &$keyAt): string {
             if ($isList) {
                 return self::gapLine($from, $to, count($cE), count($cA), $shift, fn ($i) => '[' . $i . ']', ' ' . $what);
             }
@@ -405,7 +447,7 @@ final class DifferenceView
                 // 実際の値の側にだけあるキー(期待した値の順に無い)
                 return '... (' . ($to - $from + 1) . ' 件' . $what . ')';
             }
-            $name = $isProperties ? fn ($k) => '->' . self::propertyName($cE, $k) : fn ($k) => '[' . self::keyText($k) . ']';
+            $name = $isProperties ? fn ($k) => '->' . self::propertyName($k, $shadowed) : fn ($k) => '[' . self::keyText($k) . ']';
             return '... (' . ($from === $to ? $name($keyAt[$from]) : $name($keyAt[$from]) . ' 〜 ' . $name($keyAt[$to])) . ' ' . $what . ')';
         };
         $gap = function (int $from, int $to) use (&$E, &$A, $pad, $stopPos, $range): void {
