@@ -250,13 +250,23 @@ fn values_whose_difference_is_beyond_the_length_limit_are_not_shown_the_same() {
     let project = Project::with_tests(
         "#[Test] function long_string(): void { assert_eq(['s' => str_repeat('a', 5000) . 'X'], ['s' => str_repeat('a', 5000) . 'Y']); }\n\
          #[Test] function nan(): void { assert_eq([NAN], [NAN]); }\n\
-         #[Test] function long_lists(): void { assert_eq(['l' => range(0, 999)], ['l' => [...range(0, 998), -1, 0]]); }\n",
+         #[Test] function long_lists(): void { assert_eq(['l' => range(0, 999)], ['l' => [...range(0, 998), -1, 0]]); }\n\
+         function deep(string $leaf): array { $v = str_repeat('a', 1700) . $leaf; for ($i = 0; $i < 12; $i++) { $v = [str_repeat('k', 300) => $v]; } return $v; }\n\
+         #[Test] function deep_long_keys(): void { assert_eq(deep('X'), deep('Y')); }\n\
+         function text(string $at): string { return \"x\\n\" . str_repeat('a', 1990) . $at . \"\\ny\"; }\n\
+         #[Test] function deep_long_line(): void { assert_eq([['s' => text('X')]], [['s' => text('Y')]]); }\n",
     );
 
     let lines = project.lines();
     let text = project.text();
 
-    for id in ["long_string", "nan", "long_lists"] {
+    for id in [
+        "long_string",
+        "nan",
+        "long_lists",
+        "deep_long_line",
+        "deep_long_keys",
+    ] {
         let failure = failure_of(&lines, id);
         let differences = failure["differences"]
             .as_array()

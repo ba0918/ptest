@@ -133,8 +133,8 @@ final class DifferenceView
     private static function pair(mixed $expected, mixed $actual, ?int $max): array
     {
         if (is_string($expected) && is_string($actual)) {
-            $x = Export::differing($expected, $actual);
-            $y = Export::differing($actual, $expected);
+            $x = Export::differing($expected, $actual, $max);
+            $y = Export::differing($actual, $expected, $max);
         } else {
             $x = $max === null ? Export::value($expected) : Export::value($expected, $max);
             $y = $max === null ? Export::value($actual) : Export::value($actual, $max);
@@ -144,7 +144,8 @@ final class DifferenceView
             $y = self::cut($y, $max);
         }
         if ($x === $y) {
-            $y .= ' /* 表示は同じだが等しくない */';
+            $note = ' /* 表示は同じだが等しくない */';
+            $y = ($max === null ? $y : self::cut($y, $max - strlen($note))) . $note;
         }
         return [$x, $y];
     }
@@ -568,7 +569,8 @@ final class DifferenceView
                 return;
             }
             if ($entry['hasE'] && $entry['hasA']) {
-                [$x, $y] = self::pair($entry['e'], $entry['a'], self::CELL);
+                // 行の長さの上限から字下げとキーの分を引いた長さで切り、違う所が後で切られないようにする
+                [$x, $y] = self::pair($entry['e'], $entry['a'], min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)));
                 $E[] = $pad . $label . $x . $end;
                 $A[] = $pad . $label . $y . $end;
                 if (isset($entry['trimmed'])) {
@@ -625,6 +627,8 @@ final class DifferenceView
         $wrap = $indent > 0 || $label !== '';
         $pad = str_repeat('  ', $indent);
         $linePad = $wrap ? $pad . '  ' : $pad;
+        // 行の長さの上限から字下げの分を引いた長さ。違う所が後で切られないように
+        $room = self::LINE - self::MARK - strlen($linePad);
         $se = $leaves[0]['se'];
         $sa = $leaves[0]['sa'];
         $shift = $leaves[0]['shift'] ?? null;
@@ -663,8 +667,8 @@ final class DifferenceView
             $le = $ie === null ? null : self::lineAt($se, $cur[0], $ie + 1);
             $la = $ia === null ? null : self::lineAt($sa, $cur[1], $ia + 1);
             $differs = isset($byLine[$l]);
-            $x = $le === null ? null : $linePad . Export::line($se, ...[...$le, $differs && $la !== null ? [$sa, ...$la] : null]);
-            $y = $la === null ? null : $linePad . Export::line($sa, ...[...$la, $differs && $le !== null ? [$se, ...$le] : null]);
+            $x = $le === null ? null : $linePad . Export::line($se, ...[...$le, $differs && $la !== null ? [$sa, ...$la] : null, $room]);
+            $y = $la === null ? null : $linePad . Export::line($sa, ...[...$la, $differs && $le !== null ? [$se, ...$le] : null, $room]);
             if ($x !== null && $x === $y && !$differs) {
                 $E[] = $A[] = $x;
                 continue;

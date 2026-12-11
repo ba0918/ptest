@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
-use function chr, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr;
+use function chr, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr, substr_count;
 
 final class Export
 {
@@ -143,11 +143,12 @@ final class Export
 
     /**
      * 違う2つの文字列の、`$value` の方。長さの上限を超えるときは、先頭だけを残すと違いが隠れることがあるので、
-     * 最初に違うバイトの少し前から書く(`Export::start()`)。
+     * 最初に違うバイトの少し前から書く(`Export::start()`)。`$room` があれば、書いた後に `$room` バイトに切られても
+     * 最初に違うバイトが残るようにする。
      */
-    public static function differing(string $value, string $other): string
+    public static function differing(string $value, string $other, ?int $room = null): string
     {
-        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other));
+        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other), $room, true);
         return self::literal($value, $from, self::MAX_STRING);
     }
 
@@ -171,11 +172,13 @@ final class Export
      * 行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。相手の行をエスケープするときは、
      * この行もエスケープする。`\r` の2文字の行と CR を含む行が同じに見えないように。
      *
+     * `$room` は `differing()` と同じ。
+     *
      * @param array{string, int, int}|null $other
      */
-    public static function line(string $text, int $offset, int $length, ?array $other = null): string
+    public static function line(string $text, int $offset, int $length, ?array $other = null, ?int $room = null): string
     {
-        $from = $other === null ? 0 : self::start($text, $offset, $length, ...$other);
+        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], $room, false);
         $value = substr($text, $offset + $from, min(self::MAX_STRING, $length - $from));
         $plain = self::plain($value);
         if ($plain && $other !== null) {
@@ -188,20 +191,32 @@ final class Export
 
     /**
      * 違う2つの文字列(`$a` の `$offsetA` バイト目から `$lengthA` バイトと、`$b` の同じく)を書き始める位置。
-     * 最初に違うバイトが長さの上限の内にあれば先頭から、無ければその `LEAD` バイト前から。UTF-8 の文字の
-     * 途中からにはしない(2つの文字列はそこまで同じなので、同じ位置になる)。
+     * 最初に違うバイトが長さの上限の内にあり、`$room` があれば先頭から書いて `$room` バイトの内に入るなら先頭から、
+     * そうでなければその `LEAD` バイト前から。UTF-8 の文字の途中からにはしない(2つの文字列はそこまで同じなので、
+     * 同じ位置になる)。`$quoted` は、引用符で囲んで書くか。
      */
-    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB): int
+    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB, ?int $room = null, bool $quoted = true): int
     {
         $common = self::commonPrefix($a, $offsetA, $b, $offsetB, min($lengthA, $lengthB));
-        if ($common < self::MAX_STRING) {
+        if ($common < self::MAX_STRING
+            && ($room === null || self::shownWithin(substr($a, $offsetA, min($common + 1, $lengthA)), $room, $quoted))) {
             return 0;
         }
-        $from = $common - self::LEAD;
+        $from = max(0, $common - self::LEAD);
         while ($from > 0 && (ord($a[$offsetA + $from]) & 0xC0) === 0x80) {
             $from--;
         }
         return $from;
+    }
+
+    /**
+     * 文字列の先頭 `$head` を書いたものが、後ろの注記と引用符を足しても `$room` バイトに入るか。書いたときの長さは、
+     * エスケープで長くなる分を多めに見積もる。
+     */
+    private static function shownWithin(string $head, int $room, bool $quoted): bool
+    {
+        $length = strlen(self::escape($head, $quoted)) + ($quoted ? substr_count($head, "'") : 0);
+        return $length + 60 <= $room;
     }
 
     /**
