@@ -21,6 +21,12 @@ final class DifferenceView
     public const CELL = 1800;
     /** 場所と行の頭に書くキーとプロパティの名前の長さ(バイト)の上限。 */
     public const KEY = 300;
+    /**
+     * text 形式の、違いの無い要素の行(違う行の前後の行)に値を書く手間の上限(`Export::brief()` の数え方)。
+     * その行は行の数の上限まであり、値ごとに 1800 バイトまで書くと、時間が等しさの判定の手間によらなくなる。
+     * 使い切った後は、配列とオブジェクトの中を書かない。
+     */
+    public const WORK = 10_000;
     /** text 形式の行の頭に、本体が付ける字下げ(3 文字)と印(`- `、`+ `、`  `)の長さ。 */
     private const MARK = 5;
 
@@ -28,6 +34,8 @@ final class DifferenceView
     private static array $marked = [];
     /** @var array<int, array{object, string}> text 形式の行を作る間に書いたオブジェクト(`cell()`)。番号が使い回されないよう、オブジェクトも持つ */
     private static array $cells = [];
+    /** text 形式の、違いの無い要素の行に値を書く手間の残り(`WORK`)。 */
+    private static int $work = 0;
     /** @var array<string, array<string, list<string>>> クラス => そのクラスと親の private プロパティ(`privates()`) */
     private static array $privates = [];
 
@@ -109,17 +117,17 @@ final class DifferenceView
     }
 
     /**
-     * text 形式の1行に入れる値。オブジェクトは、同じインスタンスを1度だけ書く(同じインスタンスを並べたリストの
-     * 前後の行で、行の数だけ書き直さないように)。
+     * text 形式の、違いの無い要素の行に入れる値。書く手間を `WORK` から引く。オブジェクトは、同じインスタンスを
+     * 1度だけ書く(同じインスタンスを並べたリストの前後の行で、行の数だけ書き直さないように)。
      */
     private static function cell(mixed $value): string
     {
         if (!is_object($value)) {
-            return self::cut(Export::value($value, self::CELL), self::CELL);
+            return self::cut(Export::brief($value, self::CELL, self::$work), self::CELL);
         }
         $id = spl_object_id($value);
         if (!isset(self::$cells[$id])) {
-            self::$cells[$id] = [$value, self::cut(Export::value($value, self::CELL), self::CELL)];
+            self::$cells[$id] = [$value, self::cut(Export::brief($value, self::CELL, self::$work), self::CELL)];
         }
         return self::$cells[$id][1];
     }
@@ -227,6 +235,7 @@ final class DifferenceView
     public static function lines(Difference $difference): array
     {
         Export::remember();
+        self::$work = self::WORK;
         try {
             return self::text($difference);
         } finally {
@@ -577,9 +586,9 @@ final class DifferenceView
                     self::trimmed($entry['trimmed'], $E, $A, $pad);
                 }
             } elseif ($entry['hasE']) {
-                $E[] = $pad . $label . self::cell($entry['e']) . $end;
+                $E[] = $pad . $label . self::cut(Export::value($entry['e'], self::CELL), self::CELL) . $end;
             } else {
-                $A[] = $pad . $label . self::cell($entry['a']) . $end;
+                $A[] = $pad . $label . self::cut(Export::value($entry['a'], self::CELL), self::CELL) . $end;
             }
         }
     }

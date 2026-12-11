@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
-use function chr, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr, substr_count;
+use function chr, intdiv, is_string, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr, substr_count;
 
 final class Export
 {
@@ -22,6 +22,12 @@ final class Export
     private const LEAD = 100;
     /** 全体の長さ(バイト)の上限。 */
     private const MAX_TOTAL = 20000;
+    /**
+     * `brief()` で、文字列を書く手間と、オブジェクトを開く手間。Xdebug と PCOV を読み込んだ状態で測った手間
+     * (整数が約 0.3 µs、文字列が約 1 µs、オブジェクトを開くのが約 3 µs)の比から決めた。
+     */
+    private const WORK_STRING = 4;
+    private const WORK_OBJECT = 8;
     /** 長い文字列の同じ部分を探すときに、一度に比べるバイトの数。 */
     private const CHUNK = 65536;
 
@@ -40,8 +46,11 @@ final class Export
      */
     private static ?array $contents = null;
 
-    /** @param int $max 全体の長さの上限 */
-    private function __construct(private int $max)
+    /**
+     * @param int $max 全体の長さの上限
+     * @param int|null $work 書く手間の残り(`brief()`)。null なら数えない
+     */
+    private function __construct(private int $max, private ?int $work = null)
     {
     }
 
@@ -58,6 +67,31 @@ final class Export
             return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
         }
         return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+    }
+
+    /**
+     * `value()` と同じく書くが、手間を `$work` から引く。値1つを 1、文字列(キーも)を WORK_STRING、配列を 2、
+     * オブジェクトを開くのを 1 + WORK_OBJECT とプロパティ 64 個ごとに 1 と数える。`$work` を使い切った後の配列と
+     * オブジェクトは、深さの上限の所と同じく、中を書かずに要素の数か省略だけを書く。値の違いの差分の、違いの
+     * 無い行に入れるため(その行は行の数の上限まであり、1つずつ書くと、時間が等しさの判定の手間によらなくなる)。
+     */
+    public static function brief(mixed $value, int $max, int &$work): string
+    {
+        $export = new self($max, $work);
+        try {
+            $export->export($value, 0);
+        } catch (\Throwable $error) {
+            return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
+        } finally {
+            $work = $export->work;
+        }
+        return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+    }
+
+    /** `brief()` の手間を使い切ったか。 */
+    private function spent(): bool
+    {
+        return $this->work !== null && $this->work <= 0;
     }
 
     /**
@@ -95,6 +129,9 @@ final class Export
     {
         if ($this->full) {
             return;
+        }
+        if ($this->work !== null) {
+            $this->work -= is_string($value) ? self::WORK_STRING : 1;
         }
         match (true) {
             $value === null => $this->emit('null'),
@@ -338,9 +375,12 @@ final class Export
             $this->emit('[]');
             return;
         }
-        if ($depth >= self::MAX_DEPTH) {
+        if ($depth >= self::MAX_DEPTH || $this->spent()) {
             $this->emit('[/* ' . $total . ' 件 */]');
             return;
+        }
+        if ($this->work !== null) {
+            $this->work--;
         }
         $list = array_is_list($value);
         $this->emit('[');
@@ -476,7 +516,7 @@ final class Export
             $this->emit($class . ' /* 循環 */');
             return;
         }
-        if ($depth >= self::MAX_DEPTH) {
+        if ($depth >= self::MAX_DEPTH || $this->spent()) {
             $this->emit($class . '::__set_state([/* 省略 */])');
             return;
         }
@@ -493,6 +533,9 @@ final class Export
             if (self::$contents !== null) {
                 self::$contents[$id] = [$value, [$properties, $count, $note, $text]];
             }
+        }
+        if ($this->work !== null) {
+            $this->work -= self::WORK_OBJECT + intdiv($count, 64);
         }
         if ($text !== null) {
             $this->emit($text);
