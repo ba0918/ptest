@@ -199,6 +199,12 @@ fn file_with_a_short_open_tag_is_not_a_target_and_not_an_error() {
         "src/legacy.php",
         "<? echo 1; ?>\n<?php\nfunction f(): void {}\n",
     );
+    // 短い開始タグの中にコードの続きがあり、`<?` を文字として読むと解析できない
+    write(
+        dir.path(),
+        "src/template.php",
+        "<?php if ($x) { ?>\n<p>a</p>\n<? } ?>\n",
+    );
     write(dir.path(), "src/a.php", FUNCTION);
 
     let plan = match plan_run(dir.path(), cpus(), &[], None, true) {
@@ -208,7 +214,13 @@ fn file_with_a_short_open_tag_is_not_a_target_and_not_an_error() {
 
     let paths: Vec<_> = plan.targets.iter().map(|t| t.path.clone()).collect();
     assert_eq!(paths, vec![PathBuf::from("src/a.php")]);
-    assert_eq!(plan.short_tag_files, vec![PathBuf::from("src/legacy.php")]);
+    assert_eq!(
+        plan.short_tag_files,
+        vec![
+            PathBuf::from("src/legacy.php"),
+            PathBuf::from("src/template.php")
+        ]
+    );
 }
 
 #[test]
