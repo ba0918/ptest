@@ -7,7 +7,7 @@
 //! 描き直す。行ごとに描き直すと、行の多い出力で描き直しが行の数だけ増えるためである。端末への書き込みは全て
 //! 1つのロックの中で行うので、書き換えの途中に他の行が混ざらない。
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -149,8 +149,8 @@ struct Screen {
     tick: usize,
     /// 今、端末に出ている表示の行の数。
     drawn: usize,
-    /// 標準エラー出力に出す、まだ改行の来ていない内容(ワーカーごと)。
-    partial: HashMap<usize, Vec<u8>>,
+    /// 標準エラー出力に出す、まだ改行の来ていない内容(ワーカーごと。終えるときにワーカーの順に出す)。
+    partial: BTreeMap<usize, Vec<u8>>,
     /// 次に描き直すときに、表示の上に出す内容(出す先と中身。出た順)。
     held: Vec<(Stream, Vec<u8>)>,
     /// 描き終えたか。
@@ -301,7 +301,7 @@ impl Live {
             screen: Mutex::new(Screen {
                 tick: 0,
                 drawn: 0,
-                partial: HashMap::new(),
+                partial: BTreeMap::new(),
                 held: Vec::new(),
                 finished: false,
             }),
@@ -406,8 +406,12 @@ impl Live {
         let mut screen = lock(&self.shared.screen);
         screen.finished = true;
         self.shared.flush_and_redraw(&mut screen);
-        for (_, bytes) in screen.partial.drain() {
-            write_err(&bytes);
+        // 描き直す間と同じく、改行の来ていない内容の後には改行を足し、次のワーカーの内容と繋げない
+        for bytes in std::mem::take(&mut screen.partial).into_values() {
+            if !bytes.is_empty() {
+                write_err(&bytes);
+                write_err(b"\n");
+            }
         }
     }
 }
