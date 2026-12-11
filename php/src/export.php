@@ -34,6 +34,12 @@ final class Export
     /** @var array<int, true> たどっている途中のオブジェクト */
     private array $path = [];
 
+    /**
+     * @var array<int, array{object, array{array<array-key, mixed>, int, string, string|null}}>|null
+     *      `remember()` の間に読んだオブジェクトの中身(`contents()`)。オブジェクトも持ち、番号が使い回されないようにする
+     */
+    private static ?array $contents = null;
+
     /** @param int $max 全体の長さの上限 */
     private function __construct(private int $max)
     {
@@ -52,6 +58,21 @@ final class Export
             return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
         }
         return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+    }
+
+    /**
+     * `forget()` までの間、同じオブジェクトの中身を1度だけ読む。プロパティを読む手間はプロパティの数に比例するので、
+     * 1つの報告の中で同じオブジェクトを何度も書くとき(同じインスタンスを並べたリストの前後の行など)に、その数だけ
+     * 読み直さないようにする。その間、オブジェクトの中身は変わらないものとする。
+     */
+    public static function remember(): void
+    {
+        self::$contents = [];
+    }
+
+    public static function forget(): void
+    {
+        self::$contents = null;
     }
 
     /** `$piece` を書き足す。入りきらなければ書かずに、上限に達したことにする。 */
@@ -387,6 +408,38 @@ final class Export
         return [$shown, count($properties)];
     }
 
+    /**
+     * オブジェクトの書く中身: 先頭のプロパティ(と、日時の値か組み込みのクラスの状態)、その数、後ろに添える注記。
+     * 中身ではなく1つの文字列で書くもの(プロパティの無い日時)は、その文字列。
+     *
+     * @return array{array<array-key, mixed>, int, string, string|null}
+     */
+    private static function contents(object $value, string $class, int $id): array
+    {
+        [$properties, $count] = self::properties($value);
+        // 等しさの判定と同じく、日時は日時の値とプロパティ、組み込みのクラスの状態が見えるものは
+        // その状態とプロパティを書く。状態が見えないものは、同じインスタンスかで比べるので、それが分かる
+        // ようにする
+        $note = '';
+        if ($value instanceof \DateTimeInterface) {
+            if ($count === 0) {
+                return [[], 0, '', self::date($value, $class)];
+            }
+            $text = self::dateText($value);
+            $properties = ['format()' => $text instanceof \Throwable ? '日時を読めません: ' . $text::class : $text] + $properties;
+            $count++;
+        } else {
+            $state = ObjectState::builtin($value);
+            if (is_array($state)) {
+                $properties = ['__serialize()' => $state] + $properties;
+                $count++;
+            } elseif ($state === false) {
+                $note = " /* 中身を読めないクラス。インスタンス #{$id} */";
+            }
+        }
+        return [$properties, $count, $note, null];
+    }
+
     private function object(object $value, int $depth): void
     {
         $class = '\\' . self::name($value::class);
@@ -418,27 +471,17 @@ final class Export
             $this->emit($class . ' /* lazy object を初期化できません: ' . self::name($error::class) . ' */');
             return;
         }
-        [$properties, $count] = self::properties($value);
-        // 等しさの判定と同じく、日時は日時の値とプロパティ、組み込みのクラスの状態が見えるものは
-        // その状態とプロパティを書く。状態が見えないものは、同じインスタンスかで比べるので、それが分かる
-        // ようにする
-        $note = '';
-        if ($value instanceof \DateTimeInterface) {
-            if ($count === 0) {
-                $this->emit(self::date($value, $class));
-                return;
-            }
-            $text = self::dateText($value);
-            $properties = ['format()' => $text instanceof \Throwable ? '日時を読めません: ' . $text::class : $text] + $properties;
-            $count++;
+        if (self::$contents !== null && isset(self::$contents[$id])) {
+            [$properties, $count, $note, $text] = self::$contents[$id][1];
         } else {
-            $state = ObjectState::builtin($value);
-            if (is_array($state)) {
-                $properties = ['__serialize()' => $state] + $properties;
-                $count++;
-            } elseif ($state === false) {
-                $note = " /* 中身を読めないクラス。インスタンス #{$id} */";
+            [$properties, $count, $note, $text] = self::contents($value, $class, $id);
+            if (self::$contents !== null) {
+                self::$contents[$id] = [$value, [$properties, $count, $note, $text]];
             }
+        }
+        if ($text !== null) {
+            $this->emit($text);
+            return;
         }
         $this->path[$id] = true;
         $this->emit($class . '::__set_state(');

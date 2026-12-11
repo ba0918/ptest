@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Ptest\Internal;
 
 use function array_is_list, array_key_exists, array_keys, array_slice, count, is_array, is_int, is_object, is_string,
-    ksort, max, min, str_repeat, str_starts_with, strlen, strpos, strrpos, substr, substr_count;
+    ksort, max, min, spl_object_id, str_repeat, str_starts_with, strlen, strpos, strrpos, substr, substr_count;
 
 final class DifferenceView
 {
@@ -26,6 +26,8 @@ final class DifferenceView
 
     /** @var array<int, array<int, true>> 入れ物の番号 => 違いを含んだ子の位置 */
     private static array $marked = [];
+    /** @var array<int, array{object, string}> text 形式の行を作る間に書いたオブジェクト(`cell()`)。番号が使い回されないよう、オブジェクトも持つ */
+    private static array $cells = [];
     /** @var array<string, array<string, list<string>>> クラス => そのクラスと親の private プロパティ(`privates()`) */
     private static array $privates = [];
 
@@ -105,10 +107,20 @@ final class DifferenceView
         return $privates;
     }
 
-    /** text 形式の1行に入れる値。 */
+    /**
+     * text 形式の1行に入れる値。オブジェクトは、同じインスタンスを1度だけ書く(同じインスタンスを並べたリストの
+     * 前後の行で、行の数だけ書き直さないように)。
+     */
     private static function cell(mixed $value): string
     {
-        return self::cut(Export::value($value, self::CELL), self::CELL);
+        if (!is_object($value)) {
+            return self::cut(Export::value($value, self::CELL), self::CELL);
+        }
+        $id = spl_object_id($value);
+        if (!isset(self::$cells[$id])) {
+            self::$cells[$id] = [$value, self::cut(Export::value($value, self::CELL), self::CELL)];
+        }
+        return self::$cells[$id][1];
     }
 
     /**
@@ -159,6 +171,19 @@ final class DifferenceView
      */
     public static function entries(Difference $difference): array
     {
+        Export::remember();
+        try {
+            return self::rows($difference);
+        } finally {
+            Export::forget();
+        }
+    }
+
+    /**
+     * @return list<array<string, string|int>>
+     */
+    private static function rows(Difference $difference): array
+    {
         $rows = [];
         foreach ($difference->entries as $entry) {
             $row = [];
@@ -198,6 +223,20 @@ final class DifferenceView
      * @return array{list<string>, list<string>}
      */
     public static function lines(Difference $difference): array
+    {
+        Export::remember();
+        try {
+            return self::text($difference);
+        } finally {
+            Export::forget();
+            self::$cells = [];
+        }
+    }
+
+    /**
+     * @return array{list<string>, list<string>}
+     */
+    private static function text(Difference $difference): array
     {
         // 記録した違い(と、やめた所)の段を、入れ物の番号でつないだ木
         $root = ['kids' => [], 'leaves' => [], 'item' => null];
