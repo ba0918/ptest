@@ -20,7 +20,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use check::{RunFile, SelectedTest, Selection};
-use config::Config;
+use config::{Config, Purpose};
 use coverage::CoveragePlan;
 use extension::ExtensionUse;
 use php_version::PhpFacts;
@@ -67,7 +67,12 @@ pub fn plan_run(
     filter: Option<&str>,
     coverage: bool,
 ) -> Result<RunPlan, Vec<Problem>> {
-    let config = config::load_for(root, cpu_count, coverage)?;
+    let purpose = if coverage {
+        Purpose::InstrumentedRun
+    } else {
+        Purpose::Plain
+    };
+    let config = config::load_for(root, cpu_count, purpose)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
     let checked = check::check_for_run(
@@ -78,7 +83,8 @@ pub fn plan_run(
     );
     let planned =
         coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, false));
-    let extension = coverage.then(|| extension::check(&config.php, root));
+    let extension =
+        coverage.then(|| extension::check(&config.php, root, config.extension.as_deref()));
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
             config,
@@ -124,7 +130,7 @@ pub fn plan_mutate(
     cpu_count: NonZeroUsize,
     paths: &[PathBuf],
 ) -> Result<MutatePlan, Vec<Problem>> {
-    let config = config::load_for(root, cpu_count, true)?;
+    let config = config::load_for(root, cpu_count, Purpose::InstrumentedRun)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
     let checked = check::check_for_run(
@@ -137,7 +143,7 @@ pub fn plan_mutate(
         },
     );
     let planned = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true);
-    let extension = extension::check(&config.php, root);
+    let extension = extension::check(&config.php, root, config.extension.as_deref());
     let outside = mutation::check_paths(root, &config, paths);
     match (checked, planned, extension, outside) {
         (Ok(files), Ok(coverage), Ok(extension), Ok(())) => Ok(MutatePlan {
@@ -169,7 +175,7 @@ pub struct AcceptPlan {
 /// `ptest accept` の確認と計装。設定、php、`sources` の解析までは `ptest mutate` と同じものを行う
 /// (同じ構文のバージョンで解析しないと、ID が `ptest mutate` と一致しない)。拡張は確かめない。
 pub fn plan_accept(root: &Path, cpu_count: NonZeroUsize) -> Result<AcceptPlan, Vec<Problem>> {
-    let config = config::load_for(root, cpu_count, true)?;
+    let config = config::load_for(root, cpu_count, Purpose::Instrument)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
     let coverage = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true)?;

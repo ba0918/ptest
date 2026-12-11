@@ -27,6 +27,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 | `sources` | 文字列の配列 | `["src"]` | [カバレッジ](coverage.md)と [mutation](mutation.md) で計装の対象にするディレクトリ |
 | `php` | 文字列 | `"php"` | php ワーカーの起動に使うコマンド |
 | `bootstrap` | 文字列 | `"vendor/autoload.php"` | [準備ファイル](#準備ファイル) |
+| `extension` | 文字列 | なし | `--coverage` を付けた実行と `ptest mutate` で、ワーカーに読み込ませる [ptest の拡張](extension.md#入れ方)のファイル |
 | `workers` | 整数 | CPU のコア数 | php ワーカーの数 |
 | `timeout` | 整数 | `60` | テスト1件の上限時間(秒)。準備ファイルの読み込み、テストファイルの読み込み、`#[CasesFrom]` の関数にも使う([異常時の動き](test-run.md#異常時の動き)) |
 | `fail_on_warning` | 真偽値 | `true` | [warning と notice でテストを失敗にする](test-writing.md#warning-と-notice)かどうか |
@@ -37,6 +38,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 - `sources` に指定したディレクトリが無い場合は、`--coverage` を付けたときと `ptest mutate` でだけ実行前のエラーになる。
 - `spin` に `"auto"`、`"on"`、`"off"` 以外を書くと、実行前のエラーになる。
 - `spin` は速さだけを変え、テストの結果は変えない。スピン待ちすると、中身の小さいテストが多いときに速くなる。CPU のコアがワーカーの数に対して足りないと、スピン待ちするプロセスが他のプロセスの CPU を奪い、遅くなる。起動するワーカーの数は、テストファイルが少なければ `workers` より少なく、`"auto"` はその数で、実行ごとに1回決める。
+- `extension` に指定したファイルが無い場合は、`--coverage` を付けたときと `ptest mutate` でだけ実行前のエラーになる。利用者の php の設定で拡張が既に読み込まれていれば、`extension` は使わない。
 - `bootstrap` を設定ファイルに書いていて、そのファイルが無ければ、実行前のエラーになる。書いておらず、既定値の `vendor/autoload.php` が無い場合は、準備ファイルなしで動く。
 
 ```toml
@@ -89,9 +91,9 @@ ptest が作るファイルは、全てプロジェクトのルートの `.ptest
 - リポジトリの `examples/` 以下のサンプルのプロジェクト。unit のテストと、SQLite を使う integration のテストを含む。
 - カレントディレクトリにした手元の任意のプロジェクト。
 
-`--coverage` と `ptest mutate` を使うには、リポジトリの `ext/` をビルドした [ptest の拡張](extension.md#入れ方)を、php に入れておく。
+`--coverage` と `ptest mutate` を使うには、リポジトリの `ext/` をビルドした [ptest の拡張](extension.md#入れ方)を、php に入れておくか、`extension` に指定する。
 
-配布とインストールの方法は、別の仕様で定める。
+入れ方は[入れ方](install.md)にある。
 
 ## リポジトリの構成
 
@@ -101,7 +103,6 @@ ptest が作るファイルは、全てプロジェクトのルートの `.ptest
 
 - PHP で組み立てる設定(Configuration オブジェクト)
 - 設定ファイルの雛形を作るコマンド
-- 配布とインストールの方法(別の仕様)
 - composer のパッケージとしての PHP 側のライブラリの提供(別の仕様)
 
 ## 見送った案

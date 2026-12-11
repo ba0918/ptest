@@ -4,7 +4,7 @@
 //! 対応表と通過記録の置き場の長さを `-d` で渡されて起動する。拡張は、php が対応表のファイルを読むときに、
 //! 元のパスのまま計装済みコードをコンパイルさせる。計装済みコードと対応表は、実行のたびに作り直す。
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -343,8 +343,8 @@ pub struct Setup<'a> {
     pub root: &'a Path,
     pub plan: &'a CoveragePlan,
     pub php: &'a str,
-    /// ワーカーに `-d extension=ptest` を足すか(利用者の設定で読み込まれていなければ足す)。
-    pub load_extension: bool,
+    /// ワーカーに足す `-d extension=` の値([`ptest_core::extension::ExtensionUse::load`])。
+    pub load_extension: Option<&'a OsStr>,
     /// 計装済みコードの構文を確かめる php を、同時にいくつまで動かすか。
     pub processes: usize,
     /// `ptest mutate` の準備か(計装済みコードの置き場を分け、拡張に mutant の切り替えを有効にさせる)。
@@ -423,8 +423,10 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     fs::write(&map_file, map).map_err(|e| unwritable(&map_file, e))?;
     let records = records(setup.plan)?;
     let mut settings = Vec::new();
-    if setup.load_extension {
-        settings.push(OsString::from("extension=ptest"));
+    if let Some(load) = setup.load_extension {
+        let mut setting = OsString::from("extension=");
+        setting.push(load);
+        settings.push(setting);
     }
     // php は `-d` の値を ini として読むので、利用者が決めたディレクトリの名前(`"` や `${...}` を含み得る)を
     // 値に入れない。ワーカーはプロジェクトのルートで起動するので、ルートからの相対パスで渡す

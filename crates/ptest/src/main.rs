@@ -102,7 +102,7 @@ fn run_accept(args: &AcceptArgs) -> ExitCode {
         root: &root,
         plan: &plan.coverage,
         php: &plan.config.php,
-        load_extension: false,
+        load_extension: None,
         processes: cpu_count().get(),
         mutate: true,
     }) {
@@ -246,7 +246,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
         root: &root,
         plan: &plan.coverage,
         php: &plan.config.php,
-        load_extension: plan.extension.load,
+        load_extension: plan.extension.load.as_deref(),
         processes: cpu_count().get(),
         mutate: true,
     }) {
@@ -536,7 +536,7 @@ fn run_run(args: &RunArgs) -> ExitCode {
         fail_fast: args.fail_fast,
         output: Arc::new(StderrSink),
         coverage: plan.coverage.as_ref(),
-        load_extension: plan.extension.is_some_and(|e| e.load),
+        load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,

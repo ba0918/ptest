@@ -1,9 +1,10 @@
 //! `--coverage` の実行の前に、設定の `php` で ptest の拡張を使えるかを確かめる。
 //!
-//! 確かめるのは、拡張が読み込まれているか(読み込まれていなければ、`-d extension=ptest` を足して読み込める
-//! か)、そのバージョン、スレッド対応版(ZTS)か、CLI の php か、CLI で OPcache が有効か。php は拡張の読み込み
+//! 確かめるのは、拡張が読み込まれているか(読み込まれていなければ、`-d extension=ptest` か、設定の `extension`
+//! のファイルの読み込みの指定を足して読み込めるか)、そのバージョン、スレッド対応版(ZTS)か、CLI の php か、CLI で OPcache が有効か。php は拡張の読み込み
 //! の失敗を終了コードで知らせないので、起動した php の中で `extension_loaded()` を見る。
 
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -40,10 +41,37 @@ echo "\0ptest-extension-probe\0", implode("\0", [
 ]), "\0";"#;
 
 /// 拡張を使えると分かったときの、ワーカーの起動の仕方。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionUse {
-    /// ワーカーに `-d extension=ptest` を足すか(利用者の設定で読み込まれていなければ足す)。
-    pub load: bool,
+    /// ワーカーに足す `-d extension=` の値。利用者の設定で読み込まれていれば `None`(足さない)。
+    pub load: Option<OsString>,
+}
+
+/// 拡張を読み込ませる `-d extension=` の値。`file`(設定の `extension`)が無ければ、拡張のディレクトリの
+/// `ptest`。
+///
+/// php は値を ini として読むので、パスを引用符で囲む(囲まないと `"` と `${...}` が読み替えられる)。一重引用符の
+/// 中では何も読み替えられないが、一重引用符そのものは書けないので、それを含むパスだけ二重引用符で囲む。
+/// php は `/` を含まない値を拡張のディレクトリの中の名前として探すので、相対パスには `./` を付ける。相対パスは、
+/// php を起動するカレントディレクトリ(プロジェクトのルート)から探される。
+fn load_value(file: Option<&Path>) -> OsString {
+    let Some(file) = file else {
+        return OsString::from("ptest");
+    };
+    let mut path = OsString::new();
+    if file.is_relative() {
+        path.push("./");
+    }
+    path.push(file);
+    let quote = if path.as_encoded_bytes().contains(&b'\'') {
+        "\""
+    } else {
+        "'"
+    };
+    let mut value = OsString::from(quote);
+    value.push(&path);
+    value.push(quote);
+    value
 }
 
 /// この ptest が求める拡張のバージョン(`ext/php_ptest.h` の `PHP_PTEST_VERSION`)。
@@ -68,13 +96,16 @@ struct Answer {
 }
 
 /// 設定の `php` を `root` で起動して、拡張を使えるかを確かめる。使えなければ、当たった条件ごとの問題を返す。
-pub fn check(php: &str, root: &Path) -> Result<ExtensionUse, Vec<Problem>> {
-    let first = ask(php, root, false)?;
-    // 読み込まれていなければ、拡張のディレクトリにあるかを、読み込みの指定を足して確かめる
+/// `file` は設定の `extension`(プロジェクトのルートからの相対パスか、絶対パス)。
+pub fn check(php: &str, root: &Path, file: Option<&Path>) -> Result<ExtensionUse, Vec<Problem>> {
+    let first = ask(php, root, None)?;
+    // 読み込まれていなければ、拡張のディレクトリか設定の extension のファイルを、読み込みの指定を足して確かめる。
+    // 読み込まれていれば足さない(同じ拡張を2回読み込ませると、php が warning を出す)
+    let value = load_value(file);
     let loading = if first.loaded {
         None
     } else {
-        Some(ask(php, root, true)?)
+        Some(ask(php, root, Some(&value))?)
     };
     let found = loading.as_ref().unwrap_or(&first);
     let mut problems = Vec::new();
@@ -95,8 +126,12 @@ pub fn check(php: &str, root: &Path) -> Result<ExtensionUse, Vec<Problem>> {
         ));
     }
     match required_version() {
+        _ if !found.loaded && let Some(file) = file => problems.push(problem(format!(
+            "ptest.toml の extension のファイル {} を、設定の php が ptest の拡張として読み込めません。この ptest と同じリポジトリの ext/ を、設定の php でビルドしたものか確認してください。",
+            file.display()
+        ))),
         _ if !found.loaded => problems.push(problem(format!(
-            "設定の php に ptest の拡張が入っていません。--coverage には ptest の拡張が要ります。ptest のリポジトリの ext/ をビルドして(phpize、./configure、make)、できた ptest.so を php の拡張のディレクトリ({})に置くか、php の設定で読み込んでください(extension=<ptest.so のパス>)。",
+            "設定の php に ptest の拡張が入っていません。--coverage には ptest の拡張が要ります。ptest のリポジトリの ext/ をビルドして(phpize、./configure、make)、できた ptest.so を php の拡張のディレクトリ({})に置くか、php の設定で読み込むか(extension=<ptest.so のパス>)、ptest.toml の extension にそのパスを書いてください。",
             found.extension_dir
         ))),
         Some(required) if found.version == required => {}
@@ -108,7 +143,7 @@ pub fn check(php: &str, root: &Path) -> Result<ExtensionUse, Vec<Problem>> {
     }
     if problems.is_empty() {
         Ok(ExtensionUse {
-            load: loading.is_some(),
+            load: loading.is_some().then_some(value),
         })
     } else {
         Err(problems)
@@ -119,11 +154,13 @@ fn problem(message: String) -> Problem {
     Problem::new(ProblemKind::Extension, message, Vec::new())
 }
 
-/// 設定の `php` に問い合わせる。`load` なら `-d extension=ptest` を足す。
-fn ask(php: &str, root: &Path, load: bool) -> Result<Answer, Vec<Problem>> {
+/// 設定の `php` に問い合わせる。`load` があれば `-d extension=<load>` を足す。
+fn ask(php: &str, root: &Path, load: Option<&OsStr>) -> Result<Answer, Vec<Problem>> {
     let mut command = Command::new(php);
-    if load {
-        command.arg("-d").arg("extension=ptest");
+    if let Some(load) = load {
+        let mut setting = OsString::from("extension=");
+        setting.push(load);
+        command.arg("-d").arg(setting);
     }
     let output = command
         .arg("-r")
@@ -248,7 +285,7 @@ mod tests {
     fn problems(plain: &[&str], loading: &[&str]) -> Vec<Problem> {
         let dir = tempfile::tempdir().unwrap();
         let php = fake_php(dir.path(), plain, loading);
-        check(&php, dir.path()).unwrap_err()
+        check(&php, dir.path(), None).unwrap_err()
     }
 
     const NOT_LOADED: [&str; 6] = ["0", "", "0", "cli", "0", "/usr/lib/php/ext"];
@@ -269,7 +306,10 @@ mod tests {
         let loaded = ["1", version(), "0", "cli", "0", "/x"];
         let php = fake_php(dir.path(), &loaded, &loaded);
 
-        assert_eq!(check(&php, dir.path()), Ok(ExtensionUse { load: false }));
+        assert_eq!(
+            check(&php, dir.path(), None),
+            Ok(ExtensionUse { load: None })
+        );
     }
 
     #[test]
@@ -281,7 +321,12 @@ mod tests {
             &["1", version(), "0", "cli", "0", "/x"],
         );
 
-        assert_eq!(check(&php, dir.path()), Ok(ExtensionUse { load: true }));
+        assert_eq!(
+            check(&php, dir.path(), None),
+            Ok(ExtensionUse {
+                load: Some(OsString::from("ptest"))
+            })
+        );
     }
 
     #[test]
@@ -353,7 +398,7 @@ mod tests {
     fn php_that_does_not_answer_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
 
-        let problems = check(&fixture("failing"), dir.path()).unwrap_err();
+        let problems = check(&fixture("failing"), dir.path(), None).unwrap_err();
 
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].kind, ProblemKind::Extension);

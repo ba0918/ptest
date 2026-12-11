@@ -3,6 +3,7 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
+use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -161,8 +162,8 @@ pub struct RunOptions<'a> {
     pub output: Arc<dyn OutputSink>,
     /// `--coverage` の実行で計装するもの。`--coverage` でなければ `None`。
     pub coverage: Option<&'a CoveragePlan>,
-    /// `--coverage` の実行で、ワーカーに ptest の拡張の読み込みの指定(`-d extension=ptest`)を足すか。
-    pub load_extension: bool,
+    /// `--coverage` の実行で、ワーカーに足す ptest の拡張の読み込みの指定(`-d extension=` の値)。
+    pub load_extension: Option<&'a OsStr>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。

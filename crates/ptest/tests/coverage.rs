@@ -3907,3 +3907,123 @@ fn statement_suspended_in_one_test_and_resumed_in_the_next_is_recorded_only_for_
         ])
     );
 }
+
+/// 最初のワーカー、作り直したワーカー、`#[Isolated]` のプロセスのそれぞれで `body_of_each` を実行するテスト。
+fn in_every_kind_of_worker(body_of_each: &str) -> String {
+    format!(
+        "#[Test] function a_first(): void {{ {body_of_each} }}\n\
+         #[Test] function b_crashes(): void {{ exit(3); }}\n\
+         #[Test] function c_respawned(): void {{ {body_of_each} }}\n\
+         #[Test, Isolated] function d_alone(): void {{ {body_of_each} }}\n"
+    )
+}
+
+/// ptest の拡張を読み込んでいない php(設定の `php` が `php`)で、`extension` に `path` を書いたプロジェクト。
+fn project_with_extension_file(path: &str, tests: &str) -> Project {
+    Project::new()
+        .file(
+            "ptest.toml",
+            &format!("php = \"php\"\nextension = '{path}'\n"),
+        )
+        .file("src/twice.php", TWICE)
+        .tests("A", tests)
+}
+
+#[test]
+fn extension_file_of_the_config_is_loaded_into_every_kind_of_worker_of_a_coverage_run() {
+    let absolute = support::extension().display().to_string();
+    for path in [absolute.as_str(), ".ptest/ext/ptest.so"] {
+        let project = project_with_extension_file(
+            path,
+            &in_every_kind_of_worker(
+                "require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2));",
+            ),
+        );
+        let placed = project.root().join(".ptest/ext");
+        fs::create_dir_all(&placed).expect("作れる");
+        fs::copy(support::extension(), placed.join("ptest.so")).expect("写せる");
+
+        let run = project.coverage();
+
+        assert_eq!(
+            run.summary()["passed"],
+            3,
+            "{path}: {}{}",
+            run.stdout,
+            run.stderr
+        );
+        for id in ["T\\A\\a_first", "T\\A\\c_respawned", "T\\A\\d_alone"] {
+            assert_eq!(
+                run.covered(id),
+                vec![place("src/twice.php", 4)],
+                "{path}: {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn extension_file_of_the_config_is_not_loaded_into_any_worker_of_a_run_without_coverage() {
+    let project = project_with_extension_file(
+        &support::extension().display().to_string(),
+        &in_every_kind_of_worker("assert_false(extension_loaded('ptest'));"),
+    );
+
+    let run = project.plain();
+
+    assert_eq!(run.summary()["passed"], 3, "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
+fn missing_extension_file_stops_a_coverage_run_before_it_naming_the_path_but_not_a_run_without_coverage()
+ {
+    let project = project_with_extension_file(
+        "missing/ptest.so",
+        "#[Test] function a(): void { assert_true(true); }\n",
+    );
+
+    let covered = project.coverage();
+    let plain = project.plain();
+
+    assert_eq!(
+        covered.code,
+        Some(2),
+        "{}{}",
+        covered.stdout,
+        covered.stderr
+    );
+    assert!(
+        covered.lines.iter().all(|l| l["type"] == "error"),
+        "{}",
+        covered.stdout
+    );
+    assert!(
+        covered.lines.iter().any(|l| l["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("missing/ptest.so"))),
+        "{}",
+        covered.stdout
+    );
+    plain.assert_passed(1);
+}
+
+#[test]
+fn extension_file_of_the_config_is_not_loaded_again_when_the_php_settings_load_the_extension() {
+    let project = Project::new()
+        .file(
+            "ptest.toml",
+            &format!(
+                "php = \"{}\"\nextension = '{}'\n",
+                fixture("php-with-ptest").display(),
+                support::extension().display()
+            ),
+        )
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+
+    let run = project.coverage();
+
+    run.assert_passed(1);
+    assert_eq!(run.stderr, "");
+    assert_eq!(run.covered("T\\A\\a"), vec![place("src/twice.php", 4)]);
+}
