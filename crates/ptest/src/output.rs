@@ -5,6 +5,9 @@ use ptest_core::problem::{Location, Problem, path_text};
 use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
 use serde::Serialize;
 
+use crate::code::Sources;
+use crate::style::{self, Paint};
+
 #[derive(Serialize)]
 struct LocationLine {
     file: String,
@@ -271,71 +274,264 @@ pub fn deprecation_line(deprecation: &Deprecation) -> String {
     serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
 }
 
+/// 失敗の詳細の区切りの行の長さ(列)。
+const RULE_COLUMNS: usize = 57;
+
+/// ファイルの行で、パスに使う列の最小の幅。
+const PATH_COLUMNS: usize = 44;
+
+/// テストファイル1つの、結果ごとの件数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCount {
+    /// 出力に使う形のパス。
+    pub path: String,
+    pub tests: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+/// 終わった後のファイルの行(末尾に改行を含む)。失敗かスキップがあるファイルだけを1行ずつ出し(失敗の
+/// あるファイルが先)、残りのファイルは数だけを示す。
+pub fn files_text(paint: Paint, files: &[FileCount]) -> String {
+    let mut shown: Vec<&FileCount> = files
+        .iter()
+        .filter(|f| f.failed > 0 || f.skipped > 0)
+        .collect();
+    shown.sort_by(|a, b| {
+        (b.failed > 0)
+            .cmp(&(a.failed > 0))
+            .then(a.path.cmp(&b.path))
+    });
+    let columns = shown
+        .iter()
+        .map(|f| style::width(&f.path) + 2)
+        .max()
+        .unwrap_or(0)
+        .max(PATH_COLUMNS);
+    let mut text = String::new();
+    for file in &shown {
+        let mark = if file.failed > 0 {
+            paint.red("✗")
+        } else {
+            paint.green("✓")
+        };
+        text.push_str(&format!(
+            " {mark} {}{}",
+            style::pad(&file.path, columns),
+            paint.gray(&format!("{} 件", file.tests))
+        ));
+        if file.failed > 0 {
+            text.push_str(&format!("  {}", paint.red(&format!("✗ {}", file.failed))));
+        }
+        if file.skipped > 0 {
+            text.push_str(&format!(
+                "  {}",
+                paint.yellow(&format!("○ {}", file.skipped))
+            ));
+        }
+        text.push('\n');
+    }
+    let rest = files.len() - shown.len();
+    if rest > 0 {
+        let line = if shown.is_empty() {
+            format!("{rest} ファイルは全て成功")
+        } else {
+            format!("他の {rest} ファイルは全て成功")
+        };
+        text.push_str(&format!(" {}\n", paint.gray(&line)));
+    }
+    text
+}
+
+/// 失敗の詳細の前に置く区切り(前後の空行を含む)。
+pub fn failures_rule(paint: Paint) -> String {
+    let head = "── 失敗 ";
+    let rule = "─".repeat(RULE_COLUMNS.saturating_sub(style::width(head)));
+    format!("\n{}\n", paint.red_bold(&format!("{head}{rule}")))
+}
+
 /// `ptest mutate` の2回目に失敗するテスト1件を、text 形式にする(末尾に改行を含む)。mutant が無くても子の中で
 /// 失敗したことを書き、原因は断定しない。`isolated` なら `#[Isolated]` のテスト(子の中での実行は2回目ではない)。
-pub fn repeated_test_text(outcome: &TestOutcome, isolated: bool) -> String {
+pub fn repeated_test_text(
+    paint: Paint,
+    sources: &mut Sources,
+    outcome: &TestOutcome,
+    isolated: bool,
+) -> String {
     let what = if isolated {
         "mutant が無くても、子の中で失敗しました"
     } else {
         "mutant が無くても、親が1回実行した後の子の中で失敗しました"
     };
-    format!("2回目に失敗: {}\n  {what}\n", outcome.id) + &failure_details(outcome)
+    let mut text = failed_heading(paint, outcome, Some("2回目に失敗"));
+    text.push_str(&format!("   {}\n", paint.gray(what)));
+    text.push_str(&failure_details(paint, sources, outcome));
+    text
 }
 
-/// 失敗したテスト1件を、text 形式にする(末尾に改行を含む)。
-pub fn failed_test_text(outcome: &TestOutcome) -> String {
-    format!("失敗: {}\n", outcome.id) + &failure_details(outcome)
+/// 失敗したテスト1件を、text 形式にする(前に空行、末尾に改行を含む)。
+pub fn failed_test_text(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -> String {
+    failed_heading(paint, outcome, None) + &failure_details(paint, sources, outcome)
 }
 
-/// 失敗したテスト1件の、見出しの行の後ろ(表示名、場所、失敗の内容、出力)。
-fn failure_details(outcome: &TestOutcome) -> String {
-    let mut text = String::new();
+/// 失敗したテストの見出し: ID、ファイルと行。表示名が ID の末尾と違えば、次の行に出す。
+fn failed_heading(paint: Paint, outcome: &TestOutcome, label: Option<&str>) -> String {
+    let label = label
+        .map(|l| format!("{} ", paint.red_bold(l)))
+        .unwrap_or_default();
+    let mut text = format!(
+        "\n {} {label}{}  {}\n",
+        paint.red_bold("✗"),
+        paint.bold(&outcome.id),
+        paint.gray(&format!("{}:{}", path_text(&outcome.file), outcome.line))
+    );
     if outcome.name != outcome.id && !outcome.id.ends_with(&format!("\\{}", outcome.name)) {
-        text.push_str(&format!("  表示名: {}\n", outcome.name));
+        text.push_str(&format!(
+            "   {}\n",
+            paint.gray(&format!("表示名: {}", outcome.name))
+        ));
     }
-    text.push_str(&format!(
-        "  場所: {}:{}\n",
-        path_text(&outcome.file),
-        outcome.line
-    ));
+    text
+}
+
+/// 失敗したテスト1件の、見出しの行の後ろ(失敗の内容、前後のコード、呼び出しの履歴、出力)。
+fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -> String {
+    let mut text = String::new();
     for failure in &outcome.failures {
-        text.push_str(&format!("  [{}] {}\n", failure.kind, failure.message));
+        text.push_str(&format!("   {}\n", failure_message(paint, failure)));
+        if let Some(expected) = &failure.expected {
+            text.push_str(&value_lines(paint, "- 期待 ", expected, true));
+        }
+        if let Some(actual) = &failure.actual {
+            text.push_str(&value_lines(paint, "+ 実際 ", actual, false));
+        }
         if let Some(location) = &failure.location {
             text.push_str(&format!(
-                "    --> {}:{}\n",
+                "\n   {} {}:{}\n",
+                paint.gray("at"),
                 path_text(&location.file),
                 location.line
             ));
-        }
-        if let Some(expected) = &failure.expected {
-            text.push_str(&format!("    期待した値: {expected}\n"));
-        }
-        if let Some(actual) = &failure.actual {
-            text.push_str(&format!("    実際の値:   {actual}\n"));
+            if let Some(lines) = sources.around(&location.file, location.line, location.line) {
+                text.push_str(&code_lines(paint, &lines, |n| {
+                    (n == location.line).then_some(Mark::Here)
+                }));
+            }
         }
         if let Some(trace) = failure.trace.as_ref().filter(|t| !t.is_empty()) {
-            text.push_str("    呼び出しの履歴:\n");
+            text.push_str(&format!("\n   {}\n", paint.gray("呼び出しの履歴")));
             for frame in trace {
                 text.push_str(&format!(
-                    "      {}:{} {}\n",
-                    path_text(&frame.location.file),
-                    frame.location.line,
-                    frame.function
+                    "   {}\n",
+                    paint.gray(&format!(
+                        "{}:{} {}",
+                        path_text(&frame.location.file),
+                        frame.location.line,
+                        frame.function
+                    ))
                 ));
             }
         }
     }
     if let Some(output) = &outcome.output {
-        text.push_str("  テストの標準出力:\n");
+        text.push_str(&format!("\n   {}\n", paint.gray("テストの標準出力")));
         for line in output.lines() {
-            text.push_str(&format!("    | {line}\n"));
+            text.push_str(&format!("   {} {line}\n", paint.gray("│")));
         }
     }
     text
 }
 
+/// 失敗の種別と説明の行。検証の関数の名前で始まる説明は、その名前を種別の代わりに示す。
+fn failure_message(paint: Paint, failure: &FailureOutcome) -> String {
+    if failure.kind == "assertion"
+        && let Some((function, rest)) = failure.message.split_once(": ")
+        && function.starts_with("assert_")
+        && !function.contains(char::is_whitespace)
+    {
+        return format!("{}: {rest}", paint.yellow(function));
+    }
+    format!("{}: {}", paint.yellow(failure.kind), failure.message)
+}
+
+/// 期待した値か実際の値の行。複数行の値は、2行目から字下げを揃える。
+fn value_lines(paint: Paint, head: &str, value: &str, expected: bool) -> String {
+    let indent = " ".repeat(style::width(head));
+    let mut text = String::new();
+    for (index, line) in value.split('\n').enumerate() {
+        let line = if index == 0 {
+            format!("{head}{line}")
+        } else {
+            format!("{indent}{line}")
+        };
+        let line = if expected {
+            paint.green(&line)
+        } else {
+            paint.red(&line)
+        };
+        text.push_str(&format!("   {line}\n"));
+    }
+    text
+}
+
+/// コードの行の左に付ける印。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// 失敗した行(`➜`)。
+    Here,
+}
+
+/// 行番号を付けたコードの行(末尾に改行を含む)。`mark` が印を付ける行を決める。
+pub fn code_lines(
+    paint: Paint,
+    lines: &[(u32, String)],
+    mark: impl Fn(u32) -> Option<Mark>,
+) -> String {
+    let digits = lines
+        .iter()
+        .map(|(n, _)| n.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let mut text = String::new();
+    for (number, code) in lines {
+        text.push_str(&code_line(paint, digits, *number, code, mark(*number)));
+    }
+    text
+}
+
+/// 行番号を付けたコードの1行(末尾に改行を含む)。
+pub fn code_line(
+    paint: Paint,
+    digits: usize,
+    number: u32,
+    code: &str,
+    mark: Option<Mark>,
+) -> String {
+    let bar = paint.gray("│");
+    let code = if code.is_empty() {
+        String::new()
+    } else {
+        format!(" {code}")
+    };
+    match mark {
+        None => format!(
+            "   {} {bar}{code}\n",
+            paint.gray(&format!("   {number:>digits$}"))
+        ),
+        Some(Mark::Here) => format!(
+            "   {} {bar}{code}\n",
+            paint.red(&format!("➜  {number:>digits$}"))
+        ),
+    }
+}
+
 /// `--verbose` のときの、テスト1件の結果の行(末尾に改行を含む)。
-pub fn test_status_text(outcome: &TestOutcome) -> String {
+pub fn test_status_text(paint: Paint, outcome: &TestOutcome) -> String {
+    let mark = match outcome.status {
+        Status::Passed => paint.green("✓"),
+        Status::Failed | Status::FailsWhenRepeated => paint.red("✗"),
+        Status::Skipped => paint.yellow("○"),
+    };
     let label = match outcome.status {
         Status::Passed => "成功",
         Status::Failed => "失敗",
@@ -343,13 +539,17 @@ pub fn test_status_text(outcome: &TestOutcome) -> String {
         Status::FailsWhenRepeated => "2回目に失敗",
     };
     match &outcome.skip_reason {
-        Some(reason) => format!("{label}  {} ({reason})\n", outcome.id),
-        None => format!("{label}  {}\n", outcome.id),
+        Some(reason) => format!(
+            " {mark} {label}  {} {}\n",
+            outcome.id,
+            paint.gray(&format!("({reason})"))
+        ),
+        None => format!(" {mark} {label}  {}\n", outcome.id),
     }
 }
 
 /// `--verbose` のときの、deprecation 1件の行(末尾に改行を含む)。
-pub fn deprecation_text(deprecation: &Deprecation) -> String {
+pub fn deprecation_text(paint: Paint, deprecation: &Deprecation) -> String {
     let place = deprecation
         .location
         .as_ref()
@@ -360,39 +560,51 @@ pub fn deprecation_text(deprecation: &Deprecation) -> String {
         .as_ref()
         .map(|id| format!(" [{id}]"))
         .unwrap_or_default();
-    format!("deprecation: {}{place}{test}\n", deprecation.message)
+    format!(
+        " {} {}{}\n",
+        paint.yellow("deprecation:"),
+        deprecation.message,
+        paint.gray(&format!("{place}{test}"))
+    )
 }
 
-/// 集計を text 形式にする(末尾に改行を含む)。
-pub fn summary_text(summary: &Summary) -> String {
-    let coverage = match summary.coverage {
-        None => String::new(),
-        Some(coverage) => match coverage.percent_tenths() {
-            None => "カバレッジ: 対象の行なし\n".to_owned(),
+/// 集計を text 形式にする(前に空行、末尾に改行を含む)。
+pub fn summary_text(paint: Paint, summary: &Summary) -> String {
+    let duration = std::time::Duration::from_secs_f64(summary.duration_ms.max(0.0) / 1000.0);
+    let mut text = format!(
+        "\n {}  {}  {}  {}  {}   {}\n",
+        paint.bold(&format!("{} 件", summary.total)),
+        paint.green(&format!("{} 成功", summary.passed)),
+        paint.red_bold(&format!("{} 失敗", summary.failed)),
+        paint.yellow(&format!("{} スキップ", summary.skipped)),
+        paint.gray(&format!("{} 未実行", summary.not_run)),
+        paint.gray(&format!(
+            "{}  ワーカー {}",
+            style::duration_text(duration),
+            summary.workers
+        ))
+    );
+    if let Some(coverage) = summary.coverage {
+        let line = match coverage.percent_tenths() {
+            None => "カバレッジ: 対象の行なし".to_owned(),
             Some(tenths) => format!(
-                "カバレッジ: {}.{}% ({}/{} 行)\n",
+                "カバレッジ: {}.{}% ({}/{} 行)",
                 tenths / 10,
                 tenths % 10,
                 coverage.lines_covered,
                 coverage.lines_total
             ),
-        },
-    };
-    format!(
-        "対象 {} 件: 成功 {}、失敗 {}、スキップ {}、未実行 {}\n\
-         {coverage}\
-         deprecation {} 件、失敗にしなかった warning と notice {} 件\n\
-         時間 {:.1} ms、ワーカー {}\n",
-        summary.total,
-        summary.passed,
-        summary.failed,
-        summary.skipped,
-        summary.not_run,
-        summary.deprecations,
-        summary.warnings,
-        summary.duration_ms,
-        summary.workers
-    )
+        };
+        text.push_str(&format!(" {}\n", paint.bold(&line)));
+    }
+    text.push_str(&format!(
+        " {}\n",
+        paint.gray(&format!(
+            "deprecation {}  失敗にしなかった warning と notice {}",
+            summary.deprecations, summary.warnings
+        ))
+    ));
+    text
 }
 
 /// `ptest mutate` の集計。
