@@ -99,8 +99,9 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
     let mut lines = vec![header];
     for (elapsed, what) in &frame.running[..shown] {
         let line = format!(
-            "     {} {what}",
-            paint.gray(&style::short_duration(*elapsed))
+            "     {} {}",
+            paint.gray(&style::short_duration(*elapsed)),
+            visible(what)
         );
         lines.push(style::clip(&line, cols.saturating_sub(1)));
     }
@@ -112,6 +113,22 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
         ));
     }
     lines
+}
+
+/// ワーカーの行に出す `text`。制御文字(`#[Cases]` のキーの改行など)は、行を増やしたり端末を操作したり
+/// しないよう、`\n` や `\x1B` の形で書く。
+fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            c if c.is_control() => shown.push_str(&format!("\\x{:02X}", u32::from(c))),
+            c => shown.push(c),
+        }
+    }
+    shown
 }
 
 /// 件数。結果を受け取るスレッドが書き、描くスレッドが読む。
@@ -402,6 +419,18 @@ mod tests {
         assert!(
             clipped.ends_with('…') && crate::style::width(&clipped) == 39,
             "{clipped}"
+        );
+    }
+
+    #[test]
+    fn a_worker_line_stays_one_line_without_control_characters() {
+        let running = vec![(Duration::ZERO, "T\\f[a\nb\u{1b}[2Jc\td]")];
+        let lines = frame_lines(Paint { color: false }, &frame(running), (24, 120));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(!lines[1].chars().any(char::is_control), "{lines:?}");
+        assert!(
+            lines[1].contains("T\\f[a") && lines[1].ends_with("d]"),
+            "{lines:?}"
         );
     }
 
