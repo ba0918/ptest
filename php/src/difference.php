@@ -12,7 +12,7 @@ namespace Ptest\Internal;
 // 名前空間の中で呼ぶ関数を取り込み、コンパイルで命令にさせる。取り込まないと、1段ごとの呼び出しの手間
 // (Xdebug を読み込んだだけの状態でも大きい)で、深い値の時間が上限を超える
 use function array_is_list, array_key_exists, array_keys, count, intdiv, is_array, is_object, is_string, max, min,
-    str_contains, strlen, strpos, strrpos, substr_count;
+    spl_object_id, str_contains, strlen, strpos, strrpos, substr_count;
 
 /** 違いを探すのをやめるときに投げる。 */
 final class DifferenceStop extends \Exception
@@ -61,9 +61,9 @@ final class Difference
     private bool $found;
     /** 違いを MAX 件記録したか。次の値を比べる前にやめる。 */
     private bool $full = false;
-    /** @var array<string, true> 比べている途中のオブジェクトの組(`Equality::open()`) */
+    /** @var array<string, true> 比べている途中のオブジェクトの組(`Equality` の同じ名前のものと同じ役目) */
     private array $comparing = [];
-    /** @var list<mixed> 比べるために作った状態(`Equality::open()`) */
+    /** @var list<mixed> 比べるために作った状態(同じく) */
     private array $states = [];
     /** @var array<string, mixed>|null 最初に見つけた、等しくない組。何も記録せずにやめたときに、違いとして示す */
     private ?array $site = null;
@@ -299,7 +299,7 @@ final class Difference
             return $this->push($k, $v, $w, $v, $w);
         }
         try {
-            $opened = Equality::open($v, $w, $this->comparing, $this->states);
+            $opened = $this->open($v, $w);
         } catch (\Throwable $error) {
             if (!$this->found) {
                 // 等しさの判定でも同じ例外が出る所。テストの例外にする
@@ -314,16 +314,52 @@ final class Difference
             $this->record($k, true, $v, true, $w);
             return false;
         }
-        [$sameInstant, $stateA, $stateB, $propertiesA, $propertiesB] = $opened;
+        [$sameInstant, $stateA, $stateB] = $opened;
         if (!$sameInstant) {
             $this->record($k, true, $v, true, $w);
         }
-        $this->push($k, $v, $w, $propertiesA, $propertiesB);
+        $this->push($k, $v, $w, ObjectState::properties($v), ObjectState::properties($w));
         if ($stateA !== null) {
             // 組み込みのクラスの状態を、プロパティより先にたどる(`Equality` と同じ順)
             $this->push('__serialize()', $stateA, $stateB, $stateA, $stateB, true);
         }
         return true;
+    }
+
+    /**
+     * オブジェクトの組の比べ方。`Equality::compareObjects()` の規則を写したもので、片方だけを直すと、等しさの判定と
+     * 差分が食い違う(共有すると、等しさの判定のオブジェクト1組ごとの手間が増え、成功する assert_eq が遅くなった)。
+     * 中を見ずに決まる組では、その結果(同じインスタンスか、比べている途中の組なら true)。それ以外では、日時が
+     * 同じ時刻か(日時でなければ true)と、組み込みのクラスの状態(無ければ null)を返し、その後にプロパティを
+     * 比べる。lazy object の初期化の処理が投げた例外は、そのまま外に出す。
+     *
+     * @return bool|array{bool, array<array-key, mixed>|null, array<array-key, mixed>|null}
+     */
+    private function open(object $a, object $b): bool|array
+    {
+        if ($a === $b) {
+            return true;
+        }
+        if ($a::class !== $b::class || $a instanceof \Closure || $a instanceof \UnitEnum) {
+            return false;
+        }
+        ObjectState::initialize($a);
+        ObjectState::initialize($b);
+        $pair = spl_object_id($a) . ':' . spl_object_id($b);
+        if (isset($this->comparing[$pair])) {
+            return true;
+        }
+        $this->comparing[$pair] = true;
+        if ($a instanceof \DateTimeInterface) {
+            return [Equality::sameInstant($a, $b), null, null];
+        }
+        $stateA = ObjectState::builtin($a);
+        $stateB = ObjectState::builtin($b);
+        if ($stateA === false || $stateB === false) {
+            return false;
+        }
+        $this->states[] = [$stateA, $stateB];
+        return [true, $stateA, $stateB];
     }
 
     /**
