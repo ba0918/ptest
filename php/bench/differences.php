@@ -1,0 +1,349 @@
+<?php
+
+declare(strict_types=1);
+
+// assert_eq の失敗の、値の違いの計算(`Difference`)を、重い値で測る。1回の実行で1つの値を測り、結果を JSON の
+// 1行で出す。値の一覧は変更の合意(docs/changes/assert-diff-bounded.md)の「どんな値でも決まった時間とメモリで
+// 終わる」の重い値。
+//
+//   php bench/differences.php list
+//       値の名前の一覧。
+//   php bench/differences.php time <値>
+//       等しさの判定と、差分の報告(違いを探し、JSONL の内容と text 形式の差分の元の行を作り、本体に送る形に
+//       する)の時間を、それぞれ 5 回の最小で測る。上限は等しさの判定の 2 倍 + 20 ms。
+//   php bench/differences.php held <値>
+//       memory_limit 128M のうち約 110 MiB を使っている状態で、等しさの判定と差分の報告を行う。
+//   php bench/differences.php same <値>
+//       等しい版の値で、変更の前の Equality(git の 2eb5c42 の php/src/equality.php を別の名前空間に写したもの)と
+//       今の Equality の等しさの判定を、同じプロセスで交互に 8 回ずつ(先に測る方を1回ごとに入れ替えて)測る。
+//
+// 測るときは、他の重い処理と並べずに1つずつ実行する。Xdebug と PCOV を読み込んだ状態は `-d xdebug.mode=off`、
+// 拡張なしは `-n` で測る。
+
+require __DIR__ . '/../ptest.php';
+
+use Ptest\Internal\Difference;
+use Ptest\Internal\DifferenceView;
+use Ptest\Internal\Equality;
+
+final class Node
+{
+    public function __construct(public int $v, public ?Node $next = null)
+    {
+    }
+}
+
+final class Holder
+{
+    /** @param array<int, int> $items */
+    public function __construct(public array $items)
+    {
+    }
+}
+
+final class Entity
+{
+    public function __construct(public int $id, public Holder $parent)
+    {
+    }
+}
+
+const CASES = [
+    'list600', 'records', 'linked7000', 'linked30000', 'nested30000', 'nontail30000', 'dag', 'entities1000',
+    'entities3000', 'sharedmapFirst', 'wideMapNested', 'firstThenDates', 'firstThenObjects', 'firstThenArrayObjects',
+    'firstThenDeep', 'firstThenLinked30000', 'firstThenSmallArrays', 'trimNested30000', 'trimNested30000Deep',
+    'trimLinked7000', 'trimBig', 'recMissing5000',
+];
+
+/**
+ * 値 `$case` の、期待した値(`$actual` が false)か実際の値。それぞれの側を別に作り、2つの間で何も共有しない。
+ * `$equal` なら、実際の値も期待した値と等しく作る。
+ */
+function corpus(string $case, bool $actual, bool $equal = false): mixed
+{
+    $d = $actual && !$equal ? 1 : 0;
+    switch ($case) {
+        case 'list600':
+            // 600 × 600 の全て違うリストのリスト
+            $out = [];
+            for ($i = 0; $i < 600; $i++) {
+                $row = [];
+                for ($j = 0; $j < 600; $j++) {
+                    $row[] = $i * 600 + $j + $d;
+                }
+                $out[] = $row;
+            }
+            return $out;
+        case 'records':
+            // 1000 件 × 80 列のレコードで、全ての行の id が違う
+            $out = [];
+            for ($i = 0; $i < 1000; $i++) {
+                $row = ['id' => 'id-' . $i . ($d === 1 ? 'x' : '')];
+                for ($f = 1; $f < 80; $f++) {
+                    $row['field' . $f] = 'value ' . $i . '/' . $f;
+                }
+                $out[] = $row;
+            }
+            return $out;
+        case 'linked7000':
+        case 'linked30000':
+            // つながったオブジェクトの、一番深い所が違う
+            $node = new Node($d);
+            for ($i = 1, $n = $case === 'linked7000' ? 7000 : 30000; $i < $n; $i++) {
+                $node = new Node($i, $node);
+            }
+            return $node;
+        case 'nested30000':
+            // 3 万段の入れ子の配列の、一番深い所が違う
+            $x = $d;
+            for ($i = 0; $i < 30000; $i++) {
+                $x = ['k' => $x];
+            }
+            return $x;
+        case 'nontail30000':
+            // 最後の子でない所に 3 万段の入れ子がある
+            $x = $d;
+            for ($i = 0; $i < 30000; $i++) {
+                $x = ['k' => $x, 'z' => 1];
+            }
+            return $x;
+        case 'dag':
+            // 10 万要素の配列を 300 段で共有した値
+            $shared = range(1, 100000);
+            $x = ['end' => $d];
+            for ($i = 0; $i < 300; $i++) {
+                $x = ['shared' => $shared, 'next' => $x];
+            }
+            return $x;
+        case 'entities1000':
+        case 'entities3000':
+            // 5 万要素の配列を持つ親を共有するエンティティ。最後のエンティティが違う
+            $n = $case === 'entities1000' ? 1000 : 3000;
+            $parent = new Holder(range(1, 50000));
+            $out = [];
+            for ($i = 0; $i < $n; $i++) {
+                $out[] = new Entity($i === $n - 1 ? $i + $d : $i, $parent);
+            }
+            return $out;
+        case 'sharedmapFirst':
+            // 1 万キーの map を共有する 1000 件のレコードの、最初のレコードが違う
+            $map = [];
+            for ($i = 0; $i < 10000; $i++) {
+                $map['key' . $i] = $i;
+            }
+            $out = [];
+            for ($i = 0; $i < 1000; $i++) {
+                $out[] = ['name' => 'r' . $i . ($i === 0 && $d === 1 ? 'x' : ''), 'data' => $map];
+            }
+            return $out;
+        case 'wideMapNested':
+            // 1 段下に 50 万キーの map。最後の値が違う
+            $m = [];
+            for ($i = 0; $i < 500_000; $i++) {
+                $m['key' . $i] = [$i];
+            }
+            $m['key499999'] = [$d === 1 ? -1 : 499999];
+            return ['m' => $m];
+        case 'firstThenDates':
+        case 'firstThenObjects':
+        case 'firstThenArrayObjects':
+        case 'firstThenDeep':
+        case 'firstThenLinked30000':
+        case 'firstThenSmallArrays':
+            // 最初の違いの後に、同じ種類の値がたくさん続く
+            return ['a' => $d, 'b' => many($case)];
+        case 'trimNested30000':
+        case 'trimNested30000Deep':
+        case 'trimLinked7000':
+        case 'trimBig':
+            // 長さが違うリストの、後ろの共有された要素が深いか大きい(期待した値の先頭に1つ多い)
+            $tail = match ($case) {
+                'trimNested30000' => corpus('nested30000', false),
+                'trimNested30000Deep' => corpus('nested30000', $actual && !$equal),
+                'trimLinked7000' => corpus('linked7000', false),
+                default => array_map(static fn () => range(1, 1000), range(1, 2000)),
+            };
+            return $actual && !$equal ? [$tail] : [1, $tail];
+        case 'recMissing5000':
+            // 5000 件のレコードから1件抜けた
+            $out = [];
+            for ($i = 0; $i < 5000; $i++) {
+                if ($d === 1 && $i === 2500) {
+                    continue;
+                }
+                $out[] = ['id' => $i, 'name' => 'n' . $i];
+            }
+            return $out;
+    }
+    throw new \InvalidArgumentException($case);
+}
+
+/** 最初の違いの後に続ける、同じ種類の値の並び。 */
+function many(string $case): mixed
+{
+    $out = [];
+    switch ($case) {
+        case 'firstThenDates':
+            for ($i = 0; $i < 20000; $i++) {
+                $out[] = new \DateTimeImmutable('@' . (1_700_000_000 + $i));
+            }
+            return $out;
+        case 'firstThenObjects':
+            for ($i = 0; $i < 20000; $i++) {
+                $out[] = new Node($i);
+            }
+            return $out;
+        case 'firstThenArrayObjects':
+            for ($i = 0; $i < 20000; $i++) {
+                $out[] = new \ArrayObject([$i]);
+            }
+            return $out;
+        case 'firstThenDeep':
+            return corpus('nested30000', false);
+        case 'firstThenLinked30000':
+            return corpus('linked30000', false);
+        default:
+            for ($i = 0; $i < 20000; $i++) {
+                $out['k' . $i] = [$i];
+            }
+            return $out;
+    }
+}
+
+/**
+ * 差分の報告: 違いを探し、JSONL の内容と text 形式の差分の元の行を作り、本体に送る形(serialize)にする。
+ *
+ * @return array{Difference, list<string>, list<string>, string}
+ */
+function report(mixed $expected, mixed $actual): array
+{
+    $difference = Difference::of($expected, $actual);
+    if ($difference === null) {
+        throw new \LogicException('差分を作らない値');
+    }
+    $entries = DifferenceView::entries($difference);
+    [$e, $a] = DifferenceView::lines($difference);
+    $wire = serialize(['differences' => $entries, 'diff' => ['expected' => $e, 'actual' => $a]]);
+    return [$difference, $e, $a, $wire];
+}
+
+function load(): string
+{
+    return trim((string) file_get_contents('/proc/loadavg'));
+}
+
+function out(array $row): void
+{
+    echo json_encode($row, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE), "\n";
+}
+
+[, $mode, $case] = $argv + [1 => 'list', 2 => ''];
+if ($mode === 'list') {
+    echo implode("\n", CASES), "\n";
+    exit;
+}
+$config = extension_loaded('xdebug') ? 'extensions' : 'bare';
+$row = ['case' => $case, 'mode' => $mode, 'config' => $config];
+$stage = 'build';
+register_shutdown_function(static function () use (&$row, &$stage): void {
+    $error = error_get_last();
+    if ($error !== null && in_array($error['type'], [E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR], true)) {
+        $row['fatal'] = $stage . ': ' . substr($error['message'], 0, 200);
+        $row['load'] = load();
+        out($row);
+    }
+});
+
+if ($mode === 'same') {
+    $source = shell_exec('git -C ' . escapeshellarg(__DIR__) . ' show 2eb5c42:php/src/equality.php');
+    if (!is_string($source) || !str_contains($source, 'namespace Ptest\Internal;')) {
+        throw new \RuntimeException('変更の前の Equality を読めません');
+    }
+    $file = tempnam(sys_get_temp_dir(), 'equality-before');
+    file_put_contents($file, str_replace('namespace Ptest\Internal;', 'namespace PtestBench\Before;', $source));
+    require $file;
+    unlink($file);
+    $e = corpus($case, false, true);
+    $a = corpus($case, true, true);
+    $best = ['before' => INF, 'after' => INF];
+    $runs = ['before' => static fn () => \PtestBench\Before\Equality::equals($e, $a), 'after' => static fn () => Equality::equals($e, $a)];
+    for ($r = 0; $r < 8; $r++) {
+        // 先に測る方による偏りを避けるため、順を1回ごとに入れ替える
+        foreach ($r % 2 === 0 ? $runs : array_reverse($runs) as $name => $equals) {
+            $t = hrtime(true);
+            if (!$equals()) {
+                throw new \LogicException('等しい版が等しくない');
+            }
+            $best[$name] = min($best[$name], hrtime(true) - $t);
+        }
+    }
+    out($row + [
+        'before_ms' => round($best['before'] / 1e6, 2),
+        'after_ms' => round($best['after'] / 1e6, 2),
+        'change' => sprintf('%+.1f%%', 100 * ($best['after'] / $best['before'] - 1)),
+        'load' => load(),
+    ]);
+    exit;
+}
+
+$e = corpus($case, false);
+$a = corpus($case, true);
+gc_collect_cycles();
+
+if ($mode === 'time') {
+    $equalsNs = PHP_INT_MAX;
+    $reportNs = PHP_INT_MAX;
+    for ($r = 0; $r < 5; $r++) {
+        $stage = 'equals';
+        $t = hrtime(true);
+        $equal = Equality::equals($e, $a);
+        $equalsNs = min($equalsNs, hrtime(true) - $t);
+        $stage = 'report';
+        $t = hrtime(true);
+        $result = report($e, $a);
+        $reportNs = min($reportNs, hrtime(true) - $t);
+        unset($result);
+    }
+    [$difference, $lineE, $lineA] = report($e, $a);
+    $lines = [...$lineE, ...$lineA];
+    out($row + [
+        'equals_ms' => round($equalsNs / 1e6, 2),
+        'report_ms' => round($reportNs / 1e6, 2),
+        'limit_ms' => round(2 * $equalsNs / 1e6 + 20, 2),
+        'within' => $reportNs <= 2 * $equalsNs + 20_000_000,
+        'differences' => count($difference->entries),
+        'stopped' => $difference->stopped,
+        'first_path' => substr((string) ($difference->entries[0]['path'] ?? ''), 0, 60),
+        'lines' => max(count($lineE), count($lineA)),
+        'max_line_bytes' => max(array_map('strlen', $lines)),
+        'equal' => $equal,
+        'load' => load(),
+    ]);
+    exit;
+}
+
+if ($mode === 'held') {
+    // 値を作った後の使用量に 128M を足した上限で、空きが 18 MiB になるまで確保する(テストが約 110 MiB を使う)
+    $limit = (int) (ceil((memory_get_usage() + (128 << 20)) / (1 << 20)) << 20);
+    ini_set('memory_limit', (string) $limit);
+    $held = [];
+    while (memory_get_usage(true) + (2 << 20) < $limit - (18 << 20)) {
+        $held[] = str_repeat('x', (256 << 10) - 64);
+    }
+    $row['free_mib'] = round(($limit - memory_get_usage(true)) / (1 << 20), 1);
+    $stage = 'equals';
+    Equality::equals($e, $a);
+    $stage = 'report';
+    memory_reset_peak_usage();
+    $base = memory_get_usage();
+    [$difference] = report($e, $a);
+    out($row + [
+        'report' => 'ok',
+        'report_peak_kib' => intdiv(memory_get_peak_usage() - $base, 1024),
+        'differences' => count($difference->entries),
+        'load' => load(),
+    ]);
+    exit;
+}
+
+throw new \InvalidArgumentException($mode);
