@@ -240,7 +240,9 @@ final class Export
             return 0;
         }
         $from = max(0, $common - self::LEAD);
-        while ($from > 0 && (ord($a[$offsetA + $from]) & 0xC0) === 0x80) {
+        // UTF-8 の文字の先頭は、続きのバイトの 3 つ前までにある。それより前に無ければ、正しい UTF-8 ではないので、
+        // そこから書く(正しくないバイトが続く長い文字列で、先頭まで戻らないように)
+        for ($back = 0; $back < 3 && $from > 0 && (ord($a[$offsetA + $from]) & 0xC0) === 0x80; $back++) {
             $from--;
         }
         return $from;
