@@ -219,14 +219,15 @@ function total_matches(int $qty, int $price, int $expected): void { /* ... */ }
 - 別のクラスの例外が投げられたら失敗する。
 - 照合するのはクラスだけである。メッセージやコードは照合しない。メッセージも確かめたいときは、`#[Throws]` ではなく `assert_throws` が返す例外を検証する。
 
-```php
-#[Test]
-function dividing_by_zero_is_rejected(): void
-{
-    $error = assert_throws(DivisionByZeroException::class, fn() => BigInteger::of(1)->dividedBy(0));
-    assert_eq('Division by zero.', $error->getMessage());
-}
-```
+  ```php
+  #[Test]
+  function dividing_by_zero_is_rejected(): void
+  {
+      $error = assert_throws(DivisionByZeroException::class, fn() => BigInteger::of(1)->dividedBy(0));
+      assert_eq('Division by zero.', $error->getMessage());
+  }
+  ```
+
 - 検証の失敗(`assert_eq` などが投げる例外)は、期待した例外として扱わない。`#[Throws]` のテストで検証が失敗したら、失敗の種別は「検証の失敗」だけを記録する。
 
 確認: `#[Throws(\InvalidArgumentException::class)]` を付け、本体が `\InvalidArgumentException` を投げるテストは成功する。
