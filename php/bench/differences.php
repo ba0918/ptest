@@ -52,12 +52,14 @@ const CASES = [
     'list600', 'records', 'linked7000', 'linked30000', 'nested30000', 'nontail30000', 'dag', 'entities1000',
     'entities3000', 'sharedmapFirst', 'wideMapNested', 'firstThenDates', 'firstThenObjects', 'firstThenArrayObjects',
     'firstThenDeep', 'firstThenLinked30000', 'firstThenSmallArrays', 'trimNested30000', 'trimNested30000Deep',
-    'trimLinked7000', 'trimBig', 'recMissing5000',
+    'trimLinked7000', 'trimBig', 'recMissing5000', 'wideObjectAll20k', 'wideObjectAll200k', 'wideObjectFirst200k',
+    'sharedWideObject20k', 'sharedWideObject200k',
 ];
 
 /**
- * 値 `$case` の、期待した値(`$actual` が false)か実際の値。それぞれの側を別に作り、2つの間で何も共有しない。
- * `$equal` なら、実際の値も期待した値と等しく作る。
+ * 値 `$case` の、期待した値(`$actual` が false)か実際の値。それぞれの側を別に作り、2つの間で何も共有しない
+ * (`sharedWideObject` だけは、両方の側で同じインスタンスを共有する)。`$equal` なら、実際の値も期待した値と
+ * 等しく作る。
  */
 function corpus(string $case, bool $actual, bool $equal = false): mixed
 {
@@ -164,6 +166,34 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
                 default => array_map(static fn () => range(1, 1000), range(1, 2000)),
             };
             return $actual && !$equal ? [$tail] : [1, $tail];
+        case 'wideObjectAll20k':
+        case 'wideObjectAll200k':
+        case 'wideObjectFirst200k':
+            // 動的プロパティをたくさん持つ1つのオブジェクトの、全てのプロパティか、最初のプロパティだけが違う
+            $n = $case === 'wideObjectAll20k' ? 20_000 : 200_000;
+            $all = $case !== 'wideObjectFirst200k';
+            $o = new \stdClass();
+            for ($i = 0; $i < $n; $i++) {
+                $o->{'p' . $i} = $i + ($all || $i === 0 ? $d : 0);
+            }
+            return $o;
+        case 'sharedWideObject20k':
+        case 'sharedWideObject200k':
+            // 400 件のリストの、7 件ごとの1件が違う整数で、他は両方の側で同じインスタンスの、動的プロパティを
+            // たくさん持つオブジェクト(等しさの判定は同じインスタンスなので中を見ない)
+            static $shared = [];
+            $n = $case === 'sharedWideObject20k' ? 20_000 : 200_000;
+            if (!isset($shared[$n])) {
+                $shared[$n] = new \stdClass();
+                for ($i = 0; $i < $n; $i++) {
+                    $shared[$n]->{'p' . $i} = $i;
+                }
+            }
+            $out = [];
+            for ($i = 0; $i < 400; $i++) {
+                $out[] = $i % 7 === 3 ? $i + $d : $shared[$n];
+            }
+            return $out;
         case 'recMissing5000':
             // 5000 件のレコードから1件抜けた
             $out = [];
