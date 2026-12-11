@@ -6,12 +6,14 @@
 //! 標準エラー出力に出すワーカーの出力)は、表示を消してから書き、その下に描き直す。端末への書き込みは全て
 //! 1つのロックの中で行うので、書き換えの途中に他の行が混ざらない。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use ptest_runner::watching::{Doing, Watching};
 
 use crate::style::{self, Paint};
 
@@ -91,18 +93,18 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, rows: usize) -> Vec<String> 
     lines
 }
 
-/// 表示の状態。
-struct Board {
-    paint: Paint,
-    started: Instant,
-    tick: usize,
+/// 件数。結果を受け取るスレッドが書き、描くスレッドが読む。
+struct Counts {
     done: usize,
     total: usize,
     good: (usize, &'static str),
     bad: (usize, &'static str),
     workers: usize,
-    /// ワーカーの番号から、実行中のものと、それを始めた時。
-    running: BTreeMap<usize, (String, Instant)>,
+}
+
+/// 端末に出している表示。端末への書き込みは、全てこのロックの中で行う。
+struct Screen {
+    tick: usize,
     /// 今、端末に出ている表示の行の数。
     drawn: usize,
     /// 標準エラー出力に出す、まだ改行の来ていない内容(ワーカーごと)。
@@ -111,40 +113,61 @@ struct Board {
     finished: bool,
 }
 
-impl Board {
+/// スレッドの間で共有するもの。
+struct Shared {
+    paint: Paint,
+    started: Instant,
+    counts: Mutex<Counts>,
+    screen: Mutex<Screen>,
+    /// ワーカーごとの、実行しているもの。
+    watching: Arc<Watching>,
+    /// [`Doing::Mutant`] の位置ごとの、ワーカーの行に出す中身。
+    mutants: Vec<String>,
+}
+
+impl Shared {
     /// 表示を消す制御文字。
-    fn clear(&mut self) -> String {
-        let text = if self.drawn > 0 {
-            format!("\u{1b}[{}A\r\u{1b}[J", self.drawn)
+    fn clear(screen: &mut Screen) -> String {
+        let text = if screen.drawn > 0 {
+            format!("\u{1b}[{}A\r\u{1b}[J", screen.drawn)
         } else {
             String::new()
         };
-        self.drawn = 0;
+        screen.drawn = 0;
         text
     }
 
     /// 表示を消して描き直す制御文字と行。
-    fn redraw(&mut self) -> String {
-        let mut text = self.clear();
-        if self.finished {
+    fn redraw(&self, screen: &mut Screen) -> String {
+        let mut text = Self::clear(screen);
+        if screen.finished {
             return text;
         }
         let now = Instant::now();
-        let running: Vec<(Duration, &str)> = self
-            .running
-            .values()
-            .map(|(what, since)| (now.duration_since(*since), what.as_str()))
+        // 実行しているものを書くスレッドを待たせないよう、写してから組み立てる
+        let doing = self.watching.snapshot();
+        let running: Vec<(Duration, String)> = doing
+            .into_iter()
+            .map(|(doing, since)| {
+                let what = match doing {
+                    Doing::Test(id) => id,
+                    Doing::Mutant(index) => self.mutants.get(index).cloned().unwrap_or_default(),
+                };
+                (now.duration_since(since), what)
+            })
             .collect();
+        let counts = lock(&self.counts);
         let frame = Frame {
-            tick: self.tick,
-            done: self.done,
-            total: self.total,
-            good: self.good,
-            bad: self.bad,
+            tick: screen.tick,
+            done: counts.done,
+            total: counts.total,
+            good: counts.good,
+            bad: counts.bad,
             elapsed: now.duration_since(self.started),
-            workers: self.workers,
-            running,
+            workers: counts.workers,
+            running: running.iter().map(|(t, w)| (*t, w.as_str())).collect(),
         };
+        drop(counts);
         let lines = frame_lines(self.paint, &frame, terminal_rows());
         // 端末の幅を超える行を折り返させない(折り返すと、戻る行の数が合わなくなる)
         text.push_str("\u{1b}[?7l");
@@ -153,7 +176,7 @@ impl Board {
             text.push('\n');
         }
         text.push_str("\u{1b}[?7h");
-        self.drawn = lines.len();
+        screen.drawn = lines.len();
         text
     }
 }
@@ -167,109 +190,99 @@ fn terminal_rows() -> usize {
 
 /// 実行中の表示。
 pub struct Live {
-    board: Arc<Mutex<Board>>,
+    shared: Arc<Shared>,
     ticker: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
 }
 
 impl Live {
-    /// 表示を始める。`good` と `bad` は、件数の行に出す結果の名前。
-    pub fn start(paint: Paint, good: &'static str, bad: &'static str) -> Live {
-        let board = Arc::new(Mutex::new(Board {
+    /// 表示を始める。`good` と `bad` は、件数の行に出す結果の名前。ワーカーの行には、`watching` に書かれた
+    /// ものを出す(mutant は、`mutants` のその位置の中身)。
+    pub fn start(
+        paint: Paint,
+        (good, bad): (&'static str, &'static str),
+        watching: Arc<Watching>,
+        mutants: Vec<String>,
+    ) -> Live {
+        let shared = Arc::new(Shared {
             paint,
             started: Instant::now(),
-            tick: 0,
-            done: 0,
-            total: 0,
-            good: (0, good),
-            bad: (0, bad),
-            workers: 0,
-            running: BTreeMap::new(),
-            drawn: 0,
-            partial: HashMap::new(),
-            finished: false,
-        }));
+            counts: Mutex::new(Counts {
+                done: 0,
+                total: 0,
+                good: (0, good),
+                bad: (0, bad),
+                workers: 0,
+            }),
+            screen: Mutex::new(Screen {
+                tick: 0,
+                drawn: 0,
+                partial: HashMap::new(),
+                finished: false,
+            }),
+            watching,
+            mutants,
+        });
         let (stop, stopped) = mpsc::channel::<()>();
-        let ticking = Arc::clone(&board);
+        let ticking = Arc::clone(&shared);
         // 描き直せなくても、実行は続けられる
         let ticker = std::thread::Builder::new()
             .name("ptest-live".to_owned())
             .spawn(move || {
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(TICK) {
-                    let mut board = lock(&ticking);
-                    board.tick += 1;
-                    let text = board.redraw();
+                    let mut screen = lock(&ticking.screen);
+                    screen.tick += 1;
+                    let text = ticking.redraw(&mut screen);
                     write_out(&text);
                 }
             })
             .ok()
             .map(|handle| (stop, handle));
         Live {
-            board,
+            shared,
             ticker: Mutex::new(ticker),
         }
     }
 
     pub fn set_total(&self, total: usize) {
-        lock(&self.board).total = total;
+        lock(&self.shared.counts).total = total;
     }
 
     pub fn set_workers(&self, workers: usize) {
-        lock(&self.board).workers = workers;
+        lock(&self.shared.counts).workers = workers;
     }
 
-    /// ワーカー `worker` が `what` を始めた。
-    pub fn started(&self, worker: usize, what: String) {
-        lock(&self.board)
-            .running
-            .insert(worker, (what, Instant::now()));
-    }
-
-    /// ワーカー `worker` が、実行していたものを終えた(件数は変えない)。
-    pub fn idle(&self, worker: usize) {
-        lock(&self.board).running.remove(&worker);
-    }
-
-    /// ワーカー `worker` の `what` が終わった(`None` なら、何であっても)。`good` か `bad` なら、その件数を足す。
-    pub fn finished(&self, worker: Option<usize>, what: Option<&str>, good: bool, bad: bool) {
-        let mut board = lock(&self.board);
-        board.done += 1;
-        board.good.0 += usize::from(good);
-        board.bad.0 += usize::from(bad);
-        if let Some(worker) = worker
-            && board
-                .running
-                .get(&worker)
-                .is_some_and(|(running, _)| what.is_none_or(|w| w == running))
-        {
-            board.running.remove(&worker);
-        }
+    /// 1件終わった。`good` か `bad` なら、その件数も足す。
+    pub fn finished(&self, good: bool, bad: bool) {
+        let mut counts = lock(&self.shared.counts);
+        counts.done += 1;
+        counts.good.0 += usize::from(good);
+        counts.bad.0 += usize::from(bad);
     }
 
     /// 表示の上に `text` を標準出力に出す。
     pub fn print(&self, text: &str) {
-        let mut board = lock(&self.board);
-        let mut out = board.clear();
+        let mut screen = lock(&self.shared.screen);
+        let mut out = Shared::clear(&mut screen);
         out.push_str(text);
-        out.push_str(&board.redraw());
+        out.push_str(&self.shared.redraw(&mut screen));
         write_out(&out);
     }
 
     /// 表示の上に、ワーカー `worker` の `bytes` を標準エラー出力に出す。改行の来ていない内容は、改行が来るか、
     /// 表示を終えるまで待たせる。
     pub fn print_stderr(&self, worker: usize, bytes: &[u8]) {
-        let mut board = lock(&self.board);
-        let partial = board.partial.entry(worker).or_default();
+        let mut screen = lock(&self.shared.screen);
+        let partial = screen.partial.entry(worker).or_default();
         partial.extend_from_slice(bytes);
         let Some(end) = partial.iter().rposition(|&b| b == b'\n') else {
             return;
         };
         let lines: Vec<u8> = partial.drain(..=end).collect();
-        let clear = board.clear();
-        write_out(&clear);
+        write_out(&Shared::clear(&mut screen));
         let mut stderr = std::io::stderr().lock();
         let _ignored = stderr.write_all(&lines).and_then(|()| stderr.flush());
         drop(stderr);
-        let text = board.redraw();
+        let text = self.shared.redraw(&mut screen);
         write_out(&text);
     }
 
@@ -284,20 +297,19 @@ impl Live {
             drop(stop);
             let _ignored = handle.join();
         }
-        let mut board = lock(&self.board);
-        board.finished = true;
-        let text = board.clear();
-        write_out(&text);
+        let mut screen = lock(&self.shared.screen);
+        screen.finished = true;
+        write_out(&Shared::clear(&mut screen));
         let mut stderr = std::io::stderr().lock();
-        for (_, bytes) in board.partial.drain() {
+        for (_, bytes) in screen.partial.drain() {
             let _ignored = stderr.write_all(&bytes);
         }
         let _ignored = stderr.flush();
     }
 }
 
-fn lock(board: &Mutex<Board>) -> MutexGuard<'_, Board> {
-    board.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write_out(text: &str) {

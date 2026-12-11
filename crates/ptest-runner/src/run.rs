@@ -23,6 +23,7 @@ use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
 use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
 use crate::saving::Saving;
+use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
 /// テスト1件の結果。
@@ -146,8 +147,6 @@ pub trait Reporter {
     fn deprecation(&mut self, deprecation: &Deprecation);
     /// テストを実行するワーカーの数が決まった(実行するテストがあるときだけ、テストより前に1回)。
     fn workers(&mut self, _count: usize) {}
-    /// ワーカー `worker` が、テスト `id`(組のあるテストでは組ごと)を始めた([`RunOptions::watch`] のときだけ)。
-    fn started(&mut self, _worker: usize, _id: &str) {}
 }
 
 /// 実行の設定。
@@ -168,8 +167,8 @@ pub struct RunOptions<'a> {
     pub coverage: Option<&'a CoveragePlan>,
     /// `--coverage` の実行で、ワーカーに足す ptest の拡張の読み込みの指定(`-d extension=` の値)。
     pub load_extension: Option<&'a OsStr>,
-    /// ワーカーがテストを始めたことを、[`Reporter::started`] で知らせるか。
-    pub watch: bool,
+    /// ワーカーごとに、実行しているテストを書く場所(実行中の表示のため)。`None` なら書かない。
+    pub watch: Option<Arc<Watching>>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -295,7 +294,7 @@ pub fn run(
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
             files_done: options.coverage.is_some(),
-            started: options.watch,
+            watch: options.watch.clone(),
         };
         state
             .reporter
@@ -628,10 +627,6 @@ impl State<'_> {
                     self.reporter.deprecation(&deprecation);
                 }
             },
-            Event::Started { worker, running } => {
-                let id = self.id(job_files, running);
-                self.reporter.started(worker, &id);
-            }
             Event::FileDone { file } => {
                 if let Some(saving) = self.saving.as_mut()
                     && let Err((test_file, error)) = saving.file_done(file)

@@ -36,6 +36,7 @@ use crate::protocol::{
     CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
 };
 use crate::run::{Status, TestOutcome, outcome_of};
+use crate::watching::{Doing, Watching};
 use crate::wire::{Value, write_message};
 use crate::worker::{
     ChildEnd, CoverageProcess, ForkError, ForkRun, Listener, OutputSink, Ticker, Worker,
@@ -64,18 +65,9 @@ pub struct MutateOptions<'a> {
     pub process: CoverageProcess,
     /// 対象の mutant。
     pub chosen: &'a [Chosen],
-    /// 親が実行しているものと、状態が決まった mutant を、[`MutateReporter::busy`] と
-    /// [`MutateReporter::decided`] で知らせるか。
-    pub watch: bool,
-}
-
-/// 親が実行しているもの。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Busy {
-    /// 通過記録を取る実行の、テスト1件(ID)。
-    Test(String),
-    /// mutant([`MutateOptions::chosen`] の位置)を有効にした子。
-    Mutant(usize),
+    /// 親ごとに、実行しているテストか mutant を書く場所(実行中の表示のため)。`Some` なら、状態が決まった
+    /// mutant を [`MutateReporter::decided`] でも知らせる。
+    pub watch: Option<Arc<Watching>>,
 }
 
 /// mutant の状態(確認済みは、呼び出し側が survived から決める)。
@@ -120,8 +112,6 @@ pub trait MutateReporter {
     fn notice(&mut self, notice: &Notice);
     /// 親の数が決まった(実行の初めに1回)。
     fn workers(&mut self, _count: usize) {}
-    /// 番号 `worker` の親が `busy` を始めた。`None` なら、終えた([`MutateOptions::watch`] のときだけ)。
-    fn busy(&mut self, _worker: usize, _busy: Option<Busy>) {}
     /// mutant([`MutateOptions::chosen`] の位置)の状態が決まった。1件につき1回、[`MutateReporter::mutant`]
     /// より前に呼ぶ([`MutateOptions::watch`] のときだけ)。
     fn decided(&mut self, _chosen: usize, _status: MutantStatus) {}
@@ -171,7 +161,6 @@ enum Event {
     Repeated(Box<TestOutcome>, bool),
     Mutant(MutantOutcome),
     Notice(Notice),
-    Busy(usize, Option<Busy>),
     Decided(usize, MutantStatus),
 }
 
@@ -317,7 +306,6 @@ pub fn run(
         Event::Repeated(outcome, isolated) => reporter.repeated(&outcome, isolated),
         Event::Mutant(outcome) => reporter.mutant(&outcome),
         Event::Notice(notice) => reporter.notice(&notice),
-        Event::Busy(worker, busy) => reporter.busy(worker, busy),
         Event::Decided(chosen, status) => reporter.decided(chosen, status),
     };
 
@@ -451,7 +439,7 @@ pub fn run(
         };
         match status {
             Some(status) => {
-                if options.watch {
+                if options.watch.is_some() {
                     report(Event::Decided(index, status));
                 }
                 report(Event::Mutant(MutantOutcome {
@@ -506,7 +494,7 @@ pub fn run(
                 break;
             }
             // 全ての親が終えた mutant は、タイムアウトで実行し直すもの以外、状態が決まった
-            if shared.options.watch
+            if shared.options.watch.is_some()
                 && mutant.left.fetch_sub(1, Ordering::Relaxed) == 1
                 && let Some(status) = mutant.settled()
             {
@@ -549,7 +537,7 @@ pub fn run(
                 break;
             }
         }
-        if options.watch && !shared.stopping() {
+        if options.watch.is_some() && !shared.stopping() {
             report(Event::Decided(
                 mutant.chosen,
                 if mutant.killed() {
@@ -864,7 +852,7 @@ fn started_or_abort(shared: &Shared<'_>, number: usize, files: &[usize]) -> Opti
 /// mutant の最後の実行し直し。2回目に失敗するテストは `events` に送る。続けられなければ、実行を中止して
 /// `None`。
 /// [`run_mutant`]。その親が mutant のテストを持つなら、実行している間、親がその mutant を実行していることを
-/// 知らせる([`MutateOptions::watch`] のときだけ)。
+/// [`MutateOptions::watch`] に書く。
 fn watched_mutant(
     shared: &Shared<'_>,
     parent: &mut Parent<'_>,
@@ -873,19 +861,19 @@ fn watched_mutant(
     again: bool,
     events: &Sender<Event>,
 ) -> Option<()> {
-    let watch = shared.options.watch
-        && !mutant.decided()
-        && mutant
-            .units
-            .iter()
-            .any(|&u| recorded[u].parent == parent.index);
-    if watch {
-        let busy = Some(Busy::Mutant(mutant.chosen));
-        let _ignored = events.send(Event::Busy(parent.number(), busy));
+    let watch = shared.options.watch.as_ref().filter(|_| {
+        !mutant.decided()
+            && mutant
+                .units
+                .iter()
+                .any(|&u| recorded[u].parent == parent.index)
+    });
+    if let Some(watch) = watch {
+        watch.start(parent.number(), Doing::Mutant(mutant.chosen));
     }
     let ran = run_mutant(shared, parent, mutant, recorded, again, events);
-    if watch {
-        let _ignored = events.send(Event::Busy(parent.number(), None));
+    if let Some(watch) = watch {
+        watch.stop(parent.number());
     }
     ran
 }
@@ -1434,7 +1422,7 @@ fn record_parent(
         timeout: shared.timeout(),
         fail_fast: false,
         files_done: false,
-        started: shared.options.watch,
+        watch: shared.options.watch.clone(),
     };
     let jobs = files
         .iter()
@@ -1467,9 +1455,6 @@ fn record_parent(
             elapsed,
         } => {
             let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
-            if shared.options.watch {
-                let _ignored = events.send(Event::Busy(number, None));
-            }
             let passed = result.failures.is_empty();
             // タイムアウトか異常終了になったテストの通過記録は使わない
             let broken = result
@@ -1502,16 +1487,6 @@ fn record_parent(
                 elapsed,
                 operators,
             });
-        }
-        pool::Event::Started { worker, running } => {
-            let unit = recorded_unit(
-                shared,
-                running.file,
-                running.test,
-                running.case,
-                &labels.borrow(),
-            );
-            let _ignored = events.send(Event::Busy(worker, Some(Busy::Test(unit.id))));
         }
         pool::Event::Skipped { .. } | pool::Event::Notice { .. } | pool::Event::FileDone { .. } => {
         }
@@ -1627,7 +1602,7 @@ fn restart_warm(
         timeout: shared.timeout(),
         fail_fast: false,
         files_done: false,
-        started: false,
+        watch: None,
     };
     // 前の起動し直しで、原因のテストが無い取り替えが起きたか
     let mut causeless = false;

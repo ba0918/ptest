@@ -16,6 +16,7 @@ use args::{AcceptArgs, Command, Format, ListArgs, MutateArgs, RunArgs};
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
+use ptest_runner::watching::Watching;
 use ptest_runner::worker::OutputSink;
 
 /// 失敗したテストがあったときの終了コード。
@@ -301,10 +302,26 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
     // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
     let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
     let paint = style::Paint { color: terminal };
-    let live = terminal.then(|| Arc::new(live::Live::start(paint, "killed", "survived")));
-    if let Some(live) = &live {
+    let watching = terminal.then(|| Arc::new(Watching::default()));
+    let live = watching.clone().map(|w| {
+        // 親の行に出す、mutant の場所と置き換え
+        let mutants = chosen
+            .iter()
+            .map(|c| {
+                let (mutant, target) = mutant_of(&plan.coverage, *c);
+                format!(
+                    "{}:{}  {} → {}",
+                    ptest_core::problem::path_text(&target.path),
+                    mutant.line,
+                    mutant.operator,
+                    mutant.replacement_operator
+                )
+            })
+            .collect();
+        let live = live::Live::start(paint, ("killed", "survived"), w, mutants);
         live.set_total(chosen.len());
-    }
+        Arc::new(live)
+    });
     let mut reporter = MutateOutput {
         format: args.format,
         verbose: args.verbose,
@@ -330,7 +347,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             plan: &plan.coverage,
             process: prepared.process,
             chosen: &chosen,
-            watch: live.is_some(),
+            watch: watching,
         };
         let ran = mutate::run(&options, &plan.files, &mut reporter);
         if let Some(live) = &live {
@@ -458,33 +475,10 @@ impl MutateReporter for MutateOutput<'_> {
         }
     }
 
-    fn busy(&mut self, worker: usize, busy: Option<mutate::Busy>) {
-        let Some(live) = &self.live else {
-            return;
-        };
-        match busy {
-            None => live.idle(worker),
-            Some(mutate::Busy::Test(id)) => live.started(worker, id),
-            Some(mutate::Busy::Mutant(index)) => {
-                let (mutant, target) = mutant_of(self.plan, self.chosen[index]);
-                live.started(
-                    worker,
-                    format!(
-                        "{}:{}  {} → {}",
-                        ptest_core::problem::path_text(&target.path),
-                        mutant.line,
-                        mutant.operator,
-                        mutant.replacement_operator
-                    ),
-                );
-            }
-        }
-    }
-
     fn decided(&mut self, chosen: usize, status: MutantStatus) {
         if let Some(live) = &self.live {
             let survived = status == MutantStatus::Survived && !self.accepted(self.chosen[chosen]);
-            live.finished(None, None, status == MutantStatus::Killed, survived);
+            live.finished(status == MutantStatus::Killed, survived);
         }
     }
 
@@ -639,7 +633,10 @@ fn run_run(args: &RunArgs) -> ExitCode {
     // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
     let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
     let paint = style::Paint { color: terminal };
-    let live = terminal.then(|| Arc::new(live::Live::start(paint, "成功", "失敗")));
+    let watching = terminal.then(|| Arc::new(Watching::default()));
+    let live = watching
+        .clone()
+        .map(|w| Arc::new(live::Live::start(paint, ("成功", "失敗"), w, Vec::new())));
     let options = RunOptions {
         root: &root,
         config: &plan.config,
@@ -650,7 +647,7 @@ fn run_run(args: &RunArgs) -> ExitCode {
         output: Arc::new(StderrSink { live: live.clone() }),
         coverage: plan.coverage.as_ref(),
         load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
-        watch: live.is_some(),
+        watch: watching,
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,
@@ -820,17 +817,9 @@ impl Reporter for TextReporter {
         }
     }
 
-    fn started(&mut self, worker: usize, id: &str) {
-        if let Some(live) = &self.live {
-            live.started(worker, id.to_owned());
-        }
-    }
-
     fn test(&mut self, outcome: &TestOutcome) {
         if let Some(live) = &self.live {
             live.finished(
-                outcome.worker,
-                Some(&outcome.id),
                 outcome.status == Status::Passed,
                 outcome.status == Status::Failed,
             );
