@@ -44,6 +44,26 @@ final class Equality
 
     private function compareObjects(object $a, object $b): bool
     {
+        $opened = self::open($a, $b, $this->comparing, $this->states);
+        if (is_bool($opened)) {
+            return $opened;
+        }
+        [$sameInstant, $stateA, $stateB, $propertiesA, $propertiesB] = $opened;
+        return $sameInstant && $this->compare($stateA, $stateB) && $this->compare($propertiesA, $propertiesB);
+    }
+
+    /**
+     * オブジェクトの組の比べ方。等しさの判定と値の違いの計算(`Difference`)が共有し、2つが食い違わないようにする。
+     * 中を見ずに決まる組では、その結果(同じインスタンスか、比べている途中の組なら true)。それ以外では、
+     * 比べるものを比べる順に返す: 日時が同じ時刻か(日時でなければ true)、組み込みのクラスの状態(無ければ
+     * null)、プロパティ。lazy object の初期化の処理が投げた例外は、そのまま外に出す。
+     *
+     * @param array<string, true> $comparing 比べている途中のオブジェクトの組
+     * @param list<mixed> $states 比べるために作った状態
+     * @return bool|array{bool, array<array-key, mixed>|null, array<array-key, mixed>|null, array<array-key, mixed>, array<array-key, mixed>}
+     */
+    public static function open(object $a, object $b, array &$comparing, array &$states): bool|array
+    {
         if ($a === $b) {
             return true;
         }
@@ -55,12 +75,12 @@ final class Equality
         ObjectState::initialize($a);
         ObjectState::initialize($b);
         $pair = spl_object_id($a) . ':' . spl_object_id($b);
-        if (isset($this->comparing[$pair])) {
+        if (isset($comparing[$pair])) {
             return true;
         }
-        $this->comparing[$pair] = true;
+        $comparing[$pair] = true;
         if ($a instanceof \DateTimeInterface) {
-            return self::sameInstant($a, $b) && $this->compareProperties($a, $b);
+            return [self::sameInstant($a, $b), null, null, ObjectState::properties($a), ObjectState::properties($b)];
         }
         $stateA = ObjectState::builtin($a);
         $stateB = ObjectState::builtin($b);
@@ -68,13 +88,8 @@ final class Equality
             // ptest から状態が見えない。同じインスタンスでなければ等しくない
             return false;
         }
-        $this->states[] = [$stateA, $stateB];
-        return $this->compare($stateA, $stateB) && $this->compareProperties($a, $b);
-    }
-
-    private function compareProperties(object $a, object $b): bool
-    {
-        return $this->compare(ObjectState::properties($a), ObjectState::properties($b));
+        $states[] = [$stateA, $stateB];
+        return [true, $stateA, $stateB, ObjectState::properties($a), ObjectState::properties($b)];
     }
 
     /** 日時は PHP の `==` で比べる。比べられない(親のコンストラクタを呼んでいない)ものは等しくない。 */

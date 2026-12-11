@@ -21,7 +21,7 @@ use crate::coverage::{self, Reports, Setup};
 use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{CaseResult, CasesRequest, Failure, NoticeKind, TestRequest};
+use crate::protocol::{CaseResult, CasesRequest, Differences, Failure, NoticeKind, TestRequest};
 use crate::saving::Saving;
 use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
@@ -75,6 +75,8 @@ pub struct FailureOutcome {
     pub location: Option<Location>,
     pub expected: Option<String>,
     pub actual: Option<String>,
+    /// `assert_eq` の失敗の、値の違い。あるときは `expected` と `actual` が無い。
+    pub differences: Option<Differences<String>>,
     pub trace: Option<Vec<TraceFrame>>,
 }
 
@@ -785,6 +787,10 @@ fn failure_outcome(paths: &Paths, failure: &Failure) -> FailureOutcome {
         location: failure.place.as_ref().map(|p| paths.location(p)),
         expected: failure.expected.as_deref().map(bytes_text),
         actual: failure.actual.as_deref().map(bytes_text),
+        differences: failure
+            .differences
+            .as_ref()
+            .map(|d| d.map(|text| bytes_text(text))),
         trace: failure.trace.as_ref().map(|frames| {
             frames
                 .iter()

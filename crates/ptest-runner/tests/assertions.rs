@@ -322,8 +322,10 @@ fn failure_record_has_the_call_site_values_and_trace_without_ptest_functions() {
             .all(|frame| frame["file"].as_str().unwrap().ends_with("script.php")),
         "{failure}"
     );
-    assert!(failure["expected"].as_str().unwrap().contains("1"));
-    assert!(failure["actual"].as_str().unwrap().contains("2"));
+    assert_eq!(
+        failure["differences"],
+        serde_json::json!([{"path": "['a']", "expected": "1", "actual": "2"}])
+    );
 }
 
 #[test]
@@ -531,12 +533,9 @@ fn expected_and_actual_show_lazy_objects_with_their_initialized_values() {
     .line();
 
     let failure = &result["failures"][0];
-    assert!(
-        failure["expected"].as_str().unwrap().contains("31415"),
-        "{failure}"
-    );
-    assert!(
-        failure["actual"].as_str().unwrap().contains("27182"),
+    assert_eq!(
+        failure["differences"][1],
+        serde_json::json!({"path": "[1]->value", "expected": "31415", "actual": "27182"}),
         "{failure}"
     );
 }

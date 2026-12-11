@@ -2305,6 +2305,7 @@ fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
                         place: None,
                         expected: None,
                         actual: None,
+                        differences: None,
                         trace: None,
                     },
                     Vec::new(),
@@ -2660,6 +2661,7 @@ fn simple_failure(kind: FailureKind, message: String) -> Failure {
         place: None,
         expected: None,
         actual: None,
+        differences: None,
         trace: None,
     }
 }

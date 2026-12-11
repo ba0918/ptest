@@ -2,6 +2,7 @@
 mod arena;
 mod args;
 mod code;
+mod line_diff;
 mod live;
 mod output;
 mod style;

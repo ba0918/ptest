@@ -39,6 +39,14 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../../../php/src/export.php"),
     ),
     (
+        "src/difference.php",
+        include_str!("../../../php/src/difference.php"),
+    ),
+    (
+        "src/difference_view.php",
+        include_str!("../../../php/src/difference_view.php"),
+    ),
+    (
         "src/functions.php",
         include_str!("../../../php/src/functions.php"),
     ),

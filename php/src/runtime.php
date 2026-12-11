@@ -144,9 +144,16 @@ final class Runtime
         }
     }
 
-    /** 検証の失敗を記録してから、例外を投げる。テストの外では記録せずに投げる。 */
-    public static function failAssertion(string $message, ?string $expected = null, ?string $actual = null): never
-    {
+    /**
+     * 検証の失敗を記録してから、例外を投げる。テストの外では記録せずに投げる。`$difference`(`assert_eq` の
+     * 値の違い)があれば、`expected` と `actual` の代わりに、違いの一覧と text 形式の差分の元になる行を記録する。
+     */
+    public static function failAssertion(
+        string $message,
+        ?string $expected = null,
+        ?string $actual = null,
+        ?Difference $difference = null,
+    ): never {
         $error = new \Ptest\AssertionFailed($message);
         if (self::$test !== null) {
             $trace = Trace::fromFrames(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS), null);
@@ -160,6 +167,14 @@ final class Runtime
             }
             if ($actual !== null) {
                 $failure['actual'] = $actual;
+            }
+            if ($difference !== null) {
+                $failure['differences'] = DifferenceView::entries($difference);
+                if ($difference->stopped) {
+                    $failure['differences_stopped'] = true;
+                }
+                [$expectedLines, $actualLines] = DifferenceView::lines($difference);
+                $failure['diff'] = ['expected' => $expectedLines, 'actual' => $actualLines];
             }
             $failure['trace'] = $trace;
             self::$test->record($failure);

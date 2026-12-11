@@ -1,0 +1,728 @@
+<?php
+
+declare(strict_types=1);
+
+// assert_eq の失敗の、値の違いの計算。期待した値と実際の値を等しさの判定と同じ順に、再帰を使わずに1回たどり、
+// 最初の違いを見つけた後は、決まった量(予算)だけ比べる。違いを MAX 件記録したか、予算を使い切ったところで
+// 探すのをやめる。リストは位置、map はキー、オブジェクトはプロパティで対応付ける。長さの違うリストと複数行の
+// 文字列だけは、後ろの等しい部分を先に取り除いてから対応付け、途中の1件の抜けや増えを1件の違いにする。
+
+namespace Ptest\Internal;
+
+// 名前空間の中で呼ぶ関数を取り込み、コンパイルで命令にさせる。取り込まないと、1段ごとの呼び出しの手間
+// (Xdebug を読み込んだだけの状態でも大きい)で、深い値の時間が上限を超える
+use function array_is_list, array_key_exists, array_keys, count, intdiv, is_array, is_object, is_string, max, min,
+    str_contains, strlen, strpos, strrpos, substr_count;
+
+/** 違いを探すのをやめるときに投げる。 */
+final class DifferenceStop extends \Exception
+{
+}
+
+/** 予算の中で等しさを確かめる探索が、違いを見つけたときに投げる。 */
+final class DifferenceFound extends \Exception
+{
+}
+
+final class Difference
+{
+    /** 記録する違いの数の上限。今の export の1つの配列の上限(`Export` の MAX_ITEMS)と揃えた。 */
+    public const MAX = 50;
+    /**
+     * 最初の違いを見つけた後に比べる量。値1つを 1、配列を 2、オブジェクトを 8 と数え、文字列(と行)は
+     * 64 KiB ごとに 1 を足す。Xdebug と PCOV を読み込んだ状態で測った手間(オブジェクトを開くのが 2〜8 µs、
+     * 配列が約 1 µs、スカラーの比較が約 0.1 µs)の比から決めた。
+     */
+    public const BUDGET = 20_000;
+    /** text 形式で、違う行の前後に出す行の数。 */
+    public const CONTEXT = 3;
+    /**
+     * text 形式で、深い入れ子の根元と末尾から出す段の数。1段は最大 2 + 2 * CONTEXT + 2 行(括弧、前後の行、
+     * 省略の2行)を使い、根元と末尾がそれぞれ text 形式の行の上限の 1/4 に収まるようにした数。
+     */
+    public const CHAIN = DifferenceView::LINES / (4 * (2 + 2 * self::CONTEXT + 2));
+
+    /** @var list<array<string, mixed>> 記録した違い */
+    public array $entries = [];
+    /** 探すのを途中でやめ、比べていない値が残ったか。 */
+    public bool $stopped = false;
+    /** @var array{0: list<array<string, mixed>>, 1: int|null}|null やめた所までの段と、その段の中の位置 */
+    public ?array $stopAt = null;
+    /** @var array<int, array{int, int}> 長さの違うリストの番号 => 後ろの等しい部分が始まる位置(期待、実際) */
+    public array $shifts = [];
+    /** @var array<int, int> 開いていた入れ物の番号 => やめた要素の位置(-1 は最初の要素の前) */
+    public array $stopOrds = [];
+    /** @var array<int, true> 開いていた map とオブジェクトのうち、実際の値の側にだけあるキーを比べていないもの */
+    public array $extrasLeft = [];
+    /** @var array<int, true> 違いを含んだ子の (位置 << 32 | 親の番号) */
+    public array $marks = [];
+
+    /** 最初の違いを見つけたか。見つけた後は、比べる値ごとに予算を使う。 */
+    private bool $found;
+    /** 違いを MAX 件記録したか。次の値を比べる前にやめる。 */
+    private bool $full = false;
+    /** @var array<string, true> 比べている途中のオブジェクトの組(`Equality::open()`) */
+    private array $comparing = [];
+    /** @var list<mixed> 比べるために作った状態(`Equality::open()`) */
+    private array $states = [];
+    /** @var array<string, mixed>|null 最初に見つけた、等しくない組。何も記録せずにやめたときに、違いとして示す */
+    private ?array $site = null;
+    private DifferenceStop $stop;
+    private DifferenceFound $unequal;
+
+    // 開いている入れ物の段。添え字は深さ
+    private int $d = -1;
+    /** @var list<array<array-key, mixed>|object> 期待した値の側の入れ物 */
+    private array $ve = [];
+    /** @var list<array<array-key, mixed>|object> 実際の値の側の入れ物 */
+    private array $va = [];
+    /** @var list<array<array-key, mixed>> たどる配列(オブジェクトではプロパティ) */
+    private array $ce = [];
+    /** @var list<array<array-key, mixed>> 同じく、実際の値の側 */
+    private array $ca = [];
+    /** @var list<int|string|null> 親の中のキー */
+    private array $key = [];
+    /** @var list<int> 次に見る位置 */
+    private array $pos = [];
+    /** @var list<int|null> リストでは位置で対応付ける部分の長さ。map では null */
+    private array $lim = [];
+    /** @var list<list<int|string>|int|null> map: null。一度中断した後は飛ばす数、その後はキーの写し */
+    private array $keys = [];
+    /** @var list<bool> キーが食い違う。最後に実際の値の側にだけあるキーをたどる */
+    private array $miss = [];
+    /** @var list<int> 入れ物の番号 */
+    private array $id = [];
+    /** @var list<int> 親の中の位置(組み込みのクラスの状態は -1) */
+    private array $ord = [];
+    private int $ids = 0;
+    /** 一番上の入れ物の中で見ている要素の位置。 */
+    private int $at = -1;
+    /** @var list<int> 入れ物を開いたときに記録していた違いの数 */
+    private array $tot = [];
+    /** @var array<int, string> 段の、親の中の場所の書き方(`sgId` が同じ入れ物の間だけ有効) */
+    private array $sg = [];
+    /** @var array<int, int> */
+    private array $sgId = [];
+
+    private function __construct(private int $budget, private bool $probe)
+    {
+        $this->stop = new DifferenceStop();
+        $this->unequal = new DifferenceFound();
+        $this->found = $probe;
+    }
+
+    /**
+     * 等しくない2つの値の違い。どちらも配列かオブジェクトのとき、または、どちらも改行を含む文字列のときだけ
+     * 計算する。それ以外は null。lazy object の初期化の処理が最初の違いより前で投げた例外は、そのまま外に出す。
+     */
+    public static function of(mixed $expected, mixed $actual): ?self
+    {
+        $containers = (is_array($expected) || is_object($expected)) && (is_array($actual) || is_object($actual));
+        $lines = is_string($expected) && is_string($actual) && str_contains($expected, "\n") && str_contains($actual, "\n");
+        if (!$containers && !$lines) {
+            return null;
+        }
+        $difference = new self(self::BUDGET, false);
+        try {
+            if ($lines) {
+                $difference->lines(null, $expected, $actual);
+            } elseif (is_array($expected) === is_array($actual)) {
+                if ($difference->enter(null, $expected, $actual)) {
+                    $difference->loop();
+                }
+            } else {
+                $difference->record(null, true, $expected, true, $actual);
+            }
+        } catch (DifferenceStop) {
+            $difference->stopped = true;
+        }
+        if ($difference->entries === [] && $difference->site !== null) {
+            // 何も記録せずにやめた。最初に見つけた等しくない組を、そのまま違いとして示す
+            $difference->entries[] = $difference->site;
+        }
+        $difference->ce = $difference->ca = $difference->keys = $difference->sg = $difference->sgId = [];
+        return $difference;
+    }
+
+    /** `Equality::compare()` と同じ順にたどる。 */
+    private function loop(): void
+    {
+        while (($d = $this->d) >= 0) {
+            $e = $this->ce[$d];
+            $a = $this->ca[$d];
+            $lim = $this->lim[$d];
+            if ($lim !== null) {
+                // リスト: 位置で対応付ける
+                for ($i = $this->pos[$d]; $i < $lim; $i++) {
+                    $v = $e[$i];
+                    if ($this->found) {
+                        $this->at = $i;
+                        $this->spend($v, $i);
+                    }
+                    $w = $a[$i];
+                    if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
+                        if (!$this->found && is_array($v) && self::flatEqual($v, $w)) {
+                            continue;
+                        }
+                        $this->at = $i;
+                        $this->pos[$d] = $i + 1;
+                        if ($i + 1 === $lim && !$this->miss[$d]) {
+                            // ここで見る要素はもう無い。深い入れ子で配列を持ち続けないよう、手放す
+                            $this->ce[$d] = $this->ca[$d] = [];
+                        }
+                        if (is_array($v) ? $this->push($i, $v, $w, $v, $w) : $this->enter($i, $v, $w)) {
+                            continue 2;
+                        }
+                    } elseif ($v !== $w) {
+                        $this->at = $i;
+                        $this->leaf($i, $v, $w);
+                    }
+                }
+            } elseif (!is_array($keys = $this->keys[$d])) {
+                // map: 先頭から foreach でたどる(一度中断した後は、済んだ数を飛ばす)
+                $skip = $keys ?? 0;
+                $o = 0;
+                $n = count($e);
+                foreach ($e as $k => $v) {
+                    if ($o < $skip) {
+                        $o++;
+                        continue;
+                    }
+                    $o++;
+                    if ($this->found) {
+                        $this->at = $o - 1;
+                        $this->spend($v, $k);
+                    }
+                    if (!array_key_exists($k, $a)) {
+                        $this->at = $o - 1;
+                        $this->miss[$d] = true;
+                        $this->record($k, true, $v, false, null);
+                        continue;
+                    }
+                    $w = $a[$k];
+                    if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
+                        if (!$this->found && is_array($v) && self::flatEqual($v, $w)) {
+                            continue;
+                        }
+                        $this->at = $o - 1;
+                        if (is_array($v) ? $this->push($k, $v, $w, $v, $w) : $this->enter($k, $v, $w)) {
+                            // この map を中断する。続きは、1回目は済んだ数を飛ばし、2回目からはキーの写しから
+                            // (1つの map を2回より多くは先頭からたどらない)。最後のキーなら続きは無い
+                            if ($o === $n) {
+                                $this->keys[$d] = [];
+                                $this->pos[$d] = 0;
+                                if (!$this->miss[$d]) {
+                                    $this->ce[$d] = $this->ca[$d] = [];
+                                }
+                            } elseif ($keys === null) {
+                                $this->keys[$d] = $o;
+                            } else {
+                                $this->keys[$d] = array_keys($e);
+                                $this->pos[$d] = $o;
+                            }
+                            continue 2;
+                        }
+                    } elseif ($v !== $w) {
+                        $this->at = $o - 1;
+                        $this->leaf($k, $v, $w);
+                    }
+                }
+            } else {
+                // map: キーの写しから続ける
+                $n = count($keys);
+                for ($o = $this->pos[$d]; $o < $n; $o++) {
+                    $k = $keys[$o];
+                    $v = $e[$k];
+                    $this->at = $o;
+                    if ($this->found) {
+                        $this->spend($v, $k);
+                    }
+                    if (!array_key_exists($k, $a)) {
+                        $this->miss[$d] = true;
+                        $this->record($k, true, $v, false, null);
+                        continue;
+                    }
+                    $w = $a[$k];
+                    if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
+                        if (!$this->found && is_array($v) && self::flatEqual($v, $w)) {
+                            continue;
+                        }
+                        $this->pos[$d] = $o + 1;
+                        if (is_array($v) ? $this->push($k, $v, $w, $v, $w) : $this->enter($k, $v, $w)) {
+                            continue 2;
+                        }
+                    } elseif ($v !== $w) {
+                        $this->leaf($k, $v, $w);
+                    }
+                }
+            }
+            if ($this->miss[$d]) {
+                $this->finish($d);
+            }
+            if (count($this->entries) !== $this->tot[$d] && $d > 0 && $this->ord[$d] >= 0) {
+                // 違いを含んだ子。text 形式で、親の中のこの行を、同じ行として省かない
+                $this->marks[($this->ord[$d] << 32) | $this->id[$d - 1]] = true;
+            }
+            $this->d--;
+        }
+    }
+
+    /**
+     * 最初の違いより前で、要素が全てスカラーの子の配列を、入れ物として開かずに親の中で比べる。等しさの判定の
+     * 規則で等しいのは、数が同じで、期待した値の全てのキーに同じ値(`===`)があるとき。
+     *
+     * @param array<array-key, mixed> $v
+     * @param array<array-key, mixed> $w
+     */
+    private static function flatEqual(array $v, array $w): bool
+    {
+        if (count($v) !== count($w)) {
+            return false;
+        }
+        foreach ($v as $k => $x) {
+            if (is_array($x) || is_object($x) || !array_key_exists($k, $w) || $x !== $w[$k]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 一番上の入れ物のキー `$k` の、入れ物の組(両方が配列か、両方がオブジェクト)を開く。中をたどるなら true。
+     *
+     * @param array<array-key, mixed>|object $v
+     * @param array<array-key, mixed>|object $w
+     */
+    private function enter(int|string|null $k, array|object $v, array|object $w): bool
+    {
+        if (is_array($v)) {
+            return $this->push($k, $v, $w, $v, $w);
+        }
+        try {
+            $opened = Equality::open($v, $w, $this->comparing, $this->states);
+        } catch (\Throwable $error) {
+            if (!$this->found) {
+                // 等しさの判定でも同じ例外が出る所。テストの例外にする
+                throw $error;
+            }
+            $this->halt($k);
+        }
+        if ($opened === true) {
+            return false;
+        }
+        if ($opened === false) {
+            $this->record($k, true, $v, true, $w);
+            return false;
+        }
+        [$sameInstant, $stateA, $stateB, $propertiesA, $propertiesB] = $opened;
+        if (!$sameInstant) {
+            $this->record($k, true, $v, true, $w);
+        }
+        $this->push($k, $v, $w, $propertiesA, $propertiesB);
+        if ($stateA !== null) {
+            // 組み込みのクラスの状態を、プロパティより先にたどる(`Equality` と同じ順)
+            $this->push('__serialize()', $stateA, $stateB, $stateA, $stateB, true);
+        }
+        return true;
+    }
+
+    /**
+     * 入れ物の組を開く。いつも true(呼ぶ側で `push(...) || enter(...)` を1つの条件に書けるように)。
+     *
+     * @param array<array-key, mixed>|object $v
+     * @param array<array-key, mixed>|object $w
+     * @param array<array-key, mixed> $e
+     * @param array<array-key, mixed> $a
+     */
+    private function push(int|string|null $k, array|object $v, array|object $w, array $e, array $a, bool $state = false): bool
+    {
+        $d = ++$this->d;
+        $this->ve[$d] = $v;
+        $this->va[$d] = $w;
+        $this->ce[$d] = $e;
+        $this->ca[$d] = $a;
+        $this->key[$d] = $k;
+        $this->pos[$d] = 0;
+        $this->keys[$d] = null;
+        $this->id[$d] = ++$this->ids;
+        $this->ord[$d] = $state ? -1 : $this->at;
+        $this->tot[$d] = count($this->entries);
+        $na = count($e);
+        $nb = count($a);
+        $this->miss[$d] = $na !== $nb;
+        if ($na !== $nb) {
+            if ($this->probe) {
+                throw $this->unequal;
+            }
+            if (!$this->found) {
+                $this->found = true;
+                $this->site = $this->entry($d - 1, $k, true, $v, true, $w);
+            }
+        }
+        $this->lim[$d] = is_object($v) || !array_is_list($e) || !array_is_list($a) ? null
+            : ($na === $nb ? $na : $this->trimList($e, $a, $na, $nb));
+        return true;
+    }
+
+    /** キーが食い違う入れ物の終わり。片方にしか無い要素。 */
+    private function finish(int $d): void
+    {
+        $e = $this->ce[$d];
+        $a = $this->ca[$d];
+        if ($this->lim[$d] !== null) {
+            [$ma, $mb] = $this->shifts[$this->id[$d]] ?? [count($e), count($a)];
+            for ($i = $this->lim[$d]; $i < $ma; $i++) {
+                $this->at = $i;
+                $this->spend(null, $i);
+                $this->record($i, true, $e[$i], false, null);
+            }
+            for ($i = $this->lim[$d]; $i < $mb; $i++) {
+                $this->at = $i;
+                $this->spend(null, $i);
+                $this->record($i, false, null, true, $a[$i]);
+            }
+            return;
+        }
+        $o = count($e);
+        foreach ($a as $k => $w) {
+            // 実際の値のキーを1つずつ確かめるのも、予算から引く。やめるのは、比べていない(実際の値の側にだけ
+            // ある)キーが見つかったときと、予算を使い切ったときだけ
+            $this->at = $o;
+            $this->budget--;
+            if (!array_key_exists($k, $e)) {
+                $this->spend(null, $k);
+                $this->record($k, false, null, true, $w);
+                $o++;
+            } elseif ($this->budget < 0) {
+                $this->halt($k);
+            }
+        }
+    }
+
+    /**
+     * 長さの違うリスト: 後ろの等しい部分を、同じ予算の中で先に比べる。その前の部分は位置で対応付け、残りは
+     * 抜けたか増えた要素にする。位置で対応付ける部分の長さを返す。予算の中で取り除き切れなければ、リスト全体を
+     * 1件の違いにしてやめる。
+     *
+     * @param array<array-key, mixed> $e
+     * @param array<array-key, mixed> $a
+     */
+    private function trimList(array $e, array $a, int $na, int $nb): int
+    {
+        $s = 0;
+        $shorter = min($na, $nb);
+        try {
+            while ($s < $shorter && $this->same($e[$na - 1 - $s], $a[$nb - 1 - $s])) {
+                $s++;
+            }
+        } catch (DifferenceStop) {
+            // このリストを閉じ、親の中の1件の違いにする。親の、このリストから後ろは比べていない
+            $d = $this->d--;
+            if (!$this->full) {
+                $this->record($this->key[$d], true, $this->ve[$d], true, $this->va[$d]);
+            }
+            $this->halt($this->key[$d] ?? 0);
+        }
+        $this->shifts[$this->id[$this->d]] = [$na - $s, $nb - $s];
+        return $shorter - $s;
+    }
+
+    /** 等しさを、同じ予算の中で確かめる。最初の違いで終わる、別のたどり方。 */
+    private function same(mixed $v, mixed $w): bool
+    {
+        $this->spend($v, null);
+        if (!(is_array($v) ? is_array($w) : (is_object($v) && is_object($w)))) {
+            return $v === $w;
+        }
+        $probe = new self($this->budget, true);
+        try {
+            $probe->enter(null, $v, $w) && $probe->loop();
+            $equal = true;
+        } catch (DifferenceFound) {
+            $equal = false;
+        } catch (DifferenceStop) {
+            $this->budget = -1;
+            throw $this->stop;
+        }
+        $this->budget = $probe->budget;
+        return $equal;
+    }
+
+    /** 値 `$v` を比べる前に、その手間を予算から引く。予算を使い切ったか、違いを MAX 件記録していればやめる。 */
+    private function spend(mixed $v, int|string|null $k): void
+    {
+        $this->budget -= is_string($v) ? 1 + (strlen($v) >> 16) : (is_array($v) ? 2 : (is_object($v) ? 8 : 1));
+        if ($this->budget < 0 || $this->full) {
+            $this->halt($k);
+        }
+    }
+
+    /**
+     * 探すのをやめる。`$k` が null でなければ、一番上の入れ物の、今見ている要素から後ろを比べていない。
+     * null なら、一番上の入れ物の中を何も比べていない。
+     */
+    private function halt(int|string|null $k): never
+    {
+        if (!$this->probe) {
+            $this->stopAt = [$this->levels($this->d), $k === null ? null : $this->at];
+            // 開いている入れ物ごとに、たどっていた子の位置(その後ろは比べていない)
+            for ($i = 0; $i < $this->d; $i++) {
+                $this->stopOrds[$this->id[$i]] = $this->ord[$i + 1];
+            }
+            for ($i = 0; $i <= $this->d; $i++) {
+                if ($this->lim[$i] === null && $this->miss[$i]) {
+                    $this->extrasLeft[$this->id[$i]] = true;
+                }
+            }
+            if ($this->d >= 0) {
+                $this->stopOrds[$this->id[$this->d]] = $k === null ? -1 : $this->at;
+            }
+        }
+        throw $this->stop;
+    }
+
+    // ---------------------------------------------------------------- 記録
+
+    /**
+     * 入れ物 `$d` までの段。text 形式で使う。全ての段か、2 * CHAIN より深ければ、根元と末尾の CHAIN 段ずつと、
+     * その間を省いたことを示す1つ(その後ろの段が、省いた最後の段の場所を持つ)。
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function levels(int $d): array
+    {
+        $out = [];
+        $from = $d - self::CHAIN + 1;
+        for ($i = 0; $i <= $d; $i++) {
+            if ($i >= self::CHAIN && $i < $from) {
+                $out[] = ['skip' => true, 'depth' => $i, 'o' => $this->ord[$i], 'id' => $this->id[$i], 'key' => $this->key[$i], 'seg' => $this->seg($i)];
+                $before = $this->seg($from - 1);
+                $i = $from - 1;
+                continue;
+            }
+            $level = ['id' => $this->id[$i], 'depth' => $i, 'o' => $this->ord[$i], 'key' => $this->key[$i], 'seg' => $this->seg($i),
+                'e' => $this->ve[$i], 'a' => $this->va[$i], 'shift' => $this->shifts[$this->id[$i]] ?? null];
+            if (isset($before)) {
+                $level['before'] = $before;
+                unset($before);
+            }
+            $out[] = $level;
+        }
+        return $out;
+    }
+
+    /** 段 `$i` の、親の中の場所の書き方(同じ入れ物の間は、作ったものを使う)。 */
+    private function seg(int $i): string
+    {
+        if (($this->sgId[$i] ?? 0) === $this->id[$i]) {
+            return $this->sg[$i];
+        }
+        $this->sgId[$i] = $this->id[$i];
+        return $this->sg[$i] = $this->segment($i - 1, $this->key[$i], $i === 0 ? '' : $this->kindAt($i));
+    }
+
+    /**
+     * 入れ物 `$p` までの場所に `$last` を続けたもの。`DifferenceView::LINE` バイトに収まる間は全ての段を書き、
+     * 長ければ、根元と末尾からそれぞれ半分まで段を残し、間を `/* N 段を省略 *\/` にする。
+     */
+    private function pathTo(int $p, string $last): string
+    {
+        $half = intdiv(DifferenceView::LINE - 40, 2);   // 40: 間に書く注記の分
+        $head = '';
+        for ($i = 0; $i <= $p; $i++) {
+            $s = $this->seg($i);
+            if (strlen($head) + strlen($s) > $half) {
+                break;
+            }
+            $head .= $s;
+        }
+        $tail = $last;
+        for ($j = $p; $j >= $i; $j--) {
+            $s = $this->seg($j);
+            if (strlen($tail) + strlen($s) > $half) {
+                break;
+            }
+            $tail = $s . $tail;
+        }
+        return $j < $i ? $head . $tail : $head . '/* ' . ($j - $i + 1) . ' 段を省略 */' . $tail;
+    }
+
+    /** 段 `$i` の種類: 'k' 配列の要素、'p' プロパティ、's' 組み込みのクラスの状態。 */
+    private function kindAt(int $i): string
+    {
+        return is_object($this->ve[$i - 1]) ? ($this->ord[$i] === -1 ? 's' : 'p') : 'k';
+    }
+
+    private function segment(int $p, int|string|null $k, string $kind): string
+    {
+        return match ($kind) {
+            '' => '',
+            's' => '->__serialize()',
+            'p' => '->' . DifferenceView::propertyName(ObjectState::properties($this->ve[$p]), $k),
+            default => '[' . DifferenceView::keyText($k) . ']',
+        };
+    }
+
+    /**
+     * 違い1つ。入れ物 `$p` のキー `$k` の場所(`$k` が null なら、入れ物 `$p` そのもの)。
+     *
+     * @param array<string, mixed> $extra
+     * @return array<string, mixed>
+     */
+    private function entry(int $p, int|string|null $k, bool $hasE, mixed $e, bool $hasA, mixed $a, array $extra = []): array
+    {
+        if ($k === null) {
+            // 入れ物そのもの: その親の中の場所
+            $levels = $p > 0 ? $this->levels($p - 1) : [];
+            $path = $p > 0 ? $this->pathTo($p - 1, $this->seg($p)) : '';
+            return ['levels' => $levels, 'path' => $path, 'key' => $p > 0 ? $this->key[$p] : null,
+                'o' => $p > 0 ? $this->ord[$p] : -1, 'hasE' => $hasE, 'e' => $e, 'hasA' => $hasA, 'a' => $a] + $extra;
+        }
+        $kind = is_object($this->ve[$p]) ? 'p' : 'k';
+        return ['levels' => $this->levels($p), 'path' => $this->pathTo($p, $this->segment($p, $k, $kind)), 'key' => $k,
+            'o' => $this->at, 'hasE' => $hasE, 'e' => $e, 'hasA' => $hasA, 'a' => $a] + $extra;
+    }
+
+    /**
+     * 一番上の入れ物のキー `$k` の違いを記録する(`$k` が null なら、一番上の入れ物そのもの)。
+     *
+     * @param array<string, mixed> $extra
+     */
+    private function record(int|string|null $k, bool $hasE, mixed $e, bool $hasA, mixed $a, array $extra = []): void
+    {
+        if ($this->probe) {
+            throw $this->unequal;
+        }
+        $this->found = true;
+        $this->entries[] = $this->entry($this->d, $k, $hasE, $e, $hasA, $a, $extra);
+        if (count($this->entries) >= self::MAX) {
+            $this->full = true;
+        }
+    }
+
+    /** 入れ物でない値の違い。どちらも改行を含む文字列なら、行で対応付ける。 */
+    private function leaf(int|string|null $k, mixed $v, mixed $w): void
+    {
+        if ($this->probe) {
+            throw $this->unequal;
+        }
+        if (is_string($v) && is_string($w) && str_contains($v, "\n") && str_contains($w, "\n")) {
+            $this->lines($k, $v, $w);
+            return;
+        }
+        $this->record($k, true, $v, true, $w);
+    }
+
+    /**
+     * 複数行の文字列: 行を、リストと同じく位置で対応付ける(行の数が違えば、後ろの等しい行を取り除いてから)。
+     * 最初に違うバイトより前の等しい行は、等しさの判定の `===` と同じく、C の速さで飛ばす(予算は使わない)。
+     */
+    private function lines(int|string|null $k, string $a, string $b): void
+    {
+        if (!$this->found) {
+            $this->found = true;
+            $this->site = $this->entry($this->d, $k, true, $a, true, $b);
+        }
+        $first = count($this->entries);
+        $extra = ['se' => $a, 'sa' => $b];
+        $i = 1;
+        $trimmed = false;
+        try {
+            $ma = $mb = PHP_INT_MAX;
+            if (($na = substr_count($a, "\n") + 1) !== ($nb = substr_count($b, "\n") + 1)) {
+                [$ma, $mb] = $this->lineSuffix($a, $b, $na, $nb, $k);
+                $extra['shift'] = [$ma, $mb];
+            }
+            $trimmed = true;
+            $start = self::lineStart($a, Export::commonPrefix($a, 0, $b, 0, min(strlen($a), strlen($b))));
+            $i = substr_count($a, "\n", 0, $start) + 1;
+            while ($i > min($ma, $mb) + 1) {
+                $start = self::lineStart($a, $start - 1);
+                $i--;
+            }
+            $base = [$i, $start];
+            while ($base[0] > max(1, $i - self::CONTEXT)) {
+                $base = [$base[0] - 1, self::lineStart($a, $base[1] - 1)];
+            }
+            $extra['base'] = $base;
+            $oa = $ob = $start;
+            $firstLine = $i;
+            for (; ($oa !== null && $i <= $ma) || ($ob !== null && $i <= $mb); $i++) {
+                $lenA = $lenB = null;
+                if ($oa !== null && $i <= $ma) {
+                    $p = strpos($a, "\n", $oa);
+                    $lenA = ($p === false ? strlen($a) : $p) - $oa;
+                }
+                if ($ob !== null && $i <= $mb) {
+                    $q = strpos($b, "\n", $ob);
+                    $lenB = ($q === false ? strlen($b) : $q) - $ob;
+                }
+                if ($i > $firstLine) {
+                    $this->spend(null, $k);
+                    $this->budget -= max($lenA ?? 0, $lenB ?? 0) >> 16;
+                }
+                if ($lenA === null || $lenA !== $lenB || Export::commonPrefix($a, $oa, $b, $ob, $lenA) !== $lenA) {
+                    $this->record($k, $lenA !== null, $lenA === null ? null : [$oa, $lenA],
+                        $lenB !== null, $lenB === null ? null : [$ob, $lenB], ['line' => $i] + $extra);
+                }
+                if ($lenA !== null) {
+                    $oa = $p === false ? null : $p + 1;
+                }
+                if ($lenB !== null) {
+                    $ob = $q === false ? null : $q + 1;
+                }
+            }
+        } catch (DifferenceStop $stop) {
+            if (!$trimmed) {
+                // 後ろの等しい行を取り除き切れなかった。文字列全体を1件の違いにする
+                if (!$this->full) {
+                    $this->record($k, true, $a, true, $b);
+                }
+                throw $stop;
+            }
+            // $i 行目から後ろは比べていない(記録したばかりの $i 行目は除く)
+            $last = count($this->entries) > $first ? $this->entries[count($this->entries) - 1] : null;
+            $from = $last !== null && ($last['line'] ?? null) === $i ? $i + 1 : $i;
+            for ($j = $first; $j < count($this->entries); $j++) {
+                $this->entries[$j]['stopLine'] = $from;
+            }
+            throw $stop;
+        }
+    }
+
+    /**
+     * 行の数が違う2つの文字列の、後ろの等しい行を除いた行の数(それぞれ)。同じ予算の中で比べる。
+     *
+     * @return array{int, int}
+     */
+    private function lineSuffix(string $a, string $b, int $na, int $nb, int|string|null $k): array
+    {
+        $ea = strlen($a);
+        $eb = strlen($b);
+        $s = 0;
+        while ($s < min($na, $nb) - 1) {
+            $this->spend(null, $k);
+            $pa = strrpos($a, "\n", $ea - strlen($a) - 1);
+            $pb = strrpos($b, "\n", $eb - strlen($b) - 1);
+            $length = $ea - $pa - 1;
+            $this->budget -= $length >> 16;
+            if ($length !== $eb - $pb - 1 || Export::commonPrefix($a, $pa + 1, $b, $pb + 1, $length) !== $length) {
+                break;
+            }
+            $s++;
+            $ea = $pa;
+            $eb = $pb;
+        }
+        return [$na - $s, $nb - $s];
+    }
+
+    /** バイト `$offset` を含む行の始まり。 */
+    public static function lineStart(string $text, int $offset): int
+    {
+        if ($offset === 0) {
+            return 0;
+        }
+        $p = strrpos($text, "\n", $offset - 1 - strlen($text));
+        return $p === false ? 0 : $p + 1;
+    }
+}

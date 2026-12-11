@@ -411,7 +411,55 @@ pub struct Failure {
     pub place: Option<Place>,
     pub expected: Option<Vec<u8>>,
     pub actual: Option<Vec<u8>>,
+    /// `assert_eq` の失敗の、値の違い。あるときは `expected` と `actual` が無い。
+    pub differences: Option<Box<Differences>>,
     pub trace: Option<Vec<Frame>>,
+}
+
+/// `assert_eq` の失敗の、値の違い。違う場所の一覧と、text 形式の差分の元になる行。`T` は文字列の表し方。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Differences<T = Vec<u8>> {
+    /// 見つけた違い。最初の 50 件まで。
+    pub entries: Vec<Difference<T>>,
+    /// 違いを探すのを途中でやめ、比べていない所が残ったか。
+    pub stopped: bool,
+    /// 期待した値の、違いのある枝だけを 1 要素 1 行に整形した行。
+    pub expected_lines: Vec<T>,
+    /// 同じく、実際の値の行。
+    pub actual_lines: Vec<T>,
+}
+
+/// 違い1つ。片方の値にしか無いときは、無い側が `None`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference<T = Vec<u8>> {
+    /// 配列とオブジェクトの中の場所(`['meta']['age']`、`->total`)。一番外側の値は空。一番外側の複数行の
+    /// 文字列の行の違いでは `None`。
+    pub path: Option<T>,
+    /// 複数行の文字列の、違う行の行番号(1 から)。
+    pub line: Option<u64>,
+    pub expected: Option<T>,
+    pub actual: Option<T>,
+}
+
+impl<T> Differences<T> {
+    /// 文字列の表し方を `text` で変えたもの。
+    pub fn map<U>(&self, text: impl Fn(&T) -> U) -> Differences<U> {
+        Differences {
+            entries: self
+                .entries
+                .iter()
+                .map(|entry| Difference {
+                    path: entry.path.as_ref().map(&text),
+                    line: entry.line,
+                    expected: entry.expected.as_ref().map(&text),
+                    actual: entry.actual.as_ref().map(&text),
+                })
+                .collect(),
+            stopped: self.stopped,
+            expected_lines: self.expected_lines.iter().map(&text).collect(),
+            actual_lines: self.actual_lines.iter().map(&text).collect(),
+        }
+    }
 }
 
 /// テストの外の warning と notice か、deprecation か。
@@ -505,8 +553,63 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
         place: place(value)?,
         expected: optional_bytes(value, "expected")?,
         actual: optional_bytes(value, "actual")?,
+        differences: differences(value)?,
         trace,
     })
+}
+
+/// 文字列の並び。
+fn texts(value: &Value, key: &str) -> Result<Vec<Vec<u8>>, ProtocolError> {
+    value
+        .get(key)
+        .and_then(Value::items)
+        .ok_or_else(|| invalid(key))?
+        .map(|item| {
+            item.as_bytes()
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| invalid(key))
+        })
+        .collect()
+}
+
+/// 失敗の内容の `differences`、`differences_stopped`、`diff`。`differences` が無ければ `None`。
+fn differences(value: &Value) -> Result<Option<Box<Differences>>, ProtocolError> {
+    let Some(entries) = value.get("differences") else {
+        return Ok(None);
+    };
+    let entries = entries
+        .items()
+        .ok_or_else(|| invalid("differences"))?
+        .map(|entry| {
+            let line = match entry.get("line") {
+                None => None,
+                Some(line) => Some(
+                    line.as_int()
+                        .and_then(|n| u64::try_from(n).ok())
+                        .ok_or_else(|| invalid("differences"))?,
+                ),
+            };
+            Ok(Difference {
+                path: optional_bytes(entry, "path")?,
+                line,
+                expected: optional_bytes(entry, "expected")?,
+                actual: optional_bytes(entry, "actual")?,
+            })
+        })
+        .collect::<Result<Vec<_>, ProtocolError>>()?;
+    let stopped = match value.get("differences_stopped") {
+        None => false,
+        Some(stopped) => stopped
+            .as_bool()
+            .ok_or_else(|| invalid("differences_stopped"))?,
+    };
+    let diff = value.get("diff").ok_or_else(|| invalid("diff"))?;
+    Ok(Some(Box::new(Differences {
+        entries,
+        stopped,
+        expected_lines: texts(diff, "expected")?,
+        actual_lines: texts(diff, "actual")?,
+    })))
 }
 
 /// 通過記録のキー(1つ4バイト、リトルエンディアン)。無ければ空。

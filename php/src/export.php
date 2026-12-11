@@ -8,6 +8,8 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
+use function chr, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr;
+
 final class Export
 {
     /** 配列とオブジェクトをたどる深さの上限。 */
@@ -16,8 +18,12 @@ final class Export
     private const MAX_ITEMS = 50;
     /** 文字列の長さ(バイト)の上限。 */
     private const MAX_STRING = 2000;
+    /** 長い文字列を途中から書くとき、最初に違うバイトの前に残すバイトの数。 */
+    private const LEAD = 100;
     /** 全体の長さ(バイト)の上限。 */
     private const MAX_TOTAL = 20000;
+    /** 長い文字列の同じ部分を探すときに、一度に比べるバイトの数。 */
+    private const CHUNK = 65536;
 
     /** 書いた文字列。 */
     private string $text = '';
@@ -28,18 +34,22 @@ final class Export
     /** @var array<int, true> たどっている途中のオブジェクト */
     private array $path = [];
 
-    private function __construct()
+    /** @param int $max 全体の長さの上限 */
+    private function __construct(private int $max)
     {
     }
 
-    /** 利用者のコードが例外を投げても、例外を外に出さない。 */
-    public static function value(mixed $value): string
+    /**
+     * 利用者のコードが例外を投げても、例外を外に出さない。`$max` を全体の長さの上限より小さくすると、
+     * 入りきらない部分の手前までを書く(値の違いの差分の1行に入れるため)。
+     */
+    public static function value(mixed $value, int $max = self::MAX_TOTAL): string
     {
-        $export = new self();
+        $export = new self($max);
         try {
             $export->export($value, 0);
         } catch (\Throwable $error) {
-            return get_debug_type($value) . ' /* 文字列にできません: ' . $error::class . ' */';
+            return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
         }
         return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
     }
@@ -50,8 +60,11 @@ final class Export
         if ($this->full) {
             return;
         }
-        if (strlen($this->text) + strlen($piece) > self::MAX_TOTAL) {
+        if (strlen($this->text) + strlen($piece) > $this->max) {
             $this->full = true;
+            if ($this->max < self::MAX_TOTAL) {
+                $this->text .= self::head($piece, $this->max - strlen($this->text));
+            }
             return;
         }
         $this->text .= $piece;
@@ -89,35 +102,176 @@ final class Export
 
     private static function string(string $value): string
     {
-        $suffix = '';
-        if (strlen($value) > self::MAX_STRING) {
-            $suffix = ' /* 後ろの ' . (strlen($value) - self::MAX_STRING) . ' バイトを省略 */';
-            $value = substr($value, 0, self::MAX_STRING);
+        return self::literal($value, 0, self::MAX_STRING);
+    }
+
+    /** 配列のキー。キーは、違うキーが同じに見えないよう、長さを切り詰めずに書く。 */
+    public static function key(int|string $key): string
+    {
+        return is_int($key) ? (string) $key : self::literal($key, 0, null);
+    }
+
+    /**
+     * クラスかプロパティの名前。そのまま書く。制御文字か UTF-8 として正しくないバイトを含む名前(匿名クラスの
+     * 名前は NUL を含む)だけ、キーと同じく文字列リテラルで書き、端末に制御文字を出さない。
+     */
+    public static function name(string $name): string
+    {
+        return self::plain($name) ? $name : self::literal($name, 0, null);
+    }
+
+    /**
+     * 違う2つの文字列の、`$value` の方。長さの上限を超えるときは、先頭だけを残すと違いが隠れることがあるので、
+     * 最初に違うバイトの少し前から書く(`Export::start()`)。
+     */
+    public static function differing(string $value, string $other): string
+    {
+        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other));
+        return self::literal($value, $from, self::MAX_STRING);
+    }
+
+    /**
+     * 複数行の文字列の1行(`$text` の `$offset` バイト目から `$length` バイト)を、文字列リテラルにする。
+     * `$other`(違う相手の行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。
+     * 行を取り出して写さずに書くので、長い行でも、使うメモリは長さの上限で決まる。
+     *
+     * @param array{string, int, int}|null $other
+     */
+    public static function lineLiteral(string $text, int $offset, int $length, ?array $other): string
+    {
+        $from = $other === null ? 0 : self::start($text, $offset, $length, ...$other);
+        return self::literal(substr($text, $offset + $from, min(self::MAX_STRING, $length - $from)), 0, null, $from, $length - $from);
+    }
+
+    /**
+     * 複数行の文字列の1行(`$text` の `$offset` バイト目から `$length` バイト)を、引用符を付けずにそのまま書く。
+     * 制御文字か UTF-8 として正しくないバイトを含む行だけ、文字列と同じエスケープで書き(`\` も `\\` にする)、
+     * 端末に制御文字を出さず、違う行が同じに見えないようにする。長さは文字列と同じく切り詰め、`$other`(違う相手の
+     * 行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。相手の行をエスケープするときは、
+     * この行もエスケープする。`\r` の2文字の行と CR を含む行が同じに見えないように。
+     *
+     * @param array{string, int, int}|null $other
+     */
+    public static function line(string $text, int $offset, int $length, ?array $other = null): string
+    {
+        $from = $other === null ? 0 : self::start($text, $offset, $length, ...$other);
+        $value = substr($text, $offset + $from, min(self::MAX_STRING, $length - $from));
+        $plain = self::plain($value);
+        if ($plain && $other !== null) {
+            [$otherText, $otherOffset, $otherLength] = $other;
+            $plain = self::plain(substr($otherText, $otherOffset + $from, max(0, min(self::MAX_STRING, $otherLength - $from))));
         }
-        $plain = preg_match('//u', $value) === 1 && preg_match('/[\x00-\x1F\x7F]/', $value) !== 1;
-        if ($plain) {
-            return "'" . strtr($value, ['\\' => '\\\\', "'" => "\\'"]) . "'" . $suffix;
+        [$prefix, $suffix] = self::notes($from, $length - $from - strlen($value));
+        return $prefix . ($plain ? $value : self::escape($value, false)) . $suffix;
+    }
+
+    /**
+     * 違う2つの文字列(`$a` の `$offsetA` バイト目から `$lengthA` バイトと、`$b` の同じく)を書き始める位置。
+     * 最初に違うバイトが長さの上限の内にあれば先頭から、無ければその `LEAD` バイト前から。UTF-8 の文字の
+     * 途中からにはしない(2つの文字列はそこまで同じなので、同じ位置になる)。
+     */
+    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB): int
+    {
+        $common = self::commonPrefix($a, $offsetA, $b, $offsetB, min($lengthA, $lengthB));
+        if ($common < self::MAX_STRING) {
+            return 0;
         }
-        // 制御文字や UTF-8 として正しくないバイトは、PHP のエスケープで書く
-        $escaped = '';
-        foreach (str_split($value) as $byte) {
-            $code = ord($byte);
-            $escaped .= match (true) {
-                $byte === "\n" => '\n',
-                $byte === "\r" => '\r',
-                $byte === "\t" => '\t',
-                $byte === '\\' => '\\\\',
-                $byte === '"' => '\"',
-                $byte === '$' => '\$',
-                $code < 0x20 || $code === 0x7F => sprintf('\x%02X', $code),
-                default => $byte,
-            };
+        $from = $common - self::LEAD;
+        while ($from > 0 && (ord($a[$offsetA + $from]) & 0xC0) === 0x80) {
+            $from--;
         }
+        return $from;
+    }
+
+    /**
+     * 2つの文字列の部分の、先頭から同じバイトの数(最大 `$length`)。かたまりごとに比べ、長い文字列でも
+     * 比べる部分より大きな文字列を作らない。
+     */
+    public static function commonPrefix(string $a, int $offsetA, string $b, int $offsetB, int $length): int
+    {
+        $done = 0;
+        while ($done < $length) {
+            $size = min(self::CHUNK, $length - $done);
+            $x = substr($a, $offsetA + $done, $size);
+            $y = substr($b, $offsetB + $done, $size);
+            if ($x !== $y) {
+                return $done + strspn($x ^ $y, "\0");
+            }
+            $done += $size;
+        }
+        return $length;
+    }
+
+    /**
+     * 文字列リテラル。`$value` の `$from` バイト目から `$length` バイト(null なら最後まで)を書き、
+     * 省いた前後のバイト数を添える。`$skipped` と `$rest` は、`$value` が長い文字列の一部のときに、
+     * その前と後ろに省いたバイト数として、注記に足す。
+     */
+    private static function literal(string $value, int $from, ?int $length, int $skipped = 0, ?int $rest = null): string
+    {
+        $part = substr($value, $from, $length);
+        [$prefix, $suffix] = self::notes($skipped + $from, ($rest ?? strlen($value) - $from) - strlen($part));
+        if (self::plain($part)) {
+            return $prefix . "'" . strtr($part, ['\\' => '\\\\', "'" => "\\'"]) . "'" . $suffix;
+        }
+        return $prefix . '"' . self::escape($part, true) . '"' . $suffix;
+    }
+
+    /**
+     * 文字列の前と後ろを省いたときに添える注記。
+     *
+     * @return array{0: string, 1: string}
+     */
+    private static function notes(int $before, int $after): array
+    {
+        return [
+            $before > 0 ? '/* 先頭の ' . $before . ' バイトを省略 */ ' : '',
+            $after > 0 ? ' /* 後ろの ' . $after . ' バイトを省略 */' : '',
+        ];
+    }
+
+    /** `$text` の先頭の、`$bytes` バイト以内の部分。UTF-8 の文字の途中では切らない。 */
+    public static function head(string $text, int $bytes): string
+    {
+        if ($bytes <= 0) {
+            return '';
+        }
+        if (strlen($text) <= $bytes) {
+            return $text;
+        }
+        while ($bytes > 0 && (ord($text[$bytes]) & 0xC0) === 0x80) {
+            $bytes--;
+        }
+        return substr($text, 0, $bytes);
+    }
+
+    /** 制御文字も UTF-8 として正しくないバイトも含まないか。 */
+    private static function plain(string $value): bool
+    {
+        return preg_match('//u', $value) === 1 && preg_match('/[\x00-\x1F\x7F]/', $value) !== 1;
+    }
+
+    /**
+     * 制御文字や UTF-8 として正しくないバイトを、PHP のエスケープで書く。`$quoted` なら、二重引用符の中に
+     * 書くので、`"` と `$` もエスケープする。
+     */
+    private static function escape(string $value, bool $quoted): string
+    {
+        static $maps = null;
+        if ($maps === null) {
+            $map = ["\n" => '\n', "\r" => '\r', "\t" => '\t', '\\' => '\\\\'];
+            for ($code = 0; $code < 0x20; $code++) {
+                $map[chr($code)] ??= sprintf('\x%02X', $code);
+            }
+            $map[chr(0x7F)] = '\x7F';
+            $maps = [$map, $map + ['"' => '\"', '$' => '\$']];
+        }
+        $escaped = strtr($value, $maps[$quoted ? 1 : 0]);
         // UTF-8 として正しくないバイトは、正しい部分を残してエスケープする
         if (preg_match('//u', $escaped) !== 1) {
             $escaped = self::escapeInvalidUtf8($escaped);
         }
-        return '"' . $escaped . '"' . $suffix;
+        return $escaped;
     }
 
     private static function escapeInvalidUtf8(string $text): string
@@ -235,7 +389,7 @@ final class Export
 
     private function object(object $value, int $depth): void
     {
-        $class = '\\' . $value::class;
+        $class = '\\' . self::name($value::class);
         if ($value instanceof \UnitEnum) {
             $this->emit($class . '::' . $value->name);
             return;
@@ -261,7 +415,7 @@ final class Export
         try {
             ObjectState::initialize($value);
         } catch (\Throwable $error) {
-            $this->emit($class . ' /* lazy object を初期化できません: ' . $error::class . ' */');
+            $this->emit($class . ' /* lazy object を初期化できません: ' . self::name($error::class) . ' */');
             return;
         }
         [$properties, $count] = self::properties($value);

@@ -2220,13 +2220,25 @@ fn expected_and_actual_of_values_that_are_not_equal_differ() {
                 panic!("{reply:?}");
             };
             let failure = &result.failures[0];
-            (failure.expected == failure.actual).then(|| {
-                format!(
-                    "{}: {}",
-                    String::from_utf8_lossy(&labels[result.case.expect("組がある")]),
-                    String::from_utf8_lossy(failure.expected.as_deref().unwrap_or_default())
-                )
-            })
+            // 値の違いがあれば、違いのそれぞれで、両方の値の文字列が違う
+            let pairs = match &failure.differences {
+                Some(differences) => differences
+                    .entries
+                    .iter()
+                    .map(|d| (d.expected.clone(), d.actual.clone()))
+                    .collect(),
+                None => vec![(failure.expected.clone(), failure.actual.clone())],
+            };
+            pairs
+                .into_iter()
+                .find(|(expected, actual)| expected == actual)
+                .map(|(expected, _)| {
+                    format!(
+                        "{}: {}",
+                        String::from_utf8_lossy(&labels[result.case.expect("組がある")]),
+                        String::from_utf8_lossy(expected.as_deref().unwrap_or_default())
+                    )
+                })
         })
         .collect();
     assert_eq!(same_text, Vec::<String>::new());
@@ -2822,11 +2834,13 @@ fn handler_operations_that_keep_the_ptest_handlers_with_a_bootstrap_handler_fail
             vec![FailureKind::Assertion],
             "{name}: {after:?}"
         );
+        let actual = after.failures[0]
+            .differences
+            .as_ref()
+            .and_then(|d| d.entries.first())
+            .and_then(|d| d.actual.as_deref());
         assert!(
-            after.failures[0]
-                .actual
-                .as_deref()
-                .is_some_and(|a| String::from_utf8_lossy(a).contains("outside")),
+            actual.is_some_and(|a| String::from_utf8_lossy(a).contains("outside")),
             "{name}: {after:?}"
         );
         assert_eq!(session.notices, Vec::new(), "{name}");

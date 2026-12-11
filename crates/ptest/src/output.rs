@@ -4,10 +4,12 @@ use std::path::Path;
 
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
+use ptest_runner::protocol::Differences;
 use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
 use serde::Serialize;
 
 use crate::code::{Sources, shown_line};
+use crate::line_diff::{self, Op};
 use crate::style::{self, Paint};
 
 #[derive(Serialize)]
@@ -151,7 +153,23 @@ struct FailureLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     actual: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    differences: Option<Vec<DifferenceLine<'a>>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    differences_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     trace: Option<Vec<TraceLine<'a>>>,
+}
+
+#[derive(Serialize)]
+struct DifferenceLine<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -169,6 +187,18 @@ fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
         line: failure.location.as_ref().map(|l| l.line),
         expected: failure.expected.as_deref(),
         actual: failure.actual.as_deref(),
+        differences: failure.differences.as_ref().map(|d| {
+            d.entries
+                .iter()
+                .map(|entry| DifferenceLine {
+                    path: entry.path.as_deref(),
+                    line: entry.line,
+                    expected: entry.expected.as_deref(),
+                    actual: entry.actual.as_deref(),
+                })
+                .collect()
+        }),
+        differences_stopped: failure.differences.as_ref().is_some_and(|d| d.stopped),
         trace: failure.trace.as_ref().map(|frames| {
             frames
                 .iter()
@@ -401,6 +431,9 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
     let mut text = String::new();
     for failure in &outcome.failures {
         text.push_str(&format!("   {}\n", failure_message(paint, failure)));
+        if let Some(differences) = &failure.differences {
+            text.push_str(&diff_lines(paint, differences));
+        }
         if let Some(expected) = &failure.expected {
             text.push_str(&value_lines(paint, "- 期待 ", expected, true));
         }
@@ -474,6 +507,37 @@ fn value_lines(paint: Paint, head: &str, value: &str, expected: bool) -> String 
         text.push_str(&format!("   {line}\n"));
     }
     text
+}
+
+/// 値の違いの、行の差分の行の数の上限(先頭の2行と最後の行を含む)。
+const DIFF_LINES: usize = 1000;
+
+/// 値の違いの、行の差分。先頭に、どちらの印がどちらの値かを示す行を置く。違いを探すのを途中でやめたときは、
+/// 最後にそれを示す行を置く。
+fn diff_lines(paint: Paint, differences: &Differences<String>) -> String {
+    let expected = &differences.expected_lines;
+    let actual = &differences.actual_lines;
+    let mut rows = vec![paint.green("- 期待"), paint.red("+ 実際")];
+    let room = DIFF_LINES - rows.len() - usize::from(differences.stopped);
+    let ops = line_diff::diff(expected, actual);
+    for (index, op) in ops.iter().enumerate() {
+        if index + 1 == room && ops.len() > room {
+            rows.push(paint.gray("... (以降の行は省略)"));
+            break;
+        }
+        rows.push(match *op {
+            Op::Same(i) => format!("  {}", expected[i]),
+            Op::Removed(i) => paint.green(&format!("- {}", expected[i])),
+            Op::Added(i) => paint.red(&format!("+ {}", actual[i])),
+        });
+    }
+    if differences.stopped {
+        rows.push(paint.gray(&format!(
+            "{} 件以上の違い。ここから後は比べていません",
+            differences.entries.len()
+        )));
+    }
+    rows.iter().map(|row| format!("   {row}\n")).collect()
 }
 
 /// コードの行の左に付ける印。

@@ -1842,6 +1842,7 @@ fn failure(kind: FailureKind, message: String) -> Failure {
         place: None,
         expected: None,
         actual: None,
+        differences: None,
         trace: None,
     }
 }

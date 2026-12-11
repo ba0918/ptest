@@ -6,6 +6,7 @@ declare(strict_types=1);
 
 namespace Ptest;
 
+use Ptest\Internal\Difference;
 use Ptest\Internal\Equality;
 use Ptest\Internal\Export;
 use Ptest\Internal\Runtime;
@@ -22,11 +23,12 @@ function assert_eq(mixed $expected, mixed $actual, string $message = ''): void
 {
     Runtime::countAssertion();
     if (!Equality::equals($expected, $actual)) {
-        Runtime::failAssertion(
-            Runtime::withMessage('assert_eq: 2つの値が等しくありません', $message),
-            Export::value($expected),
-            Export::value($actual),
-        );
+        $message = Runtime::withMessage('assert_eq: 2つの値が等しくありません', $message);
+        $difference = Difference::of($expected, $actual);
+        if ($difference !== null) {
+            Runtime::failAssertion($message, difference: $difference);
+        }
+        Runtime::failAssertion($message, Export::value($expected), Export::value($actual));
     }
 }
 
