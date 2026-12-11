@@ -74,6 +74,58 @@ fn char_width(c: char) -> usize {
     if wide { 2 } else { 1 }
 }
 
+/// 色の制御文字を含む `text` を、端末で `columns` 列までに切り詰める。切り詰めたら、最後に `…` を置いて色を
+/// 戻す。
+pub fn clip(text: &str, columns: usize) -> String {
+    if width_without_escapes(text) <= columns {
+        return text.to_owned();
+    }
+    let mut used = 0;
+    let mut clipped = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            clipped.push(c);
+            for c in chars.by_ref() {
+                clipped.push(c);
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        let w = char_width(c);
+        if used + w + 1 > columns {
+            break;
+        }
+        used += w;
+        clipped.push(c);
+    }
+    clipped.push('…');
+    if text.contains('\u{1b}') {
+        clipped.push_str("\u{1b}[0m");
+    }
+    clipped
+}
+
+/// 色の制御文字を除いた `text` の列の数。
+fn width_without_escapes(text: &str) -> usize {
+    let mut columns = 0;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            columns += char_width(c);
+        }
+    }
+    columns
+}
+
 /// `text` の後ろに、`columns` 列になるまで空白を足す。
 pub fn pad(text: &str, columns: usize) -> String {
     let mut padded = text.to_owned();
@@ -130,6 +182,15 @@ mod tests {
         assert_eq!(width("ab"), 2);
         assert_eq!(width("失敗 1"), 6);
         assert_eq!(pad("件", 4), "件  ");
+    }
+
+    #[test]
+    fn clip_cuts_by_columns_keeps_colours_and_marks_the_cut() {
+        assert_eq!(clip("abcdef", 6), "abcdef");
+        assert_eq!(clip("abcdef", 4), "abc…");
+        assert_eq!(clip("ワーカー 10", 6), "ワー…");
+        let red = Paint { color: true }.red("abcdef");
+        assert_eq!(clip(&red, 4), "\u{1b}[31mabc…\u{1b}[0m");
     }
 
     #[test]

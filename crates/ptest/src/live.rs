@@ -26,8 +26,12 @@ const SPINNER: [char; 4] = ['◐', '◓', '◑', '◒'];
 /// バーの長さ(列)。
 const BAR: usize = 30;
 
-/// 端末の高さが分からないときに使う高さ。
+/// 端末が狭いときに縮めるバーの、出す長さの最小(列)。
+const BAR_MIN: usize = 10;
+
+/// 端末の大きさが分からないときに使う高さと幅。
 const DEFAULT_ROWS: usize = 24;
+const DEFAULT_COLS: usize = 80;
 
 /// 1回分の表示に使う値。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,11 +50,8 @@ pub struct Frame<'a> {
     pub running: Vec<(Duration, &'a str)>,
 }
 
-/// `frame` を、高さ `rows` の端末に出す行にする。行の数は `rows - 1` を超えない(最後の行にはカーソルを置く)。
-pub fn frame_lines(paint: Paint, frame: &Frame<'_>, rows: usize) -> Vec<String> {
-    let full = (frame.done.min(frame.total) * BAR)
-        .checked_div(frame.total)
-        .unwrap_or(0);
+/// `frame` を、高さ `rows`、幅 `cols` の端末に出す行にする。行の数は `rows - 1` を超えない(最後の行にはカーソルを置く)。
+pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)) -> Vec<String> {
     let mut tail = style::short_duration(frame.elapsed);
     if frame.done > 0 && frame.done < frame.total {
         let left = frame
@@ -59,17 +60,36 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, rows: usize) -> Vec<String> 
         tail.push_str(&format!("  {}", style::remaining_text(left)));
     }
     tail.push_str(&format!("  ワーカー {}", frame.workers));
+    let spinner = SPINNER[frame.tick % SPINNER.len()].to_string();
+    let good = format!("{} {}", frame.good.0, frame.good.1);
+    let bad = format!("{} {}", frame.bad.0, frame.bad.1);
+    let rest = format!(" {}/{}  {good}  {bad}  {tail}", frame.done, frame.total);
+    // 端末の幅に収まるよう、バーを縮める。短すぎるバーは出さない
+    // バーの後ろの空白と、最後の列(書くと折り返す端末がある)の分を空ける
+    let room = cols.saturating_sub(style::width(&format!(" {spinner} 実行中 {rest}")) + 2);
+    let width = if room < BAR_MIN { 0 } else { room.min(BAR) };
+    let full = (frame.done.min(frame.total) * width)
+        .checked_div(frame.total)
+        .unwrap_or(0);
+    let bar = if width == 0 {
+        String::new()
+    } else {
+        format!(
+            "{}{} ",
+            paint.green(&"━".repeat(full)),
+            paint.gray(&"━".repeat(width - full))
+        )
+    };
     let header = format!(
-        " {} 実行中 {}{} {}/{}  {}  {}  {}",
-        paint.cyan(&SPINNER[frame.tick % SPINNER.len()].to_string()),
-        paint.green(&"━".repeat(full)),
-        paint.gray(&"━".repeat(BAR - full)),
+        " {} 実行中 {bar}{}/{}  {}  {}  {}",
+        paint.cyan(&spinner),
         frame.done,
         frame.total,
-        paint.green(&format!("{} {}", frame.good.0, frame.good.1)),
-        paint.red(&format!("{} {}", frame.bad.0, frame.bad.1)),
+        paint.green(&good),
+        paint.red(&bad),
         paint.gray(&tail)
     );
+    let header = style::clip(&header, cols.saturating_sub(1));
     let room = rows.saturating_sub(1).max(1);
     let shown = if frame.running.len() < room {
         frame.running.len()
@@ -78,10 +98,11 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, rows: usize) -> Vec<String> 
     };
     let mut lines = vec![header];
     for (elapsed, what) in &frame.running[..shown] {
-        lines.push(format!(
+        let line = format!(
             "     {} {what}",
             paint.gray(&style::short_duration(*elapsed))
-        ));
+        );
+        lines.push(style::clip(&line, cols.saturating_sub(1)));
     }
     let hidden = frame.running.len() - shown;
     if hidden > 0 && room >= 2 {
@@ -168,7 +189,7 @@ impl Shared {
             running: running.iter().map(|(t, w)| (*t, w.as_str())).collect(),
         };
         drop(counts);
-        let lines = frame_lines(self.paint, &frame, terminal_rows());
+        let lines = frame_lines(self.paint, &frame, terminal_size());
         // 端末の幅を超える行を折り返させない(折り返すと、戻る行の数が合わなくなる)
         text.push_str("\u{1b}[?7l");
         for line in &lines {
@@ -181,10 +202,13 @@ impl Shared {
     }
 }
 
-fn terminal_rows() -> usize {
+/// 端末の高さと幅。分からなければ 24 x 80 とする。
+fn terminal_size() -> (usize, usize) {
     match rustix::termios::tcgetwinsize(std::io::stdout()) {
-        Ok(size) if size.ws_row > 0 => usize::from(size.ws_row),
-        _ => DEFAULT_ROWS,
+        Ok(size) if size.ws_row > 0 && size.ws_col > 0 => {
+            (usize::from(size.ws_row), usize::from(size.ws_col))
+        }
+        _ => (DEFAULT_ROWS, DEFAULT_COLS),
     }
 }
 
@@ -341,7 +365,7 @@ mod tests {
 
     #[test]
     fn the_header_has_the_counts_the_times_and_the_workers() {
-        let lines = frame_lines(Paint { color: false }, &frame(vec![]), 24);
+        let lines = frame_lines(Paint { color: false }, &frame(vec![]), (24, 120));
         assert_eq!(
             lines,
             [format!(
@@ -358,14 +382,33 @@ mod tests {
             (Duration::from_millis(300), "T\\a"),
             (Duration::from_millis(0), "T\\b"),
         ];
-        let lines = frame_lines(Paint { color: false }, &frame(running), 24);
+        let lines = frame_lines(Paint { color: false }, &frame(running), (24, 120));
         assert_eq!(lines[1..], ["     0.3s T\\a", "     0.0s T\\b"]);
+    }
+
+    #[test]
+    fn the_bar_shrinks_to_fit_a_narrow_terminal_and_lines_wider_than_it_are_cut() {
+        let plain = Paint { color: false };
+        let header = |cols| frame_lines(plain, &frame(vec![]), (24, cols)).remove(0);
+        let without_bar = " ◐ 実行中 10/40  9 成功  1 失敗  2.0s  残り約 6s  ワーカー 0";
+        let fitted = header(80);
+        let width = crate::style::width(&fitted);
+        assert!(
+            fitted.contains('━') && (75..80).contains(&width),
+            "{fitted}"
+        );
+        assert_eq!(header(62), without_bar);
+        let clipped = header(40);
+        assert!(
+            clipped.ends_with('…') && crate::style::width(&clipped) == 39,
+            "{clipped}"
+        );
     }
 
     #[test]
     fn workers_beyond_the_terminal_height_are_counted() {
         let running = vec![(Duration::ZERO, "x"); 8];
-        let lines = frame_lines(Paint { color: false }, &frame(running), 6);
+        let lines = frame_lines(Paint { color: false }, &frame(running), (6, 120));
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[4], "     他に 5 件を実行中");
     }
