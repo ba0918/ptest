@@ -240,3 +240,74 @@ fn verbose_killed_mutants_are_shown_without_the_code_around_them() {
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(survived.contains('│'), "{stdout}");
 }
+
+/// 標準出力をパイプにして実行した、標準出力。
+fn piped(mut command: Command) -> String {
+    let output = command.output().expect("ptest を実行できる");
+    String::from_utf8(output.stdout).expect("UTF-8")
+}
+
+/// 比べるための行: 右の空白と、実行ごとに変わる集計の時間を除く。
+fn timeless<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let line = line.as_ref().trim_end();
+            match line.split_once("ワーカー ") {
+                Some((before, workers)) => format!(
+                    "{} ワーカー {workers}",
+                    before.rsplit_once("   ").map_or(before, |(head, _)| head)
+                ),
+                None => line.to_owned(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn run_without_a_terminal_has_the_same_lines_in_the_same_order_without_colours_or_progress() {
+    let project = Project::new()
+        .tests(
+            "A",
+            "#[Test] function ok(): void { assert_true(true); }\n\
+             #[Test] function ng(): void { echo 'out'; assert_eq(1, 2); }\n\
+             #[Test, Skip('後で')] function later(): void {}\n",
+        )
+        .tests("B", "#[Test] function ok(): void { assert_true(true); }\n");
+
+    let screen = project.on_terminal(&["run"], 40).screen();
+    let stdout = piped(project.command(&["run"]));
+
+    assert!(
+        !stdout.contains('\u{1b}') && !stdout.contains('\r') && !stdout.contains("実行中"),
+        "{stdout:?}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(timeless(&lines), timeless(&screen), "{stdout}");
+    for expected in ["tests/A.php", "assert_eq", "➜", "out", "他の 1 ファイル"] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+}
+
+#[test]
+fn mutate_without_a_terminal_has_the_same_lines_in_the_same_order_without_colours_or_progress() {
+    let project = mutated_project(0);
+
+    let screen = pty::run(project.mutate_command(&[]), 40, 120).screen();
+    let stdout = piped(project.mutate_command(&[]));
+
+    assert!(
+        !stdout.contains('\u{1b}') && !stdout.contains('\r') && !stdout.contains("実行中"),
+        "{stdout:?}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(timeless(&lines), timeless(&screen), "{stdout}");
+    for expected in [
+        "survived  src/lib.php:8",
+        "-   8 │     return $a > 10;",
+        "+   8 │     return $a >= 10;",
+        "mutant 3 件",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+}
