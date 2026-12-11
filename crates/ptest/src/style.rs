@@ -40,6 +40,10 @@ impl Paint {
         self.wrap("33", text)
     }
 
+    pub fn cyan(self, text: &str) -> String {
+        self.wrap("36", text)
+    }
+
     /// 補足の灰色(明るい黒)。
     pub fn gray(self, text: &str) -> String {
         self.wrap("90", text)
@@ -90,6 +94,27 @@ pub fn duration_text(duration: Duration) -> String {
     }
 }
 
+/// 実行中の表示に出す、短い時間。1分未満は `2.4s`、それ以上は `3m05s`。
+pub fn short_duration(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let whole = duration.as_secs();
+        format!("{}m{:02}s", whole / 60, whole % 60)
+    }
+}
+
+/// 残り時間の目安。1分未満は秒(切り上げ)、それ以上は分(切り上げ)。
+pub fn remaining_text(duration: Duration) -> String {
+    let secs = duration.as_secs_f64().ceil();
+    if secs < 60.0 {
+        format!("残り約 {secs:.0}s")
+    } else {
+        format!("残り約 {:.0} 分", (secs / 60.0).ceil())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +137,9 @@ mod tests {
         assert_eq!(duration_text(Duration::from_micros(87_300)), "87.3 ms");
         assert_eq!(duration_text(Duration::from_millis(5_100)), "5.1 s");
         assert_eq!(duration_text(Duration::from_secs(134)), "2 分 14 秒");
+        assert_eq!(short_duration(Duration::from_millis(2_400)), "2.4s");
+        assert_eq!(short_duration(Duration::from_secs(65)), "1m05s");
+        assert_eq!(remaining_text(Duration::from_millis(2_100)), "残り約 3s");
+        assert_eq!(remaining_text(Duration::from_secs(61)), "残り約 2 分");
     }
 }

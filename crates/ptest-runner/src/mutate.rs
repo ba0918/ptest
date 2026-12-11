@@ -1349,6 +1349,7 @@ fn record_parent(
         timeout: shared.timeout(),
         fail_fast: false,
         files_done: false,
+        started: false,
     };
     let jobs = files
         .iter()
@@ -1414,8 +1415,10 @@ fn record_parent(
                 operators,
             });
         }
-        pool::Event::Skipped { .. } | pool::Event::Notice { .. } | pool::Event::FileDone { .. } => {
-        }
+        pool::Event::Skipped { .. }
+        | pool::Event::Notice { .. }
+        | pool::Event::FileDone { .. }
+        | pool::Event::Started { .. } => {}
     };
     let served = pool::serve_parent(
         &pool_config,
@@ -1528,6 +1531,7 @@ fn restart_warm(
         timeout: shared.timeout(),
         fail_fast: false,
         files_done: false,
+        started: false,
     };
     // 前の起動し直しで、原因のテストが無い取り替えが起きたか
     let mut causeless = false;

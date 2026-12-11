@@ -2,6 +2,7 @@
 mod arena;
 mod args;
 mod code;
+mod live;
 mod output;
 mod style;
 
@@ -319,7 +320,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             config: &plan.config,
             php: &plan.php,
             workers: args.workers.unwrap_or(plan.config.workers),
-            output: Arc::new(StderrSink),
+            output: Arc::new(StderrSink { live: None }),
             plan: &plan.coverage,
             process: prepared.process,
             chosen: &chosen,
@@ -559,6 +560,10 @@ fn run_run(args: &RunArgs) -> ExitCode {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(coverage);
     }
+    // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
+    let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
+    let paint = style::Paint { color: terminal };
+    let live = terminal.then(|| Arc::new(live::Live::start(paint, "成功", "失敗")));
     let options = RunOptions {
         root: &root,
         config: &plan.config,
@@ -566,20 +571,18 @@ fn run_run(args: &RunArgs) -> ExitCode {
         workers: args.workers.unwrap_or(plan.config.workers),
         preparation: cpu_count(),
         fail_fast: args.fail_fast,
-        output: Arc::new(StderrSink),
+        output: Arc::new(StderrSink { live: live.clone() }),
         coverage: plan.coverage.as_ref(),
         load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
+        watch: live.is_some(),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,
     };
-    let terminal = std::io::stdout().is_terminal();
     let mut text = TextReporter {
         verbose: args.verbose,
-        paint: style::Paint { color: terminal },
-        progress: terminal,
-        total: 0,
-        done: 0,
+        paint,
+        live: live.clone(),
         files: Vec::new(),
         file_index: std::collections::HashMap::new(),
         failed: Vec::new(),
@@ -590,8 +593,8 @@ fn run_run(args: &RunArgs) -> ExitCode {
         Format::Text => &mut text,
     };
     let result = run::run(&options, &plan.files, reporter);
-    if args.format == Format::Text {
-        text.clear_progress();
+    if let Some(live) = &live {
+        live.finish();
     }
     match result {
         Ok(summary) => {
@@ -616,13 +619,21 @@ fn run_run(args: &RunArgs) -> ExitCode {
     }
 }
 
-/// ワーカーの標準出力と標準エラー出力を、出た時点で ptest の標準エラー出力に流す。
-struct StderrSink;
+/// ワーカーの標準出力と標準エラー出力を、出た時点で ptest の標準エラー出力に流す。実行中の表示があり、標準
+/// エラー出力も端末なら、表示の上に出す。
+struct StderrSink {
+    live: Option<Arc<live::Live>>,
+}
 
 impl OutputSink for StderrSink {
-    fn write(&self, _worker: usize, bytes: &[u8]) {
-        let mut stderr = std::io::stderr().lock();
-        let _ignored = stderr.write_all(bytes).and_then(|()| stderr.flush());
+    fn write(&self, worker: usize, bytes: &[u8]) {
+        match &self.live {
+            Some(live) if std::io::stderr().is_terminal() => live.print_stderr(worker, bytes),
+            _ => {
+                let mut stderr = std::io::stderr().lock();
+                let _ignored = stderr.write_all(bytes).and_then(|()| stderr.flush());
+            }
+        }
     }
 }
 
@@ -653,14 +664,12 @@ impl Reporter for JsonlReporter {
     }
 }
 
-/// text 形式で出す。失敗したテストは最後にまとめて出し、標準出力が端末なら途中経過を書き換えながら出す。
+/// text 形式で出す。失敗したテストは最後にまとめて出し、標準出力が端末なら実行中の表示を出す。
 struct TextReporter {
     verbose: bool,
     paint: style::Paint,
-    /// 途中経過を出すか(標準出力が端末のときだけ)。
-    progress: bool,
-    total: usize,
-    done: usize,
+    /// 実行中の表示(標準出力が端末のときだけ)。
+    live: Option<Arc<live::Live>>,
     /// 結果が届いたテストファイルごとの件数。届いた順。
     files: Vec<output::FileCount>,
     /// テストファイル(出力に使う形)から `files` の位置。
@@ -670,21 +679,6 @@ struct TextReporter {
 }
 
 impl TextReporter {
-    fn show_progress(&self) {
-        if self.progress {
-            write_all(
-                &mut std::io::stdout().lock(),
-                &format!("\r\u{1b}[K{}/{} 件", self.done, self.total),
-            );
-        }
-    }
-
-    fn clear_progress(&self) {
-        if self.progress {
-            write_all(&mut std::io::stdout().lock(), "\r\u{1b}[K");
-        }
-    }
-
     /// それまでに出た deprecation(`--verbose` のとき)と、失敗したテスト。実行を中止したときも出す。
     fn failures(&self) -> String {
         let mut text = String::new();
@@ -739,24 +733,43 @@ impl TextReporter {
 
 impl Reporter for TextReporter {
     fn total(&mut self, total: usize) {
-        self.total = total;
-        self.show_progress();
+        if let Some(live) = &self.live {
+            live.set_total(total);
+        }
+    }
+
+    fn workers(&mut self, count: usize) {
+        if let Some(live) = &self.live {
+            live.set_workers(count);
+        }
+    }
+
+    fn started(&mut self, worker: usize, id: &str) {
+        if let Some(live) = &self.live {
+            live.started(worker, id.to_owned());
+        }
     }
 
     fn test(&mut self, outcome: &TestOutcome) {
-        self.done += 1;
-        if self.verbose {
-            self.clear_progress();
-            write_all(
-                &mut std::io::stdout().lock(),
-                &output::test_status_text(self.paint, outcome),
+        if let Some(live) = &self.live {
+            live.finished(
+                outcome.worker,
+                Some(&outcome.id),
+                outcome.status == Status::Passed,
+                outcome.status == Status::Failed,
             );
+        }
+        if self.verbose {
+            let line = output::test_status_text(self.paint, outcome);
+            match &self.live {
+                Some(live) => live.print(&line),
+                None => write_all(&mut std::io::stdout().lock(), &line),
+            }
         }
         self.count(outcome);
         if outcome.status == Status::Failed {
             self.failed.push(outcome.clone());
         }
-        self.show_progress();
     }
 
     fn deprecation(&mut self, deprecation: &Deprecation) {

@@ -45,6 +45,8 @@ pub struct PoolConfig {
     pub fail_fast: bool,
     /// テストファイルの全てのテストを終えたことを、`Event::FileDone` で知らせるか。
     pub files_done: bool,
+    /// ワーカーがテストを始めたことを、`Event::Started` で知らせるか。
+    pub started: bool,
 }
 
 /// 1つのテストファイルで実行するもの。
@@ -106,6 +108,9 @@ pub enum Event {
     /// ファイル `file` の全てのテストを終え、その結果を全て渡した(`PoolConfig::files_done` のときだけ)。
     /// `--fail-fast` で途中で止まったファイルと、実行の中止で終わらなかったファイルでは渡さない。
     FileDone { file: usize },
+    /// ワーカー `worker` が、テスト `running` を始めた(`PoolConfig::started` のときだけ)。組のあるテストでは
+    /// 組ごとに渡す。
+    Started { worker: usize, running: Running },
 }
 
 /// `run_until` の呼び出し側が、実行を続けるかどうか。
@@ -302,6 +307,7 @@ fn run_until_spawning(
                     timeout: config.timeout,
                     held: RefCell::new(None),
                     files_done: config.files_done,
+                    started: config.started,
                     done: RefCell::new(Vec::new()),
                     parent: None,
                 };
@@ -395,6 +401,7 @@ pub fn serve_parent(
         timeout: config.timeout,
         held: RefCell::new(None),
         files_done: false,
+        started: config.started,
         done: RefCell::new(Vec::new()),
         parent: Some(hooks),
     };
@@ -457,6 +464,8 @@ struct Driver<'a> {
     held: RefCell<Option<Held>>,
     /// `PoolConfig::files_done`。
     files_done: bool,
+    /// `PoolConfig::started`。
+    started: bool,
     /// 全てのテストを終えたが、`held` の結果を渡すまで `Event::FileDone` を待たせているファイル。
     done: RefCell<Vec<usize>>,
     /// `ptest mutate` の親としてワーカーを動かすときの、`ptest run` と違う所。`ptest run` では `None`。
@@ -679,6 +688,16 @@ impl Driver<'_> {
         self.done.borrow_mut().push(file);
         if self.held.borrow().is_none() {
             self.tell_done();
+        }
+    }
+
+    /// テスト `running` を始めたことを知らせる(`PoolConfig::started` のときだけ)。
+    fn tell_started(&self, running: Running) {
+        if self.started {
+            (self.sink)(Message::Event(Event::Started {
+                worker: self.number,
+                running,
+            }));
         }
     }
 
@@ -1629,6 +1648,7 @@ impl Driver<'_> {
         let mut last_failed = false;
         self.limit(worker, mark);
         self.release();
+        self.tell_started(running(progress));
         if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
             return self.after_exit(worker, error, mark, Some(running(progress)));
         }
@@ -1667,6 +1687,9 @@ impl Driver<'_> {
                     self.result(file, test, result, elapsed);
                     if restart {
                         return Ok(Attempt::Restart);
+                    }
+                    if progress.has_pending() {
+                        self.tell_started(running(progress));
                     }
                 }
                 // `--fail-fast` では、ワーカーは失敗した組の後の組を始めずに終わる(残りは未実行)
@@ -2002,6 +2025,11 @@ impl Progress {
             cases,
             ..base.clone()
         }
+    }
+
+    /// まだ結果の無い組があるか。
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
     /// 実行中か、次に実行する組。
@@ -2475,6 +2503,7 @@ mod tests {
             timeout: Duration::from_secs(60),
             fail_fast: false,
             files_done: false,
+            started: false,
         }
     }
 
