@@ -6,7 +6,7 @@
     4-83 灰
   4 |
   5 | ✗ no_tests  src/Billing/Invoice.php:13  App\Billing\Invoice::roundDown
-    2-2 黄、4-11 黄、14-39 既定 太字、42-71 灰
+    2-2 黄 太字、4-11 黄 太字、14-39 既定 太字、42-71 灰
   6 |      11 │         $fraction = $total % 100;
     4-8 灰、10-10 灰
   7 |      12 │
