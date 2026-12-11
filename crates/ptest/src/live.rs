@@ -3,7 +3,8 @@
 //!
 //! 書き換える行は、件数の行と、ワーカーごとに1行(端末の高さに収まらない分は数だけ)である。テストの数では
 //! 増えない。表示は一定の間隔で描き直す(スピナーと時間を進めるため)。その間に出す行(`--verbose` の行、
-//! 標準エラー出力に出すワーカーの出力)は、表示を消してから書き、その下に描き直す。端末への書き込みは全て
+//! 標準エラー出力に出すワーカーの出力)は、次に描き直すときまで溜めておき、表示を消してから書いて、その下に
+//! 描き直す。行ごとに描き直すと、行の多い出力で描き直しが行の数だけ増えるためである。端末への書き込みは全て
 //! 1つのロックの中で行うので、書き換えの途中に他の行が混ざらない。
 
 use std::collections::HashMap;
@@ -147,8 +148,17 @@ struct Screen {
     drawn: usize,
     /// 標準エラー出力に出す、まだ改行の来ていない内容(ワーカーごと)。
     partial: HashMap<usize, Vec<u8>>,
+    /// 次に描き直すときに、表示の上に出す内容(出す先と中身。出た順)。
+    held: Vec<(Stream, Vec<u8>)>,
     /// 描き終えたか。
     finished: bool,
+}
+
+/// 出す先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Stdout,
+    Stderr,
 }
 
 /// スレッドの間で共有するもの。
@@ -175,9 +185,26 @@ impl Shared {
         text
     }
 
-    /// 表示を消して描き直す制御文字と行。
+    /// 表示を消し、溜めておいた内容を出して、描き直す。
+    fn flush_and_redraw(&self, screen: &mut Screen) {
+        let mut out = Self::clear(screen).into_bytes();
+        for (stream, bytes) in std::mem::take(&mut screen.held) {
+            match stream {
+                Stream::Stdout => out.extend_from_slice(&bytes),
+                Stream::Stderr => {
+                    write_out(&out);
+                    out.clear();
+                    write_err(&bytes);
+                }
+            }
+        }
+        out.extend_from_slice(self.redraw(screen).as_bytes());
+        write_out(&out);
+    }
+
+    /// 描き直す行(表示は消してあること)。
     fn redraw(&self, screen: &mut Screen) -> String {
-        let mut text = Self::clear(screen);
+        let mut text = String::new();
         if screen.finished {
             return text;
         }
@@ -231,6 +258,8 @@ fn terminal_size() -> (usize, usize) {
 
 /// 実行中の表示。
 pub struct Live {
+    /// 出す内容を、次に描き直すときまで溜めるか(描き直すスレッドが動いているか)。
+    holds: bool,
     shared: Arc<Shared>,
     ticker: Mutex<Option<(Sender<()>, JoinHandle<()>)>>,
 }
@@ -258,6 +287,7 @@ impl Live {
                 tick: 0,
                 drawn: 0,
                 partial: HashMap::new(),
+                held: Vec::new(),
                 finished: false,
             }),
             watching,
@@ -272,13 +302,13 @@ impl Live {
                 while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(TICK) {
                     let mut screen = lock(&ticking.screen);
                     screen.tick += 1;
-                    let text = ticking.redraw(&mut screen);
-                    write_out(&text);
+                    ticking.flush_and_redraw(&mut screen);
                 }
             })
             .ok()
             .map(|handle| (stop, handle));
         Live {
+            holds: ticker.is_some(),
             shared,
             ticker: Mutex::new(ticker),
         }
@@ -300,13 +330,26 @@ impl Live {
         counts.bad.0 += usize::from(bad);
     }
 
-    /// 表示の上に `text` を標準出力に出す。
+    /// 表示の上に `text` を標準出力に出す(次に描き直すとき)。
     pub fn print(&self, text: &str) {
+        self.hold(Stream::Stdout, text.as_bytes());
+    }
+
+    /// `bytes` を、次に描き直すときに `stream` に出す。描き直すスレッドが無ければ、すぐに出す。
+    fn hold(&self, stream: Stream, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let mut screen = lock(&self.shared.screen);
-        let mut out = Shared::clear(&mut screen);
-        out.push_str(text);
-        out.push_str(&self.shared.redraw(&mut screen));
-        write_out(&out);
+        if self.holds && !screen.finished {
+            screen.held.push((stream, bytes.to_vec()));
+            return;
+        }
+        drop(screen);
+        match stream {
+            Stream::Stdout => write_out(bytes),
+            Stream::Stderr => write_err(bytes),
+        }
     }
 
     /// 表示の上に、ワーカー `worker` の `bytes` を標準エラー出力に出す。改行の来ていない内容は、改行が来るか、
@@ -319,12 +362,8 @@ impl Live {
             return;
         };
         let lines: Vec<u8> = partial.drain(..=end).collect();
-        write_out(&Shared::clear(&mut screen));
-        let mut stderr = std::io::stderr().lock();
-        let _ignored = stderr.write_all(&lines).and_then(|()| stderr.flush());
-        drop(stderr);
-        let text = self.shared.redraw(&mut screen);
-        write_out(&text);
+        drop(screen);
+        self.hold(Stream::Stderr, &lines);
     }
 
     /// 表示を消して終える。待たせていた標準エラー出力の内容を出す。
@@ -340,12 +379,10 @@ impl Live {
         }
         let mut screen = lock(&self.shared.screen);
         screen.finished = true;
-        write_out(&Shared::clear(&mut screen));
-        let mut stderr = std::io::stderr().lock();
+        self.shared.flush_and_redraw(&mut screen);
         for (_, bytes) in screen.partial.drain() {
-            let _ignored = stderr.write_all(&bytes);
+            write_err(&bytes);
         }
-        let _ignored = stderr.flush();
     }
 }
 
@@ -353,14 +390,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn write_out(text: &str) {
-    if text.is_empty() {
+fn write_out(bytes: impl AsRef<[u8]>) {
+    let bytes = bytes.as_ref();
+    if bytes.is_empty() {
         return;
     }
     let mut stdout = std::io::stdout().lock();
-    let _ignored = stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush());
+    let _ignored = stdout.write_all(bytes).and_then(|()| stdout.flush());
+}
+
+fn write_err(bytes: &[u8]) {
+    let mut stderr = std::io::stderr().lock();
+    let _ignored = stderr.write_all(bytes).and_then(|()| stderr.flush());
 }
 
 #[cfg(test)]
