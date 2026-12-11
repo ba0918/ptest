@@ -30,6 +30,9 @@ const BAR: usize = 30;
 /// 端末が狭いときに縮めるバーの、出す長さの最小(列)。
 const BAR_MIN: usize = 10;
 
+/// ワーカーごとに、改行が来るまで待たせる標準エラー出力の内容の上限(バイト)。超えたら、改行が無くても出す。
+const PARTIAL_LIMIT: usize = 8 * 1024;
+
 /// 端末の大きさが分からないときに使う高さと幅。
 const DEFAULT_ROWS: usize = 24;
 const DEFAULT_COLS: usize = 80;
@@ -158,7 +161,8 @@ struct Screen {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stream {
     Stdout,
-    Stderr,
+    /// 標準エラー出力(ワーカーの番号)。
+    Stderr(usize),
 }
 
 /// スレッドの間で共有するもの。
@@ -185,18 +189,28 @@ impl Shared {
         text
     }
 
-    /// 表示を消し、溜めておいた内容を出して、描き直す。
+    /// 表示を消し、溜めておいた内容を出して、描き直す。上限を超えて改行の無いまま出したワーカーの出力の後には、
+    /// 他の内容と表示が同じ行に続かないよう、改行を足す。
     fn flush_and_redraw(&self, screen: &mut Screen) {
         let mut out = Self::clear(screen).into_bytes();
+        // 改行で終わらずに出した内容の出す先
+        let mut open: Option<Stream> = None;
         for (stream, bytes) in std::mem::take(&mut screen.held) {
+            if open.is_some_and(|o| o != stream) {
+                write_err(b"\n");
+            }
             match stream {
                 Stream::Stdout => out.extend_from_slice(&bytes),
-                Stream::Stderr => {
+                Stream::Stderr(_) => {
                     write_out(&out);
                     out.clear();
                     write_err(&bytes);
                 }
             }
+            open = (!bytes.ends_with(b"\n")).then_some(stream);
+        }
+        if open.is_some() {
+            write_err(b"\n");
         }
         out.extend_from_slice(self.redraw(screen).as_bytes());
         write_out(&out);
@@ -348,22 +362,33 @@ impl Live {
         drop(screen);
         match stream {
             Stream::Stdout => write_out(bytes),
-            Stream::Stderr => write_err(bytes),
+            Stream::Stderr(_) => write_err(bytes),
         }
     }
 
-    /// 表示の上に、ワーカー `worker` の `bytes` を標準エラー出力に出す。改行の来ていない内容は、改行が来るか、
-    /// 表示を終えるまで待たせる。
+    /// 表示の上に、ワーカー `worker` の `bytes` を標準エラー出力に出す(次に描き直すとき)。改行の来ていない
+    /// 内容は、改行が来るか、[`PARTIAL_LIMIT`] を超えるか、表示を終えるまで待たせる。
     pub fn print_stderr(&self, worker: usize, bytes: &[u8]) {
         let mut screen = lock(&self.shared.screen);
         let partial = screen.partial.entry(worker).or_default();
-        partial.extend_from_slice(bytes);
-        let Some(end) = partial.iter().rposition(|&b| b == b'\n') else {
-            return;
+        // 待たせている内容には改行が無いので、届いた分だけを探す
+        let ready = match bytes.iter().rposition(|&b| b == b'\n') {
+            Some(end) => {
+                partial.extend_from_slice(&bytes[..=end]);
+                let lines = std::mem::take(partial);
+                partial.extend_from_slice(&bytes[end + 1..]);
+                lines
+            }
+            None => {
+                partial.extend_from_slice(bytes);
+                if partial.len() <= PARTIAL_LIMIT {
+                    return;
+                }
+                std::mem::take(partial)
+            }
         };
-        let lines: Vec<u8> = partial.drain(..=end).collect();
         drop(screen);
-        self.hold(Stream::Stderr, &lines);
+        self.hold(Stream::Stderr(worker), &ready);
     }
 
     /// 表示を消して終える。待たせていた標準エラー出力の内容を出す。
