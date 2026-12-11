@@ -31,6 +31,10 @@ fn main() -> ExitCode {
         Ok(Command::Run(run)) => run_run(&run),
         Ok(Command::Mutate(mutate)) => run_mutate(&mutate),
         Ok(Command::Accept(accept)) => run_accept(&accept),
+        Ok(Command::Help) => {
+            write_all(&mut std::io::stdout().lock(), &format!("{}\n", args::USAGE));
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             let problem = Problem::new(ProblemKind::Usage, error.message, Vec::new());
             report_problems(&[problem], error.format);
