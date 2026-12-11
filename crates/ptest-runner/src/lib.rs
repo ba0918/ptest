@@ -11,5 +11,6 @@ pub mod run;
 mod saving;
 pub mod stdout;
 pub mod store;
+pub mod watching;
 pub mod wire;
 pub mod worker;

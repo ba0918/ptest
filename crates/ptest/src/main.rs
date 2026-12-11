@@ -1,7 +1,10 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod arena;
 mod args;
+mod code;
+mod live;
 mod output;
+mod style;
 
 use std::io::{IsTerminal, Write};
 use std::num::NonZeroUsize;
@@ -13,6 +16,7 @@ use args::{AcceptArgs, Command, Format, ListArgs, MutateArgs, RunArgs};
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
+use ptest_runner::watching::Watching;
 use ptest_runner::worker::OutputSink;
 
 /// 失敗したテストがあったときの終了コード。
@@ -295,6 +299,29 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
+    // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
+    let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
+    let paint = style::Paint { color: terminal };
+    let watching = terminal.then(|| Arc::new(Watching::default()));
+    let live = watching.clone().map(|w| {
+        // 親の行に出す、mutant の場所と置き換え
+        let mutants = chosen
+            .iter()
+            .map(|c| {
+                let (mutant, target) = mutant_of(&plan.coverage, *c);
+                format!(
+                    "{}:{}  {} → {}",
+                    ptest_core::problem::path_text(&target.path),
+                    mutant.line,
+                    mutant.operator,
+                    mutant.replacement_operator
+                )
+            })
+            .collect();
+        let live = live::Live::start(paint, ("killed", "survived"), w, mutants);
+        live.set_total(chosen.len());
+        Arc::new(live)
+    });
     let mut reporter = MutateOutput {
         format: args.format,
         verbose: args.verbose,
@@ -305,6 +332,9 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             ..output::MutateSummary::default()
         },
         records: &records,
+        paint,
+        sources: code::Sources::default(),
+        live: live.clone(),
     };
     // 対象の mutant が0件なら、通過記録を取る実行もしない
     if !chosen.is_empty() {
@@ -313,12 +343,17 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             config: &plan.config,
             php: &plan.php,
             workers: args.workers.unwrap_or(plan.config.workers),
-            output: Arc::new(StderrSink),
+            output: Arc::new(StderrSink { live: live.clone() }),
             plan: &plan.coverage,
             process: prepared.process,
             chosen: &chosen,
+            watch: watching,
         };
-        match mutate::run(&options, &plan.files, &mut reporter) {
+        let ran = mutate::run(&options, &plan.files, &mut reporter);
+        if let Some(live) = &live {
+            live.finish();
+        }
+        match ran {
             Ok(ran) => {
                 reporter.summary.tests_failed = ran.tests_failed;
                 reporter.summary.workers = ran.workers;
@@ -354,11 +389,14 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             }
         }
     }
+    if let Some(live) = &live {
+        live.finish();
+    }
     let mut summary = reporter.summary;
     summary.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let out = match args.format {
         Format::Jsonl => output::mutate_summary_line(&summary) + "\n",
-        Format::Text => output::mutate_summary_text(&summary),
+        Format::Text => output::mutate_summary_text(paint, &summary),
     };
     write_all(&mut std::io::stdout().lock(), &out);
     if summary.survived > 0 || summary.tests_failed > 0 {
@@ -377,15 +415,37 @@ struct MutateOutput<'a> {
     summary: output::MutateSummary,
     /// 確認済みの記録。
     records: &'a [ptest_core::accepted::Record],
+    paint: style::Paint,
+    /// mutant と失敗の場所の前後のコードを読むファイル。
+    sources: code::Sources,
+    /// 実行中の表示(text 形式で、標準出力が端末のときだけ)。
+    live: Option<Arc<live::Live>>,
 }
 
 impl MutateOutput<'_> {
     fn record(&self, record: &ptest_core::accepted::Record, state: &str) {
         let text = match self.format {
             Format::Jsonl => output::record_line(&record.id, &record.reason, state) + "\n",
-            Format::Text => format!("record {state} {}: {}\n", record.id, record.reason),
+            Format::Text => output::record_text(self.paint, &record.id, &record.reason, state),
         };
-        write_all(&mut std::io::stdout().lock(), &text);
+        self.print(&text);
+    }
+
+    /// 標準出力に出す。実行中の表示があれば、その上に出す。
+    fn print(&self, text: &str) {
+        match &self.live {
+            Some(live) => live.print(text),
+            None => write_all(&mut std::io::stdout().lock(), text),
+        }
+    }
+
+    /// survived の mutant のうち、確認済みの記録があり、関数が変わっていないもの(accepted)か。
+    fn accepted(&self, chosen: ptest_core::mutation::Chosen) -> bool {
+        let (mutant, _) = mutant_of(self.plan, chosen);
+        self.records
+            .iter()
+            .find(|r| r.id == mutant.id)
+            .is_some_and(|r| r.function_hash == function_hash(self.plan, chosen))
     }
 }
 
@@ -396,26 +456,41 @@ impl MutateReporter for MutateOutput<'_> {
     fn failed(&mut self, outcome: &TestOutcome) {
         let text = match self.format {
             Format::Jsonl => output::run_test_line(outcome) + "\n",
-            Format::Text => output::failed_test_text(outcome) + "\n",
+            Format::Text => output::failed_test_text(self.paint, &mut self.sources, outcome),
         };
-        write_all(&mut std::io::stdout().lock(), &text);
+        self.print(&text);
     }
 
     fn notice(&mut self, notice: &mutate::Notice) {
         let text = match self.format {
             Format::Jsonl => output::notice_line(notice) + "\n",
-            Format::Text => format!("ptest: {}\n", notice.message),
+            Format::Text => output::notice_text(self.paint, notice),
         };
-        write_all(&mut std::io::stdout().lock(), &text);
+        self.print(&text);
+    }
+
+    fn workers(&mut self, count: usize) {
+        if let Some(live) = &self.live {
+            live.set_workers(count);
+        }
+    }
+
+    fn decided(&mut self, chosen: usize, status: MutantStatus) {
+        if let Some(live) = &self.live {
+            let survived = status == MutantStatus::Survived && !self.accepted(self.chosen[chosen]);
+            live.finished(status == MutantStatus::Killed, survived);
+        }
     }
 
     fn repeated(&mut self, outcome: &TestOutcome, isolated: bool) {
         self.summary.tests_fail_when_repeated += 1;
         let text = match self.format {
             Format::Jsonl => output::run_test_line(outcome) + "\n",
-            Format::Text => output::repeated_test_text(outcome, isolated) + "\n",
+            Format::Text => {
+                output::repeated_test_text(self.paint, &mut self.sources, outcome, isolated)
+            }
         };
-        write_all(&mut std::io::stdout().lock(), &text);
+        self.print(&text);
     }
 
     fn mutant(&mut self, outcome: &MutantOutcome) {
@@ -471,7 +546,7 @@ impl MutateReporter for MutateOutput<'_> {
 }
 
 impl MutateOutput<'_> {
-    fn write_mutant(&self, outcome: &MutantOutcome, status: &'static str) {
+    fn write_mutant(&mut self, outcome: &MutantOutcome, status: &'static str) {
         let (mutant, target) = mutant_of(self.plan, self.chosen[outcome.chosen]);
         let line = output::MutantLine {
             id: mutant.id.clone(),
@@ -502,12 +577,25 @@ impl MutateOutput<'_> {
                 .then_some(outcome.not_reaching.len()),
             killed_by: outcome.killed_by.as_ref().map(|(id, _)| id.clone()),
             killed_kind: outcome.killed_by.as_ref().map(|(_, kind)| *kind),
+            place: output::MutantPlace {
+                operator: mutant.place.operator,
+                original: mutant.operator.clone(),
+                replacement: mutant.replacement_operator.clone(),
+                wrapped: mutant.place.wrapped.clone(),
+            },
         };
         let text = match self.format {
             Format::Jsonl => output::mutant_line(&line) + "\n",
-            Format::Text => output::mutant_text(&line),
+            // --verbose で増える killed と accepted は件数が多いので、前後のコードを添えない
+            Format::Text => output::mutant_text(
+                self.paint,
+                &mut self.sources,
+                &line,
+                &target.real,
+                !matches!(status, "killed" | "accepted"),
+            ),
         };
-        write_all(&mut std::io::stdout().lock(), &text);
+        self.print(&text);
     }
 }
 
@@ -548,6 +636,13 @@ fn run_run(args: &RunArgs) -> ExitCode {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(coverage);
     }
+    // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
+    let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
+    let paint = style::Paint { color: terminal };
+    let watching = terminal.then(|| Arc::new(Watching::default()));
+    let live = watching
+        .clone()
+        .map(|w| Arc::new(live::Live::start(paint, ("成功", "失敗"), w, Vec::new())));
     let options = RunOptions {
         root: &root,
         config: &plan.config,
@@ -555,18 +650,20 @@ fn run_run(args: &RunArgs) -> ExitCode {
         workers: args.workers.unwrap_or(plan.config.workers),
         preparation: cpu_count(),
         fail_fast: args.fail_fast,
-        output: Arc::new(StderrSink),
+        output: Arc::new(StderrSink { live: live.clone() }),
         coverage: plan.coverage.as_ref(),
         load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
+        watch: watching,
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,
     };
     let mut text = TextReporter {
         verbose: args.verbose,
-        progress: std::io::stdout().is_terminal(),
-        total: 0,
-        done: 0,
+        paint,
+        live: live.clone(),
+        files: Vec::new(),
+        file_index: std::collections::HashMap::new(),
         failed: Vec::new(),
         deprecations: Vec::new(),
     };
@@ -575,8 +672,8 @@ fn run_run(args: &RunArgs) -> ExitCode {
         Format::Text => &mut text,
     };
     let result = run::run(&options, &plan.files, reporter);
-    if args.format == Format::Text {
-        text.clear_progress();
+    if let Some(live) = &live {
+        live.finish();
     }
     match result {
         Ok(summary) => {
@@ -601,13 +698,21 @@ fn run_run(args: &RunArgs) -> ExitCode {
     }
 }
 
-/// ワーカーの標準出力と標準エラー出力を、出た時点で ptest の標準エラー出力に流す。
-struct StderrSink;
+/// ワーカーの標準出力と標準エラー出力を、出た時点で ptest の標準エラー出力に流す。実行中の表示があり、標準
+/// エラー出力も端末なら、表示の上に出す。
+struct StderrSink {
+    live: Option<Arc<live::Live>>,
+}
 
 impl OutputSink for StderrSink {
-    fn write(&self, _worker: usize, bytes: &[u8]) {
-        let mut stderr = std::io::stderr().lock();
-        let _ignored = stderr.write_all(bytes).and_then(|()| stderr.flush());
+    fn write(&self, worker: usize, bytes: &[u8]) {
+        match &self.live {
+            Some(live) if std::io::stderr().is_terminal() => live.print_stderr(worker, bytes),
+            _ => {
+                let mut stderr = std::io::stderr().lock();
+                let _ignored = stderr.write_all(bytes).and_then(|()| stderr.flush());
+            }
+        }
     }
 }
 
@@ -638,75 +743,104 @@ impl Reporter for JsonlReporter {
     }
 }
 
-/// text 形式で出す。失敗したテストは最後にまとめて出し、標準出力が端末なら途中経過を書き換えながら出す。
+/// text 形式で出す。失敗したテストは最後にまとめて出し、標準出力が端末なら実行中の表示を出す。
 struct TextReporter {
     verbose: bool,
-    /// 途中経過を出すか(標準出力が端末のときだけ)。
-    progress: bool,
-    total: usize,
-    done: usize,
+    paint: style::Paint,
+    /// 実行中の表示(標準出力が端末のときだけ)。
+    live: Option<Arc<live::Live>>,
+    /// 結果が届いたテストファイルごとの件数。届いた順。
+    files: Vec<output::FileCount>,
+    /// テストファイル(出力に使う形)から `files` の位置。
+    file_index: std::collections::HashMap<PathBuf, usize>,
     failed: Vec<TestOutcome>,
     deprecations: Vec<Deprecation>,
 }
 
 impl TextReporter {
-    fn show_progress(&self) {
-        if self.progress {
-            write_all(
-                &mut std::io::stdout().lock(),
-                &format!("\r\u{1b}[K{}/{} 件", self.done, self.total),
-            );
-        }
-    }
-
-    fn clear_progress(&self) {
-        if self.progress {
-            write_all(&mut std::io::stdout().lock(), "\r\u{1b}[K");
-        }
-    }
-
     /// それまでに出た deprecation(`--verbose` のとき)と、失敗したテスト。実行を中止したときも出す。
     fn failures(&self) -> String {
         let mut text = String::new();
         if self.verbose && !self.deprecations.is_empty() {
             text.push('\n');
-            text.extend(self.deprecations.iter().map(output::deprecation_text));
+            for deprecation in &self.deprecations {
+                text.push_str(&output::deprecation_text(self.paint, deprecation));
+            }
         }
-        for outcome in &self.failed {
-            text.push('\n');
-            text.push_str(&output::failed_test_text(outcome));
+        if !self.failed.is_empty() {
+            text.push_str(&output::failures_rule(self.paint));
+            let mut sources = code::Sources::default();
+            for outcome in &self.failed {
+                text.push_str(&output::failed_test_text(self.paint, &mut sources, outcome));
+            }
         }
         text
     }
 
-    /// 実行が終わった後に出す内容。
+    /// 実行が終わった後に出す内容: ファイルの行、失敗の詳細、集計。
     fn finish(&self, summary: &run::Summary) -> String {
-        let mut text = self.failures();
-        text.push('\n');
-        text.push_str(&output::summary_text(summary));
+        let mut text = String::from("\n");
+        text.push_str(&output::files_text(self.paint, &self.files));
+        text.push_str(&self.failures());
+        text.push_str(&output::summary_text(self.paint, summary));
         text
+    }
+
+    /// テスト1件の結果を、そのファイルの件数に足す。
+    fn count(&mut self, outcome: &TestOutcome) {
+        let index = *self
+            .file_index
+            .entry(outcome.file.clone())
+            .or_insert_with(|| {
+                self.files.push(output::FileCount {
+                    path: ptest_core::problem::path_text(&outcome.file),
+                    tests: 0,
+                    failed: 0,
+                    skipped: 0,
+                });
+                self.files.len() - 1
+            });
+        let file = &mut self.files[index];
+        file.tests += 1;
+        match outcome.status {
+            Status::Failed | Status::FailsWhenRepeated => file.failed += 1,
+            Status::Skipped => file.skipped += 1,
+            Status::Passed => {}
+        }
     }
 }
 
 impl Reporter for TextReporter {
     fn total(&mut self, total: usize) {
-        self.total = total;
-        self.show_progress();
+        if let Some(live) = &self.live {
+            live.set_total(total);
+        }
+    }
+
+    fn workers(&mut self, count: usize) {
+        if let Some(live) = &self.live {
+            live.set_workers(count);
+        }
     }
 
     fn test(&mut self, outcome: &TestOutcome) {
-        self.done += 1;
-        if self.verbose {
-            self.clear_progress();
-            write_all(
-                &mut std::io::stdout().lock(),
-                &output::test_status_text(outcome),
+        if let Some(live) = &self.live {
+            live.finished(
+                outcome.status == Status::Passed,
+                outcome.status == Status::Failed,
             );
         }
+        if self.verbose {
+            let line = output::test_status_text(self.paint, outcome);
+            match &self.live {
+                Some(live) => live.print(&line),
+                None => write_all(&mut std::io::stdout().lock(), &line),
+            }
+        }
+        self.count(outcome);
         if outcome.status == Status::Failed {
             self.failed.push(outcome.clone());
         }
-        self.show_progress();
     }
 
     fn deprecation(&mut self, deprecation: &Deprecation) {

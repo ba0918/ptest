@@ -1,9 +1,14 @@
 //! 結果を出力の形式に合わせて文字列にする。
 
+use std::path::Path;
+
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
 use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
 use serde::Serialize;
+
+use crate::code::{Sources, shown_line};
+use crate::style::{self, Paint};
 
 #[derive(Serialize)]
 struct LocationLine {
@@ -271,71 +276,278 @@ pub fn deprecation_line(deprecation: &Deprecation) -> String {
     serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
 }
 
+/// 失敗の詳細の区切りの行の長さ(列)。
+const RULE_COLUMNS: usize = 57;
+
+/// ファイルの行で、パスに使う列の最小の幅。
+const PATH_COLUMNS: usize = 44;
+
+/// テストファイル1つの、結果ごとの件数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileCount {
+    /// 出力に使う形のパス。
+    pub path: String,
+    pub tests: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+/// 終わった後のファイルの行(末尾に改行を含む)。失敗かスキップがあるファイルだけを1行ずつ出し(失敗の
+/// あるファイルが先)、残りのファイルは数だけを示す。
+pub fn files_text(paint: Paint, files: &[FileCount]) -> String {
+    let mut shown: Vec<&FileCount> = files
+        .iter()
+        .filter(|f| f.failed > 0 || f.skipped > 0)
+        .collect();
+    shown.sort_by(|a, b| {
+        (b.failed > 0)
+            .cmp(&(a.failed > 0))
+            .then(a.path.cmp(&b.path))
+    });
+    let columns = shown
+        .iter()
+        .map(|f| style::width(&f.path) + 2)
+        .max()
+        .unwrap_or(0)
+        .max(PATH_COLUMNS);
+    let mut text = String::new();
+    for file in &shown {
+        let mark = if file.failed > 0 {
+            paint.red("✗")
+        } else {
+            paint.green("✓")
+        };
+        text.push_str(&format!(
+            " {mark} {}{}",
+            style::pad(&file.path, columns),
+            paint.gray(&format!("{} 件", file.tests))
+        ));
+        if file.failed > 0 {
+            text.push_str(&format!("  {}", paint.red(&format!("✗ {}", file.failed))));
+        }
+        if file.skipped > 0 {
+            text.push_str(&format!(
+                "  {}",
+                paint.yellow(&format!("○ {}", file.skipped))
+            ));
+        }
+        text.push('\n');
+    }
+    let rest = files.len() - shown.len();
+    if rest > 0 {
+        let line = if shown.is_empty() {
+            format!("{rest} ファイルは全て成功")
+        } else {
+            format!("他の {rest} ファイルは全て成功")
+        };
+        text.push_str(&format!(" {}\n", paint.gray(&line)));
+    }
+    text
+}
+
+/// 失敗の詳細の前に置く区切り(前後の空行を含む)。
+pub fn failures_rule(paint: Paint) -> String {
+    let head = "── 失敗 ";
+    let rule = "─".repeat(RULE_COLUMNS.saturating_sub(style::width(head)));
+    format!("\n{}\n", paint.red_bold(&format!("{head}{rule}")))
+}
+
 /// `ptest mutate` の2回目に失敗するテスト1件を、text 形式にする(末尾に改行を含む)。mutant が無くても子の中で
 /// 失敗したことを書き、原因は断定しない。`isolated` なら `#[Isolated]` のテスト(子の中での実行は2回目ではない)。
-pub fn repeated_test_text(outcome: &TestOutcome, isolated: bool) -> String {
+pub fn repeated_test_text(
+    paint: Paint,
+    sources: &mut Sources,
+    outcome: &TestOutcome,
+    isolated: bool,
+) -> String {
     let what = if isolated {
         "mutant が無くても、子の中で失敗しました"
     } else {
         "mutant が無くても、親が1回実行した後の子の中で失敗しました"
     };
-    format!("2回目に失敗: {}\n  {what}\n", outcome.id) + &failure_details(outcome)
+    let mut text = failed_heading(paint, outcome, Some("2回目に失敗"));
+    text.push_str(&format!("   {}\n", paint.gray(what)));
+    text.push_str(&failure_details(paint, sources, outcome));
+    text
 }
 
-/// 失敗したテスト1件を、text 形式にする(末尾に改行を含む)。
-pub fn failed_test_text(outcome: &TestOutcome) -> String {
-    format!("失敗: {}\n", outcome.id) + &failure_details(outcome)
+/// 失敗したテスト1件を、text 形式にする(前に空行、末尾に改行を含む)。
+pub fn failed_test_text(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -> String {
+    failed_heading(paint, outcome, None) + &failure_details(paint, sources, outcome)
 }
 
-/// 失敗したテスト1件の、見出しの行の後ろ(表示名、場所、失敗の内容、出力)。
-fn failure_details(outcome: &TestOutcome) -> String {
-    let mut text = String::new();
+/// 失敗したテストの見出し: ID、ファイルと行。表示名が ID の末尾と違えば、次の行に出す。
+fn failed_heading(paint: Paint, outcome: &TestOutcome, label: Option<&str>) -> String {
+    let label = label
+        .map(|l| format!("{} ", paint.red_bold(l)))
+        .unwrap_or_default();
+    let mut text = format!(
+        "\n {} {label}{}  {}\n",
+        paint.red_bold("✗"),
+        paint.bold(&outcome.id),
+        paint.gray(&format!("{}:{}", path_text(&outcome.file), outcome.line))
+    );
     if outcome.name != outcome.id && !outcome.id.ends_with(&format!("\\{}", outcome.name)) {
-        text.push_str(&format!("  表示名: {}\n", outcome.name));
+        text.push_str(&format!(
+            "   {}\n",
+            paint.gray(&format!("表示名: {}", outcome.name))
+        ));
     }
-    text.push_str(&format!(
-        "  場所: {}:{}\n",
-        path_text(&outcome.file),
-        outcome.line
-    ));
+    text
+}
+
+/// 失敗したテスト1件の、見出しの行の後ろ(失敗の内容、前後のコード、呼び出しの履歴、出力)。
+fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -> String {
+    let mut text = String::new();
     for failure in &outcome.failures {
-        text.push_str(&format!("  [{}] {}\n", failure.kind, failure.message));
+        text.push_str(&format!("   {}\n", failure_message(paint, failure)));
+        if let Some(expected) = &failure.expected {
+            text.push_str(&value_lines(paint, "- 期待 ", expected, true));
+        }
+        if let Some(actual) = &failure.actual {
+            text.push_str(&value_lines(paint, "+ 実際 ", actual, false));
+        }
         if let Some(location) = &failure.location {
             text.push_str(&format!(
-                "    --> {}:{}\n",
+                "\n   {} {}:{}\n",
+                paint.gray("at"),
                 path_text(&location.file),
                 location.line
             ));
-        }
-        if let Some(expected) = &failure.expected {
-            text.push_str(&format!("    期待した値: {expected}\n"));
-        }
-        if let Some(actual) = &failure.actual {
-            text.push_str(&format!("    実際の値:   {actual}\n"));
+            if let Some(lines) = sources.around(&location.file, location.line, location.line) {
+                text.push_str(&code_lines(paint, &lines, |n| {
+                    (n == location.line).then_some(Mark::Here)
+                }));
+            }
         }
         if let Some(trace) = failure.trace.as_ref().filter(|t| !t.is_empty()) {
-            text.push_str("    呼び出しの履歴:\n");
+            text.push_str(&format!("\n   {}\n", paint.gray("呼び出しの履歴")));
             for frame in trace {
                 text.push_str(&format!(
-                    "      {}:{} {}\n",
-                    path_text(&frame.location.file),
-                    frame.location.line,
-                    frame.function
+                    "   {}\n",
+                    paint.gray(&format!(
+                        "{}:{} {}",
+                        path_text(&frame.location.file),
+                        frame.location.line,
+                        frame.function
+                    ))
                 ));
             }
         }
     }
     if let Some(output) = &outcome.output {
-        text.push_str("  テストの標準出力:\n");
+        text.push_str(&format!("\n   {}\n", paint.gray("テストの標準出力")));
         for line in output.lines() {
-            text.push_str(&format!("    | {line}\n"));
+            text.push_str(&format!("   {} {line}\n", paint.gray("│")));
         }
     }
     text
 }
 
+/// 失敗の種別と説明の行。検証の関数の名前で始まる説明は、その名前を種別の代わりに示す。
+fn failure_message(paint: Paint, failure: &FailureOutcome) -> String {
+    if failure.kind == "assertion"
+        && let Some((function, rest)) = failure.message.split_once(": ")
+        && function.starts_with("assert_")
+        && !function.contains(char::is_whitespace)
+    {
+        return format!("{}: {rest}", paint.yellow(function));
+    }
+    format!("{}: {}", paint.yellow(failure.kind), failure.message)
+}
+
+/// 期待した値か実際の値の行。複数行の値は、2行目から字下げを揃える。
+fn value_lines(paint: Paint, head: &str, value: &str, expected: bool) -> String {
+    let indent = " ".repeat(style::width(head));
+    let mut text = String::new();
+    for (index, line) in value.split('\n').enumerate() {
+        let line = if index == 0 {
+            format!("{head}{line}")
+        } else {
+            format!("{indent}{line}")
+        };
+        let line = if expected {
+            paint.green(&line)
+        } else {
+            paint.red(&line)
+        };
+        text.push_str(&format!("   {line}\n"));
+    }
+    text
+}
+
+/// コードの行の左に付ける印。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// 失敗した行(`➜`)。
+    Here,
+    /// mutant の元の行(`-`)。
+    Original,
+    /// mutant の置き換え後の行(`+`)。
+    Replaced,
+}
+
+/// 行番号を付けたコードの行(末尾に改行を含む)。`mark` が印を付ける行を決める。
+pub fn code_lines(
+    paint: Paint,
+    lines: &[(u32, String)],
+    mark: impl Fn(u32) -> Option<Mark>,
+) -> String {
+    let digits = lines
+        .iter()
+        .map(|(n, _)| n.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let mut text = String::new();
+    for (number, code) in lines {
+        text.push_str(&code_line(paint, digits, *number, code, mark(*number)));
+    }
+    text
+}
+
+/// 行番号を付けたコードの1行(末尾に改行を含む)。
+pub fn code_line(
+    paint: Paint,
+    digits: usize,
+    number: u32,
+    code: &str,
+    mark: Option<Mark>,
+) -> String {
+    let bar = paint.gray("│");
+    let code = if code.is_empty() {
+        String::new()
+    } else {
+        format!(" {code}")
+    };
+    match mark {
+        None => format!(
+            "   {} {bar}{code}\n",
+            paint.gray(&format!("   {number:>digits$}"))
+        ),
+        Some(Mark::Here) => format!(
+            "   {} {bar}{code}\n",
+            paint.red(&format!("➜  {number:>digits$}"))
+        ),
+        Some(Mark::Original) => format!(
+            "   {} {bar}{}\n",
+            paint.red(&format!("-  {number:>digits$}")),
+            paint.green(&code)
+        ),
+        Some(Mark::Replaced) => format!(
+            "   {} {bar}{}\n",
+            paint.red(&format!("+  {number:>digits$}")),
+            paint.red(&code)
+        ),
+    }
+}
+
 /// `--verbose` のときの、テスト1件の結果の行(末尾に改行を含む)。
-pub fn test_status_text(outcome: &TestOutcome) -> String {
+pub fn test_status_text(paint: Paint, outcome: &TestOutcome) -> String {
+    let mark = match outcome.status {
+        Status::Passed => paint.green("✓"),
+        Status::Failed | Status::FailsWhenRepeated => paint.red("✗"),
+        Status::Skipped => paint.yellow("○"),
+    };
     let label = match outcome.status {
         Status::Passed => "成功",
         Status::Failed => "失敗",
@@ -343,13 +555,17 @@ pub fn test_status_text(outcome: &TestOutcome) -> String {
         Status::FailsWhenRepeated => "2回目に失敗",
     };
     match &outcome.skip_reason {
-        Some(reason) => format!("{label}  {} ({reason})\n", outcome.id),
-        None => format!("{label}  {}\n", outcome.id),
+        Some(reason) => format!(
+            " {mark} {label}  {} {}\n",
+            outcome.id,
+            paint.gray(&format!("({reason})"))
+        ),
+        None => format!(" {mark} {label}  {}\n", outcome.id),
     }
 }
 
 /// `--verbose` のときの、deprecation 1件の行(末尾に改行を含む)。
-pub fn deprecation_text(deprecation: &Deprecation) -> String {
+pub fn deprecation_text(paint: Paint, deprecation: &Deprecation) -> String {
     let place = deprecation
         .location
         .as_ref()
@@ -360,39 +576,51 @@ pub fn deprecation_text(deprecation: &Deprecation) -> String {
         .as_ref()
         .map(|id| format!(" [{id}]"))
         .unwrap_or_default();
-    format!("deprecation: {}{place}{test}\n", deprecation.message)
+    format!(
+        " {} {}{}\n",
+        paint.yellow("deprecation:"),
+        deprecation.message,
+        paint.gray(&format!("{place}{test}"))
+    )
 }
 
-/// 集計を text 形式にする(末尾に改行を含む)。
-pub fn summary_text(summary: &Summary) -> String {
-    let coverage = match summary.coverage {
-        None => String::new(),
-        Some(coverage) => match coverage.percent_tenths() {
-            None => "カバレッジ: 対象の行なし\n".to_owned(),
+/// 集計を text 形式にする(前に空行、末尾に改行を含む)。
+pub fn summary_text(paint: Paint, summary: &Summary) -> String {
+    let duration = std::time::Duration::from_secs_f64(summary.duration_ms.max(0.0) / 1000.0);
+    let mut text = format!(
+        "\n {}  {}  {}  {}  {}   {}\n",
+        paint.bold(&format!("{} 件", summary.total)),
+        paint.green(&format!("{} 成功", summary.passed)),
+        paint.red_bold(&format!("{} 失敗", summary.failed)),
+        paint.yellow(&format!("{} スキップ", summary.skipped)),
+        paint.gray(&format!("{} 未実行", summary.not_run)),
+        paint.gray(&format!(
+            "{}  ワーカー {}",
+            style::duration_text(duration),
+            summary.workers
+        ))
+    );
+    if let Some(coverage) = summary.coverage {
+        let line = match coverage.percent_tenths() {
+            None => "カバレッジ: 対象の行なし".to_owned(),
             Some(tenths) => format!(
-                "カバレッジ: {}.{}% ({}/{} 行)\n",
+                "カバレッジ: {}.{}% ({}/{} 行)",
                 tenths / 10,
                 tenths % 10,
                 coverage.lines_covered,
                 coverage.lines_total
             ),
-        },
-    };
-    format!(
-        "対象 {} 件: 成功 {}、失敗 {}、スキップ {}、未実行 {}\n\
-         {coverage}\
-         deprecation {} 件、失敗にしなかった warning と notice {} 件\n\
-         時間 {:.1} ms、ワーカー {}\n",
-        summary.total,
-        summary.passed,
-        summary.failed,
-        summary.skipped,
-        summary.not_run,
-        summary.deprecations,
-        summary.warnings,
-        summary.duration_ms,
-        summary.workers
-    )
+        };
+        text.push_str(&format!(" {}\n", paint.bold(&line)));
+    }
+    text.push_str(&format!(
+        " {}\n",
+        paint.gray(&format!(
+            "deprecation {}  失敗にしなかった warning と notice {}",
+            summary.deprecations, summary.warnings
+        ))
+    ));
+    text
 }
 
 /// `ptest mutate` の集計。
@@ -432,21 +660,26 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
     serde_json::to_string(&line).expect("数だけを持つ値は、常に JSON にできる")
 }
 
-/// `ptest mutate` の集計の text の行。
-pub fn mutate_summary_text(summary: &MutateSummary) -> String {
+/// `ptest mutate` の集計の text の行(前に空行、末尾に改行を含む)。
+pub fn mutate_summary_text(paint: Paint, summary: &MutateSummary) -> String {
+    let duration = std::time::Duration::from_millis(summary.duration_ms);
     format!(
-        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed: {}, tests failing when repeated: {}, {} ms, workers: {}\n",
-        summary.mutants,
-        summary.killed,
-        summary.survived,
-        summary.accepted,
-        summary.excluded_tests,
-        summary.load_only,
-        summary.no_tests,
-        summary.tests_failed,
-        summary.tests_fail_when_repeated,
-        summary.duration_ms,
-        summary.workers
+        "\n {}  {}  {}  {}  {}\n {}\n",
+        paint.bold(&format!("mutant {} 件", summary.mutants)),
+        paint.green(&format!("{} killed", summary.killed)),
+        paint.red_bold(&format!("{} survived", summary.survived)),
+        paint.gray(&format!(
+            "{} accepted  {} excluded_tests  {} load_only",
+            summary.accepted, summary.excluded_tests, summary.load_only
+        )),
+        paint.yellow(&format!("{} no_tests", summary.no_tests)),
+        paint.gray(&format!(
+            "失敗したテスト {}  2回目に失敗するテスト {}   {}  ワーカー {}",
+            summary.tests_failed,
+            summary.tests_fail_when_repeated,
+            style::duration_text(duration),
+            summary.workers
+        ))
     )
 }
 
@@ -477,6 +710,22 @@ pub struct MutantLine {
     pub killed_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed_kind: Option<&'static str>,
+    /// text 形式で前後のコードを添えるための、ソースの中の場所。JSONL には出さない。
+    #[serde(skip)]
+    pub place: MutantPlace,
+}
+
+/// mutant の、ソースの中の場所(バイトの位置)と演算子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutantPlace {
+    /// 元の演算子の範囲。
+    pub operator: (u32, u32),
+    /// 元の演算子(ソースに書かれたとおり)。
+    pub original: String,
+    /// 置き換え後の演算子。
+    pub replacement: String,
+    /// 置き換え後に括弧で包む被演算子の範囲。
+    pub wrapped: Vec<(u32, u32)>,
 }
 
 #[derive(Serialize)]
@@ -496,46 +745,166 @@ pub fn mutant_line(mutant: &MutantLine) -> String {
     serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
 }
 
-/// mutant 1件の text の行。
-pub fn mutant_text(mutant: &MutantLine) -> String {
+/// mutant 1件の text の行(末尾に空行を含む)。`with_code` なら、mutant のある行の前後のコードを `source`
+/// (mutant のあるファイル)から読んで添え、元の行と置き換え後の行を並べる。読めなければ、元のコードと置き換え後の
+/// コードだけを出す。
+pub fn mutant_text(
+    paint: Paint,
+    sources: &mut Sources,
+    mutant: &MutantLine,
+    source: &Path,
+    with_code: bool,
+) -> String {
+    let (mark, status) = match mutant.status {
+        "killed" => (paint.green("✓"), paint.green(mutant.status)),
+        "accepted" => (paint.gray("✓"), paint.gray(mutant.status)),
+        "survived" => (paint.red_bold("✗"), paint.red_bold(mutant.status)),
+        _ => (paint.yellow_bold("✗"), paint.yellow_bold(mutant.status)),
+    };
     let mut text = format!(
-        "{} {} ({}:{} {})\n  {} -> {}\n  tests: {}",
-        mutant.status,
-        mutant.id,
-        mutant.file,
-        mutant.line,
-        mutant.function,
-        mutant.original,
-        mutant.replacement,
-        mutant.tests_total
+        " {mark} {status}  {}  {}\n",
+        paint.bold(&format!("{}:{}", mutant.file, mutant.line)),
+        paint.gray(&mutant.function)
     );
-    if !mutant.tests.is_empty() {
-        let more = if mutant.tests_total > mutant.tests.len() {
-            ", ..."
-        } else {
-            ""
-        };
-        text.push_str(&format!(" ({}{more})", mutant.tests.join(", ")));
+    let code = if with_code {
+        mutant_code(paint, sources, source, mutant)
+    } else {
+        None
+    };
+    match code {
+        Some(code) => text.push_str(&code),
+        None => {
+            text.push_str(&value_lines(paint, "- ", &mutant.original, true));
+            text.push_str(&value_lines(paint, "+ ", &mutant.replacement, false));
+        }
     }
+    let mut notes = vec![if mutant.tests_total == 0 {
+        "通るテストが無い".to_owned()
+    } else {
+        format!(
+            "テスト {} 件: {}",
+            mutant.tests_total,
+            listed(&mutant.tests, mutant.tests_total)
+        )
+    }];
     if mutant.also_in_load {
-        text.push_str(", also run while loading");
+        notes.push("読み込みの間にも実行される行".to_owned());
     }
     if mutant.unexecuted {
-        text.push_str(", no test result to judge it");
+        notes.push("判定に使えるテストの結果が無い".to_owned());
     }
     if let (Some(tests), Some(total)) =
         (&mutant.tests_not_reaching, mutant.tests_not_reaching_total)
     {
-        let more = if total > tests.len() { ", ..." } else { "" };
-        text.push_str(&format!(
-            "\n  tests not reaching the operator in the child: {total} ({}{more})",
-            tests.join(", ")
+        notes.push(format!(
+            "子の中で演算子を実行しなかったテスト {total} 件: {}",
+            listed(tests, total)
         ));
     }
     if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
-        text.push_str(&format!(", killed by {by} ({kind})"));
+        notes.push(format!("killed: {by} ({kind})"));
+    }
+    notes.push(format!("ID {}", mutant.id));
+    for note in notes {
+        text.push_str(&format!("   {}\n", paint.gray(&note)));
     }
     text.push('\n');
+    text
+}
+
+/// テストの ID の並び。`total` が並びより多ければ、残りの数を足す。
+fn listed(tests: &[String], total: usize) -> String {
+    let mut text = tests.join(", ");
+    if total > tests.len() {
+        text.push_str(&format!(" 他 {} 件", total - tests.len()));
+    }
+    text
+}
+
+/// mutant のある行の前後のコードと、元の行と置き換え後の行。元の行は、演算子(と、置き換えで括弧を足す
+/// 被演算子)のある行である。ファイルを読めないか、その場所に元の演算子が無ければ(実行の間にファイルが
+/// 変わったなど)`None`。
+fn mutant_code(
+    paint: Paint,
+    sources: &mut Sources,
+    source: &Path,
+    mutant: &MutantLine,
+) -> Option<String> {
+    let place = &mutant.place;
+    let file = sources.file(source)?;
+    let bytes = file.bytes();
+    let at = |(from, to): (u32, u32)| (from as usize, to as usize);
+    let (from, to) = at(place.operator);
+    if bytes.get(from..to)? != place.original.as_bytes() {
+        return None;
+    }
+    // 書き換え(範囲と、そこに置くテキスト)を、位置の順に並べる
+    let mut edits = vec![(from, to, place.replacement.as_str())];
+    for &span in &place.wrapped {
+        let (start, end) = at(span);
+        edits.push((start, start, "("));
+        edits.push((end, end, ")"));
+    }
+    edits.sort_by_key(|&(start, end, _)| (start, end));
+    let begin = edits.first()?.0;
+    let finish = edits.iter().map(|&(_, end, _)| end).max()?;
+    let (first, lines) = file.line_range(begin, finish)?;
+    let (line_start, line_end) = (lines.start, lines.end);
+    let original = &bytes[line_start..line_end];
+    let mut replaced = Vec::with_capacity(original.len());
+    let mut copied = line_start;
+    for (start, end, text) in edits {
+        replaced.extend_from_slice(&bytes[copied..start]);
+        replaced.extend_from_slice(text.as_bytes());
+        copied = end;
+    }
+    replaced.extend_from_slice(&bytes[copied..line_end]);
+    let lines =
+        |code: &[u8]| -> Vec<String> { code.split(|&b| b == b'\n').map(shown_line).collect() };
+    let (original, replaced) = (lines(original), lines(&replaced));
+    let last = first + u32::try_from(original.len()).ok()? - 1;
+    let around = sources.around(source, first, last)?;
+    let digits = around
+        .iter()
+        .map(|(n, _)| n.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let mut text = String::new();
+    for (number, code) in &around {
+        if (first..=last).contains(number) {
+            if *number == first {
+                for (n, line) in (first..).zip(&original) {
+                    text.push_str(&code_line(paint, digits, n, line, Some(Mark::Original)));
+                }
+                for (n, line) in (first..).zip(&replaced) {
+                    text.push_str(&code_line(paint, digits, n, line, Some(Mark::Replaced)));
+                }
+            }
+        } else {
+            text.push_str(&code_line(paint, digits, *number, code, None));
+        }
+    }
+    Some(text)
+}
+
+/// 確認済みの記録1件の text の行(末尾に改行を含む)。
+pub fn record_text(paint: Paint, id: &str, reason: &str, state: &str) -> String {
+    format!(
+        " {}  {id}\n   {}\n",
+        paint.yellow(&format!("○ 確認済みの記録 {state}")),
+        paint.gray(&format!("理由: {reason}"))
+    )
+}
+
+/// `ptest mutate` の通知1件の text の行(末尾に改行を含む)。
+pub fn notice_text(paint: Paint, notice: &ptest_runner::mutate::Notice) -> String {
+    let mut text = format!(" {} {}\n", paint.yellow("!"), notice.message);
+    for location in &notice.locations {
+        text.push_str(&format!(
+            "   {}\n",
+            paint.gray(&format!("{}:{}", path_text(&location.file), location.line))
+        ));
+    }
     text
 }
 
@@ -577,4 +946,47 @@ pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
         locations: notice.locations.iter().map(location_line).collect(),
     };
     serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mutant_whose_operator_was_edited_away_shows_the_original_and_the_replacement() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let path = dir.path().join("a.php");
+        // mutant を作った後に、`$a + 1` が `$a * 1` に書き換えられたファイル
+        std::fs::write(&path, "<?php\nfunction f($a) {\n    return $a * 1;\n}\n").expect("書ける");
+        let mutant = MutantLine {
+            id: "m".to_owned(),
+            status: "survived",
+            file: "src/a.php".to_owned(),
+            line: 3,
+            function: "f".to_owned(),
+            original: "$a + 1".to_owned(),
+            replacement: "$a - 1".to_owned(),
+            tests: vec![],
+            tests_total: 0,
+            also_in_load: false,
+            unexecuted: false,
+            tests_not_reaching: None,
+            tests_not_reaching_total: None,
+            killed_by: None,
+            killed_kind: None,
+            place: MutantPlace {
+                operator: (37, 38),
+                original: "+".to_owned(),
+                replacement: "-".to_owned(),
+                wrapped: vec![],
+            },
+        };
+        let mut sources = Sources::default();
+        let text = mutant_text(Paint { color: false }, &mut sources, &mutant, &path, true);
+        assert!(
+            text.contains("- $a + 1\n") && text.contains("+ $a - 1\n"),
+            "{text}"
+        );
+        assert!(!text.contains('│'), "{text}");
+    }
 }

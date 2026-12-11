@@ -3649,9 +3649,13 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
         let lines: Vec<&str> = stdout.lines().collect();
         let counts = lines
             .iter()
-            .position(|l| l.starts_with("対象 "))
+            .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
             .unwrap_or_else(|| panic!("{stdout}"));
-        assert_eq!(lines.get(counts + 1), Some(&line), "{stdout}");
+        assert_eq!(
+            lines.get(counts + 1).map(|l| l.trim()),
+            Some(line),
+            "{stdout}"
+        );
         assert!(
             !text(project, &[]).contains("カバレッジ"),
             "--coverage なしには出ない"

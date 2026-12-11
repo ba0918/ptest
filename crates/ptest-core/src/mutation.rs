@@ -109,20 +109,24 @@ fn binding(op: BinaryOp) -> (u8, u8) {
 /// 読んだときに隣の演算子に取られるなら、括弧で包む。`top` は、その被演算子が括弧の無い二項演算子の式なら、その
 /// 一番外側の演算子。
 fn operand_text(text: &str, top: Option<BinaryOp>, replacement: BinaryOp, left: bool) -> String {
+    if taken(top, replacement, left) {
+        format!("({text})")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// 置き換え後の演算子 `replacement` の被演算子が、括弧で包まなければ隣の演算子に取られるか。
+fn taken(top: Option<BinaryOp>, replacement: BinaryOp, left: bool) -> bool {
     let (to_left, to_right) = binding(replacement);
-    let taken = top.is_some_and(|op| {
+    top.is_some_and(|op| {
         let (op_left, op_right) = binding(op);
         if left {
             op_right <= to_left
         } else {
             op_left < to_right
         }
-    });
-    if taken {
-        format!("({text})")
-    } else {
-        text.to_owned()
-    }
+    })
 }
 
 /// mutant 1件。
@@ -146,6 +150,17 @@ pub struct Mutant {
     pub original: String,
     /// 出力の `replacement`: 演算子だけを置き換えた式。
     pub replacement: String,
+    /// ソースの中で、`original` を `replacement` にするために書き換える場所。
+    pub place: Place,
+}
+
+/// mutant の、ソースの中の場所(バイトの位置)。出力で、元の行を置き換え後の行にするために使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// 元の演算子の範囲。
+    pub operator: (u32, u32),
+    /// 置き換え後に括弧で包む被演算子の範囲(左、右の順。包むものだけ)。
+    pub wrapped: Vec<(u32, u32)>,
 }
 
 /// 関数かメソッド(名前の無いものは、名前のある関数の外にあるときだけ)1つ。
@@ -263,14 +278,6 @@ fn token_spans(text: &str, start: u32, end: u32) -> Vec<(usize, usize)> {
     out
 }
 
-/// `text` の `start..end` の、空白とコメントを除いたトークンのテキスト。
-fn tokens(text: &str, start: u32, end: u32) -> Vec<&str> {
-    token_spans(text, start, end)
-        .into_iter()
-        .map(|(from, to)| &text[from..to])
-        .collect()
-}
-
 /// 元のソース `source` の `start..end` の、空白とコメントを除いたトークンのハッシュ。トークンの区切りは解析した
 /// テキスト `text` で決め、中身は元のバイトで比べる(UTF-8 として正しくないバイトの違いも、別のハッシュになる)。
 fn hash_of(source: &[u8], text: &str, start: u32, end: u32) -> String {
@@ -348,11 +355,11 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
         let Some((kind, replaced)) = replacements(site.op) else {
             continue;
         };
-        let operator = tokens(&text, site.left.1, site.right.0)
+        let operator_span = token_spans(&text, site.left.1, site.right.0)
             .into_iter()
-            .find(|t| !t.trim().is_empty() && *t != ")")
-            .unwrap_or_default()
-            .to_owned();
+            .find(|&(from, to)| !text[from..to].trim().is_empty() && &text[from..to] != ")")
+            .unwrap_or((site.left.1 as usize, site.left.1 as usize));
+        let operator = text[operator_span.0..operator_span.1].to_owned();
         let code = hash_of(source, &text, site.expr.0, site.expr.1);
         let function = &found.units[site.unit].name;
         let left = squeeze(&text[site.left.0 as usize..site.left.1 as usize]);
@@ -381,6 +388,17 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                     replacement,
                     &operand_text(&right, site.right_top, replacement_op, false),
                 ),
+                place: Place {
+                    operator: (operator_span.0 as u32, operator_span.1 as u32),
+                    wrapped: [
+                        (site.left, site.left_top, true),
+                        (site.right, site.right_top, false),
+                    ]
+                    .into_iter()
+                    .filter(|&(_, top, left)| taken(top, replacement_op, left))
+                    .map(|(span, _, _)| span)
+                    .collect(),
+                },
             });
         }
     }
