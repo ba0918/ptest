@@ -24,10 +24,12 @@ final class Export
     private const MAX_TOTAL = 20000;
     /**
      * `brief()` で、文字列を書く手間と、オブジェクトを開く手間。Xdebug と PCOV を読み込んだ状態で測った手間
-     * (整数が約 0.3 µs、文字列が約 1 µs、オブジェクトを開くのが約 3 µs)の比から決めた。
+     * (整数が約 0.3 µs、文字列が約 1 µs、オブジェクトを開くのが約 3.5 µs)の比から決めた。
      */
     private const WORK_STRING = 4;
     private const WORK_OBJECT = 8;
+    /** `brief()` の手間を使い切った後に書く、文字列の長さ(バイト)の上限。 */
+    private const SPENT_STRING = 100;
     /** 長い文字列の同じ部分を探すときに、一度に比べるバイトの数。 */
     private const CHUNK = 65536;
 
@@ -72,8 +74,9 @@ final class Export
     /**
      * `value()` と同じく書くが、手間を `$work` から引く。値1つを 1、文字列(キーも)を WORK_STRING、配列を 2、
      * オブジェクトを開くのを 1 + WORK_OBJECT とプロパティ 64 個ごとに 1 と数える。`$work` を使い切った後の配列と
-     * オブジェクトは、深さの上限の所と同じく、中を書かずに要素の数か省略だけを書く。値の違いの差分の、違いの
-     * 無い行に入れるため(その行は行の数の上限まであり、1つずつ書くと、時間が等しさの判定の手間によらなくなる)。
+     * オブジェクトは、深さの上限の所と同じく、中を書かずに要素の数か省略だけを書き、文字列は SPENT_STRING バイト
+     * までを書く。値の違いの差分の、違いの無い行に入れるため(その行は行の数の上限まであり、1つずつ書くと、
+     * 時間が等しさの判定の手間によらなくなる)。
      */
     public static function brief(mixed $value, int $max, int &$work): string
     {
@@ -138,12 +141,26 @@ final class Export
             is_bool($value) => $this->emit($value ? 'true' : 'false'),
             is_int($value) => $this->emit((string) $value),
             is_float($value) => $this->emit(self::float($value)),
-            is_string($value) => $this->emit(self::string($value)),
+            is_string($value) => $this->emit($this->charged(
+                $this->spent() ? self::literal($value, 0, self::SPENT_STRING) : self::string($value),
+            )),
             is_array($value) => $this->array($value, $depth),
             is_object($value) => $this->object($value, $depth),
             // リソースは同じリソースかで比べるので、番号を添えて区別できるようにする
             default => $this->emit(get_debug_type($value) . ' /* #' . get_resource_id($value) . ' */'),
         };
+    }
+
+    /**
+     * `brief()` で、書いた文字列リテラルの、UTF-8 として正しくないバイトのエスケープの手間を引く。その手間は、
+     * 文字列を1つ書く手間(WORK_STRING)の数十倍になることがある(正しくないバイトが 2000 続くと、約 25 倍)。
+     */
+    private function charged(string $literal): string
+    {
+        if ($this->work !== null) {
+            $this->work -= intdiv(substr_count($literal, '\x'), 16);
+        }
+        return $literal;
     }
 
     private static function float(float $value): string
