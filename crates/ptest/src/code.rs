@@ -1,6 +1,7 @@
 //! 出力に添える、ソースの前後の行。
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ptest_core::problem::bytes_text;
@@ -15,13 +16,37 @@ pub struct Sources {
 }
 
 /// 読んだファイル1つ。
-struct File {
+pub struct File {
     bytes: Vec<u8>,
     lines: Vec<String>,
+    /// 各行の始まりのバイト位置(0 と、改行の次の位置)。位置から行を二分探索で引く。
+    starts: Vec<usize>,
+}
+
+impl File {
+    /// 中身(読んだとおりのバイト)。
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// バイト位置 `from` のある行から `to` のある行までの、最初の行の番号(1 から)と、範囲(最初の行の
+    /// 始まりから、最後の行の改行の前まで)。`from` が `to` より後か、`to` がファイルの長さより後なら `None`。
+    pub fn line_range(&self, from: usize, to: usize) -> Option<(u32, Range<usize>)> {
+        if from > to || to > self.bytes.len() {
+            return None;
+        }
+        let first = self.starts.partition_point(|&start| start <= from);
+        let start = self.starts[first - 1];
+        let end = self.starts[self.starts.partition_point(|&start| start <= to)..]
+            .first()
+            .map_or(self.bytes.len(), |&next| next - 1);
+        Some((u32::try_from(first).ok()?, start..end))
+    }
 }
 
 impl Sources {
-    fn file(&mut self, path: &Path) -> Option<&File> {
+    /// `path`(プロジェクトのルートからの相対パスか、絶対パス)を読んだもの。読めなければ `None`。
+    pub fn file(&mut self, path: &Path) -> Option<&File> {
         self.files
             .entry(path.to_path_buf())
             .or_insert_with(|| read(path))
@@ -32,11 +57,6 @@ impl Sources {
     /// 読めなければ `None`。
     pub fn lines(&mut self, path: &Path) -> Option<&[String]> {
         self.file(path).map(|file| file.lines.as_slice())
-    }
-
-    /// `path` の中身(読んだとおりのバイト)。読めなければ `None`。
-    pub fn bytes(&mut self, path: &Path) -> Option<&[u8]> {
-        self.file(path).map(|file| file.bytes.as_slice())
     }
 
     /// `path` の `first` 行目から `last` 行目までに、前後 [`AROUND`] 行を足した範囲の行(行番号と中身)。
@@ -70,7 +90,20 @@ fn read(path: &Path) -> Option<File> {
     if bytes.ends_with(b"\n") {
         lines.pop();
     }
-    Some(File { bytes, lines })
+    let starts = std::iter::once(0)
+        .chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b == b'\n')
+                .map(|(at, _)| at + 1),
+        )
+        .collect();
+    Some(File {
+        bytes,
+        lines,
+        starts,
+    })
 }
 
 #[cfg(test)]
@@ -95,6 +128,20 @@ mod tests {
         assert_eq!(numbers(sources.around(&path, 4, 4)), [2, 3, 4, 5, 6]);
         assert_eq!(numbers(sources.around(&path, 3, 4)), [1, 2, 3, 4, 5, 6]);
         assert_eq!(sources.around(&path, 7, 7), None);
+    }
+
+    #[test]
+    fn line_range_covers_the_lines_from_the_first_position_to_the_last() {
+        let (_dir, path) = source("ab\ncd\nef");
+        let mut sources = Sources::default();
+        let file = sources.file(&path).expect("読める");
+        assert_eq!(file.line_range(0, 0), Some((1, 0..2)));
+        assert_eq!(file.line_range(2, 2), Some((1, 0..2)));
+        assert_eq!(file.line_range(3, 4), Some((2, 3..5)));
+        assert_eq!(file.line_range(4, 7), Some((2, 3..8)));
+        assert_eq!(file.line_range(8, 8), Some((3, 6..8)));
+        assert_eq!(file.line_range(0, 9), None);
+        assert_eq!(file.line_range(4, 3), None);
     }
 
     #[test]

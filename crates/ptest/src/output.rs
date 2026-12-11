@@ -831,7 +831,8 @@ fn mutant_code(
     mutant: &MutantLine,
 ) -> Option<String> {
     let place = &mutant.place;
-    let bytes = sources.bytes(source)?;
+    let file = sources.file(source)?;
+    let bytes = file.bytes();
     let at = |(from, to): (u32, u32)| (from as usize, to as usize);
     let (from, to) = at(place.operator);
     if bytes.get(from..to)? != place.original.as_bytes() {
@@ -847,17 +848,8 @@ fn mutant_code(
     edits.sort_by_key(|&(start, end, _)| (start, end));
     let begin = edits.first()?.0;
     let finish = edits.iter().map(|&(_, end, _)| end).max()?;
-    if finish > bytes.len() {
-        return None;
-    }
-    let line_start = bytes[..begin]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |n| n + 1);
-    let line_end = bytes[finish..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(bytes.len(), |n| finish + n);
+    let (first, lines) = file.line_range(begin, finish)?;
+    let (line_start, line_end) = (lines.start, lines.end);
     let original = &bytes[line_start..line_end];
     let mut replaced = Vec::with_capacity(original.len());
     let mut copied = line_start;
@@ -867,8 +859,6 @@ fn mutant_code(
         copied = end;
     }
     replaced.extend_from_slice(&bytes[copied..line_end]);
-    let first = bytes[..line_start].iter().filter(|&&b| b == b'\n').count() + 1;
-    let first = u32::try_from(first).ok()?;
     let lines =
         |code: &[u8]| -> Vec<String> { code.split(|&b| b == b'\n').map(shown_line).collect() };
     let (original, replaced) = (lines(original), lines(&replaced));
