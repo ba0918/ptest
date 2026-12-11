@@ -816,20 +816,22 @@ fn mutant_code(
     /// 元のコードを探す、文の始まりの行からの行の数。
     const SEARCH: usize = 50;
     let lines = sources.lines(source)?;
+    // 読んだ行と同じく、行末の CR を除き、タブを空白にしてから探す
+    let shown = |code: &str| code.replace("\r\n", "\n").replace('\t', "    ");
+    let (wanted, replacement) = (shown(&mutant.original), shown(&mutant.replacement));
     let start = usize::try_from(mutant.line).ok()?.checked_sub(1)?;
     let end = lines.len().min(start + SEARCH);
     let region = lines.get(start..end)?.join("\n");
-    let at = region.find(&mutant.original)?;
+    let at = region.find(&wanted)?;
     let first = start + region[..at].matches('\n').count();
-    let last = first + mutant.original.matches('\n').count();
+    let last = first + wanted.matches('\n').count();
     let line_start = region[..at].rfind('\n').map_or(0, |n| n + 1);
     let original = lines[first..=last].join("\n");
     let column = at - line_start;
     let replaced = format!(
-        "{}{}{}",
+        "{}{replacement}{}",
         &original[..column],
-        mutant.replacement,
-        &original[column + mutant.original.len()..]
+        &original[column + wanted.len()..]
     );
     let first = u32::try_from(first + 1).ok()?;
     let last = u32::try_from(last + 1).ok()?;
@@ -916,4 +918,57 @@ pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
         locations: notice.locations.iter().map(location_line).collect(),
     };
     serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn survived(original: &str, replacement: &str) -> MutantLine {
+        MutantLine {
+            id: "m".to_owned(),
+            status: "survived",
+            file: "src/a.php".to_owned(),
+            line: 2,
+            function: "f".to_owned(),
+            original: original.to_owned(),
+            replacement: replacement.to_owned(),
+            tests: vec![],
+            tests_total: 0,
+            also_in_load: false,
+            unexecuted: false,
+            tests_not_reaching: None,
+            tests_not_reaching_total: None,
+            killed_by: None,
+            killed_kind: None,
+        }
+    }
+
+    fn text_of(source: &str, mutant: &MutantLine) -> String {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let path = dir.path().join("a.php");
+        std::fs::write(&path, source).expect("書ける");
+        let mut sources = Sources::default();
+        mutant_text(Paint { color: false }, &mut sources, mutant, &path, true)
+    }
+
+    #[test]
+    fn a_survived_mutant_over_lines_with_tabs_and_crlf_shows_the_code_with_the_lines_replaced() {
+        let source = "<?php\r\nfunction f($a) {\r\n\treturn $a\r\n\t\t+ 1;\r\n}\r\n";
+        let text = text_of(source, &survived("$a\r\n\t\t+ 1", "$a\r\n\t\t- 1"));
+        assert!(
+            text.contains("   -  3 │     return $a\n   -  4 │         + 1;\n   +  3 │     return $a\n   +  4 │         - 1;\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_survived_mutant_whose_code_is_not_in_the_file_shows_the_original_and_the_replacement() {
+        let text = text_of("<?php\nfunction f() {}\n", &survived("$a + 1", "$a - 1"));
+        assert!(
+            text.contains("- $a + 1\n") && text.contains("+ $a - 1\n"),
+            "{text}"
+        );
+        assert!(!text.contains('│'), "{text}");
+    }
 }
