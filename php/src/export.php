@@ -347,21 +347,23 @@ final class Export
         return $escaped;
     }
 
+    /**
+     * UTF-8 として正しくないバイトを `\xHH` にする。制御文字をエスケープした後の文字列に使うので、`$text` は NUL を
+     * 含まない。正しくないバイトの前に NUL を置いてから、NUL とそのバイトの組を置き換え、バイトごとに PHP の
+     * 処理を回さない(正しくないバイトが続く長い文字列でも、手間がバイト数に比例する PHP の処理にならないように)。
+     */
     private static function escapeInvalidUtf8(string $text): string
     {
-        $result = '';
-        $length = strlen($text);
-        $offset = 0;
-        while ($offset < $length) {
-            if (preg_match('/\G(?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})+/', $text, $match, 0, $offset) === 1) {
-                $result .= $match[0];
-                $offset += strlen($match[0]);
-                continue;
+        static $map = null;
+        if ($map === null) {
+            $map = [];
+            for ($code = 0x80; $code <= 0xFF; $code++) {
+                $map["\0" . chr($code)] = sprintf('\x%02X', $code);
             }
-            $result .= sprintf('\x%02X', ord($text[$offset]));
-            $offset++;
         }
-        return $result;
+        // \G で、前の置き換えの終わりから続けてだけ探す(最後の正しくないバイトの後ろを、位置ごとに探し直さない)
+        $marked = preg_replace('/\G((?:[\x00-\x7F]|[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2})*+)([\x80-\xFF])/', "\$1\0\$2", $text);
+        return strtr((string) $marked, $map);
     }
 
     /**
