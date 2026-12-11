@@ -81,6 +81,16 @@ screen() {
   head -1 "$evidence/$name-diff.txt"
 }
 
+# whole <name> <cols> <rows> <font-size> <product-cwd> <product-args...>: the product's end on a terminal tall
+# enough for the whole output, for screens whose output scrolls past the sample's height
+whole() {
+  local name=$1 cols=$2 rows=$3 px=$4 cwd=$5
+  shift 5
+  png "$evidence/$name-product-whole.png" "${cols}x$rows" "$px" "$cwd" end "$ptest" "$@"
+  raw "$work/$name-whole.raw" "$cols" "$rows" "$cwd" end "$ptest" "$@"
+  python3 "$here/vt.py" dump "$work/$name-whole.raw" "$cols" "$rows" "$evidence/$name-product-whole.txt"
+}
+
 extension() {
   local config=${PTEST_PHP_CONFIG:-php-config}
   # shellcheck disable=SC2046
@@ -103,13 +113,15 @@ for name in "${screens[@]}"; do
       screen "$name" scale-run-mid.png 110 40 15 3 "$work/many" 2.4 anim2.py run-problems 2.4 -- run ;;
     run-many-end)
       python3 "$here/fixtures.py" many "$work/many"
-      screen "$name" scale-run-problems-end.png 110 40 15 end "$work/many" end anim2.py run-problems -- run ;;
+      screen "$name" scale-run-problems-end.png 110 40 15 end "$work/many" end anim2.py run-problems -- run
+      whole "$name" 110 70 15 "$work/many" run ;;
     mutate-mid)
       python3 "$here/fixtures.py" mutate "$work/mutate" "$(extension)"
       screen "$name" scale-mutate-mid.png 110 40 15 5 "$work/mutate" 6 anim2.py mutate-code 4.5 -- mutate ;;
     mutate-end)
       python3 "$here/fixtures.py" mutate "$work/mutate" "$(extension)"
-      screen "$name" scale-mutate-code-end.png 110 40 15 end "$work/mutate" end anim2.py mutate-code -- mutate ;;
+      screen "$name" scale-mutate-code-end.png 110 40 15 end "$work/mutate" end anim2.py mutate-code -- mutate
+      whole "$name" 110 80 15 "$work/mutate" mutate ;;
     *)
       echo "unknown screen: $name" >&2
       exit 2 ;;

@@ -1,0 +1,105 @@
+  1 |
+  2 | ✗ tests/Feature/Billing/InvoiceTest.php       8 件  ✗ 1
+    2-2 赤、48-51 灰、54-56 赤
+  3 | ✗ tests/Unit/Domain/Money/ShowTest.php        8 件  ✗ 1
+    2-2 赤、48-51 灰、54-56 赤
+  4 | ✓ tests/Feature/Admin/IndexTest.php           7 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  5 | ✓ tests/Feature/Api/Users/RefundTest.php      8 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  6 | ✓ tests/Feature/Auth/RefundTest.php           8 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  7 | ✓ tests/Feature/Billing/ExportTest.php        8 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  8 | ✓ tests/Unit/Domain/Cart/UpdateTest.php       7 件  ○ 1
+    2-2 緑、48-51 灰、54-56 黄
+  9 | 他の 113 ファイルは全て成功
+    2-28 灰
+ 10 |
+ 11 |── 失敗 ─────────────────────────────────────────────────
+    1-57 赤 太字
+ 12 |
+ 13 | ✗ Tests\Feature\Billing\Invoice\total_includes_tax  tests/Feature/Billing/InvoiceTest.php:26
+    2-2 赤 太字、4-51 既定 太字、54-93 灰
+ 14 |   assert_same: 2つの値が === で同じではありません
+    4-14 黄
+ 15 |   - 期待 1100
+    4-14 緑
+ 16 |   + 実際 1000
+    4-14 赤
+ 17 |
+ 18 |   at tests/Feature/Billing/InvoiceTest.php:30
+    4-5 灰
+ 19 |      28 │     usleep(50000);
+    4-8 灰、10-10 灰
+ 20 |      29 │     $invoice = 1000;
+    4-8 灰、10-10 灰
+ 21 |   ➜  30 │     assert_same(1100, $invoice);
+    4-8 赤、10-10 灰
+ 22 |      31 │ }
+    4-8 灰、10-10 灰
+ 23 |      32 │
+    4-8 灰、10-10 灰
+ 24 |
+ 25 |   呼び出しの履歴
+    4-17 灰
+ 26 |   tests/Feature/Billing/InvoiceTest.php:30 Tests\Feature\Billing\Invoice\total_includes_tax
+    4-92 灰
+ 27 |
+ 28 | ✗ Tests\Unit\Domain\Money\Show\valid_input_is_saved  tests/Unit/Domain/Money/ShowTest.php:19
+    2-2 赤 太字、4-52 既定 太字、55-93 灰
+ 29 |   assert_same: 2つの値が === で同じではありません
+    4-14 黄
+ 30 |   - 期待 3
+    4-11 緑
+ 31 |   + 実際 2
+    4-11 赤
+ 32 |
+ 33 |   at tests/Unit/Domain/Money/ShowTest.php:23
+    4-5 灰
+ 34 |      21 │     usleep(50000);
+    4-8 灰、10-10 灰
+ 35 |      22 │     $saved = 2;
+    4-8 灰、10-10 灰
+ 36 |   ➜  23 │     assert_same(3, $saved);
+    4-8 赤、10-10 灰
+ 37 |      24 │ }
+    4-8 灰、10-10 灰
+ 38 |      25 │
+    4-8 灰、10-10 灰
+ 39 |
+ 40 |   呼び出しの履歴
+    4-17 灰
+ 41 |   tests/Unit/Domain/Money/ShowTest.php:23 Tests\Unit\Domain\Money\Show\valid_input_is_saved
+    4-92 灰
+ 42 |
+ 43 | 912 件  905 成功  2 失敗  5 スキップ  0 未実行   4.7 s  ワーカー 10
+    2-7 既定 太字、10-17 緑、20-25 赤 太字、28-37 黄、40-47 灰、51-68 灰
+ 44 | deprecation 0  失敗にしなかった warning と notice 0
+    2-52 灰
+ 45 |
+ 46 |
+ 47 |
+ 48 |
+ 49 |
+ 50 |
+ 51 |
+ 52 |
+ 53 |
+ 54 |
+ 55 |
+ 56 |
+ 57 |
+ 58 |
+ 59 |
+ 60 |
+ 61 |
+ 62 |
+ 63 |
+ 64 |
+ 65 |
+ 66 |
+ 67 |
+ 68 |
+ 69 |
+ 70 |
