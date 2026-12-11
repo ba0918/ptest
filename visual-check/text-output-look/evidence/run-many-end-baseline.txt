@@ -1,1 +1,0 @@
-描き直した見本は sample/scale-run-problems-end.png とバイト単位で同じ
