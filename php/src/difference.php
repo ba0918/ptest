@@ -131,7 +131,10 @@ final class Difference
         $difference = new self(self::BUDGET, false);
         try {
             if ($lines) {
-                $difference->lines(null, $expected, $actual);
+                // 等しい文字列では何も記録しない(入れ物の中の文字列は、等しくないときだけ `lines()` に来る)
+                if ($expected !== $actual) {
+                    $difference->lines(null, $expected, $actual);
+                }
             } elseif (is_array($expected) === is_array($actual)) {
                 if ($difference->enter(null, $expected, $actual)) {
                     $difference->loop();
