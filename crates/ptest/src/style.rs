@@ -40,6 +40,10 @@ impl Paint {
         self.wrap("33", text)
     }
 
+    pub fn yellow_bold(self, text: &str) -> String {
+        self.wrap("33;1", text)
+    }
+
     pub fn cyan(self, text: &str) -> String {
         self.wrap("36", text)
     }

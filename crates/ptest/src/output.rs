@@ -759,7 +759,7 @@ pub fn mutant_text(
         "killed" => (paint.green("✓"), paint.green(mutant.status)),
         "accepted" => (paint.gray("✓"), paint.gray(mutant.status)),
         "survived" => (paint.red_bold("✗"), paint.red_bold(mutant.status)),
-        _ => (paint.yellow("✗"), paint.yellow(mutant.status)),
+        _ => (paint.yellow_bold("✗"), paint.yellow_bold(mutant.status)),
     };
     let mut text = format!(
         " {mark} {status}  {}  {}\n",
