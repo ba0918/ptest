@@ -6,11 +6,12 @@ use std::path::PathBuf;
 
 use ptest_core::problem::bytes_text;
 
-const USAGE: &str = "使い方:
+pub const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
   ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--format <text|jsonl>] [--verbose]
-  ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]";
+  ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
+  ptest --help";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,6 +65,8 @@ pub enum Command {
     Run(RunArgs),
     Mutate(MutateArgs),
     Accept(AcceptArgs),
+    /// `--help`、`-h`、`help`。使い方を表示する。
+    Help,
 }
 
 /// `ptest accept` の引数。
@@ -97,8 +100,14 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
         return Err("サブコマンドがありません。".to_owned());
     };
+    if subcommand == "help" || subcommand == "--help" || subcommand == "-h" {
+        return Ok(Command::Help);
+    }
     if subcommand == "list" {
         let options = parse_options(rest, Subcommand::List)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
         Ok(Command::List(ListArgs {
             paths: options.paths,
             filter: options.filter,
@@ -106,6 +115,9 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         }))
     } else if subcommand == "run" {
         let options = parse_options(rest, Subcommand::Run)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
         Ok(Command::Run(RunArgs {
             paths: options.paths,
             filter: options.filter,
@@ -117,6 +129,9 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         }))
     } else if subcommand == "mutate" {
         let options = parse_options(rest, Subcommand::Mutate)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
         Ok(Command::Mutate(MutateArgs {
             paths: options.paths,
             ids: options.ids,
@@ -127,6 +142,9 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         }))
     } else if subcommand == "accept" {
         let options = parse_options(rest, Subcommand::Accept)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
         let ids = options
             .paths
             .iter()
@@ -173,6 +191,7 @@ struct Options {
     ids: Vec<String>,
     reason: Option<String>,
     since: Option<String>,
+    help: bool,
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
@@ -258,6 +277,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             "--verbose" if run || mutate => options.verbose = true,
             "--fail-fast" if run => options.fail_fast = true,
             "--coverage" if run => options.coverage = true,
+            "--help" | "-h" => options.help = true,
             _ => return Err(format!("知らないオプション {option} です。")),
         }
     }
@@ -320,6 +340,29 @@ mod tests {
                 format: Format::Jsonl,
             }))
         );
+    }
+
+    #[test]
+    fn help_without_a_subcommand_asks_for_the_usage() {
+        for arg in ["--help", "-h", "help"] {
+            assert_eq!(parse(&args(&[arg])), Ok(Command::Help), "{arg}");
+        }
+    }
+
+    #[test]
+    fn help_after_a_subcommand_asks_for_the_usage() {
+        for subcommand in ["list", "run", "mutate", "accept"] {
+            assert_eq!(
+                parse(&args(&[subcommand, "--help"])),
+                Ok(Command::Help),
+                "{subcommand}"
+            );
+            assert_eq!(
+                parse(&args(&[subcommand, "-h"])),
+                Ok(Command::Help),
+                "{subcommand}"
+            );
+        }
     }
 
     #[test]

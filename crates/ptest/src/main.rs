@@ -31,6 +31,10 @@ fn main() -> ExitCode {
         Ok(Command::Run(run)) => run_run(&run),
         Ok(Command::Mutate(mutate)) => run_mutate(&mutate),
         Ok(Command::Accept(accept)) => run_accept(&accept),
+        Ok(Command::Help) => {
+            write_all(&mut std::io::stdout().lock(), &format!("{}\n", args::USAGE));
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             let problem = Problem::new(ProblemKind::Usage, error.message, Vec::new());
             report_problems(&[problem], error.format);
@@ -242,6 +246,7 @@ fn run_mutate(args: &MutateArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
+    tell_short_tag_files(&plan.coverage);
     let prepared = match ptest_runner::coverage::prepare(&ptest_runner::coverage::Setup {
         root: &root,
         plan: &plan.coverage,
@@ -506,6 +511,19 @@ impl MutateOutput<'_> {
     }
 }
 
+/// 短い開始タグ `<?` があるので計装しなかったファイルがあれば、件数と最初のファイルを標準エラー出力に1行出す。
+fn tell_short_tag_files(plan: &ptest_core::coverage::CoveragePlan) {
+    if let Some(first) = plan.short_tag_files.first() {
+        let line = format!(
+            "ptest: PHP のコードの外に短い開始タグ <? があるファイル {} 件を計装しませんでした(最初のファイル: {})。\
+             そのファイルの行は、カバレッジと mutant の対象になりません\n",
+            plan.short_tag_files.len(),
+            ptest_core::problem::path_text(first)
+        );
+        write_all(&mut std::io::stderr().lock(), &line);
+    }
+}
+
 fn run_run(args: &RunArgs) -> ExitCode {
     let root = match project_root() {
         Ok(root) => root,
@@ -527,6 +545,9 @@ fn run_run(args: &RunArgs) -> ExitCode {
             return ExitCode::from(EXIT_PRE_RUN_ERROR);
         }
     };
+    if let Some(coverage) = &plan.coverage {
+        tell_short_tag_files(coverage);
+    }
     let options = RunOptions {
         root: &root,
         config: &plan.config,

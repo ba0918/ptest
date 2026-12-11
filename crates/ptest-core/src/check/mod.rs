@@ -214,16 +214,17 @@ fn location(file: &DiscoveredFile, line: u32) -> Location {
 }
 
 fn parsed(discovery: &Discovery) -> impl Iterator<Item = (&DiscoveredFile, &Facts)> {
-    discovery
-        .files
-        .iter()
-        .filter_map(|file| match &file.content {
-            FileContent::Parsed(facts) => Some((file, facts)),
-            FileContent::Syntax(_)
-            | FileContent::NotUtf8 { .. }
-            | FileContent::PathNotUtf8
-            | FileContent::Unreadable(_) => None,
-        })
+    parsed_files(&discovery.files)
+}
+
+fn parsed_files(files: &[DiscoveredFile]) -> impl Iterator<Item = (&DiscoveredFile, &Facts)> {
+    files.iter().filter_map(|file| match &file.content {
+        FileContent::Parsed(facts) => Some((file, facts)),
+        FileContent::Syntax(_)
+        | FileContent::NotUtf8 { .. }
+        | FileContent::PathNotUtf8
+        | FileContent::Unreadable(_) => None,
+    })
 }
 
 fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
@@ -280,37 +281,54 @@ pub(crate) fn content_problem(file: &DiscoveredFile) -> Option<Problem> {
     Some(problem)
 }
 
-/// 読み込み時に宣言されうる関数どうし、クラスなどどうしの名前の重複。
+/// 読み込み時に宣言されうる関数どうし、クラスなどどうしの名前の重複。テストのディレクトリの中どうしと、
+/// テストのディレクトリと `sources` の間を調べる。`sources` の中どうしは調べない。
 fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
-    let mut functions: HashMap<String, (String, Vec<Location>)> = HashMap::new();
-    let mut class_likes: HashMap<String, (String, Vec<Location>)> = HashMap::new();
+    /// 名前ごとの、最初に書かれた形の名前と、全ての場所と、そのうちテストのディレクトリの中の場所の数。
+    #[derive(Default)]
+    struct Declared {
+        name: String,
+        locations: Vec<Location>,
+        in_tests: usize,
+    }
+    let mut functions: HashMap<String, Declared> = HashMap::new();
+    let mut class_likes: HashMap<String, Declared> = HashMap::new();
     let declared = |placement: Placement| placement != Placement::InFunctionBody;
-    for (file, facts) in parsed(discovery) {
+    let in_tests = parsed(discovery).map(|pair| (pair, true));
+    let in_sources = parsed_files(&discovery.source_files).map(|pair| (pair, false));
+    for ((file, facts), is_test_dir) in in_tests.chain(in_sources) {
+        let add = |names: &mut HashMap<String, Declared>, name: &str, line: u32| {
+            let entry = names.entry(name.to_ascii_lowercase()).or_default();
+            if entry.name.is_empty() {
+                entry.name = name.to_owned();
+            }
+            entry.locations.push(location(file, line));
+            entry.in_tests += usize::from(is_test_dir);
+        };
         for function in facts.functions.iter().filter(|f| declared(f.placement)) {
-            functions
-                .entry(function.qualified_name.to_ascii_lowercase())
-                .or_insert_with(|| (function.qualified_name.clone(), Vec::new()))
-                .1
-                .push(location(file, function.line));
+            add(&mut functions, &function.qualified_name, function.line);
         }
         for class in facts.class_likes.iter().filter(|c| declared(c.placement)) {
-            class_likes
-                .entry(class.qualified_name.to_ascii_lowercase())
-                .or_insert_with(|| (class.qualified_name.clone(), Vec::new()))
-                .1
-                .push(location(file, class.line));
+            add(&mut class_likes, &class.qualified_name, class.line);
         }
     }
-    let duplicates = |what: &str, names: HashMap<String, (String, Vec<Location>)>| {
+    let duplicates = |what: &str, names: HashMap<String, Declared>| {
         names
             .into_values()
-            .filter(|(_, locations)| locations.len() > 1)
-            .map(|(name, locations)| {
-                let message = format!(
-                    "{what} {name} が {} か所で宣言されています。ファイルごとに名前空間を分けるか、名前を変えてください。",
-                    locations.len()
-                );
-                Problem::new(ProblemKind::DuplicateName, message, locations)
+            .filter(|d| d.locations.len() > 1 && d.in_tests > 0)
+            .map(|d| {
+                let count = d.locations.len();
+                let name = d.name;
+                let message = if d.in_tests == count {
+                    format!(
+                        "{what} {name} が {count} か所で宣言されています。ファイルごとに名前空間を分けるか、名前を変えてください。"
+                    )
+                } else {
+                    format!(
+                        "{what} {name} が、テストのディレクトリと sources の {count} か所で宣言されています。どちらが先に読み込まれるかで、テストの結果が変わります。テストのディレクトリの側の名前空間を分けるか、名前を変えてください。"
+                    )
+                };
+                Problem::new(ProblemKind::DuplicateName, message, d.locations)
             })
             .collect::<Vec<_>>()
     };
@@ -367,7 +385,7 @@ fn selected_tests(file: &DiscoveredFile) -> Vec<SelectedTest> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::discover;
+    use crate::discovery::{discover, discover_with_sources};
     use crate::php_version::SyntaxVersion;
     use crate::problem::{Location, ProblemKind};
     use std::fs;
@@ -417,6 +435,26 @@ mod tests {
 
         fn problems(&self) -> Vec<Problem> {
             self.check(&[], None).unwrap_err()
+        }
+
+        /// `sources` を `source_dirs` にして、全てのテストを対象に判定する。
+        fn check_with_sources(&self, source_dirs: &[&str]) -> Result<Vec<String>, Vec<Problem>> {
+            let dirs = [PathBuf::from("tests")];
+            let sources: Vec<PathBuf> = source_dirs.iter().map(PathBuf::from).collect();
+            let discovery = discover_with_sources(
+                self.root(),
+                &dirs,
+                &sources,
+                SyntaxVersion::Php85,
+                std::num::NonZeroUsize::MIN,
+            )
+            .unwrap();
+            let selection = Selection {
+                paths: &[],
+                filter: None,
+            };
+            check(self.root(), &dirs, &discovery, &selection)
+                .map(|tests| tests.into_iter().map(|t| t.id).collect())
         }
     }
 
@@ -536,6 +574,94 @@ mod tests {
             );
 
         assert!(project.check(&[], None).is_ok());
+    }
+
+    const TEST: &str = "<?php\nuse Ptest\\Test;\n#[Test] function t(): void {}\n";
+
+    #[test]
+    fn function_in_tests_and_in_sources_is_a_duplicate_with_both_locations() {
+        let project = Project::new()
+            .file("tests/a.php", TEST)
+            .file("tests/b.php", "<?php\nfunction helper(): void {}\n")
+            .file("src/helpers.php", "<?php\n\nfunction HELPER(): void {}\n");
+
+        let problems = project.check_with_sources(&["src"]).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::DuplicateName]);
+        assert_eq!(
+            problems[0].locations,
+            vec![at("tests/b.php", 2), at("src/helpers.php", 3)]
+        );
+        assert!(problems[0].message.contains("sources"), "{problems:?}");
+    }
+
+    #[test]
+    fn class_in_tests_and_in_sources_is_a_duplicate() {
+        let project = Project::new()
+            .file("tests/a.php", "<?php\nnamespace App;\nclass Clock {}\n")
+            .file("src/Clock.php", "<?php\nnamespace App;\nenum Clock {}\n");
+
+        let problems = project.check_with_sources(&["src"]).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::DuplicateName]);
+    }
+
+    #[test]
+    fn function_in_a_source_file_that_is_not_utf8_is_checked_for_duplicates() {
+        let project = Project::new().file("tests/a.php", "<?php\nfunction helper(): void {}\n");
+        fs::create_dir_all(project.root().join("src")).unwrap();
+        fs::write(
+            project.root().join("src/latin1.php"),
+            b"<?php\n// caf\xE9\nfunction helper(): void {}\n",
+        )
+        .unwrap();
+
+        let problems = project.check_with_sources(&["src"]).unwrap_err();
+
+        assert_eq!(kinds(&problems), vec![ProblemKind::DuplicateName]);
+        assert_eq!(
+            problems[0].locations,
+            vec![at("tests/a.php", 2), at("src/latin1.php", 3)]
+        );
+    }
+
+    #[test]
+    fn duplicates_only_within_sources_are_not_checked() {
+        let project = Project::new()
+            .file("tests/a.php", TEST)
+            .file(
+                "src/a.php",
+                "<?php\nif (true) { function polyfill(): void {} }\n",
+            )
+            .file("src/b.php", "<?php\nfunction polyfill(): void {}\n");
+
+        assert_eq!(
+            project.check_with_sources(&["src"]),
+            Ok(vec!["t".to_owned()])
+        );
+    }
+
+    #[test]
+    fn source_files_that_cannot_be_parsed_and_missing_sources_are_not_errors() {
+        let project = Project::new()
+            .file("tests/a.php", TEST)
+            .file("src/broken.php", "<?php\nfunction f( {\n")
+            .file("src/short.php", "<? function t(): void {}\n");
+
+        assert_eq!(
+            project.check_with_sources(&["src", "missing"]),
+            Ok(vec!["t".to_owned()])
+        );
+    }
+
+    #[test]
+    fn sources_containing_the_test_directory_do_not_duplicate_test_files() {
+        let project = Project::new()
+            .file("tests/a.php", TEST)
+            .file("vendor/lib.php", "<?php\nfunction t(): void {}\n")
+            .file(".ptest/copy.php", "<?php\nfunction t(): void {}\n");
+
+        assert_eq!(project.check_with_sources(&["."]), Ok(vec!["t".to_owned()]));
     }
 
     #[test]

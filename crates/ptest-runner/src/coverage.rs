@@ -924,6 +924,7 @@ mod tests {
                 .collect(),
             tests: Default::default(),
             took: Default::default(),
+            short_tag_files: Vec::new(),
         }
     }
 
@@ -1229,6 +1230,7 @@ mod tests {
                 targets: vec![],
                 tests: Default::default(),
                 took: Default::default(),
+                short_tag_files: Vec::new(),
             }),
             Ok(1)
         );

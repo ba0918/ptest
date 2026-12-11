@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
+use crate::discovery::collect::SyntaxCause;
 use crate::discovery::files::{SourceFile, php_files, resolve};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
@@ -33,6 +34,9 @@ pub struct CoveragePlan {
     pub tests: HashMap<PathBuf, Vec<KnownTest>>,
     /// 計画(対象のファイルを選んで計装する)にかかった時間。集計の実行全体の時間に含める。
     pub took: Duration,
+    /// PHP のコードの外に短い開始タグ `<?` があるので、計装しなかったファイル(出力に使う形のパス)。
+    /// パスのバイト列の昇順。
+    pub short_tag_files: Vec<PathBuf>,
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -178,19 +182,22 @@ pub fn plan(
                                 *keys,
                                 mutations,
                             )
-                        }),
+                        })
+                        .map_err(|error| short_tag_as_cause(error, bytes)),
                 )
             }
             Step::Instrument(bytes, keys, _) => Outcome::Instrumented(
                 instrumenter
                     .instrument(bytes, syntax, keys)
-                    .map(|result| (result, Fingerprint::of(bytes), *keys, None)),
+                    .map(|result| (result, Fingerprint::of(bytes), *keys, None))
+                    .map_err(|error| short_tag_as_cause(error, bytes)),
             ),
         }
     })
     .map_err(thread_problems)?;
     drop(steps);
     let mut targets = Vec::new();
+    let mut short_tag_files = Vec::new();
     for (file, outcome) in files.into_iter().zip(outcomes) {
         match outcome {
             Outcome::Skip => {}
@@ -212,6 +219,12 @@ pub fn plan(
                     mutations,
                 })
             }
+            // `short_open_tag` の設定によってコードかどうかが変わり、計装の仕方が決まらない
+            Outcome::Instrumented(Err(InstrumentError::Syntax(error)))
+                if error.cause == SyntaxCause::ShortOpenTag =>
+            {
+                short_tag_files.push(file.path);
+            }
             Outcome::Instrumented(Err(InstrumentError::Syntax(error))) => {
                 problems.extend(content_problem(&DiscoveredFile {
                     file,
@@ -228,10 +241,40 @@ pub fn plan(
             targets,
             tests: known_tests(discovery),
             took: started.elapsed(),
+            short_tag_files,
         })
     } else {
         Err(problems)
     }
+}
+
+/// 解析できなかったファイルに、`<?php` と `<?=` でない開始タグ `<?` があれば、短い開始タグが原因として扱う。
+/// `<?php if ($x) { ?> ... <? } ?>` のように、短い開始タグの中にコードの続きがあるファイルは、`<?` を
+/// コードの外の文字として読むので、短い開始タグを見つける前に解析に失敗する。
+fn short_tag_as_cause(error: InstrumentError, source: &[u8]) -> InstrumentError {
+    match error {
+        InstrumentError::Syntax(mut syntax)
+            if syntax.cause == SyntaxCause::Parse && has_short_open_tag(source) =>
+        {
+            syntax.cause = SyntaxCause::ShortOpenTag;
+            InstrumentError::Syntax(syntax)
+        }
+        other => other,
+    }
+}
+
+/// `<?php`(直後が空白か終わり)と `<?=` でない `<?` があるか。PHP のコードの中にあるものも数える。
+fn has_short_open_tag(source: &[u8]) -> bool {
+    source.windows(2).enumerate().any(|(at, pair)| {
+        if pair != b"<?" {
+            return false;
+        }
+        let rest = &source[at + 2..];
+        let long = rest.len() >= 3
+            && rest[..3].eq_ignore_ascii_case(b"php")
+            && rest.get(3).is_none_or(u8::is_ascii_whitespace);
+        !long && rest.first() != Some(&b'=')
+    })
 }
 
 /// 計装しないファイルとディレクトリ。
@@ -315,7 +358,7 @@ enum Outcome {
 /// `0..count` のそれぞれに `work` を行い、結果を位置の順に返す。解析に十分なスタックを持つスレッドを
 /// `threads` 個まで作り、残っている位置を順に取り合う(どのスレッドがどの位置を行っても、結果の順は同じ)。
 /// OS が全てのスレッドを作らせなければ、作れたスレッドで行う。1つも作れなければ、そのエラー。
-fn on_threads<R: Send>(
+pub(crate) fn on_threads<R: Send>(
     threads: NonZeroUsize,
     count: usize,
     work: impl Fn(&Instrumenter, usize) -> R + Sync,
@@ -390,6 +433,27 @@ fn thread_problem(error: &str) -> Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tags_other_than_long_and_echo_tags_are_short_open_tags() {
+        for (source, expected) in [
+            (&b"<?php\necho 1;"[..], false),
+            (b"<?PHP echo 1;", false),
+            (b"<?php", false),
+            (b"<?= 1 ?>", false),
+            (b"<? echo 1; ?>", true),
+            (b"<?phpx", true),
+            (b"<?xml version=\"1.0\"?>", true),
+            (b"<?php ?>\ntext <?\n", true),
+        ] {
+            assert_eq!(
+                has_short_open_tag(source),
+                expected,
+                "{}",
+                String::from_utf8_lossy(source)
+            );
+        }
+    }
 
     #[test]
     fn instrumenting_is_done_whole_and_in_order_with_the_parse_threads_the_system_gives() {

@@ -4,7 +4,9 @@ pub mod attribute;
 pub mod collect;
 pub mod files;
 
+use std::collections::HashSet;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use crate::php_version::SyntaxVersion;
@@ -69,6 +71,11 @@ pub struct Discovery {
     pub files: Vec<DiscoveredFile>,
     /// 読めなかったディレクトリ。
     pub walk_errors: Vec<WalkError>,
+    /// 設定の `sources` 以下の、解析できた PHP ファイル。テストのディレクトリにあるファイルと、ルートの
+    /// `vendor/` と `.ptest/` 以下は除く。テストファイルとの名前の重複を調べるのにだけ使う。解析できない
+    /// ファイルと読めないディレクトリは、ここでは誤りにせず除く(`--coverage` と `ptest mutate` では、
+    /// 計装の計画が誤りにする)。パスのバイト列の昇順。
+    pub source_files: Vec<DiscoveredFile>,
 }
 
 /// 解析に使うスレッドのスタックの大きさ。解析と収集は入れ子の深さだけ再帰し、スタックが尽きると
@@ -93,7 +100,73 @@ pub fn discover(
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
     })?;
-    Ok(Discovery { files, walk_errors })
+    Ok(Discovery {
+        files,
+        walk_errors,
+        source_files: Vec::new(),
+    })
+}
+
+/// [`discover`] に加えて、`source_dirs`(設定の `sources`)以下の PHP ファイルも解析して
+/// [`Discovery::source_files`] に入れる。`source_dirs` のディレクトリが無くても誤りにしない。
+/// `sources` の解析は、`threads` 個までのスレッドで分け合う。
+pub fn discover_with_sources(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    source_dirs: &[PathBuf],
+    syntax: SyntaxVersion,
+    threads: NonZeroUsize,
+) -> Result<Discovery, Problem> {
+    let mut discovery = discover(root, test_dirs, syntax)?;
+    let in_tests: HashSet<&Path> = discovery
+        .files
+        .iter()
+        .map(|file| file.file.real.as_path())
+        .collect();
+    let resolved = files::resolve(root);
+    let real = fs::canonicalize(root).unwrap_or_else(|_| resolved.clone());
+    let excluded_dirs: Vec<PathBuf> = ["vendor", ".ptest"]
+        .iter()
+        .flat_map(|dir| [resolved.join(dir), real.join(dir)])
+        .collect();
+    let (sources, _) = files::php_files(root, source_dirs);
+    let sources: Vec<SourceFile> = sources
+        .into_iter()
+        .filter(|file| {
+            !in_tests.contains(file.real.as_path())
+                && !excluded_dirs
+                    .iter()
+                    .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
+        })
+        .collect();
+    // 読むのはこのスレッドで順に行い、解析だけを分け合う(計装と同じ理由。`coverage::plan` を参照)
+    let contents: Vec<Option<Vec<u8>>> = sources
+        .iter()
+        .map(|file| {
+            (file.utf8_path && file.unreadable.is_none())
+                .then(|| fs::read(&file.absolute).ok())
+                .flatten()
+        })
+        .collect();
+    let parsed = crate::coverage::on_threads(threads, contents.len(), |_, index| {
+        // 計装と同じく、UTF-8 でないファイルも解析する(宣言の名前は ASCII のことがほとんどなので)
+        contents[index].as_deref().map(|bytes| {
+            match collect::collect(&crate::instrument::parsable(bytes), syntax) {
+                Ok(facts) => FileContent::Parsed(facts),
+                Err(error) => FileContent::Syntax(error),
+            }
+        })
+    })
+    .map_err(|error| thread_problem(&error))?;
+    let parsed = sources
+        .into_iter()
+        .zip(parsed)
+        .filter_map(|(file, content)| content.map(|content| DiscoveredFile { file, content }));
+    discovery.source_files = parsed
+        .into_iter()
+        .filter(|file| matches!(file.content, FileContent::Parsed(_)))
+        .collect();
+    Ok(discovery)
 }
 
 /// 解析用のスレッドを作れなかったときの問題。現在のスレッドで解析すると、深い入れ子でスタックが

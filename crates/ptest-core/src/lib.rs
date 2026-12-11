@@ -35,7 +35,9 @@ pub fn list_tests(
 ) -> Result<Vec<SelectedTest>, Vec<Problem>> {
     let config = config::load(root, cpu_count)?;
     let syntax = php_version::syntax_version_of(&config.php, root).map_err(|p| vec![p])?;
-    let discovery = discovery::discover(root, &config.tests, syntax).map_err(|p| vec![p])?;
+    let discovery =
+        discovery::discover_with_sources(root, &config.tests, &config.sources, syntax, cpu_count)
+            .map_err(|p| vec![p])?;
     check::check(
         root,
         &config.tests,
@@ -74,7 +76,14 @@ pub fn plan_run(
     };
     let config = config::load_for(root, cpu_count, purpose)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
-    let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
+    let discovery = discovery::discover_with_sources(
+        root,
+        &config.tests,
+        &config.sources,
+        php.syntax,
+        cpu_count,
+    )
+    .map_err(|p| vec![p])?;
     let checked = check::check_for_run(
         root,
         &config.tests,
@@ -132,7 +141,14 @@ pub fn plan_mutate(
 ) -> Result<MutatePlan, Vec<Problem>> {
     let config = config::load_for(root, cpu_count, Purpose::InstrumentedRun)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
-    let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
+    let discovery = discovery::discover_with_sources(
+        root,
+        &config.tests,
+        &config.sources,
+        php.syntax,
+        cpu_count,
+    )
+    .map_err(|p| vec![p])?;
     let checked = check::check_for_run(
         root,
         &config.tests,

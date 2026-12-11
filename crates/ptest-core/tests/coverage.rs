@@ -163,7 +163,15 @@ fn test_files_the_bootstrap_vendor_and_the_ptest_directory_in_the_sources_are_no
     config(dir.path(), "sources = [\".\"]\nbootstrap = \"boot.php\"\n");
     write(dir.path(), "boot.php", FUNCTION);
     write(dir.path(), "lib.php", FUNCTION);
-    write(dir.path(), "tests/helper.php", FUNCTION);
+    // テストのディレクトリと sources で同じ関数を宣言すると名前の重複になるので、名前空間を分ける
+    write(
+        dir.path(),
+        "tests/helper.php",
+        format!(
+            "<?php\nnamespace Helper;\n{}",
+            FUNCTION.trim_start_matches("<?php\n")
+        ),
+    );
     write(dir.path(), "vendor/pkg/v.php", FUNCTION);
     write(dir.path(), ".ptest/lib/x/ptest.php", FUNCTION);
 
@@ -181,6 +189,38 @@ fn file_without_an_open_tag_is_not_a_target_and_not_an_error() {
     write(dir.path(), "src/a.php", FUNCTION);
 
     assert_eq!(target_paths(dir.path()), vec!["src/a.php"]);
+}
+
+#[test]
+fn file_with_a_short_open_tag_is_not_a_target_and_not_an_error() {
+    let dir = project();
+    write(
+        dir.path(),
+        "src/legacy.php",
+        "<? echo 1; ?>\n<?php\nfunction f(): void {}\n",
+    );
+    // 短い開始タグの中にコードの続きがあり、`<?` を文字として読むと解析できない
+    write(
+        dir.path(),
+        "src/template.php",
+        "<?php if ($x) { ?>\n<p>a</p>\n<? } ?>\n",
+    );
+    write(dir.path(), "src/a.php", FUNCTION);
+
+    let plan = match plan_run(dir.path(), cpus(), &[], None, true) {
+        Ok(plan) => plan.coverage.expect("--coverage の計画がある"),
+        Err(problems) => panic!("実行前のエラーは無い: {problems:?}"),
+    };
+
+    let paths: Vec<_> = plan.targets.iter().map(|t| t.path.clone()).collect();
+    assert_eq!(paths, vec![PathBuf::from("src/a.php")]);
+    assert_eq!(
+        plan.short_tag_files,
+        vec![
+            PathBuf::from("src/legacy.php"),
+            PathBuf::from("src/template.php")
+        ]
+    );
 }
 
 #[test]
@@ -231,13 +271,8 @@ fn file_in_the_sources_that_cannot_be_parsed_is_a_syntax_error_at_its_place() {
         "(".repeat(5000),
         ")".repeat(5000)
     );
-    let cases: [(&str, &[u8], u32); 3] = [
+    let cases: [(&str, &[u8], u32); 2] = [
         ("src/broken.php", b"<?php\nfunction f() {\n  $a = ;\n}\n", 3),
-        (
-            "src/short.php",
-            b"<?php\nfunction f() {}\n?>\n<? echo 1; ?>\n",
-            4,
-        ),
         ("src/deep.php", deep.as_bytes(), 3),
     ];
     for (relative, content, line) in cases {
