@@ -184,6 +184,26 @@ fn file_without_an_open_tag_is_not_a_target_and_not_an_error() {
 }
 
 #[test]
+fn file_with_a_short_open_tag_is_not_a_target_and_not_an_error() {
+    let dir = project();
+    write(
+        dir.path(),
+        "src/legacy.php",
+        "<? echo 1; ?>\n<?php\nfunction f(): void {}\n",
+    );
+    write(dir.path(), "src/a.php", FUNCTION);
+
+    let plan = match plan_run(dir.path(), cpus(), &[], None, true) {
+        Ok(plan) => plan.coverage.expect("--coverage の計画がある"),
+        Err(problems) => panic!("実行前のエラーは無い: {problems:?}"),
+    };
+
+    let paths: Vec<_> = plan.targets.iter().map(|t| t.path.clone()).collect();
+    assert_eq!(paths, vec![PathBuf::from("src/a.php")]);
+    assert_eq!(plan.short_tag_files, vec![PathBuf::from("src/legacy.php")]);
+}
+
+#[test]
 fn file_whose_content_is_not_utf8_is_instrumented() {
     let dir = project();
     write(
@@ -231,13 +251,8 @@ fn file_in_the_sources_that_cannot_be_parsed_is_a_syntax_error_at_its_place() {
         "(".repeat(5000),
         ")".repeat(5000)
     );
-    let cases: [(&str, &[u8], u32); 3] = [
+    let cases: [(&str, &[u8], u32); 2] = [
         ("src/broken.php", b"<?php\nfunction f() {\n  $a = ;\n}\n", 3),
-        (
-            "src/short.php",
-            b"<?php\nfunction f() {}\n?>\n<? echo 1; ?>\n",
-            4,
-        ),
         ("src/deep.php", deep.as_bytes(), 3),
     ];
     for (relative, content, line) in cases {

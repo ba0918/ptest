@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
+use crate::discovery::collect::SyntaxCause;
 use crate::discovery::files::{SourceFile, php_files, resolve};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
@@ -33,6 +34,9 @@ pub struct CoveragePlan {
     pub tests: HashMap<PathBuf, Vec<KnownTest>>,
     /// 計画(対象のファイルを選んで計装する)にかかった時間。集計の実行全体の時間に含める。
     pub took: Duration,
+    /// PHP のコードの外に短い開始タグ `<?` があるので、計装しなかったファイル(出力に使う形のパス)。
+    /// パスのバイト列の昇順。
+    pub short_tag_files: Vec<PathBuf>,
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -191,6 +195,7 @@ pub fn plan(
     .map_err(thread_problems)?;
     drop(steps);
     let mut targets = Vec::new();
+    let mut short_tag_files = Vec::new();
     for (file, outcome) in files.into_iter().zip(outcomes) {
         match outcome {
             Outcome::Skip => {}
@@ -212,6 +217,12 @@ pub fn plan(
                     mutations,
                 })
             }
+            // `short_open_tag` の設定によってコードかどうかが変わり、計装の仕方が決まらない
+            Outcome::Instrumented(Err(InstrumentError::Syntax(error)))
+                if error.cause == SyntaxCause::ShortOpenTag =>
+            {
+                short_tag_files.push(file.path);
+            }
             Outcome::Instrumented(Err(InstrumentError::Syntax(error))) => {
                 problems.extend(content_problem(&DiscoveredFile {
                     file,
@@ -228,6 +239,7 @@ pub fn plan(
             targets,
             tests: known_tests(discovery),
             took: started.elapsed(),
+            short_tag_files,
         })
     } else {
         Err(problems)
