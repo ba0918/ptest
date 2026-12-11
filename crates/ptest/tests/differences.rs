@@ -540,3 +540,22 @@ fn a_list_whose_equal_tail_cannot_be_removed_within_the_budget_is_one_difference
         "{part:?}"
     );
 }
+
+#[test]
+fn text_lines_stay_within_2000_bytes_with_the_indent_and_the_mark() {
+    // 60 段の長いキーの下で、リストと整数が違う。値は 1800 バイトで切られ、字下げとキーを足すと 2000 バイトを超える
+    let project = Project::with_tests(
+        "#[Test] function deep_wide(): void { $e = array_map(static fn ($i) => str_repeat('w', 100) . $i, range(1, 100)); $a = 1;\n\
+         for ($i = 0; $i < 60; $i++) { $e = [str_repeat('k', 400) . $i => $e]; $a = [str_repeat('k', 400) . $i => $a]; }\n\
+         assert_eq($e, $a); }\n",
+    );
+
+    let text = project.text();
+
+    let longest = text.lines().map(str::len).max().unwrap_or_default();
+    assert!(longest <= 2000, "{longest}");
+    assert!(
+        longest > 1900,
+        "値を 1800 バイトで切った行がある: {longest}"
+    );
+}

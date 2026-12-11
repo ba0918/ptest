@@ -21,8 +21,8 @@ final class DifferenceView
     public const CELL = 1800;
     /** 場所と行の頭に書くキーとプロパティの名前の長さ(バイト)の上限。 */
     public const KEY = 300;
-    /** text 形式の行の頭に、本体が付ける印(`- `、`+ `、`  `)の長さ。 */
-    private const MARK = 2;
+    /** text 形式の行の頭に、本体が付ける字下げ(3 文字)と印(`- `、`+ `、`  `)の長さ。 */
+    private const MARK = 5;
 
     /** @var array<int, array<int, true>> 入れ物の番号 => 違いを含んだ子の位置 */
     private static array $marked = [];

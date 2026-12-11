@@ -170,7 +170,7 @@ for ($i = 0; $i < $cases; $i++) {
         }
     }
     foreach ([...$lineE, ...$lineA] as $line) {
-        if (strlen($line) > 1998 || preg_match('/[\x00-\x1F\x7F]/', $line) === 1) {
+        if (strlen($line) > 1995 || preg_match('/[\x00-\x1F\x7F]/', $line) === 1) {
             $found[] = 'text line: ' . substr($line, 0, 100);
         }
     }
