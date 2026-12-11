@@ -181,10 +181,17 @@ fn arrays_that_differ_only_in_key_order_are_not_a_difference() {
     );
 
     let lines = project.lines();
+    let text = project.text();
 
     assert_eq!(
         failure_of(&lines, "reordered")["differences"],
         json!([{"path": "['a']", "expected": "1", "actual": "3"}])
+    );
+    // 並び順だけが違う 'm' は、text 形式でも違う行にならない
+    assert_eq!(
+        changed_lines(text_of(&text, "reordered")),
+        vec!["-   'a' => 1,", "+   'a' => 3,"],
+        "{text}"
     );
     let summary = lines
         .iter()

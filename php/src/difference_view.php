@@ -515,15 +515,18 @@ final class DifferenceView
                 self::leaves($focus[$o]['leaves'] ?? [], $label($k), $E, $A, $indent, $stopPath);
                 continue;
             }
-            // 違いの無い要素: 比べてあるので、ふつうは両方で同じ行
+            // 違いの無い要素
             [$ke, $ka] = $isList ? self::aligned($o, count($cE), count($cA), $shift) : [$keyAt[$o] ?? null, $keyAt[$o] ?? null];
             $k = $ke ?? $ka;
-            $x = $ke !== null && array_key_exists($ke, $cE) ? $pad . $label($k) . self::cell($cE[$ke]) . ',' : null;
-            $y = $ka !== null && array_key_exists($ka, $cA) ? $pad . $label($k) . self::cell($cA[$ka]) . ',' : null;
-            if ($x !== null && $x === $y && !isset($marked[$o])) {
-                $E[] = $A[] = $x;
+            $hasE = $ke !== null && array_key_exists($ke, $cE);
+            $hasA = $ka !== null && array_key_exists($ka, $cA);
+            if ($hasE && $hasA && !isset($marked[$o])) {
+                // 比べて等しかった要素。中の map のキーの並び順が違っても、期待した値の側で書いた同じ行にする
+                $E[] = $A[] = $pad . $label($k) . self::cell($cE[$ke]) . ',';
                 continue;
             }
+            $x = $hasE ? $pad . $label($k) . self::cell($cE[$ke]) . ',' : null;
+            $y = $hasA ? $pad . $label($k) . self::cell($cA[$ka]) . ',' : null;
             if (isset($marked[$o]) && $x === $y) {
                 $y .= ' /* 違いを含む(別の場所で表示) */';
             }
