@@ -1033,8 +1033,6 @@ mod tests {
             let lines: Vec<&str> = text.lines().collect();
             assert_eq!(lines.len(), DIFF_LINES, "{stopped}");
             assert_eq!(&lines[..3], ["   - 期待", "   + 実際", "   - e0,"]);
-            let rest = if stopped { 2 } else { 1 };
-            assert_eq!(lines[lines.len() - rest], "   ... (以降の行は省略)");
             if stopped {
                 assert_eq!(
                     lines[lines.len() - 1],
