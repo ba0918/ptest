@@ -1016,6 +1016,42 @@ pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
 mod tests {
     use super::*;
 
+    fn differences(expected: usize, actual: usize, stopped: bool) -> Differences<String> {
+        Differences {
+            entries: Vec::new(),
+            stopped,
+            expected_lines: (0..expected).map(|i| format!("e{i},")).collect(),
+            actual_lines: (0..actual).map(|i| format!("a{i},")).collect(),
+        }
+    }
+
+    #[test]
+    fn diff_of_many_changed_lines_is_cut_at_1000_lines_including_the_heads_and_the_last_line() {
+        for stopped in [false, true] {
+            let text = diff_lines(Paint { color: false }, &differences(3000, 3000, stopped));
+
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), DIFF_LINES, "{stopped}");
+            assert_eq!(&lines[..3], ["   - 期待", "   + 実際", "   - e0,"]);
+            let rest = if stopped { 2 } else { 1 };
+            assert_eq!(lines[lines.len() - rest], "   ... (以降の行は省略)");
+            if stopped {
+                assert_eq!(
+                    lines[lines.len() - 1],
+                    "   0 件以上の違い。ここから後は比べていません"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_that_fits_is_not_cut() {
+        let text = diff_lines(Paint { color: false }, &differences(10, 0, false));
+
+        assert_eq!(text.lines().count(), 12);
+        assert!(!text.contains("省略"), "{text}");
+    }
+
     #[test]
     fn a_mutant_whose_operator_was_edited_away_shows_the_original_and_the_replacement() {
         let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
