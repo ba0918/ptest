@@ -188,9 +188,9 @@ function plus_and_minus(): void
         src = f"<?php\n\ndeclare(strict_types=1);\n\nnamespace {ns};\n\nfinal class {name}\n{{\n"
         tests = HEADER.format(ns=f"Tests\\{area}\\{name}") + f"use {ns}\\{name};\n\n"
         for k in range(10):
-            src += f"    public static function calc{k}(int $a, int $b): int\n    {{\n        return $a * 3 + $b - {k};\n    }}\n\n"
+            src += f"    public static function calc{k}(int $a, int $b): int\n    {{\n        return $a * 3 + $b - {k + 1};\n    }}\n\n"
             tests += (f"#[Test]\nfunction calc{k}_is_right(): void\n{{\n    usleep(20000);\n"
-                      f"    assert_same({7 * 3 + 5 - k}, {name}::calc{k}(7, 5));\n}}\n\n")
+                      f"    assert_same({7 * 3 + 5 - k - 1}, {name}::calc{k}(7, 5));\n}}\n\n")
         src += "}\n"
         write(os.path.join(root, "src", *ns.split("\\")[1:], f"{name}.php"), src)
         write(os.path.join(root, "tests", *area.split("\\"), f"{name}Test.php"), tests)
