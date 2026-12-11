@@ -55,7 +55,7 @@ const CASES = [
     'trimLinked7000', 'trimBig', 'recMissing5000', 'wideObjectAll20k', 'wideObjectAll200k', 'wideObjectFirst200k',
     'sharedWideObject20k', 'sharedWideObject200k', 'distinctSharedObjects', 'distinctSharedLongObjects',
     'distinctSharedWideObjects', 'distinctSharedWiderObjects', 'distinctSharedDeepObjects', 'distinctSharedLongStrings',
-    'distinctThenObjects', 'mismatchedClasses', 'mismatchedDense',
+    'distinctSharedBinaryStrings', 'distinctThenObjects', 'mismatchedClasses', 'mismatchedDense',
 ];
 
 /**
@@ -202,6 +202,7 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
         case 'distinctSharedWiderObjects':
         case 'distinctSharedDeepObjects':
         case 'distinctSharedLongStrings':
+        case 'distinctSharedBinaryStrings':
         case 'distinctThenObjects':
             // 7 件ごとの1件が違う整数で、他は両方の側で同じインスタンス(か同じ文字列)の、別々の値のリスト
             // (等しさの判定は同じインスタンスなので中を見ない)。text 形式の前後の行は、要素ごとに別の値を書く。
@@ -263,7 +264,7 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
 /**
  * 両方の側で共有する、要素ごとに別の値 `$n` 件: 50 個の整数のプロパティ(`distinctSharedObjects` と
  * `distinctThenObjects`)、50 個の長い文字列のプロパティ、2000 個か 2 万個のプロパティ、6 段の入れ子の
- * オブジェクト、100 KiB の文字列。
+ * オブジェクト、100 KiB の文字列、UTF-8 として正しくないバイトが 2000 続く文字列。
  *
  * @return list<mixed>
  */
@@ -274,6 +275,9 @@ function distinct(string $case, int $n): array
         switch ($case) {
             case 'distinctSharedLongStrings':
                 $out[] = str_repeat('s', 100_000) . $i;
+                break;
+            case 'distinctSharedBinaryStrings':
+                $out[] = str_repeat("\xFF", 2000) . $i;
                 break;
             case 'distinctSharedDeepObjects':
                 $o = null;
