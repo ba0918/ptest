@@ -224,6 +224,11 @@ impl Live {
             .insert(worker, (what, Instant::now()));
     }
 
+    /// ワーカー `worker` が、実行していたものを終えた(件数は変えない)。
+    pub fn idle(&self, worker: usize) {
+        lock(&self.board).running.remove(&worker);
+    }
+
     /// ワーカー `worker` の `what` が終わった(`None` なら、何であっても)。`good` か `bad` なら、その件数を足す。
     pub fn finished(&self, worker: Option<usize>, what: Option<&str>, good: bool, bad: bool) {
         let mut board = lock(&self.board);

@@ -2,6 +2,7 @@
 
 #[path = "support/pty.rs"]
 mod pty;
+mod support;
 
 use std::fs;
 use std::path::Path;
@@ -131,4 +132,111 @@ fn verbose_lines_on_a_terminal_are_kept_above_the_rewritten_lines() {
     let passed = screen.iter().filter(|l| l.contains("成功  T\\F")).count();
     assert_eq!(passed, 6, "{screen:#?}");
     assert!(!screen.iter().any(|l| l.contains("実行中")), "{screen:#?}");
+}
+
+const MUTATED: &str = "<?php\n// 2\nfunction add($a, $b) {\n    return $a + $b;\n}\n// 6\nfunction big($a) {\n    return $a > 10;\n}\n// 10\n// 11\n";
+
+/// `src/lib.php` を mutant の対象にし、`+` を殺すテストと、`>` を `>=` にしても成功するテストを、別の
+/// ファイルに書いたプロジェクト。テストは1件 `millis` ミリ秒かかる。
+fn mutated_project(millis: u32) -> Project {
+    let php = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php-with-ptest");
+    let sleep = millis * 1000;
+    Project::new()
+        .file(
+            "ptest.toml",
+            &format!(
+                "php = \"{}\"\nsources = [\"src\"]\nbootstrap = \"tests/bootstrap.php\"\n",
+                php.display()
+            ),
+        )
+        .file("src/lib.php", MUTATED)
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/lib.php';\n",
+        )
+        .tests(
+            "Add",
+            &format!("#[Test] function adds(): void {{ usleep({sleep}); assert_eq(5, \\add(2, 3)); }}\n"),
+        )
+        .tests(
+            "Big",
+            &format!("#[Test] function big_is_big(): void {{ usleep({sleep}); assert_true(\\big(20)); }}\n"),
+        )
+}
+
+impl Project {
+    fn mutate_command(&self, args: &[&str]) -> Command {
+        let mut command = self.command(&[&["mutate"], args].concat());
+        command.env("PTEST_TEST_EXTENSION", support::extension());
+        command
+    }
+}
+
+#[test]
+fn mutate_on_a_terminal_shows_the_counts_and_each_workers_mutant_and_then_the_code_around_it() {
+    let project = mutated_project(400);
+
+    let ran = pty::run(project.mutate_command(&["--workers", "2"]), 24, 120);
+
+    let text = ran.text();
+    for expected in [
+        "実行中",
+        "/3",
+        " killed",
+        " survived",
+        "ワーカー 2",
+        "src/lib.php:4  + → -",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text:?}");
+    }
+    let screen = ran.screen();
+    assert!(!screen.iter().any(|l| l.contains("実行中")), "{screen:#?}");
+    let head = screen
+        .iter()
+        .position(|l| l.contains("✗ survived") && l.contains("src/lib.php:8"))
+        .unwrap_or_else(|| panic!("{screen:#?}"));
+    let code: Vec<String> = screen[head + 1..head + 7]
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        code,
+        [
+            "6 │ // 6",
+            "7 │ function big($a) {",
+            "- 8 │ return $a > 10;",
+            "+ 8 │ return $a >= 10;",
+            "9 │ }",
+            "10 │ // 10",
+        ],
+        "{screen:#?}"
+    );
+    assert_eq!(ran.status.code(), Some(1));
+}
+
+#[test]
+fn verbose_killed_mutants_are_shown_without_the_code_around_them() {
+    let project = mutated_project(0);
+
+    let output = project
+        .mutate_command(&["--verbose"])
+        .output()
+        .expect("ptest を実行できる");
+
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    let blocks: Vec<&str> = stdout.split("\n\n").collect();
+    let killed = blocks
+        .iter()
+        .find(|b| b.contains("killed  src/lib.php:4"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(!killed.contains('│'), "{stdout}");
+    assert!(
+        killed.contains("- $a + $b") && killed.contains("+ $a - $b"),
+        "{stdout}"
+    );
+    let survived = blocks
+        .iter()
+        .find(|b| b.contains("survived  src/lib.php:8"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(survived.contains('│'), "{stdout}");
 }

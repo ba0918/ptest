@@ -1,5 +1,7 @@
 //! 結果を出力の形式に合わせて文字列にする。
 
+use std::path::Path;
+
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
 use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
@@ -479,6 +481,10 @@ fn value_lines(paint: Paint, head: &str, value: &str, expected: bool) -> String 
 pub enum Mark {
     /// 失敗した行(`➜`)。
     Here,
+    /// mutant の元の行(`-`)。
+    Original,
+    /// mutant の置き換え後の行(`+`)。
+    Replaced,
 }
 
 /// 行番号を付けたコードの行(末尾に改行を含む)。`mark` が印を付ける行を決める。
@@ -521,6 +527,16 @@ pub fn code_line(
         Some(Mark::Here) => format!(
             "   {} {bar}{code}\n",
             paint.red(&format!("➜  {number:>digits$}"))
+        ),
+        Some(Mark::Original) => format!(
+            "   {} {bar}{}\n",
+            paint.red(&format!("-  {number:>digits$}")),
+            paint.green(&code)
+        ),
+        Some(Mark::Replaced) => format!(
+            "   {} {bar}{}\n",
+            paint.red(&format!("+  {number:>digits$}")),
+            paint.red(&code)
         ),
     }
 }
@@ -644,21 +660,26 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
     serde_json::to_string(&line).expect("数だけを持つ値は、常に JSON にできる")
 }
 
-/// `ptest mutate` の集計の text の行。
-pub fn mutate_summary_text(summary: &MutateSummary) -> String {
+/// `ptest mutate` の集計の text の行(前に空行、末尾に改行を含む)。
+pub fn mutate_summary_text(paint: Paint, summary: &MutateSummary) -> String {
+    let duration = std::time::Duration::from_millis(summary.duration_ms);
     format!(
-        "mutants: {} (killed {}, survived {}, accepted {}, excluded_tests {}, load_only {}, no_tests {}), tests failed: {}, tests failing when repeated: {}, {} ms, workers: {}\n",
-        summary.mutants,
-        summary.killed,
-        summary.survived,
-        summary.accepted,
-        summary.excluded_tests,
-        summary.load_only,
-        summary.no_tests,
-        summary.tests_failed,
-        summary.tests_fail_when_repeated,
-        summary.duration_ms,
-        summary.workers
+        "\n {}  {}  {}  {}  {}\n {}\n",
+        paint.bold(&format!("mutant {} 件", summary.mutants)),
+        paint.green(&format!("{} killed", summary.killed)),
+        paint.red_bold(&format!("{} survived", summary.survived)),
+        paint.gray(&format!(
+            "{} accepted  {} excluded_tests  {} load_only",
+            summary.accepted, summary.excluded_tests, summary.load_only
+        )),
+        paint.yellow(&format!("{} no_tests", summary.no_tests)),
+        paint.gray(&format!(
+            "失敗したテスト {}  2回目に失敗するテスト {}   {}  ワーカー {}",
+            summary.tests_failed,
+            summary.tests_fail_when_repeated,
+            style::duration_text(duration),
+            summary.workers
+        ))
     )
 }
 
@@ -708,46 +729,152 @@ pub fn mutant_line(mutant: &MutantLine) -> String {
     serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
 }
 
-/// mutant 1件の text の行。
-pub fn mutant_text(mutant: &MutantLine) -> String {
+/// mutant 1件の text の行(末尾に空行を含む)。`with_code` なら、mutant のある行の前後のコードを `source`
+/// (mutant のあるファイル)から読んで添え、元の行と置き換え後の行を並べる。読めなければ、元のコードと置き換え後の
+/// コードだけを出す。
+pub fn mutant_text(
+    paint: Paint,
+    sources: &mut Sources,
+    mutant: &MutantLine,
+    source: &Path,
+    with_code: bool,
+) -> String {
+    let (mark, status) = match mutant.status {
+        "killed" => (paint.green("✓"), paint.green(mutant.status)),
+        "accepted" => (paint.gray("✓"), paint.gray(mutant.status)),
+        "survived" => (paint.red_bold("✗"), paint.red_bold(mutant.status)),
+        _ => (paint.yellow("✗"), paint.yellow(mutant.status)),
+    };
     let mut text = format!(
-        "{} {} ({}:{} {})\n  {} -> {}\n  tests: {}",
-        mutant.status,
-        mutant.id,
-        mutant.file,
-        mutant.line,
-        mutant.function,
-        mutant.original,
-        mutant.replacement,
-        mutant.tests_total
+        " {mark} {status}  {}  {}\n",
+        paint.bold(&format!("{}:{}", mutant.file, mutant.line)),
+        paint.gray(&mutant.function)
     );
-    if !mutant.tests.is_empty() {
-        let more = if mutant.tests_total > mutant.tests.len() {
-            ", ..."
-        } else {
-            ""
-        };
-        text.push_str(&format!(" ({}{more})", mutant.tests.join(", ")));
+    let code = if with_code {
+        mutant_code(paint, sources, source, mutant)
+    } else {
+        None
+    };
+    match code {
+        Some(code) => text.push_str(&code),
+        None => {
+            text.push_str(&value_lines(paint, "- ", &mutant.original, true));
+            text.push_str(&value_lines(paint, "+ ", &mutant.replacement, false));
+        }
     }
+    let mut notes = vec![if mutant.tests_total == 0 {
+        "通るテストが無い".to_owned()
+    } else {
+        format!(
+            "テスト {} 件: {}",
+            mutant.tests_total,
+            listed(&mutant.tests, mutant.tests_total)
+        )
+    }];
     if mutant.also_in_load {
-        text.push_str(", also run while loading");
+        notes.push("読み込みの間にも実行される行".to_owned());
     }
     if mutant.unexecuted {
-        text.push_str(", no test result to judge it");
+        notes.push("判定に使えるテストの結果が無い".to_owned());
     }
     if let (Some(tests), Some(total)) =
         (&mutant.tests_not_reaching, mutant.tests_not_reaching_total)
     {
-        let more = if total > tests.len() { ", ..." } else { "" };
-        text.push_str(&format!(
-            "\n  tests not reaching the operator in the child: {total} ({}{more})",
-            tests.join(", ")
+        notes.push(format!(
+            "子の中で演算子を実行しなかったテスト {total} 件: {}",
+            listed(tests, total)
         ));
     }
     if let (Some(by), Some(kind)) = (&mutant.killed_by, mutant.killed_kind) {
-        text.push_str(&format!(", killed by {by} ({kind})"));
+        notes.push(format!("killed: {by} ({kind})"));
+    }
+    notes.push(format!("ID {}", mutant.id));
+    for note in notes {
+        text.push_str(&format!("   {}\n", paint.gray(&note)));
     }
     text.push('\n');
+    text
+}
+
+/// テストの ID の並び。`total` が並びより多ければ、残りの数を足す。
+fn listed(tests: &[String], total: usize) -> String {
+    let mut text = tests.join(", ");
+    if total > tests.len() {
+        text.push_str(&format!(" 他 {} 件", total - tests.len()));
+    }
+    text
+}
+
+/// mutant のある行の前後のコードと、元の行と置き換え後の行。元のコードを、文の始まりの行から下に探して、
+/// それがある行を元の行にする。ファイルを読めないか、元のコードが見つからなければ `None`。
+fn mutant_code(
+    paint: Paint,
+    sources: &mut Sources,
+    source: &Path,
+    mutant: &MutantLine,
+) -> Option<String> {
+    /// 元のコードを探す、文の始まりの行からの行の数。
+    const SEARCH: usize = 50;
+    let lines = sources.lines(source)?;
+    let start = usize::try_from(mutant.line).ok()?.checked_sub(1)?;
+    let end = lines.len().min(start + SEARCH);
+    let region = lines.get(start..end)?.join("\n");
+    let at = region.find(&mutant.original)?;
+    let first = start + region[..at].matches('\n').count();
+    let last = first + mutant.original.matches('\n').count();
+    let line_start = region[..at].rfind('\n').map_or(0, |n| n + 1);
+    let original = lines[first..=last].join("\n");
+    let column = at - line_start;
+    let replaced = format!(
+        "{}{}{}",
+        &original[..column],
+        mutant.replacement,
+        &original[column + mutant.original.len()..]
+    );
+    let first = u32::try_from(first + 1).ok()?;
+    let last = u32::try_from(last + 1).ok()?;
+    let around = sources.around(source, first, last)?;
+    let digits = around
+        .iter()
+        .map(|(n, _)| n.to_string().len())
+        .max()
+        .unwrap_or(1);
+    let mut text = String::new();
+    for (number, code) in &around {
+        if (first..=last).contains(number) {
+            if *number == first {
+                for (n, line) in (first..).zip(original.split('\n')) {
+                    text.push_str(&code_line(paint, digits, n, line, Some(Mark::Original)));
+                }
+                for (n, line) in (first..).zip(replaced.split('\n')) {
+                    text.push_str(&code_line(paint, digits, n, line, Some(Mark::Replaced)));
+                }
+            }
+        } else {
+            text.push_str(&code_line(paint, digits, *number, code, None));
+        }
+    }
+    Some(text)
+}
+
+/// 確認済みの記録1件の text の行(末尾に改行を含む)。
+pub fn record_text(paint: Paint, id: &str, reason: &str, state: &str) -> String {
+    format!(
+        " {}  {id}\n   {}\n",
+        paint.yellow(&format!("○ 確認済みの記録 {state}")),
+        paint.gray(&format!("理由: {reason}"))
+    )
+}
+
+/// `ptest mutate` の通知1件の text の行(末尾に改行を含む)。
+pub fn notice_text(paint: Paint, notice: &ptest_runner::mutate::Notice) -> String {
+    let mut text = format!(" {} {}\n", paint.yellow("!"), notice.message);
+    for location in &notice.locations {
+        text.push_str(&format!(
+            "   {}\n",
+            paint.gray(&format!("{}:{}", path_text(&location.file), location.line))
+        ));
+    }
     text
 }
 
