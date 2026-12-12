@@ -29,11 +29,22 @@ final class Difference
     /** 記録する違いの数の上限。今の export の1つの配列の上限(`Export` の MAX_ITEMS)と揃えた。 */
     public const MAX = 50;
     /**
-     * 最初の違いを見つけた後に比べる量。値1つを 1、配列を 2、オブジェクトを 8 と数え、文字列(と行)は
-     * 64 KiB ごとに 1 を足す。Xdebug と PCOV を読み込んだ状態で測った手間(オブジェクトを開くのが 2〜8 µs、
-     * 配列が約 1 µs、スカラーの比較が約 0.1 µs)の比から決めた。
+     * 最初の違いを見つけた後に比べる量。値1つを 1、配列を 2、オブジェクトを 8 と数え、文字列は STRING_SHIFT の
+     * バイト数ごとに 1 を足し、最初に違うバイトを探す所と行を比べる所は SCAN_SHIFT、行を数える所は COUNT_SHIFT の
+     * バイト数ごとに 1 を足す。Xdebug と PCOV を読み込んだ状態で測った手間(オブジェクトを開くのが 2〜8 µs、
+     * 配列が約 1 µs、スカラーの比較が約 0.1 µs)の比から決めた。文字列の手間は、`!==` が約 0.047 ms/MiB、
+     * `Export::commonPrefix()` が約 0.067 ms/MiB、`substr_count()` が約 0.025 ms/MiB で、予算を使い切るたどり方の
+     * 1 の手間(約 0.2〜0.45 µs)に合わせた。
      */
     public const BUDGET = 20_000;
+    /** 文字列を `!==` で比べる手間の、1 を足すバイト数の桁(8 KiB)。 */
+    private const STRING_SHIFT = 13;
+    /** 最初に違うバイトを探す(`Export::commonPrefix()`)手間の、1 を足すバイト数の桁(4 KiB)。 */
+    private const SCAN_SHIFT = 12;
+    /** 行を数える(`substr_count()`)手間の、1 を足すバイト数の桁(16 KiB)。 */
+    private const COUNT_SHIFT = 14;
+    /** `!==` の代わりに、最初に違うバイトを探して比べる文字列の長さの下限(`longStrings()`)。 */
+    private const LONG = 65536;
     /** text 形式で、違う行の前後に出す行の数。 */
     public const CONTEXT = 3;
     /**
@@ -131,10 +142,8 @@ final class Difference
         $difference = new self(self::BUDGET, false);
         try {
             if ($lines) {
-                // 等しい文字列では何も記録しない(入れ物の中の文字列は、等しくないときだけ `lines()` に来る)
-                if ($expected !== $actual) {
-                    $difference->lines(null, $expected, $actual);
-                }
+                // 等しい文字列では何も記録しない(`lines()` が、最初に違うバイトを探して確かめる)
+                $difference->lines(null, $expected, $actual);
             } elseif (is_array($expected) === is_array($actual)) {
                 if ($difference->enter(null, $expected, $actual)) {
                     $difference->loop();
@@ -183,6 +192,9 @@ final class Difference
                         if (is_array($v) ? $this->push($i, $v, $w, $v, $w) : $this->enter($i, $v, $w)) {
                             continue 2;
                         }
+                    } elseif (is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
+                        $this->at = $i;
+                        $this->longStrings($i, $v, $w, $m);
                     } elseif ($v !== $w) {
                         $this->at = $i;
                         $this->leaf($i, $v, $w);
@@ -232,6 +244,9 @@ final class Difference
                             }
                             continue 2;
                         }
+                    } elseif (is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
+                        $this->at = $o - 1;
+                        $this->longStrings($k, $v, $w, $m);
                     } elseif ($v !== $w) {
                         $this->at = $o - 1;
                         $this->leaf($k, $v, $w);
@@ -261,6 +276,8 @@ final class Difference
                         if (is_array($v) ? $this->push($k, $v, $w, $v, $w) : $this->enter($k, $v, $w)) {
                             continue 2;
                         }
+                    } elseif (is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
+                        $this->longStrings($k, $v, $w, $m);
                     } elseif ($v !== $w) {
                         $this->leaf($k, $v, $w);
                     }
@@ -498,7 +515,7 @@ final class Difference
     /** 値 `$v` を比べる前に、その手間を予算から引く。予算を使い切ったか、違いを MAX 件記録していればやめる。 */
     private function spend(mixed $v, int|string|null $k): void
     {
-        $this->budget -= is_string($v) ? 1 + (strlen($v) >> 16) : (is_array($v) ? 2 : (is_object($v) ? 8 : 1));
+        $this->budget -= is_string($v) ? 1 + (strlen($v) >> self::STRING_SHIFT) : (is_array($v) ? 2 : (is_object($v) ? 8 : 1));
         if ($this->budget < 0 || $this->full) {
             $this->halt($k);
         }
@@ -680,70 +697,132 @@ final class Difference
         }
     }
 
-    /** 入れ物でない値の違い。どちらも改行を含む文字列なら、行で対応付ける。 */
-    private function leaf(int|string|null $k, mixed $v, mixed $w): void
+    /**
+     * 長さの同じ長い文字列の組。`!==` の代わりに最初に違うバイトを探して比べ、違えば、その位置を違いに記録する
+     * (`!==` と合わせて2度たどらず、表示でも探し直さない)。
+     */
+    private function longStrings(int|string $k, string $v, string $w, int $length): void
+    {
+        $at = Export::commonPrefix($v, 0, $w, 0, $length);
+        if ($this->found) {
+            $this->budget -= $at >> self::SCAN_SHIFT;
+        }
+        if ($at !== $length) {
+            $this->leaf($k, $v, $w, $at);
+        }
+    }
+
+    /**
+     * 入れ物でない値の違い。どちらも改行を含む文字列なら、行で対応付ける。文字列の組では、最初に違うバイトの位置
+     * (`$at`。呼ぶ側が探していなければ、ここで探す)を違いに記録し、表示で探し直さない。
+     */
+    private function leaf(int|string|null $k, mixed $v, mixed $w, ?int $at = null): void
     {
         if ($this->probe) {
             throw $this->unequal;
         }
-        if (is_string($v) && is_string($w) && str_contains($v, "\n") && str_contains($w, "\n")) {
-            $this->lines($k, $v, $w);
+        if (!is_string($v) || !is_string($w)) {
+            $this->record($k, true, $v, true, $w);
             return;
         }
-        $this->record($k, true, $v, true, $w);
+        if (str_contains($v, "\n") && str_contains($w, "\n")) {
+            $this->lines($k, $v, $w, $at);
+            return;
+        }
+        if ($at === null) {
+            $at = Export::commonPrefix($v, 0, $w, 0, min(strlen($v), strlen($w)));
+            if ($this->found) {
+                $this->budget -= $at >> self::SCAN_SHIFT;
+            }
+        }
+        $this->record($k, true, $v, true, $w, ['at' => $at]);
     }
 
     /**
      * 複数行の文字列: 行を、リストと同じく位置で対応付ける(行の数が違えば、後ろの等しい行を取り除いてから)。
-     * 最初に違うバイトより前の等しい行は、等しさの判定の `===` と同じく、C の速さで飛ばす(予算は使わない)。
+     * 最初に違うバイト(`$g`。呼ぶ側が探していれば、その手間はもう予算から引いてある)を先に探し、等しければ何も
+     * 記録しない。その前は2つの文字列で同じなので、その前の行は片方で1度だけ数え、等しさの判定の `===` と同じく、
+     * C の速さで飛ばす(最初の違いでは予算を使わない)。その後ろの行を数える手間は、最初の違いでも予算から引き、
+     * 足りなければ文字列全体を1件の違いにしてやめる。
      */
-    private function lines(int|string|null $k, string $a, string $b): void
+    private function lines(int|string|null $k, string $a, string $b, ?int $g = null): void
     {
+        $la = strlen($a);
+        $lb = strlen($b);
+        $scanned = $g !== null;
+        $g ??= Export::commonPrefix($a, 0, $b, 0, min($la, $lb));
+        if ($g === $la && $la === $lb) {
+            return;
+        }
+        $charged = $this->found;
         if (!$this->found) {
             $this->found = true;
-            $this->site = $this->entry($this->d, $k, true, $a, true, $b);
+            $this->site = $this->entry($this->d, $k, true, $a, true, $b, ['at' => $g]);
         }
         $first = count($this->entries);
-        $extra = ['se' => $a, 'sa' => $b];
         $i = 1;
         $trimmed = false;
         try {
+            if ($charged) {
+                $this->budget -= ($scanned ? 0 : $g >> self::SCAN_SHIFT) + ($g >> self::COUNT_SHIFT);
+            }
+            $this->budget -= ($la - $g + $lb - $g) >> self::COUNT_SHIFT;
+            if ($this->budget < 0) {
+                $this->halt($k);
+            }
+            $before = substr_count($a, "\n", 0, $g);
+            $na = $before + substr_count($a, "\n", $g) + 1;
+            $nb = $before + substr_count($b, "\n", $g) + 1;
+            $extra = ['se' => $a, 'sa' => $b, 'na' => $na, 'nb' => $nb];
             $ma = $mb = PHP_INT_MAX;
-            if (($na = substr_count($a, "\n") + 1) !== ($nb = substr_count($b, "\n") + 1)) {
+            if ($na !== $nb) {
                 [$ma, $mb] = $this->lineSuffix($a, $b, $na, $nb, $k);
                 $extra['shift'] = [$ma, $mb];
             }
             $trimmed = true;
-            $start = self::lineStart($a, Export::commonPrefix($a, 0, $b, 0, min(strlen($a), strlen($b))));
-            $i = substr_count($a, "\n", 0, $start) + 1;
+            $start = self::lineStart($a, $g);
+            $i = $before + 1;
+            // 最初に違う行とその前に出す行の始まり(2つの文字列で同じ)。表示で探し直さない
+            $starts = [$i => $start];
             while ($i > min($ma, $mb) + 1) {
                 $start = self::lineStart($a, $start - 1);
                 $i--;
+                $starts[$i] = $start;
             }
             $base = [$i, $start];
             while ($base[0] > max(1, $i - self::CONTEXT)) {
                 $base = [$base[0] - 1, self::lineStart($a, $base[1] - 1)];
+                $starts[$base[0]] = $base[1];
             }
             $extra['base'] = $base;
+            $extra['starts'] = $starts;
             $oa = $ob = $start;
             $firstLine = $i;
             for (; ($oa !== null && $i <= $ma) || ($ob !== null && $i <= $mb); $i++) {
                 $lenA = $lenB = null;
                 if ($oa !== null && $i <= $ma) {
                     $p = strpos($a, "\n", $oa);
-                    $lenA = ($p === false ? strlen($a) : $p) - $oa;
+                    $lenA = ($p === false ? $la : $p) - $oa;
                 }
                 if ($ob !== null && $i <= $mb) {
                     $q = strpos($b, "\n", $ob);
-                    $lenB = ($q === false ? strlen($b) : $q) - $ob;
+                    $lenB = ($q === false ? $lb : $q) - $ob;
                 }
                 if ($i > $firstLine) {
                     $this->spend(null, $k);
-                    $this->budget -= max($lenA ?? 0, $lenB ?? 0) >> 16;
+                    $this->budget -= max($lenA ?? 0, $lenB ?? 0) >> self::SCAN_SHIFT;
                 }
-                if ($lenA === null || $lenA !== $lenB || Export::commonPrefix($a, $oa, $b, $ob, $lenA) !== $lenA) {
+                // 行の同じ部分の長さ。表示で使う。2つの文字列は `$g` バイトまで同じなので、同じ位置から始まる行の
+                // その部分は探さない
+                $c = null;
+                if ($lenA !== null && $lenB !== null) {
+                    $shorter = min($lenA, $lenB);
+                    $c = $oa === $ob && $oa + $shorter <= $g ? $shorter
+                        : ($oa === $ob && $oa <= $g ? $g - $oa : Export::commonPrefix($a, $oa, $b, $ob, $shorter));
+                }
+                if ($c === null || $lenA !== $lenB || $c !== $lenA) {
                     $this->record($k, $lenA !== null, $lenA === null ? null : [$oa, $lenA],
-                        $lenB !== null, $lenB === null ? null : [$ob, $lenB], ['line' => $i] + $extra);
+                        $lenB !== null, $lenB === null ? null : [$ob, $lenB], ['line' => $i, 'at' => $c] + $extra);
                 }
                 if ($lenA !== null) {
                     $oa = $p === false ? null : $p + 1;
@@ -754,9 +833,9 @@ final class Difference
             }
         } catch (DifferenceStop $stop) {
             if (!$trimmed) {
-                // 後ろの等しい行を取り除き切れなかった。文字列全体を1件の違いにする
+                // 行を数え切れないか、後ろの等しい行を取り除き切れなかった。文字列全体を1件の違いにする
                 if (!$this->full) {
-                    $this->record($k, true, $a, true, $b);
+                    $this->record($k, true, $a, true, $b, ['at' => $g]);
                 }
                 throw $stop;
             }
@@ -785,7 +864,7 @@ final class Difference
             $pa = strrpos($a, "\n", $ea - strlen($a) - 1);
             $pb = strrpos($b, "\n", $eb - strlen($b) - 1);
             $length = $ea - $pa - 1;
-            $this->budget -= $length >> 16;
+            $this->budget -= $length >> self::SCAN_SHIFT;
             if ($length !== $eb - $pb - 1 || Export::commonPrefix($a, $pa + 1, $b, $pb + 1, $length) !== $length) {
                 break;
             }

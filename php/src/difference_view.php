@@ -9,7 +9,7 @@ declare(strict_types=1);
 namespace Ptest\Internal;
 
 use function array_is_list, array_key_exists, array_keys, array_slice, count, is_array, is_int, is_object, is_string,
-    ksort, max, min, spl_object_id, str_repeat, str_starts_with, strlen, strpos, strrpos, substr, substr_count;
+    ksort, max, min, spl_object_id, str_repeat, str_starts_with, strlen, strpos, strrpos, substr;
 
 final class DifferenceView
 {
@@ -134,15 +134,16 @@ final class DifferenceView
 
     /**
      * 違う2つの値の文字列。切り詰めると同じ文字列になるもの(NAN、中身を出せない同じクラスのオブジェクトなど)
-     * には、違いが分かるように注記を添える。長い文字列は、最初に違うバイトの前後を出す。
+     * には、違いが分かるように注記を添える。長い文字列は、最初に違うバイト(`$common` は、違いを探したときに求めた
+     * 同じ部分の長さ)の前後を出す。
      *
      * @return array{string, string}
      */
-    private static function pair(mixed $expected, mixed $actual, ?int $max): array
+    private static function pair(mixed $expected, mixed $actual, ?int $max, ?int $common): array
     {
         if (is_string($expected) && is_string($actual)) {
-            $x = Export::differing($expected, $actual, $max);
-            $y = Export::differing($actual, $expected, $max);
+            $x = Export::differing($expected, $actual, $max, $common);
+            $y = Export::differing($actual, $expected, $max, $common);
         } else {
             $x = $max === null ? Export::value($expected) : Export::value($expected, $max);
             $y = $max === null ? Export::value($actual) : Export::value($actual, $max);
@@ -205,15 +206,15 @@ final class DifferenceView
                 $expected = $entry['hasE'] ? [$entry['se'], ...$entry['e']] : null;
                 $actual = $entry['hasA'] ? [$entry['sa'], ...$entry['a']] : null;
                 if ($expected !== null) {
-                    $row['expected'] = Export::lineLiteral(...[...$expected, $actual]);
+                    $row['expected'] = Export::lineLiteral(...[...$expected, $actual, $entry['at']]);
                 }
                 if ($actual !== null) {
-                    $row['actual'] = Export::lineLiteral(...[...$actual, $expected]);
+                    $row['actual'] = Export::lineLiteral(...[...$actual, $expected, $entry['at']]);
                 }
             } else {
                 $row['path'] = self::cut($entry['path'], self::LINE);
                 if ($entry['hasE'] && $entry['hasA']) {
-                    [$row['expected'], $row['actual']] = self::pair($entry['e'], $entry['a'], null);
+                    [$row['expected'], $row['actual']] = self::pair($entry['e'], $entry['a'], null, $entry['at'] ?? null);
                 } elseif ($entry['hasE']) {
                     $row['expected'] = Export::value($entry['e']);
                 } else {
@@ -579,7 +580,7 @@ final class DifferenceView
             }
             if ($entry['hasE'] && $entry['hasA']) {
                 // 行の長さの上限から字下げとキーの分を引いた長さで切り、違う所が後で切られないようにする
-                [$x, $y] = self::pair($entry['e'], $entry['a'], min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)));
+                [$x, $y] = self::pair($entry['e'], $entry['a'], min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)), $entry['at'] ?? null);
                 $E[] = $pad . $label . $x . $end;
                 $A[] = $pad . $label . $y . $end;
                 if (isset($entry['trimmed'])) {
@@ -646,8 +647,10 @@ final class DifferenceView
             $byLine[$entry['line']] = $entry;
         }
         $stopLine = $leaves[0]['stopLine'] ?? null;
-        $na = substr_count($se, "\n") + 1;
-        $nb = substr_count($sa, "\n") + 1;
+        // 行の数と、最初に違う行とその前の行の始まりは、違いを探したときに分かっている(数え直さない)
+        $na = $leaves[0]['na'];
+        $nb = $leaves[0]['nb'];
+        $starts = $leaves[0]['starts'];
         $n = max($na, $nb);
         $show = [];
         foreach ($byLine as $l => $_) {
@@ -661,8 +664,8 @@ final class DifferenceView
         if ($wrap) {
             $E[] = $A[] = $pad . $label . '<<<';
         }
-        // 側ごとの [行番号, 位置]。前にだけ進める
-        $cur = [$leaves[0]['base'], $leaves[0]['base']];
+        // 側ごとの [行番号, 位置, 行の終わり(分かっていれば)]。前にだけ進める
+        $cur = [[...$leaves[0]['base'], null], [...$leaves[0]['base'], null]];
         $prev = 0;
         foreach ($show as $l => $_) {
             if (self::full($E, $A)) {
@@ -673,11 +676,17 @@ final class DifferenceView
             }
             $prev = $l;
             [$ie, $ia] = self::aligned($l - 1, $na, $nb, $shift);
-            $le = $ie === null ? null : self::lineAt($se, $cur[0], $ie + 1);
-            $la = $ia === null ? null : self::lineAt($sa, $cur[1], $ia + 1);
-            $differs = isset($byLine[$l]);
-            $x = $le === null ? null : $linePad . Export::line($se, ...[...$le, $differs && $la !== null ? [$sa, ...$la] : null, $room]);
-            $y = $la === null ? null : $linePad . Export::line($sa, ...[...$la, $differs && $le !== null ? [$se, ...$le] : null, $room]);
+            $entry = $byLine[$l] ?? null;
+            // 違う行の位置は、違いを探したときに記録したもの
+            $le = $ie === null ? null : self::lineAt($se, $cur[0], $ie + 1, $starts,
+                $entry !== null && $entry['hasE'] && $ie + 1 === $l ? $entry['e'] : null);
+            $la = $ia === null ? null : self::lineAt($sa, $cur[1], $ia + 1, $starts,
+                $entry !== null && $entry['hasA'] && $ia + 1 === $l ? $entry['a'] : null);
+            $differs = $entry !== null;
+            // 違う行は、違いを探したときに求めた同じ部分の長さを使う
+            $common = $differs ? $entry['at'] : null;
+            $x = $le === null ? null : $linePad . Export::line($se, $le[0], $le[1], $differs && $la !== null ? [$sa, ...$la] : null, $room, $common);
+            $y = $la === null ? null : $linePad . Export::line($sa, $la[0], $la[1], $differs && $le !== null ? [$se, ...$le] : null, $room, $common);
             if ($x !== null && $x === $y && !$differs) {
                 $E[] = $A[] = $x;
                 continue;
@@ -698,22 +707,37 @@ final class DifferenceView
     }
 
     /**
-     * `$text` の `$number` 行目(1 から数える)の位置と長さ。`$cur` = [行番号, 位置] から前にだけ進める。
+     * `$text` の `$number` 行目(1 から数える)の位置と長さ。`$cur` = [行番号, 位置, 行の終わり(分かっていれば)] から
+     * 前にだけ進める。分かっている行の始まり(`$starts`、行番号 => 位置)と、この行の位置と長さ(`$known`)があれば、
+     * 使う(長い行を2度探さない)。
      *
-     * @param array{int, int} $cur
+     * @param array{int, int, int|null} $cur
+     * @param array<int, int> $starts
+     * @param array{int, int}|null $known
      * @return array{int, int}|null
      */
-    private static function lineAt(string $text, array &$cur, int $number): ?array
+    private static function lineAt(string $text, array &$cur, int $number, array $starts, ?array $known): ?array
     {
+        if ($known !== null) {
+            $cur = [$number, $known[0], $known[0] + $known[1]];
+            return $known;
+        }
         while ($cur[0] < $number) {
-            $p = strpos($text, "\n", $cur[1]);
-            if ($p === false) {
+            if (isset($starts[$cur[0] + 1])) {
+                $cur = [$cur[0] + 1, $starts[$cur[0] + 1], null];
+                continue;
+            }
+            $p = $cur[2] ?? strpos($text, "\n", $cur[1]);
+            if ($p === false || $p >= strlen($text)) {
                 return null;
             }
-            $cur = [$cur[0] + 1, $p + 1];
+            $cur = [$cur[0] + 1, $p + 1, null];
         }
-        $p = strpos($text, "\n", $cur[1]);
-        return [$cur[1], ($p === false ? strlen($text) : $p) - $cur[1]];
+        if ($cur[2] === null) {
+            $p = isset($starts[$number + 1]) ? $starts[$number + 1] - 1 : strpos($text, "\n", $cur[1]);
+            $cur[2] = $p === false ? strlen($text) : $p;
+        }
+        return [$cur[1], $cur[2] - $cur[1]];
     }
 
     /**

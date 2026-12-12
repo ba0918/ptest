@@ -8,7 +8,8 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
-use function chr, intdiv, is_string, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr, substr_count;
+use function chr, intdiv, is_string, max, min, ord, preg_match, sprintf, strlen, strspn, strtr, substr, substr_compare,
+    substr_count;
 
 final class Export
 {
@@ -198,24 +199,25 @@ final class Export
     /**
      * 違う2つの文字列の、`$value` の方。長さの上限を超えるときは、先頭だけを残すと違いが隠れることがあるので、
      * 最初に違うバイトの少し前から書く(`Export::start()`)。`$room` があれば、書いた後に `$room` バイトに切られても
-     * 最初に違うバイトが残るようにする。
+     * 最初に違うバイトが残るようにする。`$common` は、分かっていれば、2つの文字列の先頭から同じバイトの数
+     * (探し直さない)。
      */
-    public static function differing(string $value, string $other, ?int $room = null): string
+    public static function differing(string $value, string $other, ?int $room = null, ?int $common = null): string
     {
-        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other), $room, true);
+        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other), $room, true, $common);
         return self::literal($value, $from, self::MAX_STRING);
     }
 
     /**
      * 複数行の文字列の1行(`$text` の `$offset` バイト目から `$length` バイト)を、文字列リテラルにする。
      * `$other`(違う相手の行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。
-     * 行を取り出して写さずに書くので、長い行でも、使うメモリは長さの上限で決まる。
+     * 行を取り出して写さずに書くので、長い行でも、使うメモリは長さの上限で決まる。`$common` は `differing()` と同じ。
      *
      * @param array{string, int, int}|null $other
      */
-    public static function lineLiteral(string $text, int $offset, int $length, ?array $other): string
+    public static function lineLiteral(string $text, int $offset, int $length, ?array $other, ?int $common = null): string
     {
-        $from = $other === null ? 0 : self::start($text, $offset, $length, ...$other);
+        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], null, true, $common);
         return self::literal(substr($text, $offset + $from, min(self::MAX_STRING, $length - $from)), 0, null, $from, $length - $from);
     }
 
@@ -226,13 +228,13 @@ final class Export
      * 行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。相手の行をエスケープするときは、
      * この行もエスケープする。`\r` の2文字の行と CR を含む行が同じに見えないように。
      *
-     * `$room` は `differing()` と同じ。
+     * `$room` と `$common` は `differing()` と同じ。
      *
      * @param array{string, int, int}|null $other
      */
-    public static function line(string $text, int $offset, int $length, ?array $other = null, ?int $room = null): string
+    public static function line(string $text, int $offset, int $length, ?array $other = null, ?int $room = null, ?int $common = null): string
     {
-        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], $room, false);
+        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], $room, false, $common);
         $value = substr($text, $offset + $from, min(self::MAX_STRING, $length - $from));
         $plain = self::plain($value);
         if ($plain && $other !== null) {
@@ -247,11 +249,11 @@ final class Export
      * 違う2つの文字列(`$a` の `$offsetA` バイト目から `$lengthA` バイトと、`$b` の同じく)を書き始める位置。
      * 最初に違うバイトが長さの上限の内にあり、`$room` があれば先頭から書いて `$room` バイトの内に入るなら先頭から、
      * そうでなければその `LEAD` バイト前から。UTF-8 の文字の途中からにはしない(2つの文字列はそこまで同じなので、
-     * 同じ位置になる)。`$quoted` は、引用符で囲んで書くか。
+     * 同じ位置になる)。`$quoted` は、引用符で囲んで書くか。`$common` は `differing()` と同じ。
      */
-    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB, ?int $room = null, bool $quoted = true): int
+    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB, ?int $room, bool $quoted, ?int $common): int
     {
-        $common = self::commonPrefix($a, $offsetA, $b, $offsetB, min($lengthA, $lengthB));
+        $common ??= self::commonPrefix($a, $offsetA, $b, $offsetB, min($lengthA, $lengthB));
         if ($common < self::MAX_STRING
             && ($room === null || self::shownWithin(substr($a, $offsetA, min($common + 1, $lengthA)), $room, $quoted))) {
             return 0;
@@ -284,10 +286,10 @@ final class Export
         $done = 0;
         while ($done < $length) {
             $size = min(self::CHUNK, $length - $done);
-            $x = substr($a, $offsetA + $done, $size);
+            // 写すのは片方だけにし、もう片方は元の文字列の中で比べる(写す量が半分になる)
             $y = substr($b, $offsetB + $done, $size);
-            if ($x !== $y) {
-                return $done + strspn($x ^ $y, "\0");
+            if (substr_compare($a, $y, $offsetA + $done, $size) !== 0) {
+                return $done + strspn(substr($a, $offsetA + $done, $size) ^ $y, "\0");
             }
             $done += $size;
         }
