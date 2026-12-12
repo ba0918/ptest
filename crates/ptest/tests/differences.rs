@@ -482,7 +482,14 @@ fn multi_line_strings_are_compared_by_line() {
     );
     assert_eq!(
         diff_of(text_of(&text, "root")),
-        vec!["  one", "  two", "- three", "+ THREE", "  four", "  five"],
+        vec![
+            "  one",
+            "  two",
+            "- /* 3 行目 */ three",
+            "+ /* 3 行目 */ THREE",
+            "  four",
+            "  five"
+        ],
         "{text}"
     );
     assert_eq!(
@@ -492,8 +499,8 @@ fn multi_line_strings_are_compared_by_line() {
             "    'body' => <<<",
             "      one",
             "      two",
-            "-     three",
-            "+     THREE",
+            "-     /* 3 行目 */ three",
+            "+     /* 3 行目 */ THREE",
             "    >>>",
             "  ]",
         ],
@@ -504,6 +511,65 @@ fn multi_line_strings_are_compared_by_line() {
     assert_eq!(
         (&single["expected"], &single["actual"]),
         (&json!("'line1'"), &json!("'lineX'"))
+    );
+}
+
+#[test]
+fn differing_lines_of_a_long_multi_line_string_are_shown_with_their_line_numbers() {
+    let project = Project::with_tests(
+        "function text(int $changed, int $removed): string { $l = []; for ($i = 1; $i <= 300; $i++) { if ($i !== $removed) { $l[] = ($i * 7) . ($i === $changed ? ' NG' : ' ok'); } } return implode(\"\\n\", $l); }\n\
+         #[Test] function changed(): void { assert_eq(text(0, 0), text(265, 0)); }\n\
+         #[Test] function removed(): void { assert_eq(text(0, 0), text(0, 150)); }\n\
+         #[Test] function added(): void { assert_eq(text(0, 150), text(0, 0)); }\n",
+    );
+
+    let text = project.text();
+
+    assert_eq!(
+        diff_of(text_of(&text, "changed")),
+        vec![
+            "  ... (1 〜 261 行目は同じ)",
+            "  1834 ok",
+            "  1841 ok",
+            "  1848 ok",
+            "- /* 265 行目 */ 1855 ok",
+            "+ /* 265 行目 */ 1855 NG",
+            "  1862 ok",
+            "  1869 ok",
+            "  1876 ok",
+            "  ... (269 〜 300 行目は同じ)",
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        diff_of(text_of(&text, "removed")),
+        vec![
+            "  ... (1 〜 146 行目は同じ)",
+            "  1029 ok",
+            "  1036 ok",
+            "  1043 ok",
+            "- /* 150 行目 */ 1050 ok",
+            "  1057 ok",
+            "  1064 ok",
+            "  1071 ok",
+            "  ... (154 〜 300 行目は同じ。実際の側では 153 〜 299 行目)",
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        diff_of(text_of(&text, "added")),
+        vec![
+            "  ... (1 〜 146 行目は同じ)",
+            "  1029 ok",
+            "  1036 ok",
+            "  1043 ok",
+            "+ /* 150 行目 */ 1050 ok",
+            "  1057 ok",
+            "  1064 ok",
+            "  1071 ok",
+            "  ... (153 〜 299 行目は同じ。実際の側では 154 〜 300 行目)",
+        ],
+        "{text}"
     );
 }
 
@@ -545,7 +611,7 @@ fn control_characters_in_lines_are_escaped_in_the_text_output() {
         );
     }
     assert!(
-        changed_lines(text_of(&text, "crlf")).contains(&"- a\\r".to_owned()),
+        changed_lines(text_of(&text, "crlf")).contains(&"- /* 1 行目 */ a\\r".to_owned()),
         "{text}"
     );
 }

@@ -740,18 +740,21 @@ final class DifferenceView
             // `RENDER` の残りが無ければ短く書く
             $common = $differs ? $entry['at'] : null;
             $short = $differs ? !self::whole($entry) : self::$work <= 0;
-            $x = $le === null ? null : $linePad . Export::line($se, $le[0], $le[1], $differs && $la !== null ? [$sa, ...$la] : null, $room, $common, $short);
-            $y = $la === null ? null : $linePad . Export::line($sa, $la[0], $la[1], $differs && $le !== null ? [$se, ...$le] : null, $room, $common, $short);
-            self::$work -= ($x === null ? 0 : Export::literalWork($x)) + ($y === null ? 0 : Export::literalWork($y));
+            // 違う行には、それぞれの側の行番号を書く。その分を、行の長さの上限から引く
+            $numberE = $differs && $ie !== null ? self::lineNumber($ie + 1) : '';
+            $numberA = $differs && $ia !== null ? self::lineNumber($ia + 1) : '';
+            $x = $le === null ? null : Export::line($se, $le[0], $le[1], $differs && $la !== null ? [$sa, ...$la] : null, $room - strlen($numberE), $common, $short);
+            $y = $la === null ? null : Export::line($sa, $la[0], $la[1], $differs && $le !== null ? [$se, ...$le] : null, $room - strlen($numberA), $common, $short);
+            self::$work -= ($x === null ? 0 : Export::literalWork($linePad . $x)) + ($y === null ? 0 : Export::literalWork($linePad . $y));
             if ($x !== null && $x === $y && !$differs) {
-                $E[] = $A[] = $x;
+                $E[] = $A[] = $linePad . $x;
                 continue;
             }
             if ($x !== null) {
-                $E[] = $x;
+                $E[] = $linePad . $numberE . $x;
             }
             if ($y !== null) {
-                $A[] = $y;
+                $A[] = $linePad . $numberA . $y;
             }
         }
         if ($prev < $n) {
@@ -760,6 +763,15 @@ final class DifferenceView
         if ($wrap) {
             $E[] = $A[] = $pad . '>>>';
         }
+    }
+
+    /**
+     * 複数行の文字列の違う行の頭に書く、行番号(1 から数える。省いた行の行と同じ数え方)。行の中身は数字で始まる
+     * こともあるので、注記の形にして中身と分ける。
+     */
+    private static function lineNumber(int $number): string
+    {
+        return '/* ' . $number . ' 行目 */ ';
     }
 
     /**
