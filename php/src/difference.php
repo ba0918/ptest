@@ -783,7 +783,18 @@ final class Difference
             if ($this->budget < 0) {
                 $this->halt($k);
             }
-            $before = substr_count($a, "\n", 0, $g);
+            // 最初に違う行と、その前に出す CONTEXT 行の始まり(2つの文字列で同じ)を後ろから探し、それより前の改行だけを
+            // 数える(最初に違うバイトより前を、行を数える所と行の始まりを探す所で2度読まない)
+            $back = [self::lineStart($a, $g)];
+            while (count($back) <= self::CONTEXT && $back[count($back) - 1] > 0) {
+                $back[] = self::lineStart($a, $back[count($back) - 1] - 1);
+            }
+            $earliest = $back[count($back) - 1];
+            $before = ($earliest === 0 ? 0 : substr_count($a, "\n", 0, $earliest)) + count($back) - 1;
+            $known = [];
+            foreach ($back as $j => $offset) {
+                $known[$before + 1 - $j] = $offset;
+            }
             $na = $before + substr_count($a, "\n", $g) + 1;
             $nb = $before + substr_count($b, "\n", $g) + 1;
             $extra = ['se' => $a, 'sa' => $b, 'na' => $na, 'nb' => $nb];
@@ -793,19 +804,20 @@ final class Difference
                 $extra['shift'] = [$ma, $mb];
             }
             $trimmed = true;
-            $start = self::lineStart($a, $g);
             $i = $before + 1;
-            // 最初に違う行とその前に出す行の始まり(2つの文字列で同じ)。表示で探し直さない
+            $start = $known[$i];
+            // 最初に違う行とその前に出す行の始まり。表示で探し直さない
             $starts = [$i => $start];
             while ($i > min($ma, $mb) + 1) {
-                $start = self::lineStart($a, $start - 1);
                 $i--;
+                $start = $known[$i] ?? self::lineStart($a, $start - 1);
                 $starts[$i] = $start;
             }
             $base = [$i, $start];
             while ($base[0] > max(1, $i - self::CONTEXT)) {
-                $base = [$base[0] - 1, self::lineStart($a, $base[1] - 1)];
-                $starts[$base[0]] = $base[1];
+                $l = $base[0] - 1;
+                $base = [$l, $known[$l] ?? self::lineStart($a, $base[1] - 1)];
+                $starts[$l] = $base[1];
             }
             $extra['base'] = $base;
             $extra['starts'] = $starts;
