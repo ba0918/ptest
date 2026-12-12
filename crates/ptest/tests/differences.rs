@@ -733,3 +733,43 @@ fn a_differing_string_after_the_writing_limit_is_100_bytes_around_the_first_diff
         }
     }
 }
+
+#[test]
+fn arrays_shared_by_reference_and_recursive_arrays_show_each_side_in_every_place() {
+    let project = Project::with_tests(
+        "#[Test] function shared(): void {\n\
+             $x = ['v' => 1]; $y = ['v' => 2];\n\
+             assert_eq(['a' => &$x, 'b' => &$x], ['a' => &$y, 'b' => &$y]);\n\
+         }\n\
+         #[Test] function recursive(): void {\n\
+             $e = []; $e['self'] = &$e; $e['value'] = 1;\n\
+             $a = []; $a['self'] = &$a; $a['value'] = 2;\n\
+             assert_eq($e, $a);\n\
+         }\n",
+    );
+
+    let shared = project.failure("shared");
+    assert_eq!(
+        shared["differences"],
+        json!([
+            {"path": "['a']['v']", "expected": "1", "actual": "2"},
+            {"path": "['b']['v']", "expected": "1", "actual": "2"},
+        ]),
+        "{shared}"
+    );
+    let text = project.text();
+    let recursive = text_of(&text, "recursive");
+    let actual: Vec<String> = changed_lines(recursive)
+        .into_iter()
+        .filter(|l| l.starts_with("+ "))
+        .collect();
+    // 循環して同じ組に戻った所は比べないが、実際の値の側は実際の値で書く
+    assert!(
+        actual.iter().any(|l| l.contains("['self' => ") && l.contains("'value' => 2")),
+        "{recursive}"
+    );
+    assert!(
+        actual.iter().all(|l| !l.contains("'value' => 1")),
+        "{recursive}"
+    );
+}

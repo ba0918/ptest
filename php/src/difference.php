@@ -57,7 +57,8 @@ final class Difference
     /**
      * 配列の組の循環を疑う深さ。等しさの判定(`Equality` の PLAIN_DEPTH)と同じ。配列の循環は参照でしか作れない
      * ので、この深さで参照の要素を見つけたら、一番上から、両方の側で参照の要素になっている配列の組を覚えて
-     * たどり直し、同じ組に戻ったら、等しさの判定と同じく等しいと仮定してたどらない。初めから覚えないのは、要素
+     * たどり直し、たどっている途中の組(循環)か、違いの無かった組に戻ったら、等しさの判定と同じく等しいと仮定して
+     * たどらない。初めから覚えないのは、要素
      * ごとに `ReflectionReference` を引く手間を、循環の無いふつうの値にかけないため。途中から覚えると、循環を
      * 何周もした深い所で違いを示す。最初の違いを見つけた後は、たどる量に上限があるので、たどり直さずに、その所
      * から覚える。
@@ -119,6 +120,10 @@ final class Difference
     private array $cycles = [];
     /** 一番上から、配列の組の循環を調べながらたどっているか。 */
     private bool $tracking = false;
+    /** @var array<int, ?string> 段ごとの、`$cycles` に覚えた配列の組(覚えていなければ null) */
+    private array $pair = [];
+    /** 次に開く段の、`$cycles` に覚えた配列の組 */
+    private ?string $next = null;
     /** @var array<string, mixed>|null 最初に見つけた、等しくない組。何も記録せずにやめたときに、違いとして示す */
     private ?array $site = null;
     private DifferenceStop $stop;
@@ -226,11 +231,13 @@ final class Difference
                     }
                     $w = $a[$i];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
-                        if (is_array($v) && ($this->found || $this->tracking || $this->d >= self::CYCLE_DEPTH) && $this->revisits($e, $a, $i)) {
+                        if (is_array($v) && ($this->found || $this->tracking || $d >= self::CYCLE_DEPTH)
+                            && ($r = \ReflectionReference::fromArrayElement($e, $i)) !== null && $this->revisits($r, $a, $i, $i)) {
                             continue;
                         }
                         $p = 0;
                         if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
+                            $this->next = null;
                             continue;
                         }
                         $this->at = $i;
@@ -274,11 +281,13 @@ final class Difference
                     }
                     $w = $a[$k];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
-                        if (is_array($v) && ($this->found || $this->tracking || $this->d >= self::CYCLE_DEPTH) && $this->revisits($e, $a, $k)) {
+                        if (is_array($v) && ($this->found || $this->tracking || $d >= self::CYCLE_DEPTH)
+                            && ($r = \ReflectionReference::fromArrayElement($e, $k)) !== null && $this->revisits($r, $a, $k, $o - 1)) {
                             continue;
                         }
                         $p = 0;
                         if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
+                            $this->next = null;
                             continue;
                         }
                         $this->at = $o - 1;
@@ -324,11 +333,13 @@ final class Difference
                     }
                     $w = $a[$k];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
-                        if (is_array($v) && ($this->found || $this->tracking || $this->d >= self::CYCLE_DEPTH) && $this->revisits($e, $a, $k)) {
+                        if (is_array($v) && ($this->found || $this->tracking || $d >= self::CYCLE_DEPTH)
+                            && ($r = \ReflectionReference::fromArrayElement($e, $k)) !== null && $this->revisits($r, $a, $k, $o)) {
                             continue;
                         }
                         $p = 0;
                         if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
+                            $this->next = null;
                             continue;
                         }
                         $this->pos[$d] = $o + 1;
@@ -344,6 +355,10 @@ final class Difference
             }
             if ($this->miss[$d]) {
                 $this->finish($d);
+            }
+            if (($pair = $this->pair[$d]) !== null && count($this->entries) !== $this->tot[$d]) {
+                // 違いを含んだ組。参照で別の所から同じ組に来たら、そこでもたどって違いを示す
+                unset($this->cycles[$pair]);
             }
             if (count($this->entries) !== $this->tot[$d] && $d > 0 && $this->ord[$d] >= 0) {
                 // 違いを含んだ子。text 形式で、親の中のこの行を、同じ行として省かない
@@ -491,6 +506,8 @@ final class Difference
         $this->ce[$d] = $e;
         $this->ca[$d] = $a;
         $this->key[$d] = $k;
+        $this->pair[$d] = $this->next;
+        $this->next = null;
         $this->pos[$d] = 0;
         $this->keys[$d] = null;
         $this->id[$d] = ++$this->ids;
@@ -578,27 +595,29 @@ final class Difference
     }
 
     /**
-     * 両方の側で参照の要素になっている配列の組 `$e[$k]` と `$a[$k]` を、前にたどり始めたか。初めてなら覚えて
-     * false。たどり終えた組に戻ったときも true にする(前にたどったときに、違いがあれば記録してある)。
+     * 両方の側で参照の要素になっている配列の組 `$e[$k]` と `$a[$k]`(期待した値の側の参照が `$x`)を、たどらずに
+     * 等しいと仮定するか。たどっている途中の組(循環)と、たどり終えて違いの無かった組なら true。その行は、text
+     * 形式で、それぞれの側の値で書く(位置 `$o`)。初めての組なら覚えて false(たどり終えて違いがあれば、
+     * `loop()` が忘れる)。
      *
-     * @param array<array-key, mixed> $e
      * @param array<array-key, mixed> $a
      */
-    private function revisits(array $e, array $a, int|string $k): bool
+    private function revisits(\ReflectionReference $x, array $a, int|string $k, int $o): bool
     {
-        $x = \ReflectionReference::fromArrayElement($e, $k);
-        if ($x !== null && !$this->tracking && !$this->found) {
+        if (!$this->tracking && !$this->found) {
             throw new DifferenceRestart();
         }
-        $y = $x === null ? null : \ReflectionReference::fromArrayElement($a, $k);
+        $y = \ReflectionReference::fromArrayElement($a, $k);
         if ($y === null) {
             return false;
         }
         $pair = $x->getId() . ':' . $y->getId();
         if (isset($this->cycles[$pair])) {
+            $this->marks[($o << 32) | $this->id[$this->d]] = true;
             return true;
         }
         $this->cycles[$pair] = true;
+        $this->next = $pair;
         return false;
     }
 
