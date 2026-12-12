@@ -12,7 +12,7 @@ namespace Ptest\Internal;
 // 名前空間の中で呼ぶ関数を取り込み、コンパイルで命令にさせる。取り込まないと、1段ごとの呼び出しの手間
 // (Xdebug を読み込んだだけの状態でも大きい)で、深い値の時間が上限を超える
 use function array_is_list, array_key_exists, array_keys, count, intdiv, is_array, is_object, is_string, max, min,
-    spl_object_id, str_contains, strlen, strpos, strrpos, substr_count;
+    spl_object_id, str_contains, strlen, strpos, strrpos, strspn, substr, substr_compare, substr_count;
 
 /** 違いを探すのをやめるときに投げる。 */
 final class DifferenceStop extends \Exception
@@ -39,7 +39,7 @@ final class Difference
     public const BUDGET = 20_000;
     /** 文字列を `!==` で比べる手間の、1 を足すバイト数の桁(8 KiB)。 */
     private const STRING_SHIFT = 13;
-    /** 最初に違うバイトを探す(`Export::commonPrefix()`)手間の、1 を足すバイト数の桁(4 KiB)。 */
+    /** 最初に違うバイトを探す(`locate()` と `Export::commonPrefix()`)手間の、1 を足すバイト数の桁(4 KiB)。 */
     private const SCAN_SHIFT = 12;
     /** 行を数える(`substr_count()`)手間の、1 を足すバイト数の桁(16 KiB)。 */
     private const COUNT_SHIFT = 14;
@@ -49,6 +49,12 @@ final class Difference
      * 同じ)、探すと予算から引かない手間で全てのバイトを読む。
      */
     private const LONG = 65536;
+    /**
+     * 最初に違うバイトを探すときに、片方から写して比べるかたまりのバイト数(`locate()`)。700 MiB の組で測り、
+     * 32 KiB〜1 MiB では大きいほど速かった(1 MiB で `!==` の約 1.3 倍)。2 MiB 以上は、かたまりごとにメモリを
+     * OS から取って返すので、6 倍近く遅くなった。
+     */
+    private const LOCATE_CHUNK = 1 << 20;
     /** text 形式で、違う行の前後に出す行の数。 */
     public const CONTEXT = 3;
     /**
@@ -715,18 +721,49 @@ final class Difference
      */
     private function longStrings(int|string $k, string $v, string $w, int $length): void
     {
-        $at = Export::commonPrefix($v, 0, $w, 0, $length);
+        [$at, $line] = self::locate($v, $w, $length);
         $this->budget -= $at >> self::SCAN_SHIFT;
         if ($at !== $length) {
-            $this->leaf($k, $v, $w, $at);
+            $this->leaf($k, $v, $w, $at, $line);
         }
     }
 
     /**
-     * 入れ物でない値の違い。どちらも改行を含む文字列なら、行で対応付ける。文字列の組では、最初に違うバイトの位置
-     * (`$at`。呼ぶ側が探していなければ、ここで探す)を違いに記録し、表示で探し直さない。
+     * 2つの文字列の、先頭から同じバイトの数(最大 `$length`)と、その同じ部分の最後の改行の次の位置(改行が無ければ
+     * -1)。2つの文字列を1度だけ読む: `$b` を LOCATE_CHUNK バイトずつ写して `$a` の中と比べ、同じ部分の改行は、
+     * 写したかたまり(`$a` と同じバイト)の中で探す。
+     *
+     * @return array{int, int}
      */
-    private function leaf(int|string|null $k, mixed $v, mixed $w, ?int $at = null): void
+    private static function locate(string $a, string $b, int $length): array
+    {
+        $line = -1;
+        for ($done = 0; $done < $length; $done += $size) {
+            $size = min(self::LOCATE_CHUNK, $length - $done);
+            $y = substr($b, $done, $size);
+            if (substr_compare($a, $y, $done, $size) !== 0) {
+                $same = strspn(substr($a, $done, $size) ^ $y, "\0");
+                $p = $same === 0 ? false : strrpos($y, "\n", $same - 1 - $size);
+                return [$done + $same, $p === false ? $line : $done + $p + 1];
+            }
+            $p = strrpos($y, "\n");
+            if ($p !== false) {
+                $line = $done + $p + 1;
+            }
+        }
+        return [$length, $line];
+    }
+
+    /**
+     * 入れ物でない値の違い。どちらも改行を含む文字列なら、行で対応付ける。文字列の組では、最初に違うバイトの位置
+     * (`$at`)と、その前の最後の改行の次の位置(`$line`。無ければ -1)を違いに記録し、表示で探し直さない。呼ぶ側が
+     * 探していなければ、ここで探す。
+     *
+     * 長い文字列の組を読む回数: 呼ぶ側の `!==`(等しさの判定と同じ1回。最初の違いの後は `longStrings()` が代わりに
+     * 探す)、`locate()` の1回(改行も、その中で探す)、最初に違うバイトより前に改行が無ければ、その後ろの最初の改行
+     * まで(両方の側)。前に改行があれば、行で対応付ける(`lines()`)。
+     */
+    private function leaf(int|string|null $k, mixed $v, mixed $w, ?int $at = null, int $line = -1): void
     {
         if ($this->probe) {
             throw $this->unequal;
@@ -736,16 +773,15 @@ final class Difference
             return;
         }
         if ($at === null) {
-            $at = Export::commonPrefix($v, 0, $w, 0, min(strlen($v), strlen($w)));
+            [$at, $line] = self::locate($v, $w, min(strlen($v), strlen($w)));
             if ($this->found) {
                 $this->budget -= $at >> self::SCAN_SHIFT;
             }
         }
         // どちらも改行を含むか。最初に違うバイトより前は2つの文字列で同じなので、そこに改行があれば両方にある。
-        // その前の改行は後ろから探し、見つけた位置(最初に違うバイトを含む行の始まり)を `lines()` でも使う
-        $q = $at === 0 ? false : strrpos($v, "\n", $at - 1 - strlen($v));
-        if ($q !== false || (strpos($v, "\n", $at) !== false && strpos($w, "\n", $at) !== false)) {
-            $this->lines($k, $v, $w, $at, $q === false ? 0 : $q + 1);
+        // その前の最後の改行の次の位置(最初に違うバイトを含む行の始まり)を `lines()` でも使う
+        if ($line >= 0 || (strpos($v, "\n", $at) !== false && strpos($w, "\n", $at) !== false)) {
+            $this->lines($k, $v, $w, $at, $line >= 0 ? $line : 0);
             return;
         }
         $this->record($k, true, $v, true, $w, ['at' => $at]);
