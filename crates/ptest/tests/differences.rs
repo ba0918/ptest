@@ -233,8 +233,8 @@ fn the_81st_of_100_items_and_the_deepest_of_12_levels_are_shown_with_their_place
             "    77,",
             "    78,",
             "    79,",
-            "-   80,",
-            "+   'x',",
+            "-   80 => 80,",
+            "+   80 => 'x',",
             "    81,",
             "    82,",
             "    83,",
@@ -342,6 +342,88 @@ fn paths_up_to_2000_bytes_are_not_shortened() {
 }
 
 #[test]
+fn a_differing_item_deep_in_a_long_list_is_shown_with_its_index() {
+    let project = Project::with_tests(
+        "function records(bool $changed): array { $out = []; for ($i = 0; $i < 300; $i++) { $out[] = ['id' => 1000 + $i, 'name' => $i === 187 && $changed ? 'O\\'brien' : ($i === 187 ? 'O\\'Brien' : \"n{$i}\"), 'tags' => range(0, 9)]; } if ($changed) { $out[187]['tags'][7] = 70; } return $out; }\n\
+         #[Test] function records_changed(): void { assert_eq(records(false), records(true)); }\n",
+    );
+
+    let text = project.text();
+
+    let context = |i: u32| format!("    ['id' => {}, 'name' => 'n{i}', 'tags' => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]],", 1000 + i);
+    let mut expected = vec![
+        "  [".to_owned(),
+        "    ... ([0] 〜 [183] は同じ)".to_owned(),
+    ];
+    expected.extend((184..187).map(context));
+    expected.extend(
+        [
+            "    187 => [",
+            "      'id' => 1187,",
+            "-     'name' => 'O\\'Brien',",
+            "+     'name' => 'O\\'brien',",
+            "      'tags' => [",
+            "        ... ([0] 〜 [3] は同じ)",
+            "        4,",
+            "        5,",
+            "        6,",
+            "-       7 => 7,",
+            "+       7 => 70,",
+            "        8,",
+            "        9,",
+            "      ]",
+            "    ]",
+        ]
+        .map(str::to_owned),
+    );
+    expected.extend((188..191).map(context));
+    expected.extend(["    ... ([191] 〜 [299] は同じ)", "  ]"].map(str::to_owned));
+    assert_eq!(diff_of(text_of(&text, "records_changed")), expected, "{text}");
+}
+
+#[test]
+fn an_item_on_one_side_of_a_list_is_shown_with_its_index_on_that_side() {
+    let project = Project::with_tests(
+        "#[Test] function added(): void { assert_eq(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'], ['a', 'b', 'c', 'd', 'e', 'X', 'f', 'g', 'h']); }\n\
+         #[Test] function removed_and_changed(): void { assert_eq([[1], [2], [3], [4]], [[1], [20], [4]]); }\n",
+    );
+
+    let text = project.text();
+
+    assert_eq!(
+        diff_of(text_of(&text, "added")),
+        vec![
+            "  [",
+            "    ... ([0] 〜 [1] は同じ)",
+            "    'c',",
+            "    'd',",
+            "    'e',",
+            "+   5 => 'X',",
+            "    'f',",
+            "    'g',",
+            "    'h',",
+            "  ]",
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        diff_of(text_of(&text, "removed_and_changed")),
+        vec![
+            "  [",
+            "    [1],",
+            "    1 => [",
+            "-     0 => 2,",
+            "+     0 => 20,",
+            "    ]",
+            "-   2 => [3],",
+            "    [4],",
+            "  ]",
+        ],
+        "{text}"
+    );
+}
+
+#[test]
 fn an_item_missing_from_a_list_is_one_difference_without_the_actual_side() {
     let project = Project::with_tests(
         "function records(?int $skip): array { $out = []; for ($i = 0; $i < 1000; $i++) { if ($i !== $skip) { $out[] = ['id' => $i, 'name' => \"n{$i}\"]; } } return $out; }\n\
@@ -368,7 +450,7 @@ fn an_item_missing_from_a_list_is_one_difference_without_the_actual_side() {
             "    ['id' => 497, 'name' => 'n497'],",
             "    ['id' => 498, 'name' => 'n498'],",
             "    ['id' => 499, 'name' => 'n499'],",
-            "-   ['id' => 500, 'name' => 'n500'],",
+            "-   500 => ['id' => 500, 'name' => 'n500'],",
             "    ['id' => 501, 'name' => 'n501'],",
             "    ['id' => 502, 'name' => 'n502'],",
             "    ['id' => 503, 'name' => 'n503'],",
@@ -625,12 +707,22 @@ fn text_lines_stay_within_2000_bytes_with_the_indent_and_the_mark() {
     );
 }
 
-/// 差分の行のうち、印 `mark`(`"- "` か `"+ "`)の行に書いた値(字下げと、要素の区切りの `,` を除く)。
+/// 差分の行のうち、印 `mark`(`"- "` か `"+ "`)の行に書いた値(字下げと、リストの位置の `N => ` と、要素の
+/// 区切りの `,` を除く)。
 fn changed_values(part: &str, mark: &str) -> Vec<String> {
     changed_lines(part)
         .iter()
         .filter_map(|l| l.strip_prefix(mark))
-        .map(|l| l.trim_start().trim_end_matches(',').to_owned())
+        .map(|l| {
+            let l = l.trim_start();
+            let digits = l.len() - l.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let l = if digits > 0 {
+                l[digits..].strip_prefix(" => ").unwrap_or(l)
+            } else {
+                l
+            };
+            l.trim_end_matches(',').to_owned()
+        })
         .collect()
 }
 

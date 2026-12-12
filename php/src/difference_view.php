@@ -485,9 +485,9 @@ final class DifferenceView
     {
         $pad = str_repeat('  ', $indent);
         $isList = !$isProperties && array_is_list($cE) && array_is_list($cA);
-        $label = $isList
-            ? fn ($k) => ''
-            : ($isProperties ? fn ($k) => '->' . self::propertyName($k, $shadowed) . ' => ' : fn ($k) => self::keyText($k) . ' => ');
+        // リストの位置は、違う要素(開いた入れ物、違う行)にだけ書く。前後の要素の行は、両方の側で同じ1行にする
+        $label = $isProperties ? fn ($k) => '->' . self::propertyName($k, $shadowed) . ' => ' : fn ($k) => self::keyText($k) . ' => ';
+        $same = $isList ? fn ($k) => '' : $label;
         // 違いのある要素を位置ごとに: 期待した値の順、その後に実際の値の側にだけあるキー
         $focus = [];
         foreach ($kids as $kid) {
@@ -586,11 +586,12 @@ final class DifferenceView
             $hasA = $ka !== null && array_key_exists($ka, $cA);
             if ($hasE && $hasA && !isset($marked[$o])) {
                 // 比べて等しかった要素。中の map のキーの並び順が違っても、期待した値の側で書いた同じ行にする
-                $E[] = $A[] = $pad . $label($k) . self::cell($cE[$ke]) . ',';
+                $E[] = $A[] = $pad . $same($k) . self::cell($cE[$ke]) . ',';
                 continue;
             }
-            $x = $hasE ? $pad . $label($k) . self::cell($cE[$ke]) . ',' : null;
-            $y = $hasA ? $pad . $label($k) . self::cell($cA[$ka]) . ',' : null;
+            // 片方にしか無いか、違いを別の場所で示す要素。リストでは、それぞれの側の位置を書く
+            $x = $hasE ? $pad . $label($ke) . self::cell($cE[$ke]) . ',' : null;
+            $y = $hasA ? $pad . $label($ka) . self::cell($cA[$ka]) . ',' : null;
             if (isset($marked[$o]) && $x === $y) {
                 $y .= ' /* 違いを含む(別の場所で表示) */';
             }
