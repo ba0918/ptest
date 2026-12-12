@@ -68,7 +68,7 @@ const CASES = [
 const VARIANTS = [
     'mismatchedDense200', 'mismatchedDeep', 'mismatchedObjects', 'mismatchedStrings', 'mismatchedQuotes', 'longStrings8m', 'longStringsEarly',
     'longBinaryStrings', 'binaryNearStart', 'longMultiline', 'longLines', 'binaryLines', 'manyBinaryLines',
-    'walkStrings', 'firstPairHuge', 'firstLinesHuge', 'topMultilineHuge', 'topMultilineHugeLate', 'stacked', 'stackedWorst', 'quoteContext',
+    'walkStrings', 'firstPairHuge', 'firstPairHuge700', 'firstPairHugeNested', 'firstLinesHuge', 'topMultilineHuge', 'topMultilineHugeLate', 'stacked', 'stackedWorst', 'quoteContext',
     'sharedLongStrings', 'sharedLongStringsMap', 'sharedLongLines', 'sharedLongStringsAfter',
 ];
 
@@ -209,6 +209,12 @@ function variant(string $case, int $d): mixed
         case 'firstPairHuge':
             // 配列の中の1組の 300 MiB の文字列の、最後のバイトだけが違う
             return ['s' => str_repeat('a', 300 << 20) . ($d === 1 ? 'Y' : 'X')];
+        case 'firstPairHuge700':
+            // 配列の中の1組の 700 MiB の改行の無い文字列の、最後のバイトだけが違う
+            return ['s' => str_repeat('a', 700 << 20) . ($d === 1 ? 'Y' : 'X')];
+        case 'firstPairHugeNested':
+            // 要素が全てスカラーの子の配列の中の1組の 700 MiB の改行の無い文字列の、最後のバイトだけが違う
+            return ['x' => ['s' => str_repeat('a', 700 << 20) . ($d === 1 ? 'Y' : 'X')]];
         case 'firstLinesHuge':
             // 配列の中の1組の、100 MiB の行が 3 行の文字列の、最後のバイトだけが違う
             $line = str_repeat('a', 100 << 20);
