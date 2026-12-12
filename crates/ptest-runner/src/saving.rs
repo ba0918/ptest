@@ -158,12 +158,26 @@ impl<'a> Saving<'a> {
 
     fn write(&self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
         let mut saved = store::load(&self.dir, &changes.test_file);
-        if let Some(known) = self.known.get(&changes.test_file) {
-            let known: HashMap<&str, &KnownCases> = known
+        if !saved.tests.is_empty()
+            && let Some(known) = self.known.get(&changes.test_file)
+        {
+            let known: HashMap<&str, CurrentCases<'_>> = known
                 .iter()
-                .map(|test| (test.id.as_str(), &test.cases))
+                .map(|test| {
+                    let id = test.id.as_str();
+                    let cases = match &test.cases {
+                        KnownCases::None => CurrentCases::Single,
+                        KnownCases::Listed(labels) => CurrentCases::keys(labels),
+                        KnownCases::From if changes.wiped.contains(id) => CurrentCases::Removed,
+                        KnownCases::From => changes
+                            .labels
+                            .get(id)
+                            .map_or(CurrentCases::Unknown, |labels| CurrentCases::keys(labels)),
+                    };
+                    (id, cases)
+                })
                 .collect();
-            saved.tests.retain(|id, _| still_there(id, &known, changes));
+            saved.tests.retain(|id, _| still_there(id, &known));
         }
         // 表の位置を、保存してあった表の位置に付け替える(無いファイルは表に足す)
         let mut table: HashMap<PathBuf, u32> = saved
@@ -200,9 +214,20 @@ impl<'a> Saving<'a> {
     }
 }
 
-/// 前回保存したテスト `id` が、テストファイルの今のテスト関数(ID と組の形)`known` と、今回の分 `changes`
-/// から見て、まだあるか。
-fn still_there(id: &str, known: &HashMap<&str, &KnownCases>, changes: &Changes) -> bool {
+enum CurrentCases<'a> {
+    Single,
+    Keys(HashSet<&'a str>),
+    Unknown,
+    Removed,
+}
+
+impl<'a> CurrentCases<'a> {
+    fn keys(labels: &'a [String]) -> Self {
+        Self::Keys(labels.iter().map(String::as_str).collect())
+    }
+}
+
+fn still_there(id: &str, known: &HashMap<&str, CurrentCases<'_>>) -> bool {
     let (function, key) = match id.split_once('[') {
         Some((function, rest)) => match rest.strip_suffix(']') {
             Some(key) => (function, Some(key)),
@@ -213,16 +238,10 @@ fn still_there(id: &str, known: &HashMap<&str, &KnownCases>, changes: &Changes) 
     let Some(cases) = known.get(function) else {
         return false;
     };
-    match (*cases, key) {
-        (KnownCases::None, None) => true,
-        (KnownCases::Listed(labels), Some(key)) => labels.iter().any(|label| label == key),
-        (KnownCases::From, Some(key)) => {
-            !changes.wiped.contains(function)
-                && changes
-                    .labels
-                    .get(function)
-                    .is_none_or(|labels| labels.iter().any(|label| label == key))
-        }
-        _ => false,
+    match cases {
+        CurrentCases::Single => key.is_none(),
+        CurrentCases::Keys(labels) => key.is_some_and(|k| labels.contains(k)),
+        CurrentCases::Unknown => key.is_some(),
+        CurrentCases::Removed => false,
     }
 }
