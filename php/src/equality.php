@@ -14,9 +14,8 @@ final class EqualityTooDeep extends \Exception
 final class Equality
 {
     /**
-     * 配列の組を追跡せずにたどる深さの上限。配列の循環は参照でしか作れず、循環すれば必ずこの深さを超えるので、
-     * 超えたら最初から追跡してたどり直す。追跡は入れ子の配列ごとに `ReflectionReference` を引くので、循環の無い
-     * ふつうの値の比較が 1.2〜1.9 倍遅くなる。
+     * 深い配列で参照を見つけたら、最初から追跡してたどり直す。循環には必ず参照がある。
+     * 途中から追跡すると、循環へ戻る枝が複数あるときに同じ枝を何度もたどる。
      */
     private const PLAIN_DEPTH = 64;
 
@@ -24,10 +23,7 @@ final class Equality
     private array $arrays = [];
     /** @var array<string, int> 比較中の参照または「親の番号とキー」から配列の番号を引く。 */
     private array $paths = [];
-    /** 追跡せずにたどっているときの、配列の深さ。 */
-    private int $level = 0;
-    /** 配列の組を追跡せずにたどるか。 */
-    private bool $plain = true;
+    private bool $tracking = false;
 
     /**
      * @param array<string, true> $comparing 比べている途中のオブジェクトの組。循環して同じ組に戻ったら、
@@ -42,68 +38,108 @@ final class Equality
     public static function equals(mixed $expected, mixed $actual): bool
     {
         try {
-            return (new self())->compare($expected, $actual);
+            if (is_array($expected)) {
+                return is_array($actual) && (new self())->arraysEqual($expected, $actual, self::PLAIN_DEPTH);
+            }
+            return is_object($expected) ? (new self())->compare($expected, $actual) : $expected === $actual;
         } catch (EqualityTooDeep) {
             $tracked = new self();
-            $tracked->plain = false;
+            $tracked->tracking = true;
             return $tracked->compare($expected, $actual);
         }
     }
 
-    private function compare(mixed $a, mixed $b, ?int $left = null, ?int $right = null): bool
+    private function compare(mixed $a, mixed $b): bool
     {
         if (is_array($a)) {
-            if (!is_array($b) || count($a) !== count($b)) {
-                return false;
-            }
-            if ($this->plain) {
-                if (++$this->level > self::PLAIN_DEPTH) {
-                    throw new EqualityTooDeep();
-                }
-                foreach ($a as $key => $value) {
-                    if (!array_key_exists($key, $b) || !$this->compare($value, $b[$key])) {
-                        $this->level--;
-                        return false;
-                    }
-                }
-                $this->level--;
-                return true;
-            }
-            foreach ($a as $key => $value) {
-                if (!array_key_exists($key, $b)) {
-                    return false;
-                }
-                if (is_array($value) && is_array($b[$key])) {
-                    $depth = count($this->paths);
-                    $x = $this->arrayId($a, $key, $left);
-                    $y = $this->arrayId($b, $key, $right);
-                    $pair = $x !== null && $y !== null ? "$x:$y" : null;
-                    if ($pair !== null) {
-                        if (isset($this->arrays[$pair])) {
-                            continue;
-                        }
-                        $this->arrays[$pair] = true;
-                    }
-                    if (!$this->compare($value, $b[$key], $x, $y)) {
-                        return false;
-                    }
-                    if ($pair !== null) {
-                        unset($this->arrays[$pair]);
-                    }
-                    // 共有された部分配列を別の枝からたどるときに、前の枝の経路を残さない。
-                    while (count($this->paths) > $depth) {
-                        array_pop($this->paths);
-                    }
-                } elseif (!$this->compare($value, $b[$key])) {
-                    return false;
-                }
-            }
-            return true;
+            return is_array($b) && ($this->tracking
+                ? $this->trackedArrays($a, $b, null, null)
+                : $this->arraysEqual($a, $b, self::PLAIN_DEPTH));
         }
         if (is_object($a)) {
             return is_object($b) && $this->compareObjects($a, $b);
         }
         return $a === $b;
+    }
+
+    private function arraysEqual(array $a, array $b, int $remaining): bool
+    {
+        // 要素が1つなら、子を比べた後で戻る必要がない。
+        while (count($a) === 1 && count($b) === 1) {
+            $key = array_key_first($a);
+            if (!array_key_exists($key, $b)) {
+                return false;
+            }
+            if (--$remaining <= 0 && \ReflectionReference::fromArrayElement($a, $key) !== null) {
+                throw new EqualityTooDeep();
+            }
+            $a = $a[$key];
+            $b = $b[$key];
+            if (!is_array($a) || !is_array($b)) {
+                return $this->compare($a, $b);
+            }
+        }
+        if (count($a) !== count($b)) {
+            return false;
+        }
+        foreach ($a as $key => $value) {
+            if (!array_key_exists($key, $b)) {
+                return false;
+            }
+            $other = $b[$key];
+            // 配列同士の === はキーの順序も見てしまい、循環があると fatal error になる。
+            if (is_array($value)) {
+                if (!is_array($other)) {
+                    return false;
+                }
+                if ($remaining <= 1 && \ReflectionReference::fromArrayElement($a, $key) !== null) {
+                    throw new EqualityTooDeep();
+                }
+                if ($value === [] ? $other !== [] : !$this->arraysEqual($value, $other, $remaining - 1)) {
+                    return false;
+                }
+            } elseif ($value !== $other && !$this->compare($value, $other)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function trackedArrays(array $a, array $b, ?int $left, ?int $right): bool
+    {
+        if (count($a) !== count($b)) {
+            return false;
+        }
+        foreach ($a as $key => $value) {
+            if (!array_key_exists($key, $b)) {
+                return false;
+            }
+            if (is_array($value) && is_array($b[$key])) {
+                $depth = count($this->paths);
+                $x = $this->arrayId($a, $key, $left);
+                $y = $this->arrayId($b, $key, $right);
+                $pair = $x !== null && $y !== null ? "$x:$y" : null;
+                if ($pair !== null) {
+                    if (isset($this->arrays[$pair])) {
+                        continue;
+                    }
+                    $this->arrays[$pair] = true;
+                }
+                if (!$this->trackedArrays($value, $b[$key], $x, $y)) {
+                    return false;
+                }
+                if ($pair !== null) {
+                    unset($this->arrays[$pair]);
+                }
+                // 共有された部分配列を別の枝からたどるときに、前の枝の経路を残さない。
+                while (count($this->paths) > $depth) {
+                    array_pop($this->paths);
+                }
+            } elseif (!$this->compare($value, $b[$key])) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private function arrayId(array $parent, int|string $key, ?int $path): ?int

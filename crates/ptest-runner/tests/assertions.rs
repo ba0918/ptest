@@ -213,6 +213,25 @@ out(eq_results([[$a, $b]]));
 }
 
 #[test]
+fn long_singleton_chains_fit_in_memory_and_still_compare_keys_and_values() {
+    let result = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$value = 1;
+for ($i = 0; $i < 50000; ++$i) {
+    $value = [$value];
+}
+$a['self'] =& $a;
+$b['self'] =& $b;
+out(eq_results([[$value, $value], [$a, $b], [[1], ['x' => 1]], [[1], [true]]]));
+"#,
+    )
+    .line();
+    assert_eq!(result, serde_json::json!([true, true, false, false]));
+}
+
+#[test]
 fn arrays_deeper_than_the_untracked_depth_still_compare_every_level() {
     let results = php(
         "",
