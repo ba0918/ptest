@@ -624,3 +624,111 @@ fn text_lines_stay_within_2000_bytes_with_the_indent_and_the_mark() {
         "値を 1800 バイトで切った行がある: {longest}"
     );
 }
+
+/// 差分の行のうち、印 `mark`(`"- "` か `"+ "`)の行に書いた値(字下げと、要素の区切りの `,` を除く)。
+fn changed_values(part: &str, mark: &str) -> Vec<String> {
+    changed_lines(part)
+        .iter()
+        .filter_map(|l| l.strip_prefix(mark))
+        .map(|l| l.trim_start().trim_end_matches(',').to_owned())
+        .collect()
+}
+
+/// 失敗の表示に使う、`text` の先頭 300 文字。
+fn head(text: &str) -> String {
+    text.chars().take(300).collect()
+}
+
+/// 50 件のリストの、期待した値は数字の入れ子のリスト、実際の値は同じ中身のオブジェクト(クラスが違う)。
+const DENSE: &str = "function dense(bool $object): array { $row = array_fill(0, 50, range(1, 50)); $out = [];\n\
+     for ($i = 0; $i < 50; $i++) { $out[] = $object ? (object) [$i, $row] : [$i, $row]; } return $out; }\n";
+
+#[test]
+fn differing_values_after_the_writing_limit_are_written_short_in_the_same_form_in_jsonl_and_text() {
+    let project = Project::with_tests(&format!(
+        "{DENSE}#[Test] function heavy(): void {{ assert_eq(dense(false), dense(true)); }}\n"
+    ));
+
+    let failure = project.failure("heavy");
+    let text = project.text();
+
+    let differences = failure["differences"]
+        .as_array()
+        .expect("differences がある");
+    assert_eq!(differences.len(), 50, "{}", head(&failure.to_string()));
+    assert!(
+        differences[0]["expected"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("[0, [[1, 2, 3")),
+        "最初の違いは今の規則で書く: {}",
+        head(&differences[0].to_string())
+    );
+    let short = |d: &Value| d["expected"] == "[/* 2 件 */]";
+    assert!(
+        short(&differences[49]),
+        "{}",
+        head(&differences[49].to_string())
+    );
+    assert_eq!(
+        differences[49]["actual"],
+        "\\stdClass::__set_state([/* 省略 */])",
+        "{}",
+        head(&differences[49].to_string())
+    );
+    // どちらで書くかは違いごとに決め、text 形式でも同じにする
+    let part = text_of(&text, "heavy");
+    let expected = changed_values(part, "- ");
+    let actual = changed_values(part, "+ ");
+    assert_eq!((expected.len(), actual.len()), (50, 50), "{}", head(part));
+    for (i, difference) in differences.iter().enumerate() {
+        assert_eq!(
+            short(difference),
+            expected[i] == "[/* 2 件 */]",
+            "[{i}]: {} / {}",
+            head(&difference.to_string()),
+            head(&expected[i])
+        );
+        if short(difference) {
+            assert_eq!(difference["actual"], actual[i].as_str(), "[{i}]");
+        }
+    }
+}
+
+#[test]
+fn a_differing_string_after_the_writing_limit_is_100_bytes_around_the_first_differing_byte() {
+    let project = Project::with_tests(&format!(
+        "{DENSE}#[Test] function strings(): void {{ $e = array_slice(dense(false), 0, 5); $a = array_slice(dense(true), 0, 5);\n\
+         for ($i = 0; $i < 10; $i++) {{ $e[] = str_repeat('a', 3000) . 'X' . str_repeat('b', 3000); $a[] = str_repeat('a', 3000) . 'Y' . str_repeat('b', 3000); }}\n\
+         assert_eq($e, $a); }}\n"
+    ));
+
+    let failure = project.failure("strings");
+    let text = project.text();
+
+    let differences = failure["differences"]
+        .as_array()
+        .expect("differences がある");
+    assert_eq!(differences.len(), 15, "{}", head(&failure.to_string()));
+    let part = text_of(&text, "strings");
+    let expected = changed_values(part, "- ");
+    let actual = changed_values(part, "+ ");
+    // 引用符の中の部分(前後の注記を除く)
+    let quoted = |v: &str| -> String {
+        let from = v.find('\'').map_or(0, |p| p + 1);
+        let to = v.rfind('\'').unwrap_or(v.len());
+        v[from..to].to_owned()
+    };
+    // 5 件のクラスの違う重い値で上限を使い切った後の、10 件の文字列の違い
+    for (difference, (e, a)) in differences[5..]
+        .iter()
+        .zip(expected[5..].iter().zip(&actual[5..]))
+    {
+        for (side, written, mark) in [("expected", e, 'X'), ("actual", a, 'Y')] {
+            let value = difference[side].as_str().expect("値がある");
+            let string = quoted(value);
+            assert_eq!(string.len(), 100, "{}", head(value));
+            assert!(string.contains(mark), "最初に違うバイトが見える: {value}");
+            assert_eq!(written, value, "text 形式でも同じ書き方");
+        }
+    }
+}

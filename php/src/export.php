@@ -22,15 +22,21 @@ final class Export
     /** 長い文字列を途中から書くとき、最初に違うバイトの前に残すバイトの数。 */
     private const LEAD = 100;
     /** 全体の長さ(バイト)の上限。 */
-    private const MAX_TOTAL = 20000;
+    public const MAX_TOTAL = 20000;
     /**
      * `brief()` で、文字列を書く手間と、オブジェクトを開く手間。Xdebug と PCOV を読み込んだ状態で測った手間
      * (整数が約 0.3 µs、文字列が約 1 µs、オブジェクトを開くのが約 3.5 µs)の比から決めた。
      */
     private const WORK_STRING = 4;
     private const WORK_OBJECT = 8;
-    /** `brief()` の手間を使い切った後に書く、文字列の長さ(バイト)の上限。 */
+    /**
+     * `brief()` の手間を使い切った後に書く、文字列の長さ(バイト)の上限。違う2つの文字列を短く書くとき
+     * (`differing()` などの `$short`)も、この長さにし、最初に違うバイトの SPENT_LEAD バイト前から書く。
+     */
     private const SPENT_STRING = 100;
+    private const SPENT_LEAD = 40;
+    /** `measured()` の、書く手間を数えるだけで使い切らないための初めの値。 */
+    private const UNLIMITED = PHP_INT_MAX >> 1;
     /** 長い文字列の同じ部分を探すときに、一度に比べるバイトの数。 */
     private const CHUNK = 65536;
 
@@ -73,11 +79,11 @@ final class Export
     }
 
     /**
-     * `value()` と同じく書くが、手間を `$work` から引く。値1つを 1、文字列(キーも)を WORK_STRING、配列を 2、
+     * `value()` と同じく書くが、手間を `$work` から引く。値1つを 1、文字列(キーも)を `literalWork()`、配列を 2、
      * オブジェクトを開くのを 1 + WORK_OBJECT とプロパティ 64 個ごとに 1 と数える。`$work` を使い切った後の配列と
      * オブジェクトは、深さの上限の所と同じく、中を書かずに要素の数か省略だけを書き、文字列は SPENT_STRING バイト
-     * までを書く。値の違いの差分の、違いの無い行に入れるため(その行は行の数の上限まであり、1つずつ書くと、
-     * 時間が等しさの判定の手間によらなくなる)。
+     * までを書く。値の違いの差分の、違いの無い行と、書く手間の上限を使い切った後の違う値に入れるため(どちらも
+     * 1つの報告に数多くあり、1つずつ全てを書くと、時間が等しさの判定の手間によらなくなる)。
      */
     public static function brief(mixed $value, int $max, int &$work): string
     {
@@ -90,6 +96,32 @@ final class Export
             $work = $export->work;
         }
         return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+    }
+
+    /**
+     * `value()` と同じものを書き、その手間(`brief()` の数え方)を `$work` から引く。手間で書き方を変えない。
+     */
+    public static function measured(mixed $value, int &$work, int $max = self::MAX_TOTAL): string
+    {
+        $export = new self($max, self::UNLIMITED);
+        try {
+            $export->export($value, 0);
+        } catch (\Throwable $error) {
+            return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
+        } finally {
+            $work -= self::UNLIMITED - $export->work;
+        }
+        return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+    }
+
+    /**
+     * 書いた文字列リテラル1つの手間(`brief()` の数え方)。WORK_STRING に、128 バイトごとに 1 と、エスケープ 16 個
+     * ごとに 1 を足す。2000 バイトの文字列を書く時間を、Xdebug と PCOV を読み込んだ状態で測って決めた(引用符だけ
+     * 14 µs、UTF-8 として正しくないバイトだけ 55 µs、ASCII 3 µs。1 は約 0.3 µs)。
+     */
+    public static function literalWork(string $literal): int
+    {
+        return self::WORK_STRING + (strlen($literal) >> 7) + intdiv(substr_count($literal, '\\'), 16);
     }
 
     /** `brief()` の手間を使い切ったか。 */
@@ -153,13 +185,15 @@ final class Export
     }
 
     /**
-     * `brief()` で、書いた文字列リテラルの、UTF-8 として正しくないバイトのエスケープの手間を引く。その手間は、
-     * 文字列を1つ書く手間(WORK_STRING)の数十倍になることがある(正しくないバイトが 2000 続くと、約 25 倍)。
+     * `brief()` で、書いた文字列リテラルの、長さとエスケープの手間を引く(`literalWork()`。WORK_STRING は
+     * `export()` で引いてある)。その手間は、文字列を1つ書く手間の数十倍になることがある(UTF-8 として正しくない
+     * バイトが 2000 続くと、約 25 倍)。エスケープの `\x` だけを数えると、引用符だけの 2000 バイトの文字列
+     * (約 14 µs)を軽く数え、違いの無い行の手間が時間の上限を超えた。
      */
     private function charged(string $literal): string
     {
         if ($this->work !== null) {
-            $this->work -= intdiv(substr_count($literal, '\x'), 16);
+            $this->work -= self::literalWork($literal) - self::WORK_STRING;
         }
         return $literal;
     }
@@ -200,25 +234,27 @@ final class Export
      * 違う2つの文字列の、`$value` の方。長さの上限を超えるときは、先頭だけを残すと違いが隠れることがあるので、
      * 最初に違うバイトの少し前から書く(`Export::start()`)。`$room` があれば、書いた後に `$room` バイトに切られても
      * 最初に違うバイトが残るようにする。`$common` は、分かっていれば、2つの文字列の先頭から同じバイトの数
-     * (探し直さない)。
+     * (探し直さない)。`$short` なら、最初に違うバイトを含む SPENT_STRING バイトだけを書く。
      */
-    public static function differing(string $value, string $other, ?int $room = null, ?int $common = null): string
+    public static function differing(string $value, string $other, ?int $room = null, ?int $common = null, bool $short = false): string
     {
-        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other), $room, true, $common);
-        return self::literal($value, $from, self::MAX_STRING);
+        $from = self::start($value, 0, strlen($value), $other, 0, strlen($other), $room, true, $common, $short);
+        return self::literal($value, $from, $short ? self::SPENT_STRING : self::MAX_STRING);
     }
 
     /**
      * 複数行の文字列の1行(`$text` の `$offset` バイト目から `$length` バイト)を、文字列リテラルにする。
      * `$other`(違う相手の行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。
-     * 行を取り出して写さずに書くので、長い行でも、使うメモリは長さの上限で決まる。`$common` は `differing()` と同じ。
+     * 行を取り出して写さずに書くので、長い行でも、使うメモリは長さの上限で決まる。`$common` と `$short` は
+     * `differing()` と同じ。
      *
      * @param array{string, int, int}|null $other
      */
-    public static function lineLiteral(string $text, int $offset, int $length, ?array $other, ?int $common = null): string
+    public static function lineLiteral(string $text, int $offset, int $length, ?array $other, ?int $common = null, bool $short = false): string
     {
-        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], null, true, $common);
-        return self::literal(substr($text, $offset + $from, min(self::MAX_STRING, $length - $from)), 0, null, $from, $length - $from);
+        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], null, true, $common, $short);
+        $max = $short ? self::SPENT_STRING : self::MAX_STRING;
+        return self::literal(substr($text, $offset + $from, min($max, $length - $from)), 0, null, $from, $length - $from);
     }
 
     /**
@@ -228,18 +264,20 @@ final class Export
      * 行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。相手の行をエスケープするときは、
      * この行もエスケープする。`\r` の2文字の行と CR を含む行が同じに見えないように。
      *
-     * `$room` と `$common` は `differing()` と同じ。
+     * `$room`、`$common`、`$short` は `differing()` と同じ(`$other` が無ければ、`$short` は先頭の SPENT_STRING
+     * バイトだけを書く)。
      *
      * @param array{string, int, int}|null $other
      */
-    public static function line(string $text, int $offset, int $length, ?array $other = null, ?int $room = null, ?int $common = null): string
+    public static function line(string $text, int $offset, int $length, ?array $other = null, ?int $room = null, ?int $common = null, bool $short = false): string
     {
-        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], $room, false, $common);
-        $value = substr($text, $offset + $from, min(self::MAX_STRING, $length - $from));
+        $from = $other === null ? 0 : self::start($text, $offset, $length, $other[0], $other[1], $other[2], $room, false, $common, $short);
+        $max = $short ? self::SPENT_STRING : self::MAX_STRING;
+        $value = substr($text, $offset + $from, min($max, $length - $from));
         $plain = self::plain($value);
         if ($plain && $other !== null) {
             [$otherText, $otherOffset, $otherLength] = $other;
-            $plain = self::plain(substr($otherText, $otherOffset + $from, max(0, min(self::MAX_STRING, $otherLength - $from))));
+            $plain = self::plain(substr($otherText, $otherOffset + $from, max(0, min($max, $otherLength - $from))));
         }
         [$prefix, $suffix] = self::notes($from, $length - $from - strlen($value));
         return $prefix . ($plain ? $value : self::escape($value, false)) . $suffix;
@@ -249,16 +287,17 @@ final class Export
      * 違う2つの文字列(`$a` の `$offsetA` バイト目から `$lengthA` バイトと、`$b` の同じく)を書き始める位置。
      * 最初に違うバイトが長さの上限の内にあり、`$room` があれば先頭から書いて `$room` バイトの内に入るなら先頭から、
      * そうでなければその `LEAD` バイト前から。UTF-8 の文字の途中からにはしない(2つの文字列はそこまで同じなので、
-     * 同じ位置になる)。`$quoted` は、引用符で囲んで書くか。`$common` は `differing()` と同じ。
+     * 同じ位置になる)。`$quoted` は、引用符で囲んで書くか。`$common` と `$short` は `differing()` と同じ(`$short`
+     * なら、長さの上限は SPENT_STRING、前に残すのは SPENT_LEAD バイト)。
      */
-    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB, ?int $room, bool $quoted, ?int $common): int
+    private static function start(string $a, int $offsetA, int $lengthA, string $b, int $offsetB, int $lengthB, ?int $room, bool $quoted, ?int $common, bool $short): int
     {
         $common ??= self::commonPrefix($a, $offsetA, $b, $offsetB, min($lengthA, $lengthB));
-        if ($common < self::MAX_STRING
+        if ($common < ($short ? self::SPENT_STRING : self::MAX_STRING)
             && ($room === null || self::shownWithin(substr($a, $offsetA, min($common + 1, $lengthA)), $room, $quoted))) {
             return 0;
         }
-        $from = max(0, $common - self::LEAD);
+        $from = max(0, $common - ($short ? self::SPENT_LEAD : self::LEAD));
         // UTF-8 の文字の先頭は、続きのバイトの 3 つ前までにある。それより前に無ければ、正しい UTF-8 ではないので、
         // そこから書く(正しくないバイトが続く長い文字列で、先頭まで戻らないように)
         for ($back = 0; $back < 3 && $from > 0 && (ord($a[$offsetA + $from]) & 0xC0) === 0x80; $back++) {

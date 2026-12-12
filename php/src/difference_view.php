@@ -22,11 +22,14 @@ final class DifferenceView
     /** 場所と行の頭に書くキーとプロパティの名前の長さ(バイト)の上限。 */
     public const KEY = 300;
     /**
-     * text 形式の、違いの無い要素の行(違う行の前後の行)に値を書く手間の上限(`Export::brief()` の数え方)。
-     * その行は行の数の上限まであり、値ごとに 1800 バイトまで書くと、時間が等しさの判定の手間によらなくなる。
-     * 使い切った後は、配列とオブジェクトの中を書かない。
+     * 1つの報告で値を書く手間の上限(`Export::brief()` の数え方)。違う値そのもの(JSONL の `expected` と `actual`、
+     * text 形式の違う行の値)と、text 形式の違いの無い要素の行(違う行の前後の行)が、JSONL と text 形式を通して
+     * 1つを共有する(別々に持つと、違いを探す手間と合わせて時間の上限を超えた)。違う値は、違いの順に、残りが
+     * あるうちは今と同じ規則で書き、使い切った後の違いは短く書く(配列は件数、オブジェクトは省略、文字列は最初に
+     * 違うバイトを含む 100 バイト)。どちらで書くかは違いごとに1度だけ決め、両方の形式で同じにする。違いの無い
+     * 要素の行は、使い切った後は配列とオブジェクトの中を書かず、文字列を 100 バイトで切る。
      */
-    public const WORK = 10_000;
+    public const RENDER = 10_000;
     /** text 形式の行の頭に、本体が付ける字下げ(3 文字)と印(`- `、`+ `、`  `)の長さ。 */
     private const MARK = 5;
 
@@ -34,8 +37,10 @@ final class DifferenceView
     private static array $marked = [];
     /** @var array<int, array{object, string}> text 形式の行を作る間に書いたオブジェクト(`cell()`)。番号が使い回されないよう、オブジェクトも持つ */
     private static array $cells = [];
-    /** text 形式の、違いの無い要素の行に値を書く手間の残り(`WORK`)。 */
+    /** 書いている間の、値を書く手間の残り(`RENDER`)。書き終えたら `Difference::$render` に戻す。 */
     private static int $work = 0;
+    /** 書いている報告の違い(違いごとに決めた書き方を持つ)。 */
+    private static ?Difference $current = null;
     /** @var array<string, array<string, list<string>>> クラス => そのクラスと親の private プロパティ(`privates()`) */
     private static array $privates = [];
 
@@ -117,7 +122,7 @@ final class DifferenceView
     }
 
     /**
-     * text 形式の、違いの無い要素の行に入れる値。書く手間を `WORK` から引く。オブジェクトは、同じインスタンスを
+     * text 形式の、違いの無い要素の行に入れる値。書く手間を `RENDER` の残りから引く。オブジェクトは、同じインスタンスを
      * 1度だけ書く(同じインスタンスを並べたリストの前後の行で、行の数だけ書き直さないように)。
      */
     private static function cell(mixed $value): string
@@ -133,20 +138,50 @@ final class DifferenceView
     }
 
     /**
-     * 違う2つの値の文字列。切り詰めると同じ文字列になるもの(NAN、中身を出せない同じクラスのオブジェクトなど)
-     * には、違いが分かるように注記を添える。長い文字列は、最初に違うバイト(`$common` は、違いを探したときに求めた
-     * 同じ部分の長さ)の前後を出す。
+     * 違い `$entry` の値の全体を書くか(そうでなければ短く書く)。違いごとに1度だけ、そのときの `RENDER` の残りで
+     * 決め、JSONL と text 形式で同じにする。
      *
+     * @param array<string, mixed> $entry
+     */
+    private static function whole(array $entry): bool
+    {
+        return self::$current === null || (self::$current->whole[$entry['n']] ??= self::$work > 0);
+    }
+
+    /**
+     * 片方にしか無い違いの値か、文字列でない違う値。全体を書くなら(`whole()`)今と同じく書いてその手間を引き、
+     * そうでなければ短く書く。
+     *
+     * @param array<string, mixed> $entry
+     */
+    private static function single(array $entry, mixed $value, int $max = Export::MAX_TOTAL): string
+    {
+        if (self::whole($entry)) {
+            return Export::measured($value, self::$work, $max);
+        }
+        $spent = 0;
+        return Export::brief($value, $max, $spent);
+    }
+
+    /**
+     * 違い `$entry` の2つの値の文字列。切り詰めると同じ文字列になるもの(NAN、中身を出せない同じクラスの
+     * オブジェクトなど)には、違いが分かるように注記を添える。長い文字列は、最初に違うバイトの前後を出す。
+     *
+     * @param array<string, mixed> $entry
      * @return array{string, string}
      */
-    private static function pair(mixed $expected, mixed $actual, ?int $max, ?int $common): array
+    private static function pair(array $entry, ?int $max): array
     {
+        $expected = $entry['e'];
+        $actual = $entry['a'];
         if (is_string($expected) && is_string($actual)) {
-            $x = Export::differing($expected, $actual, $max, $common);
-            $y = Export::differing($actual, $expected, $max, $common);
+            $short = !self::whole($entry);
+            $x = Export::differing($expected, $actual, $max, $entry['at'] ?? null, $short);
+            $y = Export::differing($actual, $expected, $max, $entry['at'] ?? null, $short);
+            self::$work -= Export::literalWork($x) + Export::literalWork($y);
         } else {
-            $x = $max === null ? Export::value($expected) : Export::value($expected, $max);
-            $y = $max === null ? Export::value($actual) : Export::value($actual, $max);
+            $x = self::single($entry, $expected, $max ?? Export::MAX_TOTAL);
+            $y = self::single($entry, $actual, $max ?? Export::MAX_TOTAL);
         }
         if ($max !== null) {
             $x = self::cut($x, $max);
@@ -183,10 +218,14 @@ final class DifferenceView
     public static function entries(Difference $difference): array
     {
         Export::remember();
+        self::$current = $difference;
+        self::$work = $difference->render;
         try {
             return self::rows($difference);
         } finally {
             Export::forget();
+            $difference->render = self::$work;
+            self::$current = null;
         }
     }
 
@@ -205,20 +244,21 @@ final class DifferenceView
                 $row['line'] = $entry['line'];
                 $expected = $entry['hasE'] ? [$entry['se'], ...$entry['e']] : null;
                 $actual = $entry['hasA'] ? [$entry['sa'], ...$entry['a']] : null;
-                if ($expected !== null) {
-                    $row['expected'] = Export::lineLiteral(...[...$expected, $actual, $entry['at']]);
-                }
-                if ($actual !== null) {
-                    $row['actual'] = Export::lineLiteral(...[...$actual, $expected, $entry['at']]);
+                $short = !self::whole($entry);
+                foreach (['expected' => [$expected, $actual], 'actual' => [$actual, $expected]] as $side => [$line, $other]) {
+                    if ($line !== null) {
+                        $row[$side] = Export::lineLiteral($line[0], $line[1], $line[2], $other, $entry['at'] ?? null, $short);
+                        self::$work -= Export::literalWork($row[$side]);
+                    }
                 }
             } else {
                 $row['path'] = self::cut($entry['path'], self::LINE);
                 if ($entry['hasE'] && $entry['hasA']) {
-                    [$row['expected'], $row['actual']] = self::pair($entry['e'], $entry['a'], null, $entry['at'] ?? null);
+                    [$row['expected'], $row['actual']] = self::pair($entry, null);
                 } elseif ($entry['hasE']) {
-                    $row['expected'] = Export::value($entry['e']);
+                    $row['expected'] = self::single($entry, $entry['e']);
                 } else {
-                    $row['actual'] = Export::value($entry['a']);
+                    $row['actual'] = self::single($entry, $entry['a']);
                 }
             }
             $rows[] = $row;
@@ -236,12 +276,15 @@ final class DifferenceView
     public static function lines(Difference $difference): array
     {
         Export::remember();
-        self::$work = self::WORK;
+        self::$current = $difference;
+        self::$work = $difference->render;
         try {
             return self::text($difference);
         } finally {
             Export::forget();
             self::$cells = [];
+            $difference->render = self::$work;
+            self::$current = null;
         }
     }
 
@@ -580,16 +623,16 @@ final class DifferenceView
             }
             if ($entry['hasE'] && $entry['hasA']) {
                 // 行の長さの上限から字下げとキーの分を引いた長さで切り、違う所が後で切られないようにする
-                [$x, $y] = self::pair($entry['e'], $entry['a'], min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)), $entry['at'] ?? null);
+                [$x, $y] = self::pair($entry, min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)));
                 $E[] = $pad . $label . $x . $end;
                 $A[] = $pad . $label . $y . $end;
                 if (isset($entry['trimmed'])) {
                     self::trimmed($entry['trimmed'], $E, $A, $pad);
                 }
             } elseif ($entry['hasE']) {
-                $E[] = $pad . $label . self::cut(Export::value($entry['e'], self::CELL), self::CELL) . $end;
+                $E[] = $pad . $label . self::cut(self::single($entry, $entry['e'], self::CELL), self::CELL) . $end;
             } else {
-                $A[] = $pad . $label . self::cut(Export::value($entry['a'], self::CELL), self::CELL) . $end;
+                $A[] = $pad . $label . self::cut(self::single($entry, $entry['a'], self::CELL), self::CELL) . $end;
             }
         }
     }
@@ -683,10 +726,13 @@ final class DifferenceView
             $la = $ia === null ? null : self::lineAt($sa, $cur[1], $ia + 1, $starts,
                 $entry !== null && $entry['hasA'] && $ia + 1 === $l ? $entry['a'] : null);
             $differs = $entry !== null;
-            // 違う行は、違いを探したときに求めた同じ部分の長さを使う
+            // 違う行は、違いを探したときに求めた同じ部分の長さを使い、違いごとに決めた書き方で書く。違いの無い行は、
+            // `RENDER` の残りが無ければ短く書く
             $common = $differs ? $entry['at'] : null;
-            $x = $le === null ? null : $linePad . Export::line($se, $le[0], $le[1], $differs && $la !== null ? [$sa, ...$la] : null, $room, $common);
-            $y = $la === null ? null : $linePad . Export::line($sa, $la[0], $la[1], $differs && $le !== null ? [$se, ...$le] : null, $room, $common);
+            $short = $differs ? !self::whole($entry) : self::$work <= 0;
+            $x = $le === null ? null : $linePad . Export::line($se, $le[0], $le[1], $differs && $la !== null ? [$sa, ...$la] : null, $room, $common, $short);
+            $y = $la === null ? null : $linePad . Export::line($sa, $la[0], $la[1], $differs && $le !== null ? [$se, ...$le] : null, $room, $common, $short);
+            self::$work -= ($x === null ? 0 : Export::literalWork($x)) + ($y === null ? 0 : Export::literalWork($y));
             if ($x !== null && $x === $y && !$differs) {
                 $E[] = $A[] = $x;
                 continue;

@@ -67,6 +67,10 @@ final class Difference
     public array $extrasLeft = [];
     /** @var array<int, true> 違いを含んだ子の (位置 << 32 | 親の番号) */
     public array $marks = [];
+    /** 違う値を書く手間の残り(`DifferenceView::RENDER`)。JSONL と text 形式で共有する。 */
+    public int $render = DifferenceView::RENDER;
+    /** @var array<int, bool> 違いの番号(`entries` の添え字。違いの `n`)=> その値の全体を書くか */
+    public array $whole = [];
 
     /** 最初の違いを見つけたか。見つけた後は、比べる値ごとに予算を使う。 */
     private bool $found;
@@ -157,6 +161,10 @@ final class Difference
         if ($difference->entries === [] && $difference->site !== null) {
             // 何も記録せずにやめた。最初に見つけた等しくない組を、そのまま違いとして示す
             $difference->entries[] = $difference->site;
+        }
+        // 違いごとに、値の全体を書くか短く書くかを決めるための番号
+        foreach ($difference->entries as $n => $_) {
+            $difference->entries[$n]['n'] = $n;
         }
         $difference->ce = $difference->ca = $difference->keys = $difference->sg = $difference->sgId = $difference->tg
             = $difference->tgId = $difference->shadowed = [];
