@@ -6,6 +6,9 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
+// 名前空間の中で同じ名前の関数を探さず、count や is_array を専用の命令にする(速く、呼び出しの枠も小さい)
+use function array_key_exists, array_key_first, array_pop, count, is_array, is_object, spl_object_id;
+
 /** 追跡せずにたどった配列が、循環を疑う深さに達した(`Equality`)。 */
 final class EqualityTooDeep extends \Exception
 {
@@ -64,23 +67,14 @@ final class Equality
 
     private function arraysEqual(array $a, array $b, int $remaining): bool
     {
-        // 要素が1つなら、子を比べた後で戻る必要がない。
-        while (count($a) === 1 && count($b) === 1) {
-            $key = array_key_first($a);
-            if (!array_key_exists($key, $b)) {
-                return false;
-            }
-            if (--$remaining <= 0 && \ReflectionReference::fromArrayElement($a, $key) !== null) {
-                throw new EqualityTooDeep();
-            }
-            $a = $a[$key];
-            $b = $b[$key];
-            if (!is_array($a) || !is_array($b)) {
-                return $this->compare($a, $b);
-            }
-        }
-        if (count($a) !== count($b)) {
+        // 入れ子の段ごとに再帰するので、opcache の無い CLI で呼び出しの枠が大きくならないよう、式を少なく
+        // 保つ(式ごとの一時的な値の置き場が枠に積まれる)
+        $count = count($a);
+        if ($count !== count($b)) {
             return false;
+        }
+        if ($count === 1) {
+            return $this->chainEqual($a, $b, $remaining);
         }
         foreach ($a as $key => $value) {
             if (!array_key_exists($key, $b)) {
@@ -92,19 +86,50 @@ final class Equality
                 if (!is_array($other)) {
                     return false;
                 }
-                if ($remaining <= 1 && \ReflectionReference::fromArrayElement($a, $key) !== null) {
-                    throw new EqualityTooDeep();
+                if ($remaining <= 1) {
+                    self::checkReference($a, $key);
                 }
                 if ($value === [] ? $other !== [] : !$this->arraysEqual($value, $other, $remaining - 1)) {
                     return false;
                 }
-            } elseif ($value !== $other && !(is_object($value)
-                ? is_object($other) && $this->compareObjects($value, $other)
-                : $this->compare($value, $other))) {
+            } elseif ($value !== $other && (!is_object($value) || !is_object($other) || !$this->compareObjects($value, $other))) {
+                // 配列でもオブジェクトでもない値は、=== で比べ終わっている
                 return false;
             }
         }
         return true;
+    }
+
+    /** 循環を疑う深さで、参照の要素を見つけたら、追跡してたどり直す。 */
+    private static function checkReference(array $a, int|string $key): void
+    {
+        if (\ReflectionReference::fromArrayElement($a, $key) !== null) {
+            throw new EqualityTooDeep();
+        }
+    }
+
+    /**
+     * 要素が1つの配列の組。`arraysEqual()` から分けて、入れ子の段ごとに再帰する `arraysEqual()` の呼び出しの
+     * 枠を小さく保つ(opcache の無い CLI では、式ごとの一時的な値の置き場が枠に積まれる)。
+     */
+    private function chainEqual(array $a, array $b, int $remaining): bool
+    {
+        // 要素が1つなら、子を比べた後で戻る必要がない。
+        while (count($a) === 1 && count($b) === 1) {
+            $key = array_key_first($a);
+            if (!array_key_exists($key, $b)) {
+                return false;
+            }
+            if (--$remaining <= 0) {
+                self::checkReference($a, $key);
+            }
+            $a = $a[$key];
+            $b = $b[$key];
+            if (!is_array($a) || !is_array($b)) {
+                return $this->compare($a, $b);
+            }
+        }
+        return $this->arraysEqual($a, $b, $remaining);
     }
 
     private function trackedArrays(array $a, array $b, ?int $left, ?int $right): bool
