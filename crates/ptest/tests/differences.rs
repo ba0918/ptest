@@ -698,7 +698,7 @@ fn differing_values_after_the_writing_limit_are_written_short_in_the_same_form_i
 fn a_differing_string_after_the_writing_limit_is_100_bytes_around_the_first_differing_byte() {
     let project = Project::with_tests(&format!(
         "{DENSE}#[Test] function strings(): void {{ $e = array_slice(dense(false), 0, 5); $a = array_slice(dense(true), 0, 5);\n\
-         for ($i = 0; $i < 10; $i++) {{ $e[] = str_repeat('a', 3000) . 'X' . str_repeat('b', 3000); $a[] = str_repeat('a', 3000) . 'Y' . str_repeat('b', 3000); }}\n\
+         for ($i = 0; $i < 10; $i++) {{ $e[] = str_repeat('a', 70000) . 'X' . str_repeat('b', 3000); $a[] = str_repeat('a', 70000) . 'Y' . str_repeat('b', 3000); }}\n\
          assert_eq($e, $a); }}\n"
     ));
 
@@ -718,7 +718,8 @@ fn a_differing_string_after_the_writing_limit_is_100_bytes_around_the_first_diff
         let to = v.rfind('\'').unwrap_or(v.len());
         v[from..to].to_owned()
     };
-    // 5 件のクラスの違う重い値で上限を使い切った後の、10 件の文字列の違い
+    // 5 件のクラスの違う重い値で上限を使い切った後の、10 件の文字列の違い(長さの同じ 64 KiB を超える文字列は、
+    // 違いを探すときに最初に違うバイトの位置を記録し、表示はそれを使う)
     for (difference, (e, a)) in differences[5..]
         .iter()
         .zip(expected[5..].iter().zip(&actual[5..]))
