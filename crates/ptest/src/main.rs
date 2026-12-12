@@ -449,9 +449,6 @@ impl MutateOutput<'_> {
     }
 }
 
-/// 出力の `tests` に入れるテストの ID の数の上限。
-const MUTANT_TESTS_SHOWN: usize = 10;
-
 impl MutateReporter for MutateOutput<'_> {
     fn failed(&mut self, outcome: &TestOutcome) {
         let text = match self.format {
@@ -556,20 +553,15 @@ impl MutateOutput<'_> {
             function: mutant.function.clone(),
             original: mutant.original.clone(),
             replacement: mutant.replacement.clone(),
-            tests: outcome
-                .tests
-                .iter()
-                .take(MUTANT_TESTS_SHOWN)
-                .cloned()
-                .collect(),
-            tests_total: outcome.tests.len(),
+            tests: outcome.tests.clone(),
+            tests_total: outcome.tests_total,
             also_in_load: outcome.also_in_load,
             unexecuted: outcome.unexecuted,
             tests_not_reaching: (!outcome.not_reaching.is_empty()).then(|| {
                 outcome
                     .not_reaching
                     .iter()
-                    .take(MUTANT_TESTS_SHOWN)
+                    .take(mutate::TESTS_SHOWN)
                     .cloned()
                     .collect()
             }),

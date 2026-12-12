@@ -86,8 +86,9 @@ pub struct MutantOutcome {
     /// [`MutateOptions::chosen`] の位置。
     pub chosen: usize,
     pub status: MutantStatus,
-    /// その行を通るテストの ID(通過記録を取る実行で失敗したテストを含む)。ID のバイトの昇順。
+    /// その行を通るテストの ID(失敗したテストを含む)。ID のバイトの昇順で先頭から最大 `TESTS_SHOWN` 件。
     pub tests: Vec<String>,
+    pub tests_total: usize,
     /// 読み込みの間にも実行された行か。
     pub also_in_load: bool,
     /// killed のとき、失敗したテストの ID と失敗の種別。
@@ -152,6 +153,100 @@ struct Recorded {
     elapsed: Duration,
     /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
     operators: Option<Vec<u64>>,
+}
+
+/// 出力の `tests` に入れるテストの ID の数の上限。
+pub const TESTS_SHOWN: usize = 10;
+
+#[derive(Default)]
+struct LineTests {
+    first: Vec<usize>,
+    total: usize,
+    passing: bool,
+}
+
+impl LineTests {
+    fn add(&mut self, index: usize, passed: bool) {
+        self.total += 1;
+        self.passing |= passed;
+        if self.first.len() < TESTS_SHOWN {
+            self.first.push(index);
+        }
+    }
+
+    fn names(&self, recorded: &[Recorded]) -> Vec<String> {
+        self.first
+            .iter()
+            .map(|&i| recorded[i].unit.id.clone())
+            .collect()
+    }
+}
+
+struct Candidates {
+    lines: HashMap<u32, LineTests>,
+    operators: HashMap<u64, (u32, Vec<usize>)>,
+}
+
+// --id や --since で対象が少ないときは、長い通過記録を全て引くより、対象を二分探索する方が少ない。
+fn for_selected<K: Ord + std::hash::Hash, V>(
+    selected: &mut HashMap<K, V>,
+    sorted: &[K],
+    mut visit: impl FnMut(&mut V),
+) {
+    if selected.capacity() < sorted.len() / 4 {
+        for (key, value) in selected {
+            if sorted.binary_search(key).is_ok() {
+                visit(value);
+            }
+        }
+    } else {
+        for key in sorted {
+            if let Some(value) = selected.get_mut(key) {
+                visit(value);
+            }
+        }
+    }
+}
+
+impl Candidates {
+    // 行を通ったテストは表示用、成功して演算子も実行したテストは判定用。
+    // どちらも選択した mutant に限り、逆引きに移したテストから通過記録を解放する。
+    fn collect(options: &MutateOptions<'_>, recorded: &mut [Recorded]) -> Result<Self, Problem> {
+        let mut lines = HashMap::<u32, LineTests>::new();
+        let mut operators = HashMap::new();
+        for chosen in options.chosen {
+            let target = &options.plan.targets[chosen.target];
+            if let Some((mutations, _)) = &target.mutations {
+                let key = target.keys.base() + mutations.mutants[chosen.mutant].line;
+                lines.entry(key).or_default();
+                operators.insert(chosen.number, (key, Vec::new()));
+            }
+        }
+        for (index, test) in recorded.iter_mut().enumerate() {
+            let ran = test.operators.take();
+            let Some(hits) = test.hits.take() else {
+                continue;
+            };
+            let mut covered = false;
+            for_selected(&mut lines, &hits, |line| {
+                line.add(index, test.passed);
+                covered = true;
+            });
+            if !test.passed || !covered {
+                continue;
+            }
+            let ran = ran.ok_or_else(|| internal(format!(
+                "通過記録を取る実行で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
+                test.unit.id
+            )))?;
+            for_selected(&mut operators, &ran, |(key, units)| {
+                if hits.binary_search(key).is_ok() {
+                    units.push(index);
+                }
+            });
+        }
+        Ok(Self { lines, operators })
+    }
 }
 
 /// 作業のスレッドから、本体のスレッドへ届けるもの。
@@ -401,48 +496,16 @@ pub fn run(
 
     // テストで判定しない mutant の状態を決め、判定が要るものを集める
     let mut judged: Vec<Judged> = Vec::new();
+    let mut candidates = Candidates::collect(options, &mut recorded)?;
     for (index, chosen) in options.chosen.iter().enumerate() {
-        let target = &options.plan.targets[chosen.target];
-        let Some((mutations, _)) = &target.mutations else {
+        let Some((key, mut units)) = candidates.operators.remove(&chosen.number) else {
             continue;
         };
-        let key = target.keys.base() + mutations.mutants[chosen.mutant].line;
-        let covering: Vec<usize> = recorded
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.hits
-                    .as_ref()
-                    .is_some_and(|hits| hits.binary_search(&key).is_ok())
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let tests = covering
-            .iter()
-            .map(|&i| recorded[i].unit.id.clone())
-            .collect();
-        let passing: Vec<usize> = covering
-            .iter()
-            .copied()
-            .filter(|&i| recorded[i].passed)
-            .collect();
-        // mutant のテスト: 通過記録を取る実行で成功し、その mutant の演算子を実行したもの
-        let mut units = Vec::new();
-        for &i in &passing {
-            let Some(operators) = &recorded[i].operators else {
-                return Err(internal(format!(
-                    "通過記録を取る実行で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
-                    recorded[i].unit.id
-                )));
-            };
-            if operators.binary_search(&chosen.number).is_ok() {
-                units.push(i);
-            }
-        }
+        let line = &candidates.lines[&key];
         let also_in_load = load_hits.contains(&key);
-        let status = if !passing.is_empty() {
+        let status = if line.passing {
             units.is_empty().then_some(MutantStatus::Survived)
-        } else if !covering.is_empty() {
+        } else if line.total != 0 {
             Some(MutantStatus::ExcludedTests)
         } else if also_in_load {
             Some(MutantStatus::LoadOnly)
@@ -457,7 +520,8 @@ pub fn run(
                 report(Event::Mutant(MutantOutcome {
                     chosen: index,
                     status,
-                    tests,
+                    tests: line.names(&recorded),
+                    tests_total: line.total,
                     also_in_load: status != MutantStatus::NoTests && also_in_load,
                     killed_by: None,
                     unexecuted: status == MutantStatus::Survived,
@@ -466,11 +530,11 @@ pub fn run(
             }
             None => {
                 // 子の中での順番は、親がテストを実行した順
-                units.sort_by_key(|&u| (recorded[u].parent, recorded[u].order));
+                units.sort_unstable_by_key(|&u| (recorded[u].parent, recorded[u].order));
                 judged.push(Judged {
                     chosen: index,
                     number: chosen.number,
-                    tests,
+                    key,
                     also_in_load,
                     units,
                     state: Mutex::new(Judging::default()),
@@ -482,6 +546,7 @@ pub fn run(
         }
     }
 
+    drop(candidates.operators);
     // mutant の実行: 親ごとの作業のスレッドが、判定が要る mutant を順に見て、自分の親が mutant のテストを
     // 持つものについて、その親から子を fork する
     let finished = in_parents(&shared, &dealt, &mut report, |number, _, events| {
@@ -580,7 +645,8 @@ pub fn run(
         report(Event::Mutant(MutantOutcome {
             chosen: mutant.chosen,
             status,
-            tests: mutant.tests,
+            tests: candidates.lines[&mutant.key].names(&recorded),
+            tests_total: candidates.lines[&mutant.key].total,
             also_in_load: mutant.also_in_load,
             killed_by,
             unexecuted: survived && !state.usable,
@@ -601,7 +667,7 @@ pub fn run(
 struct Judged {
     chosen: usize,
     number: u64,
-    tests: Vec<String>,
+    key: u32,
     also_in_load: bool,
     /// mutant のテスト([`Recorded`] の位置)。親ごとに、親が実行した順。
     units: Vec<usize>,
@@ -873,17 +939,27 @@ fn watched_mutant(
     again: bool,
     events: &Sender<Event>,
 ) -> Option<()> {
-    let watch = shared.options.watch.as_ref().filter(|_| {
-        !mutant.decided()
-            && mutant
-                .units
-                .iter()
-                .any(|&u| recorded[u].parent == parent.index)
-    });
+    let start = mutant
+        .units
+        .partition_point(|&u| recorded[u].parent < parent.index);
+    let rest = &mutant.units[start..];
+    let end = rest.partition_point(|&u| recorded[u].parent == parent.index);
+    if end == 0 || mutant.decided() {
+        return Some(());
+    }
+    let watch = shared.options.watch.as_ref();
     if let Some(watch) = watch {
         watch.start(parent.number(), Doing::Mutant(mutant.chosen));
     }
-    let ran = run_mutant(shared, parent, mutant, recorded, again, events);
+    let ran = run_mutant(
+        shared,
+        parent,
+        mutant,
+        recorded,
+        &rest[..end],
+        again,
+        events,
+    );
     if let Some(watch) = watch {
         watch.stop(parent.number());
     }
@@ -895,16 +971,12 @@ fn run_mutant(
     parent: &mut Parent<'_>,
     mutant: &Judged,
     recorded: &[Recorded],
+    assigned: &[usize],
     again: bool,
     events: &Sender<Event>,
 ) -> Option<()> {
     let timeout = shared.timeout();
-    let mut remaining: Vec<usize> = mutant
-        .units
-        .iter()
-        .copied()
-        .filter(|&u| recorded[u].parent == parent.index)
-        .collect();
+    let mut remaining = assigned.to_vec();
     while !remaining.is_empty() {
         if shared.stopping() {
             return None;
