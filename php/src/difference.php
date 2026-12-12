@@ -741,11 +741,11 @@ final class Difference
                 $this->budget -= $at >> self::SCAN_SHIFT;
             }
         }
-        // どちらも改行を含むか。最初に違うバイトより前は2つの文字列で同じなので、そこに改行があれば両方にあり、
-        // 無ければ `$w` はその後ろだけを探す(同じ部分を2つの文字列で読まない)
-        $p = strpos($v, "\n");
-        if ($p !== false && ($p < $at || strpos($w, "\n", $at) !== false)) {
-            $this->lines($k, $v, $w, $at);
+        // どちらも改行を含むか。最初に違うバイトより前は2つの文字列で同じなので、そこに改行があれば両方にある。
+        // その前の改行は後ろから探し、見つけた位置(最初に違うバイトを含む行の始まり)を `lines()` でも使う
+        $q = $at === 0 ? false : strrpos($v, "\n", $at - 1 - strlen($v));
+        if ($q !== false || (strpos($v, "\n", $at) !== false && strpos($w, "\n", $at) !== false)) {
+            $this->lines($k, $v, $w, $at, $q === false ? 0 : $q + 1);
             return;
         }
         $this->record($k, true, $v, true, $w, ['at' => $at]);
@@ -756,9 +756,9 @@ final class Difference
      * 最初に違うバイト(`$g`。呼ぶ側が探していれば、その手間はもう予算から引いてある)を先に探し、等しければ何も
      * 記録しない。その前は2つの文字列で同じなので、その前の行は片方で1度だけ数え、等しさの判定の `===` と同じく、
      * C の速さで飛ばす(最初の違いでは予算を使わない)。その後ろの行を数える手間は、最初の違いでも予算から引き、
-     * 足りなければ文字列全体を1件の違いにしてやめる。
+     * 足りなければ文字列全体を1件の違いにしてやめる。`$from` は、呼ぶ側が探していれば、`$g` を含む行の始まり。
      */
-    private function lines(int|string|null $k, string $a, string $b, ?int $g = null): void
+    private function lines(int|string|null $k, string $a, string $b, ?int $g = null, ?int $from = null): void
     {
         $la = strlen($a);
         $lb = strlen($b);
@@ -785,7 +785,7 @@ final class Difference
             }
             // 最初に違う行と、その前に出す CONTEXT 行の始まり(2つの文字列で同じ)を後ろから探し、それより前の改行だけを
             // 数える(最初に違うバイトより前を、行を数える所と行の始まりを探す所で2度読まない)
-            $back = [self::lineStart($a, $g)];
+            $back = [$from ?? self::lineStart($a, $g)];
             while (count($back) <= self::CONTEXT && $back[count($back) - 1] > 0) {
                 $back[] = self::lineStart($a, $back[count($back) - 1] - 1);
             }
@@ -825,12 +825,14 @@ final class Difference
             $firstLine = $i;
             for (; ($oa !== null && $i <= $ma) || ($ob !== null && $i <= $mb); $i++) {
                 $lenA = $lenB = null;
+                // 最初に違うバイトを含む行の、その前の部分には改行が無いので、行の終わりはその後ろから探す
+                $past = $oa !== null && $oa >= $back[0] && $oa <= $g ? $g : $oa;
                 if ($oa !== null && $i <= $ma) {
-                    $p = strpos($a, "\n", $oa);
+                    $p = strpos($a, "\n", $past);
                     $lenA = ($p === false ? $la : $p) - $oa;
                 }
                 if ($ob !== null && $i <= $mb) {
-                    $q = strpos($b, "\n", $ob);
+                    $q = strpos($b, "\n", $ob >= $back[0] && $ob <= $g ? $g : $ob);
                     $lenB = ($q === false ? $lb : $q) - $ob;
                 }
                 if ($i > $firstLine) {
