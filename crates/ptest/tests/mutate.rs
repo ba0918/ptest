@@ -1232,6 +1232,15 @@ fn assert_load_only_after_the_load_ends_with(ending: &str, config: &str) {
 }
 
 #[test]
+fn a_lost_record_after_a_worker_exit_does_not_count_as_no_tests() {
+    let project = child_project().tests(
+        "A",
+        "\\flag(); unlink(ini_get('ptest.hits_file')); exit(3);\n#[Test] function a(): void { assert_true(true); }\n",
+    );
+    project.mutate(&["--workers", "1"]).assert_error("internal");
+}
+
+#[test]
 fn lines_run_while_loading_count_for_load_only_when_the_load_ends_with_exit() {
     assert_load_only_after_the_load_ends_with("exit(3);", "");
 }

@@ -504,27 +504,28 @@ impl Worker {
     }
 
     /// ワーカーが終わるのを待ち(`retire` と同じく、一定時間で終わらなければ止め、その間の出力は渡さない)、
-    /// 置き場のファイルに残った通過記録のキーを返す。置き場がファイルに無いか、読めなければ空。ワーカーが
+    /// 置き場のファイルに残った通過記録のキーを返す。ワーカーが
     /// 返事をせずに終わった後に、それまでに通った行を取るのに使う。
-    pub fn left_hits(&mut self) -> Vec<u32> {
+    pub(crate) fn left_hits(&mut self, records: u32) -> io::Result<Vec<u32>> {
         self.process.stdout.lock().discard = true;
         if self.process.wait_exit(&|| false).is_none() {
             self.process.kill();
         }
-        let Some(bytes) = self
+        let file = self
             .process
             .hits_file
             .as_ref()
-            .and_then(|file| std::fs::read(file).ok())
-        else {
-            return Vec::new();
-        };
-        bytes
+            .ok_or_else(|| io::Error::other("通過記録のファイルがありません"))?;
+        let bytes = std::fs::read(file)?;
+        if bytes.len() as u64 != u64::from(records) + 1 {
+            return Err(io::Error::other("通過記録の長さが一致しません"));
+        }
+        Ok(bytes
             .iter()
             .enumerate()
             .filter(|(_, byte)| **byte != 0)
             .filter_map(|(key, _)| u32::try_from(key).ok())
-            .collect()
+            .collect())
     }
 
     /// ワーカーを止める。止まるまで待つ。

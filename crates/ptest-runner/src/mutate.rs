@@ -197,6 +197,18 @@ pub struct Notice {
 }
 
 impl Shared<'_> {
+    fn recover_hits(&self, worker: &mut Worker) -> Option<Vec<u32>> {
+        worker
+            .left_hits(self.options.process.records)
+            .map_err(|error| {
+                self.abort(internal(format!(
+                    "php ワーカー {} の読み込み中の通過記録を復元できません({error})。",
+                    worker.number()
+                )));
+            })
+            .ok()
+    }
+
     fn abort(&self, problem: Problem) {
         let mut slot = self.problem.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
@@ -1191,7 +1203,7 @@ fn start_loaded(
                 }
                 return Some(Err(Unloadable {
                     failure: load_failure(&shared.paths, failure, fatal),
-                    hits: worker.left_hits(),
+                    hits: shared.recover_hits(&mut worker)?,
                 }));
             }
             Err(WorkerError::Exited { status, .. }) => {
@@ -1203,7 +1215,7 @@ fn start_loaded(
                             status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
                         ),
                     ),
-                    hits: worker.left_hits(),
+                    hits: shared.recover_hits(&mut worker)?,
                 }));
             }
             Err(WorkerError::TimedOut) => {
@@ -1215,7 +1227,7 @@ fn start_loaded(
                             duration_text(timeout)
                         ),
                     ),
-                    hits: worker.left_hits(),
+                    hits: shared.recover_hits(&mut worker)?,
                 }));
             }
             Ok(reply) => {
@@ -2194,11 +2206,17 @@ impl ParentHooks for Recorder<'_, '_> {
     }
 
     fn load_failed(&self, _file: usize, worker: &mut Worker) {
-        // 読み込みに失敗したファイルの読み込みの間(準備ファイルを含む)に通った行も、読み込みの間に通った行で
-        // ある。取れなければ(ワーカーが返事をしない)、その分は無いものとする。このワーカーはこの後使わない
+        // 送信中に消した行はファイルからも復元できないので、返事を失ったら判定を中止する。
         worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
-        if let Ok(Reply::LoadHits { hits, .. }) = exchange(worker, &Command::LoadHits) {
-            self.load_hits.borrow_mut().extend(hits);
+        match exchange(worker, &Command::LoadHits) {
+            Ok(Reply::LoadHits { hits, .. }) => self.load_hits.borrow_mut().extend(hits),
+            Ok(Reply::CoverageUnavailable { message }) => self
+                .shared
+                .abort(unavailable_problem(&self.shared.paths, &message)),
+            Ok(reply) => self.shared.abort(internal(format!(
+                "読み込み中の通過記録に予期しない返事がありました({reply:?})。"
+            ))),
+            Err(error) => self.shared.abort(worker_problem(worker.number(), &error)),
         }
         worker.set_deadline(None);
     }
@@ -2206,7 +2224,9 @@ impl ParentHooks for Recorder<'_, '_> {
     fn load_ended(&self, _file: usize, worker: &mut Worker) {
         // 返事をしないワーカーの通過記録は、拡張が置き場にしたファイルに残っている。準備ファイルとこの
         // ファイルの読み込みの間に通った行である(前に読み込んだファイルの分とテストの分は、送られて消えている)
-        self.load_hits.borrow_mut().extend(worker.left_hits());
+        if let Some(hits) = self.shared.recover_hits(worker) {
+            self.load_hits.borrow_mut().extend(hits);
+        }
     }
 }
 
