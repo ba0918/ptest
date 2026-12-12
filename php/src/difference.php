@@ -51,9 +51,10 @@ final class Difference
      */
     private const LONG = 65536;
     /**
-     * 最初に違うバイトを探すときに、片方から写して比べるかたまりのバイト数(`locate()`)。700 MiB の組で測り、
-     * 32 KiB〜1 MiB では大きいほど速かった(1 MiB で `!==` の約 1.3 倍)。2 MiB 以上は、かたまりごとにメモリを
-     * OS から取って返すので、6 倍近く遅くなった。
+     * 最初に違うバイトを探すときに、片方から写して比べるかたまりの、最大のバイト数(`locate()`)。700 MiB の組で
+     * 測り、32 KiB〜1 MiB では大きいほど速かった(1 MiB で `!==` の約 1.3 倍)。2 MiB 以上は、かたまりごとに
+     * メモリを OS から取って返すので、6 倍近く遅くなった。かたまりは 64 KiB から倍にしていき、先頭の近くで違う
+     * 文字列では、違うバイトより大きく離れた所まで写さない。
      */
     private const LOCATE_CHUNK = 1 << 20;
     /** text 形式で、違う行の前後に出す行の数。 */
@@ -733,16 +734,17 @@ final class Difference
 
     /**
      * 2つの文字列の、先頭から同じバイトの数(最大 `$length`)と、その同じ部分の最後の改行の次の位置(改行が無ければ
-     * -1)。2つの文字列を1度だけ読む: `$b` を LOCATE_CHUNK バイトずつ写して `$a` の中と比べ、同じ部分の改行は、
-     * 写したかたまり(`$a` と同じバイト)の中で探す。
+     * -1)。2つの文字列を1度だけ読む: `$b` をかたまりごとに写して `$a` の中と比べ、同じ部分の改行は、写した
+     * かたまり(`$a` と同じバイト)の中で探す。
      *
      * @return array{int, int}
      */
     private static function locate(string $a, string $b, int $length): array
     {
         $line = -1;
-        for ($done = 0; $done < $length; $done += $size) {
-            $size = min(self::LOCATE_CHUNK, $length - $done);
+        $chunk = 65536;
+        for ($done = 0; $done < $length; $done += $size, $chunk = min(2 * $chunk, self::LOCATE_CHUNK)) {
+            $size = min($chunk, $length - $done);
             $y = substr($b, $done, $size);
             if (substr_compare($a, $y, $done, $size) !== 0) {
                 $same = strspn(substr($a, $done, $size) ^ $y, "\0");
