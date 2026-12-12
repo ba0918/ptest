@@ -24,6 +24,9 @@ declare(strict_types=1);
 // `-d memory_limit=2G` を付ける(held は、値を作った後に、その上限を使っている量 + 128M にする)。
 
 require __DIR__ . '/../ptest.php';
+// 入口は値の違いのファイルを読み込まない(`assert_eq` が失敗したときに読み込む)
+require_once __DIR__ . '/../src/difference.php';
+require_once __DIR__ . '/../src/difference_view.php';
 
 use Ptest\Internal\Difference;
 use Ptest\Internal\DifferenceView;

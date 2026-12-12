@@ -187,10 +187,13 @@ fn differences_agree_with_equality_on_random_values() {
     let library = ptest_runner::library::export(dir.path()).expect("ライブラリを書き出せる");
     let entry = library.join("ptest.php");
     let entry = entry.to_str().expect("一時ディレクトリのパスは UTF-8");
+    // 入口は値の違いのファイルを読み込まない(`assert_eq` が失敗したときに読み込む)
+    let src = library.join("src");
+    let src = src.to_str().expect("一時ディレクトリのパスは UTF-8");
     let script = dir.path().join("fuzz.php");
     fs::write(
         &script,
-        format!("<?php\ndeclare(strict_types=1);\nrequire '{entry}';\n$seed = (int) $argv[1];\n$cases = (int) $argv[2];\n{FUZZ}"),
+        format!("<?php\ndeclare(strict_types=1);\nrequire '{entry}';\nrequire_once '{src}/difference.php';\nrequire_once '{src}/difference_view.php';\n$seed = (int) $argv[1];\n$cases = (int) $argv[2];\n{FUZZ}"),
     )
     .expect("スクリプトを書ける");
 
