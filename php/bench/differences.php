@@ -261,7 +261,8 @@ function variant(string $case, int $d): mixed
         case 'sharedLongLines':
         case 'sharedLongStringsAfter':
             // 両方の側で同じ 1 MiB の文字列(`sharedLongLines` は 1000 バイトの行が約 1000 行)を 4000 個並べたリスト
-            // (`sharedLongStringsMap` は map)の後に、違う整数が1つ。`sharedLongStringsAfter` は、違う整数が先で、
+            // (`sharedLongStringsMap` は、入れ子の配列を2つ持つ map。2度中断した map の、キーの写しから続ける所を通る)
+            // の後に、違う整数が1つ。`sharedLongStringsAfter` は、違う整数が先で、
             // その後に同じ文字列が並ぶ。等しさの判定は同じ文字列なので中を見ない
             static $long = [];
             $long[$case] ??= $case === 'sharedLongLines'
@@ -270,6 +271,8 @@ function variant(string $case, int $d): mixed
             $out = [];
             if ($case === 'sharedLongStringsAfter') {
                 $out[] = $d;
+            } elseif ($case === 'sharedLongStringsMap') {
+                $out = ['a' => [[1]], 'b' => [[2]]];
             }
             for ($i = 0; $i < 4000; $i++) {
                 $out[$case === 'sharedLongStringsMap' ? 'k' . $i : $i + ($case === 'sharedLongStringsAfter' ? 1 : 0)] = $long[$case];
