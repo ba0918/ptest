@@ -104,6 +104,12 @@ final class Runtime
     /** 実行中のテストの開始時の、循環参照の回収の回数(`gc_status()` の `runs`)。 */
     public static int $runs = 0;
 
+    /**
+     * 検証の失敗に、値(`expected`、`actual`、値の違い)を記録するか。`ptest mutate` の mutant を有効にした子では
+     * 記録しない。本体は、そこでの失敗のテストと種別しか使わない。
+     */
+    public static bool $details = true;
+
     /** ライブラリのディレクトリ(末尾に / を付けた実際のパス)。呼び出しの履歴から ptest 自身を除くのに使う。 */
     public static string $libraryDir = '';
 

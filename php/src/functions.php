@@ -24,6 +24,9 @@ function assert_eq(mixed $expected, mixed $actual, string $message = ''): void
     Runtime::countAssertion();
     if (!Equality::equals($expected, $actual)) {
         $message = Runtime::withMessage('assert_eq: 2つの値が等しくありません', $message);
+        if (!Runtime::$details) {
+            Runtime::failAssertion($message);
+        }
         // 値の違いを示すファイル(約 1,800 行)は、失敗したときにだけ読み込む。CLI では opcache が効かないので、
         // 入口で読み込むと、PHP のプロセスを起動するたびにコンパイルする手間が、失敗の無いスイートにもかかる
         require_once __DIR__ . '/difference.php';
