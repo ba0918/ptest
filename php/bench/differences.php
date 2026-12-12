@@ -70,6 +70,7 @@ const VARIANTS = [
     'longBinaryStrings', 'binaryNearStart', 'longMultiline', 'longLines', 'binaryLines', 'manyBinaryLines',
     'walkStrings', 'firstPairHuge', 'firstPairHuge700', 'firstPairHugeNested', 'firstLinesHuge', 'topMultilineHuge', 'topMultilineHugeLate', 'stacked', 'stackedWorst', 'quoteContext',
     'sharedLongStrings', 'sharedLongStringsMap', 'sharedLongLines', 'sharedLongStringsAfter',
+    'sharedLongStringArrays', 'sharedLongStringRecords',
 ];
 
 /** 変形 `$case` の値。`$d` は `corpus()` と同じ。 */
@@ -286,6 +287,19 @@ function variant(string $case, int $d): mixed
             if ($case !== 'sharedLongStringsAfter') {
                 $out[$case === 'sharedLongStringsMap' ? 'end' : 4000] = $d;
             }
+            return $out;
+        case 'sharedLongStringArrays':
+        case 'sharedLongStringRecords':
+            // 両方の側で同じ 64 KiB の文字列を持つ、要素が全てスカラーの小さな配列(`sharedLongStringArrays` は
+            // その文字列1つだけ、`sharedLongStringRecords` は文字列と番号の map)を 40 万個並べたリストの後に、違う
+            // 整数が1つ。等しさの判定は同じ文字列なので中を見ない
+            static $small = null;
+            $small ??= str_repeat('s', 1 << 16);
+            $out = [];
+            for ($i = 0; $i < 400_000; $i++) {
+                $out[] = $case === 'sharedLongStringArrays' ? [$small] : ['s' => $small, 'n' => $i];
+            }
+            $out[] = $d;
             return $out;
         case 'stacked':
             // 予算をほぼ使い切るたどり方、値を書く手間(RENDER)、50 件のクラスの違う重い値を重ねる: 50 組の、
