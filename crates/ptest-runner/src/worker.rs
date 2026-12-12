@@ -1345,7 +1345,8 @@ impl Listener {
     /// ワーカーに渡す。合わないもの、上限より長いもの、`HELLO_TIMEOUT` を過ぎても読み終えないものは閉じる。
     /// 合言葉を読み終えていない接続が上限まであるときは、読める分を読んだ後で、最も古いものを閉じて新しい
     /// 接続を入れる(合言葉を送らない接続が溜まっても、後から届くワーカーの接続を閉じないように)。
-    fn greet(&self) -> io::Result<()> {
+    /// 読みかけの接続が残っていれば true を返す。
+    fn greet(&self) -> io::Result<bool> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             match self.socket.accept() {
@@ -1370,7 +1371,7 @@ impl Listener {
             }
         }
         self.read_greetings(&mut pending);
-        Ok(())
+        Ok(!pending.is_empty())
     }
 
     /// 合言葉を読み終えていない接続から、読める分を読む。読み終えた接続はその合言葉のワーカーに渡し、
@@ -1416,18 +1417,38 @@ impl Expected<'_> {
     /// 合言葉のワーカーに渡す(`Listener::greet`)。合言葉を送らない接続は、誰も待たせない。自分の接続が
     /// まだ無いときに `give_up` が true を返したら、`None` を返す。
     fn wait(&self, give_up: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<Option<TcpStream>> {
+        use rustix::event::{Nsecs, PollFd, PollFlags, Timespec, poll};
+        const MAX_WAIT: Nsecs = 2_000_000;
+        const FIRST_RETRY: Nsecs = 50_000;
+        let mut retry = FIRST_RETRY;
         loop {
             if let Some(stream) = self.listener.arrivals.take(&self.token) {
                 return Ok(Some(stream));
             }
-            self.listener.greet()?;
+            let pending = self.listener.greet()?;
             if let Some(stream) = self.listener.arrivals.take(&self.token) {
                 return Ok(Some(stream));
             }
             if give_up()? {
                 return Ok(None);
             }
-            std::thread::sleep(Duration::from_millis(2));
+            // 同じソケットを複数のスレッドで poll すると、接続のたびに全員が起きる。
+            if self.listener.arrivals.has_multiple_waiters() {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            // 新しい接続があればすぐに受け付ける。接続済みで合言葉がまだなら短い間隔から
+            // 読み直す。別スレッドが受け付けた場合や子の終了も確認するため、最長でも 2 ms。
+            let timeout = Timespec {
+                tv_sec: 0,
+                tv_nsec: if pending { retry } else { MAX_WAIT },
+            };
+            let mut sockets = [PollFd::new(&self.listener.socket, PollFlags::IN)];
+            match poll(&mut sockets, Some(&timeout)) {
+                Ok(0) if pending => retry = (retry * 2).min(MAX_WAIT),
+                Ok(_) | Err(rustix::io::Errno::INTR) => retry = FIRST_RETRY,
+                Err(error) => return Err(error.into()),
+            }
         }
     }
 }
@@ -1453,6 +1474,10 @@ impl<S> Default for Arrivals<S> {
 }
 
 impl<S> Arrivals<S> {
+    fn has_multiple_waiters(&self) -> bool {
+        self.lock().len() > 1
+    }
+
     fn expect(&self, token: &[u8]) {
         self.lock().insert(token.to_vec(), None);
     }
