@@ -284,6 +284,34 @@ fn missing_sources_or_sources_that_do_not_parse_are_errors_before_the_run() {
 }
 
 #[test]
+fn preloaded_extension_needs_only_one_php_query_before_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = adding_project()
+        .file(
+            "ptest.toml",
+            "php = \"./php\"\nbootstrap = \"tests/bootstrap.php\"\n",
+        )
+        .file(
+            "php",
+            r#"#!/bin/sh
+if [ "$1" = "-r" ]; then echo probe >> "$MARKS/queries"; fi
+exec php -d "extension=$PTEST_TEST_EXTENSION" "$@"
+"#,
+        );
+    fs::set_permissions(
+        project.root().join("php"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let run = project.mutate(&[]);
+    assert_eq!(run.summary()["killed"], 1);
+    assert_eq!(
+        fs::read_to_string(project.marks().join("queries")).unwrap(),
+        "probe\n"
+    );
+}
+
+#[test]
 fn a_php_without_the_extension_is_an_extension_error() {
     let project = adding_project().file(
         "ptest.toml",
@@ -1229,6 +1257,15 @@ fn assert_load_only_after_the_load_ends_with(ending: &str, config: &str) {
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
     assert_eq!(run.failed_tests(), vec!["T\\A\\a".to_owned()]);
     assert_eq!(run.of_type("test")[0]["failures"][0]["kind"], "load");
+}
+
+#[test]
+fn a_lost_record_after_a_worker_exit_does_not_count_as_no_tests() {
+    let project = child_project().tests(
+        "A",
+        "\\flag(); unlink(ini_get('ptest.hits_file')); exit(3);\n#[Test] function a(): void { assert_true(true); }\n",
+    );
+    project.mutate(&["--workers", "1"]).assert_error("internal");
 }
 
 #[test]
@@ -2476,6 +2513,19 @@ fn since_without_git_on_the_path_is_a_git_error() {
         .args(["mutate", "--format", "jsonl", "--since", "HEAD"])
         .env("PATH", bin.path());
     project.execute(command).assert_error("git");
+}
+
+#[test]
+fn since_separates_changes_in_a_path_with_spaces_even_with_inter_hunk_context() {
+    let path = "src/three functions.php";
+    let source = "<?php\nfunction a($n) {return $n+1;}\nfunction b($n) {return $n+2;}\nfunction c($n) {return $n+3;}\n";
+    let project = committed_project().file(path, source);
+    git(project.root(), &["add", path]);
+    git(project.root(), &["commit", "-qm", "three"]);
+    git(project.root(), &["config", "diff.interHunkContext", "10"]);
+    let project = project.file(path, &source.replace("+1", "+4").replace("+3", "+5"));
+    let run = project.mutate(&["--since", "HEAD", "--verbose"]);
+    assert_eq!(run.functions(), ["a", "c"], "{}{}", run.stdout, run.stderr);
 }
 
 #[test]

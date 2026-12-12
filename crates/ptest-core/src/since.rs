@@ -80,6 +80,7 @@ pub fn changes(root: &Path, commit: &str) -> Result<HashMap<PathBuf, Changed>, P
             "--src-prefix=a/",
             "--dst-prefix=b/",
             "--unified=0",
+            "--inter-hunk-context=0",
             "-M",
             &hash,
             "--",
@@ -148,7 +149,8 @@ fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
             current = if path == b"/dev/null" {
                 None
             } else {
-                let path = unquote(path);
+                // 空白を含むパスの後ろには git が区切りのタブを付ける。
+                let path = unquote(path.strip_suffix(b"\t").unwrap_or(path));
                 let path = path.strip_prefix("b/").map_or(path.clone(), str::to_owned);
                 files.push((path, Vec::new()));
                 Some(files.len() - 1)

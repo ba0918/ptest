@@ -3321,6 +3321,22 @@ fn coverage_saved_by_one_run_survives_the_instrumented_code_made_again_by_the_ne
 }
 
 #[test]
+fn coverage_refuses_a_link_in_place_of_the_ptest_directory() {
+    let project = Project::new().file("src/lines.php", LINES).tests(
+        "A",
+        "#[Test] function first(): void { assert_true(true); }\n",
+    );
+    let outside = tempfile::tempdir().unwrap();
+    let kept = outside.path().join("instrumented/keep");
+    fs::create_dir(outside.path().join("instrumented")).unwrap();
+    fs::write(&kept, "keep").unwrap();
+    std::os::unix::fs::symlink(outside.path(), project.root().join(".ptest")).unwrap();
+    let run = project.coverage();
+    assert!(kept.is_file());
+    assert_eq!(stopped(&run)["kind"], "internal");
+}
+
+#[test]
 fn files_behind_links_in_the_place_of_the_instrumented_code_are_not_deleted() {
     let project = Project::new().file("src/lines.php", LINES).tests(
         "A",

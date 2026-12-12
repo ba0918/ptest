@@ -130,6 +130,134 @@ function proxy(int $value): Deferred { return (new ReflectionClass(Deferred::cla
 "#;
 
 #[test]
+fn comparing_shared_branches_keeps_only_the_active_path() {
+    let result = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$value = [];
+for ($i = 0; $i < 17; ++$i) {
+    $value = [$value, $value];
+}
+$array = [&$value];
+out(eq_results([[$array, $array]]));
+"#,
+    )
+    .line();
+    assert_eq!(result, serde_json::json!([true]));
+}
+
+#[test]
+fn a_reference_to_a_deep_array_with_long_keys_fits_in_memory() {
+    let result = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$key = str_repeat('x', 8192);
+$value = [];
+for ($i = 0; $i < 128; ++$i) {
+    $value = [$key => $value];
+}
+$array = [&$value];
+out(eq_results([[$array, $array]]));
+"#,
+    )
+    .line();
+    assert_eq!(result, serde_json::json!([true]));
+}
+
+#[test]
+fn recursive_arrays_compare_the_other_entries_too() {
+    let results = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$a['self'] =& $a;
+$b['self'] =& $b;
+$a['value'] = $b['value'] = 1;
+out(eq_results([[$a, $b]]));
+$b['value'] = 2;
+out(eq_results([[$a, $b]]));
+"#,
+    )
+    .lines();
+    assert_eq!(
+        results,
+        [serde_json::json!([true]), serde_json::json!([false])]
+    );
+}
+
+#[test]
+fn recursive_arrays_that_branch_back_to_themselves_compare_in_bounded_time() {
+    let results = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+set_time_limit(10);
+$a = ['value' => 1];
+$a['left'] =& $a;
+$a['right'] =& $a;
+$b = ['value' => 1];
+$b['left'] =& $b;
+$b['right'] =& $b;
+out(eq_results([[$a, $b]]));
+$b['value'] = 2;
+out(eq_results([[$a, $b]]));
+"#,
+    )
+    .lines();
+    assert_eq!(
+        results,
+        [serde_json::json!([true]), serde_json::json!([false])]
+    );
+}
+
+#[test]
+fn long_singleton_chains_fit_in_memory_and_still_compare_keys_and_values() {
+    let result = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$value = 1;
+for ($i = 0; $i < 50000; ++$i) {
+    $value = [$value];
+}
+$a['self'] =& $a;
+$b['self'] =& $b;
+out(eq_results([[$value, $value], [$a, $b], [[1], ['x' => 1]], [[1], [true]]]));
+"#,
+    )
+    .line();
+    assert_eq!(result, serde_json::json!([true, true, false, false]));
+}
+
+#[test]
+fn arrays_deeper_than_the_untracked_depth_still_compare_every_level() {
+    let results = php(
+        "",
+        r#"
+$a = 1;
+$b = 1;
+for ($i = 0; $i < 200; ++$i) {
+    $a = ['next' => $a, 'i' => $i];
+    $b = ['next' => $b, 'i' => $i];
+}
+out(eq_results([[$a, $b]]));
+$c = 2;
+for ($i = 0; $i < 200; ++$i) {
+    $c = ['next' => $c, 'i' => $i];
+}
+out(eq_results([[$a, $c]]));
+"#,
+    )
+    .lines();
+    assert_eq!(
+        results,
+        [serde_json::json!([true]), serde_json::json!([false])]
+    );
+}
+
+#[test]
 fn values_of_the_confirmations_are_equal() {
     let results = php(
         VALUE_CLASSES,

@@ -367,6 +367,8 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             Vec::new(),
         )
     };
+    let parent = setup.root.join(PTEST_DIR);
+    crate::library::reject_link(&parent).map_err(|e| unwritable(&parent, e))?;
     // 前の実行の計装済みコードは、ファイルが多いので、まず同時に消してから、残りをまとめて消す。リンクは
     // たどらない(リンクの先のファイルを消さない。`remove_dir_all` はリンクそのものだけを消す)
     let real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());

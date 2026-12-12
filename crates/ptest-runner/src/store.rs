@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
@@ -125,8 +125,9 @@ pub(crate) fn load(dir: &Path, test_file: &Path) -> Compact {
 /// 内容のどちらかが残る。
 pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
     let name = file_name(&coverage.test_file);
-    let temporary = dir.join(format!("{name}.tmp"));
-    let written = fs::write(&temporary, encode_compact(coverage))
+    let (temporary, mut file) = temporary_file(dir)?;
+    let written = file
+        .write_all(&encode_compact(coverage))
         .and_then(|()| fs::rename(&temporary, dir.join(name)));
     if written.is_err() {
         // 書きかけの一時ファイルを残さない(消せなくても、元のエラーを返す)
@@ -137,9 +138,20 @@ pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
 
 /// `dir` にファイルを作って消せるかを確かめる(ディレクトリがあっても書き込めない場合がある)。
 pub(crate) fn check_writable(dir: &Path) -> io::Result<()> {
-    let probe = dir.join("write-check.tmp");
-    fs::write(&probe, b"")?;
+    let (probe, _file) = temporary_file(dir)?;
     fs::remove_file(&probe)
+}
+
+fn temporary_file(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = dir.join(format!(
+        "{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = fs::File::create_new(&path)?;
+    Ok((path, file))
 }
 
 /// `dir` から、`test_files` 以外のテストファイルのカバレッジを消す。
@@ -406,6 +418,21 @@ mod tests {
     }
 
     #[test]
+    fn existing_links_in_place_of_temporary_files_do_not_change_their_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let coverage = Compact::default();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), b"keep").unwrap();
+        let name = file_name(&coverage.test_file);
+        for path in ["write-check.tmp".to_owned(), format!("{name}.tmp")] {
+            std::os::unix::fs::symlink(outside.path(), dir.path().join(path)).unwrap();
+        }
+        check_writable(dir.path()).unwrap();
+        save(dir.path(), &coverage).unwrap();
+        assert_eq!(fs::read(outside.path()).unwrap(), b"keep");
+    }
+
+    #[test]
     fn temporary_file_of_a_write_that_failed_is_removed() {
         let dir = tempfile::tempdir().unwrap();
         let coverage = Compact::of(&sample());
@@ -415,7 +442,7 @@ mod tests {
 
         assert!(save(dir.path(), &coverage).is_err());
 
-        assert!(!dir.path().join(format!("{name}.tmp")).exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

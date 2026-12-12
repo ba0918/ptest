@@ -9,6 +9,7 @@ use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::php_version::{self, PhpFacts};
 use crate::problem::{Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit};
 
 /// 拡張のヘッダ。バージョンを書く場所は、ここだけである。
@@ -86,7 +87,7 @@ pub fn required_version() -> Option<&'static str> {
 
 /// 問い合わせの答え。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Answer {
+pub(crate) struct Answer {
     loaded: bool,
     version: String,
     zts: bool,
@@ -95,10 +96,50 @@ struct Answer {
     extension_dir: String,
 }
 
+/// 計装する実行では、バージョン確認の php で拡張の読み込み状態も調べる。
+pub(crate) fn inspect(
+    php: &str,
+    root: &Path,
+    instrument: bool,
+) -> Result<(PhpFacts, Option<Answer>), Problem> {
+    if instrument {
+        let output = Command::new(php)
+            .arg("-r")
+            .arg(format!("{}\n{QUERY}", php_version::QUERY))
+            .current_dir(root)
+            .output();
+        if let Ok(output) = output
+            && output.status.success()
+            && let Some(answer) = parse(&output.stdout)
+            && let Some(end) = output.stdout.iter().position(|&b| b == 0)
+            && end > 0
+        {
+            return Ok((
+                php_version::parse(php, &output.stdout[..end])?,
+                Some(answer),
+            ));
+        }
+        // ラッパーが片方にしか答えない場合も、個別に問い合わせて元のエラーを報告する。
+    }
+    php_version::inspect(php, root).map(|facts| (facts, None))
+}
+
 /// 設定の `php` を `root` で起動して、拡張を使えるかを確かめる。使えなければ、当たった条件ごとの問題を返す。
 /// `file` は設定の `extension`(プロジェクトのルートからの相対パスか、絶対パス)。
 pub fn check(php: &str, root: &Path, file: Option<&Path>) -> Result<ExtensionUse, Vec<Problem>> {
-    let first = ask(php, root, None)?;
+    check_with(php, root, file, None)
+}
+
+pub(crate) fn check_with(
+    php: &str,
+    root: &Path,
+    file: Option<&Path>,
+    first: Option<Answer>,
+) -> Result<ExtensionUse, Vec<Problem>> {
+    let first = match first {
+        Some(answer) => answer,
+        None => ask(php, root, None)?,
+    };
     // 読み込まれていなければ、拡張のディレクトリか設定の extension のファイルを、読み込みの指定を足して確かめる。
     // 読み込まれていれば足さない(同じ拡張を2回読み込ませると、php が warning を出す)
     let value = load_value(file);

@@ -776,6 +776,20 @@ echo 'grown ', memory_get_usage() - $before, ' resources ', count(get_resources(
 }
 
 #[test]
+fn an_unavailable_mutation_record_store_stops_before_the_script() {
+    let (fixture, map) = fixture_with_b();
+    script(&fixture, "echo 'ran';\n");
+    let out = fixture.php_with(
+        Ext::Map(&map, 4),
+        &["-d", "ptest.mutate=1", "-d", "ptest.hits_file=."],
+        &[XDEBUG_OFF],
+        "run.php",
+    );
+    assert!(!out.stdout.contains("ran"), "{out:?}");
+    assert_ne!(out.code, Some(0), "{out:?}");
+}
+
+#[test]
 fn php_that_enables_opcache_on_the_cli_or_a_map_that_cannot_be_read_stops_before_the_script() {
     let (fixture, map) = fixture_with_b();
     fixture.file("broken", "not a map");

@@ -1544,7 +1544,7 @@ static void ptest_remove_hit_writes(void)
 /*
  * The record store exists before any PHP file runs, the user's auto_prepend_file included. It is a string of
  * NUL bytes allocated once, so that instrumented code writing "1" at an offset does not grow php's memory.
- * When the file cannot be mapped, the store is php's memory and ptest gets only the lines the worker sends.
+ * Mutation needs the file even if the worker exits before it can send its records.
  */
 static PHP_RINIT_FUNCTION(ptest)
 {
@@ -1561,6 +1561,10 @@ static PHP_RINIT_FUNCTION(ptest)
 	path = INI_STR("ptest.hits_file");
 	if (path && *path) {
 		hits = ptest_map_hits(path);
+		if (!hits && INI_INT("ptest.mutate")) {
+			php_error_docref(NULL, E_WARNING, "ptest: cannot map ptest.hits_file");
+			return FAILURE;
+		}
 	}
 	if (!hits) {
 		hits = zend_string_alloc((size_t) ptest_records, 0);

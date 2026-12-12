@@ -94,6 +94,17 @@ fn library_left_by_another_build_is_not_used() {
 }
 
 #[test]
+fn a_partial_library_is_not_reused() {
+    let project = tempfile::tempdir().unwrap();
+    let dir = library::export(project.path()).unwrap();
+    let worker = dir.join("worker.php");
+    let content = fs::read(&worker).unwrap();
+    fs::remove_file(&worker).unwrap();
+    let restored = library::export(project.path()).unwrap();
+    assert_eq!(fs::read(restored.join("worker.php")).unwrap(), content);
+}
+
+#[test]
 fn library_whose_files_were_removed_is_written_again() {
     let project = tempfile::tempdir().unwrap();
     let first = library::export(project.path()).unwrap();

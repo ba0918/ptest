@@ -1,6 +1,7 @@
 //! 本体と php ワーカーの間の指示と返事。値の表し方は `wire` にある。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::wire::Value;
 
@@ -80,7 +81,7 @@ pub enum CasesRequest {
     None,
     /// `#[Cases]` のテスト。`labels` はソースから読んだ全ての組の `[キー]` の中身、`selected` は実行する組の位置。
     Listed {
-        labels: Vec<String>,
+        labels: Arc<[String]>,
         selected: Vec<usize>,
     },
     /// `#[CasesFrom]` のテスト。関数名は書かれたまま。
@@ -97,7 +98,7 @@ pub enum CasesRequest {
     /// 同じなら `Cases` を返して、組 `case`(`labels` の中での位置)だけを実行する。
     Pick {
         function: String,
-        labels: Vec<Vec<u8>>,
+        labels: Arc<[Vec<u8>]>,
         case: usize,
     },
 }
@@ -137,7 +138,7 @@ impl Command {
             ]),
             Command::Run(request) => {
                 let mut entries = vec![("type", Value::str("run"))];
-                entries.extend(request_entries(request));
+                entries.extend(request_entries(request, None));
                 Value::map(entries)
             }
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
@@ -160,7 +161,10 @@ impl Command {
                         child
                             .requests
                             .iter()
-                            .map(|r| Value::map(request_entries(r)))
+                            .enumerate()
+                            .map(|(i, r)| {
+                                Value::map(request_entries(r, child.requests[..i].last()))
+                            })
                             .collect(),
                     ),
                 ),
@@ -174,7 +178,10 @@ impl Command {
 }
 
 /// テスト関数1つを表す項目(`run` の指示と、`fork` の指示の `tests` の要素)。
-fn request_entries(request: &TestRequest) -> Vec<(&'static str, Value)> {
+fn request_entries(
+    request: &TestRequest,
+    previous: Option<&TestRequest>,
+) -> Vec<(&'static str, Value)> {
     vec![
         ("function", Value::str(&request.function)),
         (
@@ -185,7 +192,10 @@ fn request_entries(request: &TestRequest) -> Vec<(&'static str, Value)> {
             "throws",
             request.throws.as_ref().map_or(Value::Null, Value::str),
         ),
-        ("cases", cases_value(&request.cases)),
+        (
+            "cases",
+            cases_value(&request.cases, previous.map(|r| &r.cases)),
+        ),
     ]
 }
 
@@ -198,14 +208,20 @@ fn positions(items: &[usize]) -> Value {
     )
 }
 
-fn cases_value(cases: &CasesRequest) -> Value {
+// 同じ組の一覧を使う指示が続く間は、子が直前の一覧を使い回す。
+fn cases_value(cases: &CasesRequest, previous: Option<&CasesRequest>) -> Value {
     match cases {
         CasesRequest::None => Value::map(vec![("kind", Value::str("none"))]),
         CasesRequest::Listed { labels, selected } => Value::map(vec![
             ("kind", Value::str("listed")),
             (
                 "labels",
-                Value::list(labels.iter().map(Value::str).collect()),
+                if matches!(previous, Some(CasesRequest::Listed {labels: prior, ..}) if Arc::ptr_eq(labels, prior))
+                {
+                    Value::Null
+                } else {
+                    Value::list(labels.iter().map(Value::str).collect())
+                },
             ),
             ("selected", positions(selected)),
         ]),
@@ -235,7 +251,12 @@ fn cases_value(cases: &CasesRequest) -> Value {
             ("function", Value::str(function)),
             (
                 "labels",
-                Value::list(labels.iter().map(Value::str).collect()),
+                if matches!(previous, Some(CasesRequest::Pick {labels: prior, ..}) if Arc::ptr_eq(labels, prior))
+                {
+                    Value::Null
+                } else {
+                    Value::list(labels.iter().map(Value::str).collect())
+                },
             ),
             ("case", Value::Int(i64::try_from(*case).unwrap_or(i64::MAX))),
         ]),
@@ -819,6 +840,45 @@ mod tests {
     use crate::wire::Key;
 
     #[test]
+    fn doubling_the_cases_in_a_fork_command_does_not_quadruple_its_size() {
+        let size = |count: usize| {
+            let labels = (0..count).map(|i| format!("row-{i:04}")).collect();
+            let mut request = TestRequest {
+                function: "check".to_owned(),
+                before_each: vec![],
+                throws: None,
+                cases: CasesRequest::Listed {
+                    labels,
+                    selected: vec![],
+                },
+            };
+            let requests = (0..count)
+                .map(|i| {
+                    if let CasesRequest::Listed { selected, .. } = &mut request.cases {
+                        *selected = vec![i];
+                    }
+                    request.clone()
+                })
+                .collect();
+            Command::Fork {
+                token: "token".to_owned(),
+                mutant: 1,
+                child: ChildRequest {
+                    requests,
+                    isolated: false,
+                    record: false,
+                },
+            }
+            .to_value()
+            .encode()
+            .len()
+        };
+        let small = size(64);
+        let large = size(128);
+        assert!(large < 3 * small, "{small} -> {large}");
+    }
+
+    #[test]
     fn request_to_read_the_output_is_told_apart_from_the_replies() {
         let request = Value::map(vec![("type", Value::str("read_stdout"))]);
         let reply = Value::map(vec![("type", Value::str("done"))]);
@@ -834,7 +894,7 @@ mod tests {
             before_each: vec!["Tests\\setup".to_owned()],
             throws: None,
             cases: CasesRequest::Listed {
-                labels: vec!["0".to_owned(), "bulk".to_owned()],
+                labels: ["0".to_owned(), "bulk".to_owned()].into(),
                 selected: vec![1],
             },
         });

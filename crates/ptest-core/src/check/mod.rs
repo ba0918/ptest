@@ -115,7 +115,7 @@ pub enum RunCases {
     None,
     /// `#[Cases]`。`labels` は全ての組の `[キー]` の中身、`selected` は対象の組の位置。
     Listed {
-        labels: Vec<String>,
+        labels: std::sync::Arc<[String]>,
         selected: Vec<usize>,
     },
     /// `#[CasesFrom]` の関数名(書かれたまま)。
@@ -168,7 +168,7 @@ fn run_test(test: TestInfo, filter: Option<&str>) -> Option<RunTest> {
                 return None;
             }
             RunCases::Listed {
-                labels: labels.clone(),
+                labels: labels.as_slice().into(),
                 selected,
             }
         }
@@ -1482,7 +1482,7 @@ mod tests {
         assert_eq!(
             tests[1].cases,
             RunCases::Listed {
-                labels: vec!["0".to_owned(), "b".to_owned()],
+                labels: ["0".to_owned(), "b".to_owned()].into(),
                 selected: vec![0, 1],
             }
         );
@@ -1507,7 +1507,7 @@ mod tests {
         assert_eq!(
             tests[0].cases,
             RunCases::Listed {
-                labels: vec!["small".to_owned(), "big".to_owned(), "bigger".to_owned()],
+                labels: ["small".to_owned(), "big".to_owned(), "bigger".to_owned()].into(),
                 selected: vec![1, 2],
             }
         );

@@ -75,7 +75,7 @@ pub fn plan_run(
         Purpose::Plain
     };
     let config = config::load_for(root, cpu_count, purpose)?;
-    let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
+    let (php, first) = extension::inspect(&config.php, root, coverage).map_err(|p| vec![p])?;
     let discovery = discovery::discover_with_sources(
         root,
         &config.tests,
@@ -92,8 +92,8 @@ pub fn plan_run(
     );
     let planned =
         coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, false));
-    let extension =
-        coverage.then(|| extension::check(&config.php, root, config.extension.as_deref()));
+    let extension = coverage
+        .then(|| extension::check_with(&config.php, root, config.extension.as_deref(), first));
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
             config,
@@ -140,7 +140,7 @@ pub fn plan_mutate(
     paths: &[PathBuf],
 ) -> Result<MutatePlan, Vec<Problem>> {
     let config = config::load_for(root, cpu_count, Purpose::InstrumentedRun)?;
-    let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
+    let (php, first) = extension::inspect(&config.php, root, true).map_err(|p| vec![p])?;
     let discovery = discovery::discover_with_sources(
         root,
         &config.tests,
@@ -159,7 +159,7 @@ pub fn plan_mutate(
         },
     );
     let planned = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true);
-    let extension = extension::check(&config.php, root, config.extension.as_deref());
+    let extension = extension::check_with(&config.php, root, config.extension.as_deref(), first);
     let outside = mutation::check_paths(root, &config, paths);
     match (checked, planned, extension, outside) {
         (Ok(files), Ok(coverage), Ok(extension), Ok(())) => Ok(MutatePlan {
