@@ -10,9 +10,8 @@ final class Equality
 {
     /** @var array<string, true> 比較中の配列の組。参照から次の参照までのキーも区別する。 */
     private array $arrays = [];
-    /** @var array<int, array<int|string, int>> 親の番号とキーから子の番号を引く。0 は参照の起点。 */
+    /** @var array<string, int> 比較中の参照または「親の番号とキー」から配列の番号を引く。 */
     private array $paths = [];
-    private int $next = 0;
 
     /**
      * @param array<string, true> $comparing 比べている途中のオブジェクトの組。循環して同じ組に戻ったら、
@@ -40,6 +39,7 @@ final class Equality
                     return false;
                 }
                 if (is_array($value) && is_array($b[$key])) {
+                    $depth = count($this->paths);
                     $x = $this->arrayId($a, $key, $left);
                     $y = $this->arrayId($b, $key, $right);
                     $pair = $x !== null && $y !== null ? "$x:$y" : null;
@@ -54,6 +54,10 @@ final class Equality
                     }
                     if ($pair !== null) {
                         unset($this->arrays[$pair]);
+                    }
+                    // 共有された部分配列を別の枝からたどるときに、前の枝の経路を残さない。
+                    while (count($this->paths) > $depth) {
+                        array_pop($this->paths);
                     }
                 } elseif (!$this->compare($value, $b[$key])) {
                     return false;
@@ -71,9 +75,9 @@ final class Equality
     {
         $reference = \ReflectionReference::fromArrayElement($parent, $key);
         if ($reference !== null) {
-            return $this->paths[0][$reference->getId()] ??= ++$this->next;
+            return $this->paths['r' . $reference->getId()] ??= count($this->paths) + 1;
         }
-        return $path === null ? null : ($this->paths[$path][$key] ??= ++$this->next);
+        return $path === null ? null : ($this->paths[$path . ':' . $key] ??= count($this->paths) + 1);
     }
 
     private function compareObjects(object $a, object $b): bool

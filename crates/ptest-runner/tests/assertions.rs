@@ -130,6 +130,24 @@ function proxy(int $value): Deferred { return (new ReflectionClass(Deferred::cla
 "#;
 
 #[test]
+fn comparing_shared_branches_keeps_only_the_active_path() {
+    let result = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$value = [];
+for ($i = 0; $i < 17; ++$i) {
+    $value = [$value, $value];
+}
+$array = [&$value];
+out(eq_results([[$array, $array]]));
+"#,
+    )
+    .line();
+    assert_eq!(result, serde_json::json!([true]));
+}
+
+#[test]
 fn a_reference_to_a_deep_array_with_long_keys_fits_in_memory() {
     let result = php(
         "",
