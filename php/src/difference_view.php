@@ -176,8 +176,17 @@ final class DifferenceView
         $actual = $entry['a'];
         if (is_string($expected) && is_string($actual)) {
             $short = !self::whole($entry);
-            $x = Export::differing($expected, $actual, $max, $entry['at'] ?? null, $short);
-            $y = Export::differing($actual, $expected, $max, $entry['at'] ?? null, $short);
+            $at = $entry['at'] ?? null;
+            // JSONL と text 形式で同じに書く組は、1度だけ書く(UTF-8 として正しくないバイトの長い文字列では、
+            // エスケープが値を書く手間の大半になる)。手間は、書き直したときと同じく両方で引く
+            $kept = self::$current !== null && Export::roomless($at, $short) ? self::$current->literals[$entry['n']] ?? null : null;
+            [$x, $y] = $kept ?? [
+                Export::differing($expected, $actual, $max, $at, $short),
+                Export::differing($actual, $expected, $max, $at, $short),
+            ];
+            if ($kept === null && self::$current !== null && Export::roomless($at, $short)) {
+                self::$current->literals[$entry['n']] = [$x, $y];
+            }
             self::$work -= Export::literalWork($x) + Export::literalWork($y);
         } else {
             $x = self::single($entry, $expected, $max ?? Export::MAX_TOTAL);

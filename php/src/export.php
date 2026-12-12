@@ -243,6 +243,15 @@ final class Export
     }
 
     /**
+     * `differing()` が書く文字列が `$room` によらないか。最初に違うバイト(先頭から同じバイトの数 `$common`)が長さの
+     * 上限の外にあれば、`$room` によらずその少し前から書く(`Export::start()`)。
+     */
+    public static function roomless(?int $common, bool $short = false): bool
+    {
+        return $common !== null && $common >= ($short ? self::SPENT_STRING : self::MAX_STRING);
+    }
+
+    /**
      * 複数行の文字列の1行(`$text` の `$offset` バイト目から `$length` バイト)を、文字列リテラルにする。
      * `$other`(違う相手の行。`[文字列, 位置, 長さ]`)があれば、最初に違うバイトの少し前から書く。
      * 行を取り出して写さずに書くので、長い行でも、使うメモリは長さの上限で決まる。`$common` と `$short` は

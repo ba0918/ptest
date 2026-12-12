@@ -87,6 +87,11 @@ final class Difference
     public int $render = DifferenceView::RENDER;
     /** @var array<int, bool> 違いの番号(`entries` の添え字。違いの `n`)=> その値の全体を書くか */
     public array $whole = [];
+    /**
+     * @var array<int, array{string, string}> 違いの番号 => JSONL に書いた、違う2つの文字列の値(`Export::differing()`)。
+     *      text 形式で、書き方が行の長さによらないときに使い、同じ文字列を2度エスケープしない
+     */
+    public array $literals = [];
 
     /** 最初の違いを見つけたか。見つけた後は、比べる値ごとに予算を使う。 */
     private bool $found;
