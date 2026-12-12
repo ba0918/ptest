@@ -46,7 +46,8 @@ final class Difference
     /**
      * 最初の違いの後で、`!==` の代わりに、最初に違うバイトを探して比べる文字列の長さの下限(`longStrings()`)。
      * 最初の違いより前は `!==` で比べる。両方の側で同じ文字列なら `!==` は中を見ずに終わり(等しさの判定の `===` と
-     * 同じ)、探すと予算から引かない手間で全てのバイトを読む。
+     * 同じ)、探すと予算から引かない手間で全てのバイトを読む。最初の違いより前に、子の配列を開かずに比べる
+     * (`flatEqual()`)ときに比べない文字列の長さの下限でもある。
      */
     private const LONG = 65536;
     /**
@@ -325,7 +326,9 @@ final class Difference
             return false;
         }
         foreach ($v as $k => $x) {
-            if (is_array($x) || is_object($x) || !array_key_exists($k, $w) || $x !== $w[$k]) {
+            // 長い文字列は、ここで比べると、等しくなかったときに入れ物を開いた後で2度目に読むので、比べずに開く
+            if (is_array($x) || is_object($x) || (is_string($x) && strlen($x) >= self::LONG) || !array_key_exists($k, $w)
+                || $x !== $w[$k]) {
                 return false;
             }
         }
