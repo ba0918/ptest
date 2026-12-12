@@ -1,7 +1,7 @@
 //! 本体に埋め込んだ PHP 側のライブラリを、プロジェクトの `.ptest/` の下に書き出す。
 //!
 //! 書き出す先のディレクトリの名前は、本体のバージョンとライブラリの内容から決める。同じ名前の
-//! ディレクトリがあれば、今の本体と同じ内容なので書き直さない。別の名前で書いてから名前を変えるので、
+//! ディレクトリがあれば、埋め込んだ内容と照合する。別の名前で書いてから名前を変えるので、
 //! 同時に動いた2つの `ptest` が、書きかけのファイルを読むことはない。
 
 use std::fs;
@@ -12,6 +12,17 @@ use ptest_core::problem::{Problem, ProblemKind, path_text};
 
 /// ptest が作るファイルを置くディレクトリ。プロジェクトのルートからの相対パス。
 pub const PTEST_DIR: &str = ".ptest";
+
+pub(crate) fn reject_link(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Err(io::Error::other(format!(
+            "{} がシンボリックリンクです",
+            path_text(path)
+        ))),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
 
 /// ライブラリの入口のファイル。書き出したディレクトリからの相対パス。
 pub const ENTRY: &str = "ptest.php";
@@ -80,7 +91,21 @@ pub fn export(root: &Path) -> Result<PathBuf, ExportError> {
         env!("CARGO_PKG_VERSION"),
         content_hash()
     ));
-    if target.join(ENTRY).is_file() {
+    for path in [
+        root.join(PTEST_DIR),
+        parent.clone(),
+        target.clone(),
+        target.join("src"),
+    ] {
+        reject_link(&path).map_err(|source| ExportError { path, source })?;
+    }
+    if target.is_dir() {
+        for &(relative, content) in FILES {
+            let path = target.join(relative);
+            if !matches_content(&path, content) {
+                repair(&path, content).map_err(|source| ExportError { path, source })?;
+            }
+        }
         return Ok(target);
     }
     fs::create_dir_all(&parent).map_err(|source| ExportError {
@@ -97,7 +122,13 @@ pub fn export(root: &Path) -> Result<PathBuf, ExportError> {
     let written = write_files(&staging).and_then(|()| match fs::rename(&staging, &target) {
         Ok(()) => Ok(()),
         // 同時に動いた別の ptest が先に書き終えた
-        Err(_) if target.join(ENTRY).is_file() => Ok(()),
+        Err(_)
+            if FILES
+                .iter()
+                .all(|(name, content)| matches_content(&target.join(name), content)) =>
+        {
+            Ok(())
+        }
         Err(source) => Err(ExportError {
             path: target.clone(),
             source,
@@ -107,6 +138,27 @@ pub fn export(root: &Path) -> Result<PathBuf, ExportError> {
         let _ignored = fs::remove_dir_all(&staging);
     }
     written.map(|()| target)
+}
+
+fn matches_content(path: &Path, content: &str) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == content.len() as u64)
+        && fs::read(path).is_ok_and(|bytes| bytes == content.as_bytes())
+}
+
+fn repair(path: &Path, content: &str) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = file
+        .write_all(content.as_bytes())
+        .and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ignored = fs::remove_file(temporary);
+    }
+    result
 }
 
 fn write_files(dir: &Path) -> Result<(), ExportError> {

@@ -53,6 +53,7 @@ impl<'a> Saving<'a> {
         known: &'a HashMap<PathBuf, Vec<KnownTest>>,
     ) -> io::Result<Saving<'a>> {
         let dir = store::dir(root);
+        crate::library::reject_link(&dir)?;
         fs::create_dir_all(&dir)?;
         store::check_writable(&dir)?;
         Ok(Saving {
