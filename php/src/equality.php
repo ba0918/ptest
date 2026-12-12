@@ -6,12 +6,28 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
+/** 追跡せずにたどった配列が、循環を疑う深さに達した(`Equality`)。 */
+final class EqualityTooDeep extends \Exception
+{
+}
+
 final class Equality
 {
+    /**
+     * 配列の組を追跡せずにたどる深さの上限。配列の循環は参照でしか作れず、循環すれば必ずこの深さを超えるので、
+     * 超えたら最初から追跡してたどり直す。追跡は入れ子の配列ごとに `ReflectionReference` を引くので、循環の無い
+     * ふつうの値の比較が 1.2〜1.9 倍遅くなる。
+     */
+    private const PLAIN_DEPTH = 64;
+
     /** @var array<string, true> 比較中の配列の組。参照から次の参照までのキーも区別する。 */
     private array $arrays = [];
     /** @var array<string, int> 比較中の参照または「親の番号とキー」から配列の番号を引く。 */
     private array $paths = [];
+    /** 追跡せずにたどっているときの、配列の深さ。 */
+    private int $level = 0;
+    /** 配列の組を追跡せずにたどるか。 */
+    private bool $plain = true;
 
     /**
      * @param array<string, true> $comparing 比べている途中のオブジェクトの組。循環して同じ組に戻ったら、
@@ -25,7 +41,13 @@ final class Equality
 
     public static function equals(mixed $expected, mixed $actual): bool
     {
-        return (new self())->compare($expected, $actual);
+        try {
+            return (new self())->compare($expected, $actual);
+        } catch (EqualityTooDeep) {
+            $tracked = new self();
+            $tracked->plain = false;
+            return $tracked->compare($expected, $actual);
+        }
     }
 
     private function compare(mixed $a, mixed $b, ?int $left = null, ?int $right = null): bool
@@ -33,6 +55,19 @@ final class Equality
         if (is_array($a)) {
             if (!is_array($b) || count($a) !== count($b)) {
                 return false;
+            }
+            if ($this->plain) {
+                if (++$this->level > self::PLAIN_DEPTH) {
+                    throw new EqualityTooDeep();
+                }
+                foreach ($a as $key => $value) {
+                    if (!array_key_exists($key, $b) || !$this->compare($value, $b[$key])) {
+                        $this->level--;
+                        return false;
+                    }
+                }
+                $this->level--;
+                return true;
             }
             foreach ($a as $key => $value) {
                 if (!array_key_exists($key, $b)) {
