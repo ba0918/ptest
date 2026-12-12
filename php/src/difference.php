@@ -24,6 +24,11 @@ final class DifferenceFound extends \Exception
 {
 }
 
+/** 深い所で参照の要素を見つけたので、配列の組の循環を一番上から調べて、たどり直す(`Difference::revisits()`)。 */
+final class DifferenceRestart extends \Exception
+{
+}
+
 final class Difference
 {
     /** 記録する違いの数の上限。今の export の1つの配列の上限(`Export` の MAX_ITEMS)と揃えた。 */
@@ -49,6 +54,15 @@ final class Difference
      * 同じ)、探すと予算から引かない手間で全てのバイトを読む。
      */
     private const LONG = 65536;
+    /**
+     * 配列の組の循環を疑う深さ。等しさの判定(`Equality` の PLAIN_DEPTH)と同じ。配列の循環は参照でしか作れない
+     * ので、この深さで参照の要素を見つけたら、一番上から、両方の側で参照の要素になっている配列の組を覚えて
+     * たどり直し、同じ組に戻ったら、等しさの判定と同じく等しいと仮定してたどらない。初めから覚えないのは、要素
+     * ごとに `ReflectionReference` を引く手間を、循環の無いふつうの値にかけないため。途中から覚えると、循環を
+     * 何周もした深い所で違いを示す。最初の違いを見つけた後は、たどる量に上限があるので、たどり直さずに、その所
+     * から覚える。
+     */
+    private const CYCLE_DEPTH = 64;
     /**
      * 最初に違うバイトを探すときに、片方から写して比べるかたまりのバイト数(`locate()`)。先頭から LOCATE_NEAR
      * バイトまでは `Export::commonPrefix()` と同じ 64 KiB、その後ろは 1 MiB。700 MiB の組で測り、32 KiB〜1 MiB
@@ -101,6 +115,10 @@ final class Difference
     private array $comparing = [];
     /** @var list<mixed> 比べるために作った状態(同じく) */
     private array $states = [];
+    /** @var array<string, true> たどり始めた、両方の側で参照の要素になっている配列の組(`revisits()`) */
+    private array $cycles = [];
+    /** 一番上から、配列の組の循環を調べながらたどっているか。 */
+    private bool $tracking = false;
     /** @var array<string, mixed>|null 最初に見つけた、等しくない組。何も記録せずにやめたときに、違いとして示す */
     private ?array $site = null;
     private DifferenceStop $stop;
@@ -168,15 +186,12 @@ final class Difference
         }
         $difference = new self(self::BUDGET, false);
         try {
-            if ($lines) {
-                // 等しい文字列では何も記録しない(`lines()` が、最初に違うバイトを探して確かめる)
-                $difference->lines(null, $expected, $actual);
-            } elseif (is_array($expected) === is_array($actual)) {
-                if ($difference->enter(null, $expected, $actual)) {
-                    $difference->loop();
-                }
-            } else {
-                $difference->record(null, true, $expected, true, $actual);
+            try {
+                $difference->walk($expected, $actual, $lines);
+            } catch (DifferenceRestart) {
+                $difference = new self(self::BUDGET, false);
+                $difference->tracking = true;
+                $difference->walk($expected, $actual, $lines);
             }
         } catch (DifferenceStop) {
             $difference->stopped = true;
@@ -211,6 +226,9 @@ final class Difference
                     }
                     $w = $a[$i];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
+                        if (is_array($v) && ($this->found || $this->tracking || $this->d >= self::CYCLE_DEPTH) && $this->revisits($e, $a, $i)) {
+                            continue;
+                        }
                         $p = 0;
                         if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
                             continue;
@@ -256,6 +274,9 @@ final class Difference
                     }
                     $w = $a[$k];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
+                        if (is_array($v) && ($this->found || $this->tracking || $this->d >= self::CYCLE_DEPTH) && $this->revisits($e, $a, $k)) {
+                            continue;
+                        }
                         $p = 0;
                         if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
                             continue;
@@ -303,6 +324,9 @@ final class Difference
                     }
                     $w = $a[$k];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
+                        if (is_array($v) && ($this->found || $this->tracking || $this->d >= self::CYCLE_DEPTH) && $this->revisits($e, $a, $k)) {
+                            continue;
+                        }
                         $p = 0;
                         if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
                             continue;
@@ -553,6 +577,46 @@ final class Difference
         return $shorter - $s;
     }
 
+    /**
+     * 両方の側で参照の要素になっている配列の組 `$e[$k]` と `$a[$k]` を、前にたどり始めたか。初めてなら覚えて
+     * false。たどり終えた組に戻ったときも true にする(前にたどったときに、違いがあれば記録してある)。
+     *
+     * @param array<array-key, mixed> $e
+     * @param array<array-key, mixed> $a
+     */
+    private function revisits(array $e, array $a, int|string $k): bool
+    {
+        $x = \ReflectionReference::fromArrayElement($e, $k);
+        if ($x !== null && !$this->tracking && !$this->found) {
+            throw new DifferenceRestart();
+        }
+        $y = $x === null ? null : \ReflectionReference::fromArrayElement($a, $k);
+        if ($y === null) {
+            return false;
+        }
+        $pair = $x->getId() . ':' . $y->getId();
+        if (isset($this->cycles[$pair])) {
+            return true;
+        }
+        $this->cycles[$pair] = true;
+        return false;
+    }
+
+    /** `of()` の、値の組をたどる所。 */
+    private function walk(mixed $expected, mixed $actual, bool $lines): void
+    {
+        if ($lines) {
+            // 等しい文字列では何も記録しない(`lines()` が、最初に違うバイトを探して確かめる)
+            $this->lines(null, $expected, $actual);
+        } elseif (is_array($expected) === is_array($actual)) {
+            if ($this->enter(null, $expected, $actual)) {
+                $this->loop();
+            }
+        } else {
+            $this->record(null, true, $expected, true, $actual);
+        }
+    }
+
     /** 等しさを、同じ予算の中で確かめる。最初の違いで終わる、別のたどり方。 */
     private function same(mixed $v, mixed $w): bool
     {
@@ -561,6 +625,7 @@ final class Difference
             return $v === $w;
         }
         $probe = new self($this->budget, true);
+        $probe->tracking = $this->tracking;
         try {
             $probe->enter(null, $v, $w) && $probe->loop();
             $equal = true;
