@@ -43,7 +43,11 @@ final class Difference
     private const SCAN_SHIFT = 12;
     /** 行を数える(`substr_count()`)手間の、1 を足すバイト数の桁(16 KiB)。 */
     private const COUNT_SHIFT = 14;
-    /** `!==` の代わりに、最初に違うバイトを探して比べる文字列の長さの下限(`longStrings()`)。 */
+    /**
+     * 最初の違いの後で、`!==` の代わりに、最初に違うバイトを探して比べる文字列の長さの下限(`longStrings()`)。
+     * 最初の違いより前は `!==` で比べる。両方の側で同じ文字列なら `!==` は中を見ずに終わり(等しさの判定の `===` と
+     * 同じ)、探すと予算から引かない手間で全てのバイトを読む。
+     */
     private const LONG = 65536;
     /** text 形式で、違う行の前後に出す行の数。 */
     public const CONTEXT = 3;
@@ -200,7 +204,7 @@ final class Difference
                         if (is_array($v) ? $this->push($i, $v, $w, $v, $w) : $this->enter($i, $v, $w)) {
                             continue 2;
                         }
-                    } elseif (is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
+                    } elseif ($this->found && is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
                         $this->at = $i;
                         $this->longStrings($i, $v, $w, $m);
                     } elseif ($v !== $w) {
@@ -252,7 +256,7 @@ final class Difference
                             }
                             continue 2;
                         }
-                    } elseif (is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
+                    } elseif ($this->found && is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
                         $this->at = $o - 1;
                         $this->longStrings($k, $v, $w, $m);
                     } elseif ($v !== $w) {
@@ -284,7 +288,7 @@ final class Difference
                         if (is_array($v) ? $this->push($k, $v, $w, $v, $w) : $this->enter($k, $v, $w)) {
                             continue 2;
                         }
-                    } elseif (is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
+                    } elseif ($this->found && is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
                         $this->longStrings($k, $v, $w, $m);
                     } elseif ($v !== $w) {
                         $this->leaf($k, $v, $w);
@@ -706,15 +710,13 @@ final class Difference
     }
 
     /**
-     * 長さの同じ長い文字列の組。`!==` の代わりに最初に違うバイトを探して比べ、違えば、その位置を違いに記録する
-     * (`!==` と合わせて2度たどらず、表示でも探し直さない)。
+     * 最初の違いの後の、長さの同じ長い文字列の組。`!==` の代わりに最初に違うバイトを探して比べ、違えば、その位置を
+     * 違いに記録する(`!==` と合わせて2度たどらず、表示でも探し直さない)。探す手間は予算から引く。
      */
     private function longStrings(int|string $k, string $v, string $w, int $length): void
     {
         $at = Export::commonPrefix($v, 0, $w, 0, $length);
-        if ($this->found) {
-            $this->budget -= $at >> self::SCAN_SHIFT;
-        }
+        $this->budget -= $at >> self::SCAN_SHIFT;
         if ($at !== $length) {
             $this->leaf($k, $v, $w, $at);
         }
@@ -733,15 +735,18 @@ final class Difference
             $this->record($k, true, $v, true, $w);
             return;
         }
-        if (str_contains($v, "\n") && str_contains($w, "\n")) {
-            $this->lines($k, $v, $w, $at);
-            return;
-        }
         if ($at === null) {
             $at = Export::commonPrefix($v, 0, $w, 0, min(strlen($v), strlen($w)));
             if ($this->found) {
                 $this->budget -= $at >> self::SCAN_SHIFT;
             }
+        }
+        // どちらも改行を含むか。最初に違うバイトより前は2つの文字列で同じなので、そこに改行があれば両方にあり、
+        // 無ければ `$w` はその後ろだけを探す(同じ部分を2つの文字列で読まない)
+        $p = strpos($v, "\n");
+        if ($p !== false && ($p < $at || strpos($w, "\n", $at) !== false)) {
+            $this->lines($k, $v, $w, $at);
+            return;
         }
         $this->record($k, true, $v, true, $w, ['at' => $at]);
     }
