@@ -69,6 +69,7 @@ const VARIANTS = [
     'mismatchedDense200', 'mismatchedDeep', 'mismatchedObjects', 'mismatchedStrings', 'mismatchedQuotes', 'longStrings8m', 'longStringsEarly',
     'longBinaryStrings', 'binaryNearStart', 'longMultiline', 'longLines', 'binaryLines', 'manyBinaryLines',
     'walkStrings', 'firstPairHuge', 'firstLinesHuge', 'topMultilineHuge', 'topMultilineHugeLate', 'stacked', 'stackedWorst', 'quoteContext',
+    'sharedLongStrings', 'sharedLongStringsMap', 'sharedLongLines', 'sharedLongStringsAfter',
 ];
 
 /** 変形 `$case` の値。`$d` は `corpus()` と同じ。 */
@@ -254,6 +255,28 @@ function variant(string $case, int $d): mixed
                 $out[] = $x;
             }
             $out[] = corpus('nested30000', false);
+            return $out;
+        case 'sharedLongStrings':
+        case 'sharedLongStringsMap':
+        case 'sharedLongLines':
+        case 'sharedLongStringsAfter':
+            // 両方の側で同じ 1 MiB の文字列(`sharedLongLines` は 1000 バイトの行が約 1000 行)を 4000 個並べたリスト
+            // (`sharedLongStringsMap` は map)の後に、違う整数が1つ。`sharedLongStringsAfter` は、違う整数が先で、
+            // その後に同じ文字列が並ぶ。等しさの判定は同じ文字列なので中を見ない
+            static $long = [];
+            $long[$case] ??= $case === 'sharedLongLines'
+                ? str_repeat(str_repeat('l', 999) . "\n", 1 << 10)
+                : str_repeat('s', 1 << 20);
+            $out = [];
+            if ($case === 'sharedLongStringsAfter') {
+                $out[] = $d;
+            }
+            for ($i = 0; $i < 4000; $i++) {
+                $out[$case === 'sharedLongStringsMap' ? 'k' . $i : $i + ($case === 'sharedLongStringsAfter' ? 1 : 0)] = $long[$case];
+            }
+            if ($case !== 'sharedLongStringsAfter') {
+                $out[$case === 'sharedLongStringsMap' ? 'end' : 4000] = $d;
+            }
             return $out;
         case 'stacked':
             // 予算をほぼ使い切るたどり方、値を書く手間(RENDER)、50 件のクラスの違う重い値を重ねる: 50 組の、
