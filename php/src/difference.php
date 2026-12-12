@@ -46,8 +46,7 @@ final class Difference
     /**
      * 最初の違いの後で、`!==` の代わりに、最初に違うバイトを探して比べる文字列の長さの下限(`longStrings()`)。
      * 最初の違いより前は `!==` で比べる。両方の側で同じ文字列なら `!==` は中を見ずに終わり(等しさの判定の `===` と
-     * 同じ)、探すと予算から引かない手間で全てのバイトを読む。最初の違いより前に、子の配列を開かずに比べる
-     * (`flatEqual()`)ときに比べない文字列の長さの下限でもある。
+     * 同じ)、探すと予算から引かない手間で全てのバイトを読む。
      */
     private const LONG = 65536;
     /**
@@ -131,6 +130,8 @@ final class Difference
     private int $ids = 0;
     /** 一番上の入れ物の中で見ている要素の位置。 */
     private int $at = -1;
+    /** `flatEqual()` が見つけた、等しくないスカラーの組のキー。 */
+    private int|string $flatKey = 0;
     /** @var list<int> 入れ物を開いたときに記録していた違いの数 */
     private array $tot = [];
     /** @var array<int, string> 段の、親の中の場所の `path` での書き方(`sgId` が同じ入れ物の間だけ有効) */
@@ -205,7 +206,8 @@ final class Difference
                     }
                     $w = $a[$i];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
-                        if (!$this->found && is_array($v) && self::flatEqual($v, $w)) {
+                        $p = 0;
+                        if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
                             continue;
                         }
                         $this->at = $i;
@@ -214,7 +216,7 @@ final class Difference
                             // ここで見る要素はもう無い。深い入れ子で配列を持ち続けないよう、手放す
                             $this->ce[$d] = $this->ca[$d] = [];
                         }
-                        if (is_array($v) ? $this->push($i, $v, $w, $v, $w) : $this->enter($i, $v, $w)) {
+                        if (is_array($v) ? $this->push($i, $v, $w, $v, $w) && ($p === 0 || $this->resume($p)) : $this->enter($i, $v, $w)) {
                             continue 2;
                         }
                     } elseif ($this->found && is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
@@ -226,8 +228,9 @@ final class Difference
                     }
                 }
             } elseif (!is_array($keys = $this->keys[$d])) {
-                // map: 先頭から foreach でたどる(一度中断した後は、済んだ数を飛ばす)
-                $skip = $keys ?? 0;
+                // map: 先頭から foreach でたどる(一度中断した後は、済んだ数を飛ばす。初めは、開く前に等しいと
+                // 分かった数を飛ばす)
+                $skip = $keys ?? $this->pos[$d];
                 $o = 0;
                 $n = count($e);
                 foreach ($e as $k => $v) {
@@ -248,11 +251,12 @@ final class Difference
                     }
                     $w = $a[$k];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
-                        if (!$this->found && is_array($v) && self::flatEqual($v, $w)) {
+                        $p = 0;
+                        if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
                             continue;
                         }
                         $this->at = $o - 1;
-                        if (is_array($v) ? $this->push($k, $v, $w, $v, $w) : $this->enter($k, $v, $w)) {
+                        if (is_array($v) ? $this->push($k, $v, $w, $v, $w) && ($p === 0 || $this->resume($p)) : $this->enter($k, $v, $w)) {
                             // この map を中断する。続きは、1回目は済んだ数を飛ばし、2回目からはキーの写しから
                             // (1つの map を2回より多くは先頭からたどらない)。最後のキーなら続きは無い
                             if ($o === $n) {
@@ -294,11 +298,12 @@ final class Difference
                     }
                     $w = $a[$k];
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
-                        if (!$this->found && is_array($v) && self::flatEqual($v, $w)) {
+                        $p = 0;
+                        if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
                             continue;
                         }
                         $this->pos[$d] = $o + 1;
-                        if (is_array($v) ? $this->push($k, $v, $w, $v, $w) : $this->enter($k, $v, $w)) {
+                        if (is_array($v) ? $this->push($k, $v, $w, $v, $w) && ($p === 0 || $this->resume($p)) : $this->enter($k, $v, $w)) {
                             continue 2;
                         }
                     } elseif ($this->found && is_string($v) && is_string($w) && ($m = strlen($v)) >= self::LONG && $m === strlen($w)) {
@@ -321,23 +326,48 @@ final class Difference
 
     /**
      * 最初の違いより前で、要素が全てスカラーの子の配列を、入れ物として開かずに親の中で比べる。等しさの判定の
-     * 規則で等しいのは、数が同じで、期待した値の全てのキーに同じ値(`===`)があるとき。
+     * 規則で等しいのは、数が同じで、期待した値の全てのキーに同じ値(`===`)があるとき。等しければ -1。等しく
+     * なければ、開いた後に比べ始める位置 p(その前の要素は、もう等しいと分かっている)を、位置 p の組が等しくない
+     * スカラーと分かったなら 2p + 1(そのキーを `flatKey` に置く)、そうでなければ 2p で返す。開いた後は、比べた
+     * 要素を比べ直さない(長い文字列を2度読まない)。
      *
      * @param array<array-key, mixed> $v
      * @param array<array-key, mixed> $w
      */
-    private static function flatEqual(array $v, array $w): bool
+    private function flatEqual(array $v, array $w): int
     {
         if (count($v) !== count($w)) {
-            return false;
+            return 0;
         }
+        $o = 0;
         foreach ($v as $k => $x) {
-            // 長い文字列は、ここで比べると、等しくなかったときに入れ物を開いた後で2度目に読むので、比べずに開く
-            if (is_array($x) || is_object($x) || (is_string($x) && strlen($x) >= self::LONG) || !array_key_exists($k, $w)
-                || $x !== $w[$k]) {
-                return false;
+            if (is_array($x) || is_object($x) || !array_key_exists($k, $w)) {
+                return $o << 1;
             }
+            if ($x !== $w[$k]) {
+                $this->flatKey = $k;
+                return ($o << 1) | 1;
+            }
+            $o++;
         }
+        return -1;
+    }
+
+    /**
+     * `flatEqual()` が等しくないと返した子の配列を開いた直後に、その結果 `$code` の位置から続ける。等しくない
+     * スカラーの組は、比べ直さずに違いにする。いつも true。
+     */
+    private function resume(int $code): bool
+    {
+        $d = $this->d;
+        $p = $code >> 1;
+        if (($code & 1) !== 0) {
+            $k = $this->flatKey;
+            $this->at = $p++;
+            $this->leaf($k, $this->ce[$d][$k], $this->ca[$d][$k]);
+        }
+        // リストでは次に見る位置。map では、1回目に先頭から飛ばす数
+        $this->pos[$d] = $p;
         return true;
     }
 
@@ -768,8 +798,8 @@ final class Difference
      * (`$at`)と、その前の最後の改行の次の位置(`$line`。無ければ -1)を違いに記録し、表示で探し直さない。呼ぶ側が
      * 探していなければ、ここで探す。
      *
-     * 長い文字列の組を読む回数: 呼ぶ側の `!==`(等しさの判定と同じ1回。最初の違いの後は `longStrings()` が代わりに
-     * 探す)、`locate()` の1回(改行も、その中で探す)、最初に違うバイトより前に改行が無ければ、その後ろの最初の改行
+     * 長い文字列の組を読む回数: 呼ぶ側か `flatEqual()` の `!==`(等しさの判定と同じ1回。最初の違いの後は
+     * `longStrings()` が代わりに探す)、`locate()` の1回(改行も、その中で探す)、最初に違うバイトより前に改行が無ければ、その後ろの最初の改行
      * まで(両方の側)。前に改行があれば、行で対応付ける(`lines()`)。
      */
     private function leaf(int|string|null $k, mixed $v, mixed $w, ?int $at = null, int $line = -1): void
