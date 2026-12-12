@@ -51,12 +51,15 @@ final class Difference
      */
     private const LONG = 65536;
     /**
-     * 最初に違うバイトを探すときに、片方から写して比べるかたまりの、最大のバイト数(`locate()`)。700 MiB の組で
-     * 測り、32 KiB〜1 MiB では大きいほど速かった(1 MiB で `!==` の約 1.3 倍)。2 MiB 以上は、かたまりごとに
-     * メモリを OS から取って返すので、6 倍近く遅くなった。かたまりは 64 KiB から倍にしていき、先頭の近くで違う
-     * 文字列では、違うバイトより大きく離れた所まで写さない。
+     * 最初に違うバイトを探すときに、片方から写して比べるかたまりのバイト数(`locate()`)。先頭から LOCATE_NEAR
+     * バイトまでは `Export::commonPrefix()` と同じ 64 KiB、その後ろは 1 MiB。700 MiB の組で測り、32 KiB〜1 MiB
+     * では大きいほど速かった(1 MiB で `!==` の約 1.3 倍、64 KiB で約 1.4 倍)。2 MiB 以上は、かたまりごとに
+     * メモリを OS から取って返すので、6 倍近く遅くなった。一方、キャッシュに収まる 4 MiB の文字列では、1 MiB の
+     * かたまりは 64 KiB の約 6 倍遅かった。
      */
     private const LOCATE_CHUNK = 1 << 20;
+    /** 最初に違うバイトを、64 KiB のかたまりで探す長さ(16 MiB)。 */
+    private const LOCATE_NEAR = 1 << 24;
     /** text 形式で、違う行の前後に出す行の数。 */
     public const CONTEXT = 3;
     /**
@@ -742,9 +745,8 @@ final class Difference
     private static function locate(string $a, string $b, int $length): array
     {
         $line = -1;
-        $chunk = 65536;
-        for ($done = 0; $done < $length; $done += $size, $chunk = min(2 * $chunk, self::LOCATE_CHUNK)) {
-            $size = min($chunk, $length - $done);
+        for ($done = 0; $done < $length; $done += $size) {
+            $size = min($done < self::LOCATE_NEAR ? 65536 : self::LOCATE_CHUNK, $length - $done);
             $y = substr($b, $done, $size);
             if (substr_compare($a, $y, $done, $size) !== 0) {
                 $same = strspn(substr($a, $done, $size) ^ $y, "\0");
