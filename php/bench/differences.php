@@ -256,7 +256,7 @@ function variant(string $case, int $d): mixed
             $out[] = corpus('nested30000', false);
             return $out;
         case 'stacked':
-            // 予算をほぼ使い切るたどり方、違いの無い行の手間(WORK)、50 件のクラスの違う重い値を重ねる: 50 組の、
+            // 予算をほぼ使い切るたどり方、値を書く手間(RENDER)、50 件のクラスの違う重い値を重ねる: 50 組の、
             // クラスの違う重い値の後に、両方の側で別々に作った等しいオブジェクト(プロパティ 50 個)が 6 個続く
             $row = [];
             for ($f = 0; $f < 50; $f++) {
