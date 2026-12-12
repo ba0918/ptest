@@ -8,7 +8,7 @@ use std::process::Command;
 use crate::problem::{Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit};
 
 /// 1行目にバージョン、2行目に Xdebug の有効なモードをカンマ区切りで出す(Xdebug が無ければ空)。
-const QUERY: &str = "echo PHP_VERSION, \"\\n\", function_exists('xdebug_info') ? implode(',', xdebug_info('mode')) : '';";
+pub(crate) const QUERY: &str = "echo PHP_VERSION, \"\\n\", function_exists('xdebug_info') ? implode(',', xdebug_info('mode')) : '';";
 
 /// 設定の `php` に問い合わせて分かったこと。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +55,12 @@ pub fn inspect(php: &str, root: &Path) -> Result<PhpFacts, Problem> {
             output.status
         )));
     }
-    let answer = bytes_text(&output.stdout);
+    parse(php, &output.stdout)
+}
+
+pub(crate) fn parse(php: &str, stdout: &[u8]) -> Result<PhpFacts, Problem> {
+    let unavailable = |reason: String| php_problem(php, &reason, CONFIG_HINT);
+    let answer = bytes_text(stdout);
     let (version, xdebug_modes) = split_answer(&answer);
     match syntax_for_version(version) {
         Some(Ok(syntax)) => Ok(PhpFacts {

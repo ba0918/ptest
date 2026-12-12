@@ -284,6 +284,34 @@ fn missing_sources_or_sources_that_do_not_parse_are_errors_before_the_run() {
 }
 
 #[test]
+fn preloaded_extension_needs_only_one_php_query_before_mutation() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = adding_project()
+        .file(
+            "ptest.toml",
+            "php = \"./php\"\nbootstrap = \"tests/bootstrap.php\"\n",
+        )
+        .file(
+            "php",
+            r#"#!/bin/sh
+if [ "$1" = "-r" ]; then echo probe >> "$MARKS/queries"; fi
+exec php -d "extension=$PTEST_TEST_EXTENSION" "$@"
+"#,
+        );
+    fs::set_permissions(
+        project.root().join("php"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let run = project.mutate(&[]);
+    assert_eq!(run.summary()["killed"], 1);
+    assert_eq!(
+        fs::read_to_string(project.marks().join("queries")).unwrap(),
+        "probe\n"
+    );
+}
+
+#[test]
 fn a_php_without_the_extension_is_an_extension_error() {
     let project = adding_project().file(
         "ptest.toml",
