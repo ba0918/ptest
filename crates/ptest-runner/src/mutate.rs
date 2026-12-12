@@ -1398,7 +1398,7 @@ fn in_parents<T: Send>(
 }
 
 /// 分かった `#[CasesFrom]` のテストの、組の `[キー]` の中身: (ファイル, テスト) ごと。
-type CasesLabels = HashMap<(usize, usize), Vec<Vec<u8>>>;
+type CasesLabels = HashMap<(usize, usize), Arc<[Vec<u8>]>>;
 
 /// 親1つの、通過記録を取る実行の結果。
 struct RecordedParent {
@@ -1457,13 +1457,13 @@ fn record_parent(
             test,
             labels: found,
         } => {
-            labels.borrow_mut().insert((file, test), found);
+            labels.borrow_mut().insert((file, test), found.into());
         }
         pool::Event::Result {
             worker,
             file,
             test,
-            result,
+            mut result,
             elapsed,
         } => {
             let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
@@ -1474,12 +1474,12 @@ fn record_parent(
                 .iter()
                 .any(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Crash));
             let hits = (!broken).then(|| {
-                let mut hits = result.hits.clone();
+                let mut hits = std::mem::take(&mut result.hits);
                 hits.sort_unstable();
                 hits.dedup();
                 hits
             });
-            let operators = result.operators.clone().map(|mut operators| {
+            let operators = result.operators.take().map(|mut operators| {
                 operators.sort_unstable();
                 operators.dedup();
                 operators
@@ -1638,7 +1638,7 @@ fn restart_warm(
                 labels: found,
             } = event
             {
-                labels.borrow_mut().insert((file, test), found);
+                labels.borrow_mut().insert((file, test), found.into());
             }
         };
         let served =

@@ -758,6 +758,8 @@ final class Worker
         // 通過記録を取る実行の親の子は、結果に演算子を入れる設定を受け継ぐので、決め直す(拡張は記録を続けるが、
         // 読まれない)。`record` は、通過記録を取る実行の `#[Isolated]` のテストの子
         TestFunction::$operators = (bool) $message['record'];
+        // 判定に使うのは有効な演算子の実行回数だけ。初回の記録を取る子だけが行を送る。
+        self::$coverage = TestFunction::$operators;
         if ($message['record']) {
             Coverage::record();
         }
@@ -767,7 +769,12 @@ final class Worker
             // `#[Isolated]` のテスト関数だけの子は、`ptest run` の `#[Isolated]` のプロセスと同じく回収を省かない
             Cycles::neverSkip();
         }
+        $labels = null;
         foreach ($message['tests'] as $request) {
+            if (array_key_exists('labels', $request['cases'])) {
+                $labels = $request['cases']['labels'] ?? $labels;
+                $request['cases']['labels'] = $labels;
+            }
             $test = new TestFunction($request);
             // 本体が終わりを指示したら(他の親の子で mutant の判定が決まった)、次のテストを始めない
             if (!$test->run(self::$channel) || !$test->passed() || self::$channel->hasMessage()) {
@@ -1466,7 +1473,7 @@ final class TestFunction
     private function runPick(Channel $channel): bool
     {
         /** @var list<string> $labels */
-        $labels = array_values(array_map('strval', $this->cases['labels']));
+        $labels = $this->cases['labels'];
         $case = (int) $this->cases['case'];
         $this->labels = $labels;
         Output::received();
@@ -1493,6 +1500,11 @@ final class TestFunction
         unset($cases);
         foreach (array_keys($rows) as $index) {
             if ($index !== $case) {
+                // スカラーだけの組を捨ててもデストラクタは動かない。
+                if (array_all($rows[$index], static fn (mixed $v): bool => $v === null || is_scalar($v))) {
+                    unset($rows[$index]);
+                    continue;
+                }
                 self::discardUnused(static function () use (&$rows, $index): void {
                     unset($rows[$index]);
                 });

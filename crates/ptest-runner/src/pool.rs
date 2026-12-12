@@ -1939,7 +1939,7 @@ enum AfterEnd {
 enum Source {
     None,
     Listed {
-        labels: Vec<String>,
+        labels: Arc<[String]>,
     },
     /// `#[CasesFrom]`。`labels` は、組が分かった後だけある。
     From {
@@ -2190,7 +2190,7 @@ mod tests {
 
     fn listed(selected: &[usize]) -> CasesRequest {
         CasesRequest::Listed {
-            labels: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+            labels: ["a".to_owned(), "b".to_owned(), "c".to_owned()].into(),
             selected: selected.to_vec(),
         }
     }
