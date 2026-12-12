@@ -264,6 +264,32 @@ out(eq_results([[$a, $c]]));
 }
 
 #[test]
+fn deeply_nested_arrays_compare_within_a_small_memory_margin() {
+    // 入れ子の段ごとに再帰する呼び出しの枠は memory_limit に数える。枠が大きいと、メモリの残りが少ない
+    // テストで、深い配列の比較がメモリを使い切った(3 万段で約 30 MiB 使っていた)
+    let results = php(
+        "",
+        r#"
+function nested(int $last): array {
+    $value = $last;
+    for ($i = 0; $i < 30000; ++$i) {
+        $value = ['k' => $value, 'z' => 1];
+    }
+    return $value;
+}
+$expected = nested(0);
+$actual = nested(1);
+$same = nested(0);
+ini_set('memory_limit', (string) (memory_get_usage(true) + (24 << 20)));
+out(eq_results([[$expected, $same], [$expected, $actual]]));
+"#,
+    )
+    // Xdebug を読み込むと、再帰が C のスタックも使い、この深さでは先にそちらが尽きる
+    .lines_with(&["-n"]);
+    assert_eq!(results, [serde_json::json!([true, false])]);
+}
+
+#[test]
 fn long_chains_of_objects_compare_without_exhausting_the_stack() {
     // Xdebug を読み込むと、関数の呼び出し1つあたりに使う C のスタックが増える(ptest のワーカーは
     // develop のモードを外して動かす)。比べる1段ごとの呼び出しが多いと、この長さで php が落ちた
