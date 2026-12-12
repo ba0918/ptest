@@ -2479,6 +2479,19 @@ fn since_without_git_on_the_path_is_a_git_error() {
 }
 
 #[test]
+fn since_separates_changes_in_a_path_with_spaces_even_with_inter_hunk_context() {
+    let path = "src/three functions.php";
+    let source = "<?php\nfunction a($n) {return $n+1;}\nfunction b($n) {return $n+2;}\nfunction c($n) {return $n+3;}\n";
+    let project = committed_project().file(path, source);
+    git(project.root(), &["add", path]);
+    git(project.root(), &["commit", "-qm", "three"]);
+    git(project.root(), &["config", "diff.interHunkContext", "10"]);
+    let project = project.file(path, &source.replace("+1", "+4").replace("+3", "+5"));
+    let run = project.mutate(&["--since", "HEAD", "--verbose"]);
+    assert_eq!(run.functions(), ["a", "c"], "{}{}", run.stdout, run.stderr);
+}
+
+#[test]
 fn since_runs_every_mutant_of_a_changed_function_and_none_of_the_others() {
     let project = committed_project().file(
         "src/two.php",

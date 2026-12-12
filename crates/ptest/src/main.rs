@@ -218,8 +218,8 @@ fn in_changed_function(
             .and_then(|(m, _)| m.functions.get(mutant.unit))
             .is_some_and(|f| {
                 lines
-                    .iter()
-                    .any(|line| (f.start_line..=f.end_line).contains(line))
+                    .get(lines.partition_point(|&line| line < f.start_line))
+                    .is_some_and(|&line| line <= f.end_line)
             }),
     }
 }
