@@ -8,6 +8,8 @@ declare(strict_types=1);
 //
 //   php bench/differences.php list
 //       値の名前の一覧。
+//   php bench/differences.php variants
+//       同じ原因の変形の名前の一覧(`VARIANTS`)。time と held で、値と同じく測れる。
 //   php bench/differences.php time <値>
 //       等しさの判定と、差分の報告(違いを探し、JSONL の内容と text 形式の差分の元の行を作り、本体に送る形に
 //       する)の時間を、それぞれ 5 回の最小で測る。上限は等しさの判定の 2 倍 + 20 ms。
@@ -18,7 +20,8 @@ declare(strict_types=1);
 //       今の Equality の等しさの判定を、同じプロセスで交互に 8 回ずつ(先に測る方を1回ごとに入れ替えて)測る。
 //
 // 測るときは、他の重い処理と並べずに1つずつ実行する。Xdebug と PCOV を読み込んだ状態は `-d xdebug.mode=off`、
-// 拡張なしは `-n` で測る。
+// 拡張なしは `-n` で測る。長い文字列の値(`longStrings` と変形の一部)は作るだけで 128M を超えるので、
+// `-d memory_limit=2G` を付ける(held は、値を作った後に、その上限を使っている量 + 128M にする)。
 
 require __DIR__ . '/../ptest.php';
 
@@ -55,8 +58,225 @@ const CASES = [
     'trimLinked7000', 'trimBig', 'recMissing5000', 'wideObjectAll20k', 'wideObjectAll200k', 'wideObjectFirst200k',
     'sharedWideObject20k', 'sharedWideObject200k', 'distinctSharedObjects', 'distinctSharedLongObjects',
     'distinctSharedWideObjects', 'distinctSharedWiderObjects', 'distinctSharedDeepObjects', 'distinctSharedLongStrings',
-    'distinctSharedBinaryStrings', 'distinctThenObjects', 'mismatchedClasses', 'mismatchedDense',
+    'distinctSharedBinaryStrings', 'distinctThenObjects', 'mismatchedClasses', 'mismatchedDense', 'longStrings',
 ];
+
+/**
+ * 合意の重い値と同じ原因で時間がかかる変形: 違う値を書く手間(クラスの違う重い値、エスケープの多い文字列)、長い
+ * 文字列と複数行の文字列の違いを探す手間、それらと違いを探す手間を重ねたもの。
+ */
+const VARIANTS = [
+    'mismatchedDense200', 'mismatchedDeep', 'mismatchedObjects', 'mismatchedStrings', 'mismatchedQuotes', 'longStrings8m', 'longStringsEarly',
+    'longBinaryStrings', 'binaryNearStart', 'longMultiline', 'longLines', 'binaryLines', 'manyBinaryLines',
+    'walkStrings', 'firstPairHuge', 'firstLinesHuge', 'topMultilineHuge', 'topMultilineHugeLate', 'stacked', 'stackedWorst', 'quoteContext',
+];
+
+/** 変形 `$case` の値。`$d` は `corpus()` と同じ。 */
+function variant(string $case, int $d): mixed
+{
+    switch ($case) {
+        case 'mismatchedDense200':
+            // mismatchedDense を 200 件に
+            $row = [];
+            for ($f = 0; $f < 50; $f++) {
+                $row[] = range(1, 50);
+            }
+            $out = [];
+            for ($i = 0; $i < 200; $i++) {
+                $out[] = $d === 1 ? (object) [$i, $row] : [$i, $row];
+            }
+            return $out;
+        case 'mismatchedDeep':
+            // 50 件の、期待した値は 8 段で各段 6 個の入れ子のリスト、実際の値は同じ中身のオブジェクト
+            $x = 1;
+            for ($k = 0; $k < 8; $k++) {
+                $x = array_fill(0, 6, $x);
+            }
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = $d === 1 ? (object) [$i, $x] : [$i, $x];
+            }
+            return $out;
+        case 'mismatchedObjects':
+            // 50 件の、期待した値は 50 個のオブジェクト(それぞれ 50 個のプロパティ)のリスト、実際の値は ArrayObject
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $row = [];
+                for ($j = 0; $j < 50; $j++) {
+                    $o = new \stdClass();
+                    for ($p = 0; $p < 50; $p++) {
+                        $o->{'p' . $p} = $p;
+                    }
+                    $row[] = $o;
+                }
+                $out[] = $d === 1 ? new \ArrayObject($row) : $row;
+            }
+            return $out;
+        case 'mismatchedStrings':
+            // 50 件の、期待した値は UTF-8 として正しくないバイトの長い文字列 50 個のリスト、実際の値はオブジェクト
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $row = [];
+                for ($j = 0; $j < 50; $j++) {
+                    $row[] = str_repeat("\xFF\x01", 1000) . $j;
+                }
+                $out[] = $d === 1 ? (object) $row : $row;
+            }
+            return $out;
+        case 'mismatchedQuotes':
+            // 50 件の、期待した値は引用符だけの 2000 バイトの文字列 50 個のリスト、実際の値はオブジェクト
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $row = [];
+                for ($j = 0; $j < 50; $j++) {
+                    $row[] = str_repeat("'", 2000) . $j;
+                }
+                $out[] = $d === 1 ? (object) $row : $row;
+            }
+            return $out;
+        case 'longStrings8m':
+            // 50 組の 8 MiB の文字列の、最後のバイトだけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = str_repeat(chr(97 + $i % 26), 8 << 20) . ($d === 1 ? 'Y' : 'X');
+            }
+            return $out;
+        case 'longStringsEarly':
+            // 50 組の 4 MiB の文字列の、3000 バイト目だけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $s = str_repeat(chr(97 + $i % 26), 4 << 20);
+                $s[3000] = $d === 1 ? 'Y' : 'X';
+                $out[] = $s;
+            }
+            return $out;
+        case 'longBinaryStrings':
+            // 50 組の、UTF-8 として正しくないバイトと制御文字だけの 4 MiB の文字列の、最後のバイトだけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = str_repeat("\xFF\x01", 2 << 20) . ($d === 1 ? "\xFE" : "\xFD");
+            }
+            return $out;
+        case 'binaryNearStart':
+            // 50 組の、UTF-8 として正しくないバイトの 6000 バイトの文字列の、2500 バイト目だけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $s = str_repeat("\xFF", 6000);
+                $s[2500] = $d === 1 ? "\xFE" : "\xFD";
+                $out[] = $s;
+            }
+            return $out;
+        case 'longMultiline':
+            // 50 組の、1000 バイトの行が 4000 行の文字列の、最後の行だけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = str_repeat(str_repeat(chr(97 + $i % 26), 999) . "\n", 4000) . ($d === 1 ? 'Y' : 'X');
+            }
+            return $out;
+        case 'longLines':
+            // 50 組の、2 MiB の行が 2 行の文字列の、2 行目の最後のバイトだけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $line = str_repeat(chr(97 + $i % 26), 2 << 20);
+                $out[] = $line . "\n" . $line . ($d === 1 ? 'Y' : 'X');
+            }
+            return $out;
+        case 'binaryLines':
+            // 50 組の、UTF-8 として正しくないバイトの 4000 バイトの行が 3 行の文字列の、3 行目の 2500 バイト目が違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $line = str_repeat("\xFF", 4000);
+                $last = $line;
+                $last[2500] = $d === 1 ? "\xFE" : "\xFD";
+                $out[] = $line . "\n" . $line . "\n" . $last;
+            }
+            return $out;
+        case 'manyBinaryLines':
+            // 1 組の、UTF-8 として正しくないバイトの 2000 バイトの行が 1000 行の文字列の、7 行ごとに1行が違う
+            $out = [];
+            for ($l = 0; $l < 1000; $l++) {
+                $out[] = str_repeat("\xFF", 2000) . ($l % 7 === 3 && $d === 1 ? 'Y' : 'X');
+            }
+            return implode("\n", $out);
+        case 'walkStrings':
+            // 最初の違いの後に、両方の側で別々に作った、等しい 500 KiB の文字列が 600 個続く
+            $out = [];
+            for ($i = 0; $i < 600; $i++) {
+                $out[] = str_repeat(chr(97 + $i % 26), 500 << 10) . $i;
+            }
+            return ['a' => $d, 'b' => $out];
+        case 'firstPairHuge':
+            // 配列の中の1組の 300 MiB の文字列の、最後のバイトだけが違う
+            return ['s' => str_repeat('a', 300 << 20) . ($d === 1 ? 'Y' : 'X')];
+        case 'firstLinesHuge':
+            // 配列の中の1組の、100 MiB の行が 3 行の文字列の、最後のバイトだけが違う
+            $line = str_repeat('a', 100 << 20);
+            return ['s' => $line . "\n" . $line . "\n" . $line . ($d === 1 ? 'Y' : 'X')];
+        case 'topMultilineHuge':
+        case 'topMultilineHugeLate':
+            // 一番外側の、100 バイトの行が 300 万行(約 300 MiB)の文字列の、最初のバイトか最後のバイトだけが違う
+            $s = str_repeat(str_repeat('a', 99) . "\n", 3_000_000) . 'X';
+            if ($d === 1) {
+                if ($case === 'topMultilineHuge') {
+                    $s[0] = 'Y';
+                } else {
+                    $s[strlen($s) - 1] = 'Y';
+                }
+            }
+            return $s;
+        case 'stackedWorst':
+            // 49 組の、UTF-8 として正しくないバイトの文字列の違い(2500 バイト目)の間に、等しい同じ種類の文字列が
+            // 3 個ずつ(違いの無い行)。その後に、予算の残りを使い切る、等しい 3 万段の入れ子
+            $out = [];
+            for ($i = 0; $i < 49; $i++) {
+                $s = str_repeat("\xFF", 6000) . $i;
+                $s[2500] = $d === 1 ? "\xFE" : "\xFD";
+                $out[] = $s;
+                for ($j = 0; $j < 3; $j++) {
+                    $out[] = str_repeat("\xFF", 2000) . $i . '/' . $j;
+                }
+            }
+            $out[] = corpus('nested30000', false);
+            return $out;
+        case 'quoteContext':
+            // 49 件の、3 段の入れ子の一番深い所の整数の違い。各段で違う要素の後に、引用符だけの 2000 バイトの文字列が
+            // 6 個(違いの無い行)。その後に、予算の残りを使い切る、等しい 3 万段の入れ子
+            $q = static fn (int $i, int $j): string => str_repeat("'", 2000) . $i . '/' . $j;
+            $out = [];
+            for ($i = 0; $i < 49; $i++) {
+                $x = [$i + $d];
+                for ($level = 0; $level < 3; $level++) {
+                    for ($j = 0; $j < 6; $j++) {
+                        $x[] = $q($i, $level * 6 + $j);
+                    }
+                    $x = $level < 2 ? [$x] : $x;
+                }
+                $out[] = $x;
+            }
+            $out[] = corpus('nested30000', false);
+            return $out;
+        case 'stacked':
+            // 予算をほぼ使い切るたどり方、違いの無い行の手間(WORK)、50 件のクラスの違う重い値を重ねる: 50 組の、
+            // クラスの違う重い値の後に、両方の側で別々に作った等しいオブジェクト(プロパティ 50 個)が 6 個続く
+            $row = [];
+            for ($f = 0; $f < 50; $f++) {
+                $row[] = range(1, 50);
+            }
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = $d === 1 ? (object) [$i, $row] : [$i, $row];
+                for ($j = 0; $j < 6; $j++) {
+                    $o = new \stdClass();
+                    for ($p = 0; $p < 50; $p++) {
+                        $o->{'p' . $p} = $p + $j;
+                    }
+                    $out[] = $o;
+                }
+            }
+            return $out;
+    }
+    throw new \InvalidArgumentException($case);
+}
 
 /**
  * 値 `$case` の、期待した値(`$actual` が false)か実際の値。それぞれの側を別に作り、2つの間で何も共有しない
@@ -66,6 +286,9 @@ const CASES = [
 function corpus(string $case, bool $actual, bool $equal = false): mixed
 {
     $d = $actual && !$equal ? 1 : 0;
+    if (in_array($case, VARIANTS, true)) {
+        return variant($case, $d);
+    }
     switch ($case) {
         case 'list600':
             // 600 × 600 の全て違うリストのリスト
@@ -247,6 +470,13 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
                 $out[] = $d === 1 ? (object) [$i, $row] : [$i, $row];
             }
             return $out;
+        case 'longStrings':
+            // 50 組の 4 MiB の文字列の、それぞれ最後のバイトだけが違う
+            $out = [];
+            for ($i = 0; $i < 50; $i++) {
+                $out[] = str_repeat(chr(97 + $i % 26), 4 << 20) . ($d === 1 ? 'Y' : 'X');
+            }
+            return $out;
         case 'recMissing5000':
             // 5000 件のレコードから1件抜けた
             $out = [];
@@ -368,6 +598,10 @@ function out(array $row): void
 [, $mode, $case] = $argv + [1 => 'list', 2 => ''];
 if ($mode === 'list') {
     echo implode("\n", CASES), "\n";
+    exit;
+}
+if ($mode === 'variants') {
+    echo implode("\n", VARIANTS), "\n";
     exit;
 }
 $config = extension_loaded('xdebug') ? 'extensions' : 'bare';
