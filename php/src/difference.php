@@ -236,9 +236,16 @@ final class Difference
                             continue;
                         }
                         $p = 0;
-                        if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
-                            $this->next = null;
-                            continue;
+                        if (!$this->found && is_array($v)) {
+                            // 先頭の要素が入れ物なら `flatEqual()` は 0。深い入れ子で、段ごとに呼ばない
+                            $f = null;
+                            foreach ($v as $f) {
+                                break;
+                            }
+                            if (!is_array($f) && !is_object($f) && ($p = $this->flatEqual($v, $w)) < 0) {
+                                $this->next = null;
+                                continue;
+                            }
                         }
                         $this->at = $i;
                         $this->pos[$d] = $i + 1;
@@ -286,9 +293,16 @@ final class Difference
                             continue;
                         }
                         $p = 0;
-                        if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
-                            $this->next = null;
-                            continue;
+                        if (!$this->found && is_array($v)) {
+                            // 先頭の要素が入れ物なら `flatEqual()` は 0。深い入れ子で、段ごとに呼ばない
+                            $f = null;
+                            foreach ($v as $f) {
+                                break;
+                            }
+                            if (!is_array($f) && !is_object($f) && ($p = $this->flatEqual($v, $w)) < 0) {
+                                $this->next = null;
+                                continue;
+                            }
                         }
                         $this->at = $o - 1;
                         if (is_array($v) ? $this->push($k, $v, $w, $v, $w) && ($p === 0 || $this->resume($p)) : $this->enter($k, $v, $w)) {
@@ -338,9 +352,16 @@ final class Difference
                             continue;
                         }
                         $p = 0;
-                        if (!$this->found && is_array($v) && ($p = $this->flatEqual($v, $w)) < 0) {
-                            $this->next = null;
-                            continue;
+                        if (!$this->found && is_array($v)) {
+                            // 先頭の要素が入れ物なら `flatEqual()` は 0。深い入れ子で、段ごとに呼ばない
+                            $f = null;
+                            foreach ($v as $f) {
+                                break;
+                            }
+                            if (!is_array($f) && !is_object($f) && ($p = $this->flatEqual($v, $w)) < 0) {
+                                $this->next = null;
+                                continue;
+                            }
                         }
                         $this->pos[$d] = $o + 1;
                         if (is_array($v) ? $this->push($k, $v, $w, $v, $w) && ($p === 0 || $this->resume($p)) : $this->enter($k, $v, $w)) {
