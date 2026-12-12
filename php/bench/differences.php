@@ -12,7 +12,9 @@ declare(strict_types=1);
 //       同じ原因の変形の名前の一覧(`VARIANTS`)。time と held で、値と同じく測れる。
 //   php bench/differences.php time <値>
 //       等しさの判定と、差分の報告(違いを探し、JSONL の内容と text 形式の差分の元の行を作り、本体に送る形に
-//       する)の時間を、それぞれ 5 回の最小で測る。上限は等しさの判定の 2 倍 + 20 ms。
+//       する)の時間を、それぞれ 5 回の最小で測る。上限は等しさの判定の 2 倍 + 20 ms。仕様がこの上限を守るのは
+//       入れ子の深さが 1 万段までなので、3 万段の値(名前に 30000 を含む)は上限を超えてもよい(落ちずに違いを
+//       示すことを確かめる)。
 //   php bench/differences.php held <値>
 //       memory_limit 128M のうち約 110 MiB を使っている状態で、等しさの判定と差分の報告を行う。
 //   php bench/differences.php same <値>
