@@ -80,7 +80,13 @@ fn php(declarations: &str, main: &str) -> Php {
 impl Php {
     /// 標準出力の各行を JSON として読む。
     fn lines(&self) -> Vec<Value> {
+        self.lines_with(&[])
+    }
+
+    /// `lines` と同じく、php に `options` を付けて実行する。
+    fn lines_with(&self, options: &[&str]) -> Vec<Value> {
         let output = Command::new("php")
+            .args(options)
             .arg(&self.script)
             .output()
             .expect("php を起動できる");
@@ -251,6 +257,31 @@ out(eq_results([[$a, $c]]));
 "#,
     )
     .lines();
+    assert_eq!(
+        results,
+        [serde_json::json!([true]), serde_json::json!([false])]
+    );
+}
+
+#[test]
+fn long_chains_of_objects_compare_without_exhausting_the_stack() {
+    // Xdebug を読み込むと、関数の呼び出し1つあたりに使う C のスタックが増える(ptest のワーカーは
+    // develop のモードを外して動かす)。比べる1段ごとの呼び出しが多いと、この長さで php が落ちた
+    let results = php(
+        "final class Link { public function __construct(public int $value, public ?Link $next = null) {} }",
+        r#"
+function chain(int $length, int $last): Link {
+    $link = new Link($last);
+    for ($i = 1; $i < $length; ++$i) {
+        $link = new Link($i, $link);
+    }
+    return $link;
+}
+out(eq_results([[chain(9000, 0), chain(9000, 0)]]));
+out(eq_results([[chain(9000, 0), chain(9000, 1)]]));
+"#,
+    )
+    .lines_with(&["-d", "xdebug.mode=off"]);
     assert_eq!(
         results,
         [serde_json::json!([true]), serde_json::json!([false])]

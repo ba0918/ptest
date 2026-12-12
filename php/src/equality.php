@@ -98,7 +98,9 @@ final class Equality
                 if ($value === [] ? $other !== [] : !$this->arraysEqual($value, $other, $remaining - 1)) {
                     return false;
                 }
-            } elseif ($value !== $other && !$this->compare($value, $other)) {
+            } elseif ($value !== $other && !(is_object($value)
+                ? is_object($other) && $this->compareObjects($value, $other)
+                : $this->compare($value, $other))) {
                 return false;
             }
         }
@@ -183,7 +185,9 @@ final class Equality
 
     private function compareProperties(object $a, object $b): bool
     {
-        return $this->compare(ObjectState::properties($a), ObjectState::properties($b));
+        $p = ObjectState::properties($a);
+        $q = ObjectState::properties($b);
+        return $this->tracking ? $this->trackedArrays($p, $q, null, null) : $this->arraysEqual($p, $q, self::PLAIN_DEPTH);
     }
 
     /** 日時は PHP の `==` で比べる。比べられない(親のコンストラクタを呼んでいない)ものは等しくない。 */
