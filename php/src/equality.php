@@ -8,6 +8,12 @@ namespace Ptest\Internal;
 
 final class Equality
 {
+    /** @var array<string, true> 比較中の配列の組。参照から次の参照までのキーも区別する。 */
+    private array $arrays = [];
+    /** @var array<int, array<int|string, int>> 親の番号とキーから子の番号を引く。0 は参照の起点。 */
+    private array $paths = [];
+    private int $next = 0;
+
     /**
      * @param array<string, true> $comparing 比べている途中のオブジェクトの組。循環して同じ組に戻ったら、
      *                                       等しいと仮定する(等しくない部分があれば、そこで偽になる)。
@@ -23,14 +29,33 @@ final class Equality
         return (new self())->compare($expected, $actual);
     }
 
-    private function compare(mixed $a, mixed $b): bool
+    private function compare(mixed $a, mixed $b, ?int $left = null, ?int $right = null): bool
     {
         if (is_array($a)) {
             if (!is_array($b) || count($a) !== count($b)) {
                 return false;
             }
             foreach ($a as $key => $value) {
-                if (!array_key_exists($key, $b) || !$this->compare($value, $b[$key])) {
+                if (!array_key_exists($key, $b)) {
+                    return false;
+                }
+                if (is_array($value) && is_array($b[$key])) {
+                    $x = $this->arrayId($a, $key, $left);
+                    $y = $this->arrayId($b, $key, $right);
+                    $pair = $x !== null && $y !== null ? "$x:$y" : null;
+                    if ($pair !== null) {
+                        if (isset($this->arrays[$pair])) {
+                            continue;
+                        }
+                        $this->arrays[$pair] = true;
+                    }
+                    if (!$this->compare($value, $b[$key], $x, $y)) {
+                        return false;
+                    }
+                    if ($pair !== null) {
+                        unset($this->arrays[$pair]);
+                    }
+                } elseif (!$this->compare($value, $b[$key])) {
                     return false;
                 }
             }
@@ -40,6 +65,15 @@ final class Equality
             return is_object($b) && $this->compareObjects($a, $b);
         }
         return $a === $b;
+    }
+
+    private function arrayId(array $parent, int|string $key, ?int $path): ?int
+    {
+        $reference = \ReflectionReference::fromArrayElement($parent, $key);
+        if ($reference !== null) {
+            return $this->paths[0][$reference->getId()] ??= ++$this->next;
+        }
+        return $path === null ? null : ($this->paths[$path][$key] ??= ++$this->next);
     }
 
     private function compareObjects(object $a, object $b): bool

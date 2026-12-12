@@ -130,6 +130,46 @@ function proxy(int $value): Deferred { return (new ReflectionClass(Deferred::cla
 "#;
 
 #[test]
+fn a_reference_to_a_deep_array_with_long_keys_fits_in_memory() {
+    let result = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$key = str_repeat('x', 8192);
+$value = [];
+for ($i = 0; $i < 128; ++$i) {
+    $value = [$key => $value];
+}
+$array = [&$value];
+out(eq_results([[$array, $array]]));
+"#,
+    )
+    .line();
+    assert_eq!(result, serde_json::json!([true]));
+}
+
+#[test]
+fn recursive_arrays_compare_the_other_entries_too() {
+    let results = php(
+        "",
+        r#"
+ini_set('memory_limit', '32M');
+$a['self'] =& $a;
+$b['self'] =& $b;
+$a['value'] = $b['value'] = 1;
+out(eq_results([[$a, $b]]));
+$b['value'] = 2;
+out(eq_results([[$a, $b]]));
+"#,
+    )
+    .lines();
+    assert_eq!(
+        results,
+        [serde_json::json!([true]), serde_json::json!([false])]
+    );
+}
+
+#[test]
 fn values_of_the_confirmations_are_equal() {
     let results = php(
         VALUE_CLASSES,
