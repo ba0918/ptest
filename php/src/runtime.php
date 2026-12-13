@@ -241,22 +241,19 @@ final class Trace
      */
     public static function fromFrames(array $frames, ?array $innermost): array
     {
-        $places = [];
-        if ($innermost !== null) {
-            $places[] = [$innermost['file'], $innermost['line'], self::functionOf($frames[0] ?? null)];
+        $trace = [];
+        if ($innermost !== null && !self::isLibraryFile($innermost['file'])) {
+            $trace[] = $innermost + ['function' => self::functionOf($frames[0] ?? null)];
         }
         foreach ($frames as $index => $frame) {
-            if (!isset($frame['file'], $frame['line'])) {
+            if (!isset($frame['file'], $frame['line']) || self::isLibraryFile($frame['file'])) {
                 continue;
             }
-            $places[] = [$frame['file'], $frame['line'], self::functionOf($frames[$index + 1] ?? null)];
-        }
-        $trace = [];
-        foreach ($places as [$file, $line, $function]) {
-            if (self::isLibraryFile($file)) {
-                continue;
-            }
-            $trace[] = ['file' => $file, 'line' => $line, 'function' => $function];
+            $trace[] = [
+                'file' => $frame['file'],
+                'line' => $frame['line'],
+                'function' => self::functionOf($frames[$index + 1] ?? null),
+            ];
         }
         return $trace;
     }
