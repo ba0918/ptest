@@ -285,6 +285,69 @@ fn damaged_saved_input_aborts_before_generation_and_is_not_overwritten() {
 }
 
 #[test]
+fn a_read_error_reports_the_other_workers_failure_without_another_save() {
+    let p = Project::new().tests(
+        "A",
+        r#"
+        #[Test] function busy(\Ptest\Draw $d): void {
+            static $first = true;
+            $d->bool();
+            if (!$first) {
+                fclose(fopen('shrinking', 'w'));
+                fopen('hold', 'r');
+            }
+            $first = false;
+            fail('original');
+        }
+        #[Test] function finish(\Ptest\Draw $d): void {
+            fclose(fopen('shrinking', 'r'));
+            exit(3);
+        }
+        #[Test] function damaged(\Ptest\Draw $d): void { $d->bool(); fail('broken'); }
+    "#,
+    );
+    let initial = p.fuzz(&["--filter", "damaged"]);
+    assert_eq!(initial.lines[0]["property"]["saved"], true);
+    let dir = p.root().join(".ptest/fuzz");
+    for entry in fs::read_dir(&dir).expect("保存先がある") {
+        let path = entry.expect("保存した入力").path();
+        if path.is_file() {
+            fs::write(path, []).expect("書き込みが途中で止まった状態にする");
+        }
+    }
+    assert!(
+        Command::new("mkfifo")
+            .current_dir(p.root())
+            .args(["shrinking", "hold"])
+            .status()
+            .expect("ワーカーの同期用 FIFO を作れる")
+            .success()
+    );
+    let run = p.fuzz(&["--workers", "2"]);
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    let failures = run.failures();
+    assert_eq!(failures.len(), 2, "{}", run.stdout);
+    let busy = &failures["T\\A\\busy"];
+    assert_eq!(busy["failures"][0]["message"], "original");
+    assert_eq!(busy["property"]["saved"], false);
+    assert_eq!(
+        busy["property"]["counterexample"]
+            .as_array()
+            .expect("反例")
+            .len(),
+        1
+    );
+    assert_eq!(run.lines.len(), 3);
+    assert_eq!(run.lines[2]["type"], "error");
+    for entry in fs::read_dir(dir).expect("保存先がある") {
+        let path = entry.expect("保存した入力").path();
+        if path.is_file() {
+            assert!(fs::read(path).expect("保存先を読める").is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_save_error_reports_the_other_workers_failure_in_mid_shrink() {
     let p = Project::new().tests(
         "A",

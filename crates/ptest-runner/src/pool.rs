@@ -355,12 +355,9 @@ fn run_until_spawning(
         for message in receiver {
             match message {
                 Message::Event(event) => {
-                    // 保存に失敗しても、中止時に届いていた他のテストの失敗はエラーより前に渡す。
-                    if fuzz.is_some()
-                        && matches!(
-                            first.as_ref().map(|s| &s.reason),
-                            Some(StopReason::Requested)
-                        )
+                    // 保存データの読み書きで中止しても、受信済みの失敗はエラーより前に渡す。
+                    if first.is_some()
+                        && fuzz.is_some_and(|campaign| campaign.storage_failed())
                         && matches!(&event, Event::Result { result, .. } if !result.failures.is_empty())
                     {
                         on_event(event);

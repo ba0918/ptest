@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::library::{PTEST_DIR, reject_link};
@@ -61,6 +62,7 @@ pub(crate) struct Campaign<'a> {
     elapsed: &'a (dyn Fn() -> Duration + Sync),
     duration: Duration,
     searches: Mutex<HashMap<String, Search>>,
+    storage_failed: AtomicBool,
 }
 
 impl Campaign<'_> {
@@ -69,13 +71,19 @@ impl Campaign<'_> {
     }
 
     pub fn begin(&self, id: &str, rounds: usize) -> io::Result<()> {
-        let mut search = Search::load(self.root, id)?;
+        let mut search = Search::load(self.root, id).inspect_err(|_| {
+            self.storage_failed.store(true, Ordering::SeqCst);
+        })?;
         search.limit = allocation(self.duration, (self.elapsed)(), rounds);
         self.searches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_owned(), search);
         Ok(())
+    }
+
+    pub fn storage_failed(&self) -> bool {
+        self.storage_failed.load(Ordering::SeqCst)
     }
 
     pub fn update<T>(&self, id: &str, step: impl FnOnce(&mut Search) -> T) -> T {
@@ -113,7 +121,6 @@ struct Results<'a> {
     report: &'a mut dyn FnMut(&TestOutcome, Stats),
     reported: HashSet<String>,
     untried: usize,
-    aborted: bool,
     error: Option<Problem>,
 }
 
@@ -134,14 +141,14 @@ impl Reporter for Results<'_> {
             .remove(&outcome.id);
         if let Some(search) = search {
             stats = search.stats;
-            if !self.aborted && stats.trials > 0 {
+            if !self.campaign.storage_failed() && stats.trials > 0 {
                 match search.save(self.campaign.root, &outcome.id) {
                     Ok(()) => {
                         stats.corpus = search.corpus.len();
                         stats.saved = search.found;
                     }
                     Err(error) => {
-                        self.aborted = true;
+                        self.campaign.storage_failed.store(true, Ordering::SeqCst);
                         self.error = Some(Problem::new(
                             ProblemKind::Internal,
                             format!(
@@ -178,13 +185,13 @@ pub fn run(
         elapsed: &elapsed,
         duration,
         searches: Mutex::default(),
+        storage_failed: AtomicBool::new(false),
     };
     let mut results = Results {
         campaign: &campaign,
         report,
         reported: HashSet::new(),
         untried: 0,
-        aborted: false,
         error: None,
     };
     let mut summary = run::execute(options, files, &mut results, Some(&campaign))?;
