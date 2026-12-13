@@ -461,6 +461,82 @@ fn an_item_missing_from_a_list_is_one_difference_without_the_actual_side() {
     );
 }
 
+/// 25 項目(入れ子の配列を含む)のレコード `$n` 件のうち、`$skip` 番目を除いたリストを作る PHP の関数。
+/// `$object` なら、どのレコードも最後の項目にオブジェクトを持つ。
+const WIDE_RECORDS: &str = "function wide(int $n, ?int $skip, bool $object = false): array { $out = []; for ($i = 0; $i < $n; $i++) { if ($i === $skip) { continue; } $row = ['id' => $i]; for ($f = 0; $f < 22; $f++) { $row['field' . $f] = 'value ' . $i . '/' . $f; } $row['tags'] = ['a' . $i, 'b', ['c' => $i]]; if ($object) { $row['at'] = new \\ArrayObject([$i]); } $out[] = $row; } return $out; }\n";
+
+#[test]
+fn an_item_missing_from_a_long_list_of_wide_records_is_shown_with_its_index() {
+    let project = Project::with_tests(&format!(
+        "{WIDE_RECORDS}#[Test] function wide_missing(): void {{ assert_eq(wide(1000, null), wide(1000, 500)); }}\n"
+    ));
+
+    let failure = project.failure("wide_missing");
+
+    let differences = failure["differences"]
+        .as_array()
+        .expect("differences がある");
+    assert_eq!(differences.len(), 1, "{failure}");
+    assert_eq!(differences[0]["path"], "[500]", "{failure}");
+    assert!(differences[0].get("actual").is_none(), "{failure}");
+    assert!(failure.get("differences_stopped").is_none(), "{failure}");
+}
+
+#[test]
+fn items_of_a_long_list_of_wide_records_left_when_the_budget_runs_out_are_not_shown_as_the_same() {
+    let project = Project::with_tests(&format!(
+        "{WIDE_RECORDS}#[Test] function wide_out_of_budget(): void {{ assert_eq(['x' => 1, 'l' => wide(3000, null), 'z' => 1], ['x' => 2, 'l' => wide(3000, 1500), 'z' => 1]); }}\n"
+    ));
+
+    let text = project.text();
+
+    let part = diff_of(text_of(&text, "wide_out_of_budget"));
+    assert!(
+        part.iter()
+            .any(|l| l.contains("は比べていません。実際の側では [")),
+        "{part:?}"
+    );
+    assert!(
+        part.contains(&"    ... (['z'] は比べていません)".to_owned()),
+        "{part:?}"
+    );
+}
+
+#[test]
+fn an_item_missing_from_a_list_of_wide_records_holding_objects_is_shown_with_its_index() {
+    let project = Project::with_tests(&format!(
+        "{WIDE_RECORDS}#[Test] function wide_objects_missing(): void {{ assert_eq(wide(400, null, true), wide(400, 200, true)); }}\n"
+    ));
+
+    let failure = project.failure("wide_objects_missing");
+
+    let differences = failure["differences"]
+        .as_array()
+        .expect("differences がある");
+    assert_eq!(differences.len(), 1, "{failure}");
+    assert_eq!(differences[0]["path"], "[200]", "{failure}");
+    assert!(differences[0].get("actual").is_none(), "{failure}");
+    assert!(failure.get("differences_stopped").is_none(), "{failure}");
+}
+
+#[test]
+fn an_item_missing_from_a_list_holding_a_recursive_array_is_shown_with_its_index() {
+    let project = Project::with_tests(
+        "#[Test] function recursive_missing(): void {\n\
+             $r = ['v' => 1]; $r['self'] = &$r;\n\
+             assert_eq([$r, 0, $r], [$r, $r]);\n\
+         }\n",
+    );
+
+    let failure = project.failure("recursive_missing");
+
+    assert_eq!(
+        failure["differences"],
+        json!([{"path": "[1]", "expected": "0"}]),
+        "{failure}"
+    );
+}
+
 #[test]
 fn multi_line_strings_are_compared_by_line() {
     let project = Project::with_tests(

@@ -39,7 +39,8 @@ final class Difference
      * バイト数ごとに 1 を足す。Xdebug と PCOV を読み込んだ状態で測った手間(オブジェクトを開くのが 2〜8 µs、
      * 配列が約 1 µs、スカラーの比較が約 0.1 µs)の比から決めた。文字列の手間は、`!==` が約 0.047 ms/MiB、
      * `Export::commonPrefix()` が約 0.067 ms/MiB、`substr_count()` が約 0.025 ms/MiB で、予算を使い切るたどり方の
-     * 1 の手間(約 0.2〜0.45 µs)に合わせた。
+     * 1 の手間(約 0.2〜0.45 µs)に合わせた。長さの違うリストで、配列の組を入れ物を作らずに比べる所(`lean()`)は、
+     * 1つずつの手間が小さいので、値を 1/4、配列を 1/2 に数える(LEAN_SHIFT と LEAN_ARRAY)。
      */
     public const BUDGET = 20_000;
     /** 文字列を `!==` で比べる手間の、1 を足すバイト数の桁(8 KiB)。 */
@@ -48,6 +49,15 @@ final class Difference
     private const SCAN_SHIFT = 12;
     /** 行を数える(`substr_count()`)手間の、1 を足すバイト数の桁(16 KiB)。 */
     private const COUNT_SHIFT = 14;
+    /**
+     * 長さの違うリストで、配列の組を入れ物を作らずに比べる所(`lean()`)の手間を、予算の 1 の 1/4 を単位に数える
+     * ための桁。予算を使い切るまでの時間が、入れ物を作ってたどる比べ方(1 件に約 39 µs かかる、約 25 個の値を持つレコードで、
+     * 約 650 件で使い切る)と同じ約 12 ms(Xdebug と PCOV を読み込み、`xdebug.mode=off`)になるように選んだ。
+     * 1/8 では約 15.6 ms かかり、使い切るまでが長すぎた。
+     */
+    private const LEAN_SHIFT = 2;
+    /** `lean()` で配列1つを開く手間(LEAN_SHIFT の単位。予算の 1)。 */
+    private const LEAN_ARRAY = 4;
     /**
      * 最初の違いの後で、`!==` の代わりに、最初に違うバイトを探して比べる文字列の長さの下限(`longStrings()`)。
      * 最初の違いより前は `!==` で比べる。両方の側で同じ文字列なら `!==` は中を見ずに終わり(等しさの判定の `===` と
@@ -156,6 +166,16 @@ final class Difference
     /** @var list<int> 親の中の位置(組み込みのクラスの状態は -1) */
     private array $ord = [];
     private int $ids = 0;
+    /** `lean()` の手間のうち、予算の 1 に満たず、まだ予算から引いていない端数(LEAN_SHIFT の単位)。 */
+    private int $leanRest = 0;
+    /**
+     * 今の `trimList()` で、配列の要素をまず `lean()` で比べるか。`lean()` が一度決められなければ、そのリストの
+     * 残りの要素も同じ形(オブジェクトを含むレコードなど)と見て使わない。決められない要素ごとに、`lean()` の
+     * 手間と入れ物を作る比べ方の手間を重ねて払わないため。
+     */
+    private bool $leanTail = true;
+    /** @var list<bool> 段ごとの、位置で対応付ける部分の配列の要素を、まず `lean()` で比べるか(長さの違うリスト) */
+    private array $leanList = [];
     /** 一番上の入れ物の中で見ている要素の位置。 */
     private int $at = -1;
     /** `flatEqual()` が見つけた、等しくないスカラーの組のキー。 */
@@ -233,6 +253,11 @@ final class Difference
                     if (is_array($v) ? is_array($w) : (is_object($v) && is_object($w))) {
                         if (is_array($v) && ($this->found || $this->tracking || $d >= self::CYCLE_DEPTH)
                             && ($r = \ReflectionReference::fromArrayElement($e, $i)) !== null && $this->revisits($r, $a, $i, $i)) {
+                            continue;
+                        }
+                        if ($this->leanList[$d] && is_array($v) && $this->leanAt($i, $v, $w)) {
+                            // `revisits()` が覚えた組を、次に開く段に持ち越さない
+                            $this->next = null;
                             continue;
                         }
                         $p = 0;
@@ -549,6 +574,7 @@ final class Difference
         }
         $this->lim[$d] = is_object($v) || !array_is_list($e) || !array_is_list($a) ? null
             : ($na === $nb ? $na : $this->trimList($e, $a, $na, $nb));
+        $this->leanList[$d] = $this->lim[$d] !== null && $na !== $nb && $this->leanTail;
         return true;
     }
 
@@ -588,8 +614,9 @@ final class Difference
     }
 
     /**
-     * 長さの違うリスト: 後ろの等しい部分を、同じ予算の中で先に比べる。その前の部分は位置で対応付け、残りは
-     * 抜けたか増えた要素にする。位置で対応付ける部分の長さを返す。予算の中で取り除き切れなければ、リスト全体を
+     * 長さの違うリスト: 後ろの等しい部分を、同じ予算の中で先に比べる(`same()`)。その前の部分は位置で対応付け、
+     * 残りは抜けたか増えた要素にする。位置で対応付ける部分も、`loop()` が、配列の要素をまず入れ物を作らずに
+     * 比べる(`lean()`)。位置で対応付ける部分の長さを返す。予算の中で取り除き切れなければ、リスト全体を
      * 1件の違いにしてやめる。
      *
      * @param array<array-key, mixed> $e
@@ -599,6 +626,7 @@ final class Difference
     {
         $s = 0;
         $shorter = min($na, $nb);
+        $this->leanTail = true;
         try {
             while ($s < $shorter && $this->same($e[$na - 1 - $s], $a[$nb - 1 - $s])) {
                 $s++;
@@ -657,12 +685,22 @@ final class Difference
         }
     }
 
-    /** 等しさを、同じ予算の中で確かめる。最初の違いで終わる、別のたどり方。 */
+    /**
+     * 等しさを、同じ予算の中で確かめる。配列の組は、まず入れ物を作らずに比べ(`lean()`)、それで決まらなければ
+     * (オブジェクトを含むか、深い入れ子か、長い配列)、最初の違いで終わる、入れ物を作る別のたどり方で比べる。
+     */
     private function same(mixed $v, mixed $w): bool
     {
         $this->spend($v, null);
         if (!(is_array($v) ? is_array($w) : (is_object($v) && is_object($w)))) {
             return $v === $w;
+        }
+        if (is_array($v) && $this->leanTail) {
+            $equal = $this->lean($v, $w, 0);
+            if ($equal !== null) {
+                return $equal;
+            }
+            $this->leanTail = false;
         }
         $probe = new self($this->budget, true);
         $probe->tracking = $this->tracking;
@@ -677,6 +715,106 @@ final class Difference
         }
         $this->budget = $probe->budget;
         return $equal;
+    }
+
+    /**
+     * 長さの違うリストの、位置で対応付ける部分の要素 `$i` の配列の組が、等しいと `lean()` で分かったか。予算を
+     * 使い切ったら、その要素から後ろを比べていないことにしてやめる。
+     *
+     * @param array<array-key, mixed> $v
+     * @param array<array-key, mixed> $w
+     */
+    private function leanAt(int $i, array $v, array $w): bool
+    {
+        try {
+            $equal = $this->lean($v, $w, 0);
+        } catch (DifferenceStop) {
+            $this->halt($i);
+        }
+        if ($equal === null) {
+            // `$leanTail` と同じく、このリストの残りの要素には使わない
+            $this->leanList[$this->d] = false;
+        }
+        return $equal === true;
+    }
+
+    /**
+     * 配列の組の等しさを、入れ物を作らずに、予算の中で確かめる。等しければ true、等しくなければ false。
+     * オブジェクトに会うか、入れ子が CYCLE_DEPTH より深いか(循環かもしれない)、残りの予算で比べ切れない長さの
+     * 配列に会えば、決めずに null を返し、呼ぶ側が入れ物を作ってたどる。比べ方は等しさの判定
+     * (`Equality::arraysEqual()`)と同じ。手間は LEAN_SHIFT の単位で、値1つを 1、配列を LEAN_ARRAY と数え、
+     * 文字列のバイト数の分は `spend()` と同じ割合で数える。予算を使い切ったら DifferenceStop を投げる。
+     *
+     * @param array<array-key, mixed> $v
+     * @param array<array-key, mixed> $w
+     */
+    private function lean(array $v, array $w, int $depth): ?bool
+    {
+        $c = self::LEAN_ARRAY;
+        if (count($v) !== count($w)) {
+            $this->charge($c);
+            return false;
+        }
+        if ($depth > self::CYCLE_DEPTH || count($v) >> self::LEAN_SHIFT > $this->budget) {
+            // 予算の中で比べ切れない長さの配列は、途中でやめられる、入れ物を作るたどり方に任せる
+            $this->charge($c);
+            return null;
+        }
+        foreach ($v as $k => $x) {
+            if (!array_key_exists($k, $w)) {
+                $this->charge($c);
+                return false;
+            }
+            $y = $w[$k];
+            if (is_array($x)) {
+                $this->charge($c);
+                $c = 0;
+                if (!is_array($y)) {
+                    return false;
+                }
+                if ($this->budget < 0) {
+                    $this->budget = -1;
+                    throw $this->stop;
+                }
+                $equal = $this->lean($x, $y, $depth + 1);
+                if ($equal !== true) {
+                    return $equal;
+                }
+            } elseif (is_object($x)) {
+                $this->charge($c);
+                return null;
+            } else {
+                if (is_string($x)) {
+                    $c += 1 + (strlen($x) >> (self::STRING_SHIFT - self::LEAN_SHIFT));
+                    if ($c >> self::LEAN_SHIFT > $this->budget) {
+                        // `spend()` と同じく、予算を使い切るなら、長い文字列を比べる前にやめる
+                        $this->charge($c);
+                        $this->budget = -1;
+                        throw $this->stop;
+                    }
+                } else {
+                    $c++;
+                }
+                if ($x !== $y) {
+                    $this->charge($c);
+                    return false;
+                }
+            }
+        }
+        $this->charge($c);
+        if ($this->budget < 0) {
+            $this->budget = -1;
+            throw $this->stop;
+        }
+        return true;
+    }
+
+    /** `lean()` の手間 `$c`(LEAN_SHIFT の単位)を、端数を持ち越して予算から引く。 */
+    private function charge(int $c): void
+    {
+        $c += $this->leanRest;
+        $this->budget -= $c >> self::LEAN_SHIFT;
+        $this->leanRest = $c & ((1 << self::LEAN_SHIFT) - 1);
     }
 
     /** 値 `$v` を比べる前に、その手間を予算から引く。予算を使い切ったか、違いを MAX 件記録していればやめる。 */
