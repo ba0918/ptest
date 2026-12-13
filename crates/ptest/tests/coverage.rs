@@ -1682,42 +1682,6 @@ fn unused_array_element_of_an_undefined_variable_fails_with_and_without_coverage
     }
 }
 
-/// 時計の秒が変わった直後まで待つ。
-fn just_after_a_second_begins() {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("1970 年より後");
-    std::thread::sleep(
-        Duration::from_millis(1050) - Duration::from_nanos(u64::from(now.subsec_nanos())),
-    );
-}
-
-/// `src/conf.php` を書き換えて読み込み直すテスト。
-const REWRITES_CONF: &str = "#[Test] function rewrites(): void {\n\
-     $file = dirname(__DIR__) . '/src/conf.php';\n\
-     file_put_contents($file, \"<?php\\nreturn (function (): int {\\n    return 2;\\n})();\\n\");\n\
-     assert_eq(2, include $file);\n\
-     }\n";
-
-#[test]
-fn source_file_saved_in_the_second_the_run_starts_and_rewritten_by_a_test_runs_its_new_content() {
-    for round in 0..2 {
-        let project = Project::new().tests("A", REWRITES_CONF);
-        just_after_a_second_begins();
-        let project = project.file("src/conf.php", SWAPPED_CONF);
-
-        let run = project.coverage();
-
-        assert_eq!(
-            run.code,
-            Some(0),
-            "round {round}: {}{}",
-            run.stdout,
-            run.stderr
-        );
-    }
-}
-
 #[test]
 fn message_of_a_failed_assert_with_a_closure_in_its_arguments_is_the_same_with_and_without_coverage()
  {
@@ -2112,28 +2076,35 @@ fn xdebug_loaded_php_gets_the_same_results_with_and_without_coverage_and_coverag
     }
 }
 
+fn rewrite_with_same_metadata(before_write: &str) -> Run {
+    let project = Project::new().file("src/conf.php", SWAPPED_CONF).tests(
+        "A",
+        r#"#[Test] function rewrites(): void {
+            $file = dirname(__DIR__) . '/src/conf.php';
+            $before = stat($file);
+            BEFORE_WRITE
+            file_put_contents($file, str_replace('return 1;', 'return 2;', file_get_contents($file)));
+            touch($file, $before['mtime']);
+            clearstatcache();
+            $after = stat($file);
+            assert_eq([$before['size'], $before['mtime']], [$after['size'], $after['mtime']]);
+            assert_eq(2, include $file);
+        }"#.replace("BEFORE_WRITE", before_write).as_str(),
+    );
+    let run = project.coverage();
+    run.assert_passed(1);
+    run
+}
+
+#[test]
+fn a_source_rewritten_before_its_first_include_uses_the_new_bytes_even_with_the_same_mtime() {
+    let run = rewrite_with_same_metadata("");
+    assert!(run.covered("T\\A\\rewrites").is_empty());
+}
+
 #[test]
 fn source_file_that_a_test_rewrites_keeping_its_size_and_time_runs_its_new_content() {
-    let project = Project::new()
-        .file("src/conf.php", SWAPPED_CONF)
-        .tests(
-            "A",
-            "#[Test] function rewrites(): void {\n\
-             $file = dirname(__DIR__) . '/src/conf.php';\n\
-             $before = stat($file);\n\
-             $first = include $file;\n\
-             file_put_contents($file, str_replace('return 1;', 'return 2;', file_get_contents($file)));\n\
-             touch($file, $before['mtime']);\n\
-             clearstatcache();\n\
-             $after = stat($file);\n\
-             assert_eq([$before['size'], $before['mtime']], [$after['size'], $after['mtime']]);\n\
-             assert_eq([1, 2], [$first, include $file]);\n\
-             }\n",
-        );
-
-    let run = project.coverage();
-
-    run.assert_passed(1);
+    let run = rewrite_with_same_metadata("assert_eq(1, include $file);");
     // 書き換える前の内容は計装済みのコードで、書き換えた後の内容は計装されないまま実行された
     assert_eq!(
         run.covered("T\\A\\rewrites"),
