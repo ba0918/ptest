@@ -1016,14 +1016,15 @@ fn the_reproduction_command_runs_as_it_is_and_gives_the_same_counterexample() {
             &project,
             &["--seed", line["property"]["seed"].as_str().unwrap()],
         );
-        let command = reproduction(&stdout).replacen("ptest", env!("CARGO_BIN_EXE_ptest"), 1)
-            + " --format jsonl";
+        // ptest のバイナリのパスは、空白などを含んでもよいように `$0` で渡す
+        let command = reproduction(&stdout).replacen("ptest", "\"$0\"", 1) + " --format jsonl";
         let _ignored = fs::remove_dir_all(project.dir.path().join(".ptest"));
 
         let output = bounded(
             Command::new("sh")
                 .arg("-c")
                 .arg(&command)
+                .arg(env!("CARGO_BIN_EXE_ptest"))
                 .current_dir(project.dir.path()),
         );
 
