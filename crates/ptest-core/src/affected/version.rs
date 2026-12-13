@@ -224,7 +224,7 @@ pub fn current(
         };
         let test_file = file.is_test_file();
         if test_file {
-            test_files.insert(file.file.absolute.clone());
+            test_files.insert(file.file.real.clone());
         }
         let names = match &file.content {
             FileContent::Parsed(facts) => declared_names(facts),
@@ -269,7 +269,8 @@ fn watched(
     for dir in &config.tests {
         all_files(&root.join(dir), &mut files);
     }
-    files.retain(|file| !test_files.contains(file));
+    // テストファイルは、別名(リンク)や `..` を含むパスで見つけても除く
+    files.retain(|file| !fs::canonicalize(file).is_ok_and(|real| test_files.contains(&real)));
     for pattern in &config.affected_watch {
         let parts = watch::normalize(pattern);
         if !watch::has_wildcard(pattern) {
