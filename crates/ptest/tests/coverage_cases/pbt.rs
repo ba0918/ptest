@@ -50,7 +50,7 @@ fn every_line_passed_in_any_trial_is_saved_as_the_coverage_of_the_test() {
 fn a_line_passed_only_while_shrinking_is_saved() {
     let project = Project::new()
         .file("src/digits.php", DIGITS)
-        .tests("A", &after_a_failure("if ($x >= 1000) { \\mark(); }"));
+        .tests("A", &after_a_failure("\\mark();"));
     project.raise_flag();
 
     let run = project.coverage();
