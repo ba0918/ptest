@@ -289,7 +289,12 @@ fn names_that_refer_to_each_other_do_not_loop_and_a_default_value_is_followed() 
             "src/Fmt.php",
             "<?php\nfinal class Fmt\n{\n    public static function pad(int $n = Width::SIZE): int\n    {\n        return $n;\n    }\n}\n",
         );
-    test_using(&project, "Pads", "assert_eq(3, \\Fmt::pad());");
+    // Fmt.php のどの行も通らず、既定値だけを読む(Width から Fmt へは、既定値の中の名前でだけたどれる)
+    test_using(
+        &project,
+        "Pads",
+        "assert_eq(3, (new \\ReflectionParameter([\\Fmt::class, 'pad'], 0))->getDefaultValue());",
+    );
     with_plain(&project);
     project.coverage();
 
