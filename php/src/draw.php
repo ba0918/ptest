@@ -63,12 +63,7 @@ final class Draw
     {
         Choices::lengths('string', $minLength, $maxLength);
         $this->choices->open();
-        $value = '';
-        $this->choices->repeat($minLength, $maxLength, function () use (&$value): void {
-            $value .= Choices::character($this->choices->pick(Choices::CHARACTERS - 1, static fn (\Random\Randomizer $r): int => $r->getInt(0, 3) === 0
-                ? $r->getInt(0, Choices::CHARACTERS - 1)
-                : $r->getInt(0, 94)));
-        });
+        $value = $this->choices->text($minLength, $maxLength, ascii: false);
         $this->choices->took($value, $label);
         return $value;
     }
@@ -78,10 +73,7 @@ final class Draw
     {
         Choices::lengths('ascii', $minLength, $maxLength);
         $this->choices->open();
-        $value = '';
-        $this->choices->repeat($minLength, $maxLength, function () use (&$value): void {
-            $value .= Choices::character($this->choices->pick(94, static fn (\Random\Randomizer $r): int => $r->getInt(0, 94)));
-        });
+        $value = $this->choices->text($minLength, $maxLength, ascii: true);
         $this->choices->took($value, $label);
         return $value;
     }

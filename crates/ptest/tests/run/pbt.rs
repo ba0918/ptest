@@ -295,6 +295,31 @@ fn a_float_range_with_minus_zero_as_an_end_gives_values_in_the_range() {
 }
 
 #[test]
+fn text_draws_reach_control_characters_combining_marks_and_numeric_strings() {
+    let project = pbt_project(
+        r#"#[Test, Runs(500)] function text(Draw $d): void {
+            $s = $d->string(2, 8);
+            $a = $d->ascii(4, 8);
+            $seen = '';
+            if (str_contains($s, "\0")) { $seen .= 'nul '; }
+            if (str_contains($s, "\n")) { $seen .= 'newline '; }
+            if (str_contains($s, "e\u{301}")) { $seen .= 'combining '; }
+            if (preg_match('/^[0-9]+$/D', $a)) { $seen .= 'number '; }
+            if (trim($a) === '') { $seen .= 'spaces '; }
+            file_put_contents('seen', $seen, FILE_APPEND);
+            assert_true(true);
+        }
+        "#,
+    );
+    let (lines, code) = project.jsonl(&["--seed", "0000000000000000"]);
+    assert_eq!(code, Some(0), "{lines:?}");
+    let seen = fs::read_to_string(project.dir.path().join("seen")).unwrap();
+    for kind in ["nul", "newline", "combining", "number", "spaces"] {
+        assert!(seen.split_whitespace().any(|s| s == kind), "missing {kind}");
+    }
+}
+
+#[test]
 fn defaults_cover_the_whole_int_and_mix_in_the_ends_of_the_range() {
     let project = pbt_project(
         "#[Test, Runs(2000)] function ends(Draw $d): void {\n\
@@ -488,7 +513,7 @@ fn duration_includes_every_trial() {
 /// 試行ごとに取った値を `values-{name}` に書くテスト `name`。
 fn recording(name: &str) -> String {
     format!(
-        "#[Test, Runs(20)] function {name}(Draw $d): void {{ file_put_contents('values-{name}', $d->int() . ' ' . $d->string(0, 3) . \"\\n\", FILE_APPEND); assert_true(true); }}\n"
+        "#[Test, Runs(20)] function {name}(Draw $d): void {{ file_put_contents('values-{name}', $d->int() . ' ' . bin2hex($d->string(0, 3)) . \"\\n\", FILE_APPEND); assert_true(true); }}\n"
     )
 }
 

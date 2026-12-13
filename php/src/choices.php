@@ -15,7 +15,7 @@ namespace Ptest\Internal;
 final class Choices
 {
     /** `string()` が出す文字の数(サロゲートを除く全ての符号位置)。 */
-    public const CHARACTERS = 0x110000 - 0x800;
+    private const CHARACTERS = 0x110000 - 0x800;
 
     private const INTEGER_BOUNDARIES = [
         -129, -128, -127, -10, -2, 2, 10, 100,
@@ -307,11 +307,49 @@ final class Choices
         }
     }
 
+    /** 生成時だけ文字列の傾向を選び、縮小では通常の文字列と同じく1文字ずつ変更できるようにする。 */
+    public function text(int $min, int $max, bool $ascii): string
+    {
+        $last = $ascii ? 94 : self::CHARACTERS - 1;
+        $pattern = $this->random?->getInt(0, 15);
+        $cycle = match ($pattern) {
+            1 => [self::SPACE],
+            2 => [$this->random->getInt(0, $last)],
+            4 => $ascii ? [] : [self::CR, self::LF],
+            5 => $ascii ? [] : [self::LETTER_E, 0x301],
+            default => [],
+        };
+        $position = 0;
+        $next = static function (\Random\Randomizer $r) use ($pattern, $cycle, $ascii, &$position): int {
+            if ($cycle !== []) {
+                return $cycle[$position++ % count($cycle)];
+            }
+            if ($pattern === 0) {
+                return $r->getInt(0, 9);
+            }
+            if (!$ascii && $pattern === 3 && $position++ === 0) {
+                return self::NUL;
+            }
+            return $r->getInt(0, !$ascii && $r->getInt(0, 3) === 0 ? self::CHARACTERS - 1 : 94);
+        };
+        $value = '';
+        $this->repeat($min, $max, function () use ($next, $last, &$value): void {
+            $value .= self::character($this->pick($last, $next));
+        });
+        return $value;
+    }
+
+    private const SPACE = 95 - 16;
+    private const LETTER_E = 0x65 - 0x30;
+    private const NUL = 95;
+    private const LF = self::NUL + 10;
+    private const CR = self::NUL + 13;
+
     /**
      * 選択 `$index` の文字(UTF-8)。0〜94 は 0x20〜0x7E の文字で、0 が `0`。それより後は、制御文字、
      * 0x80 以上の符号位置の順。
      */
-    public static function character(int $index): string
+    private static function character(int $index): string
     {
         if ($index < 95) {
             return chr(0x20 + ($index + 16) % 95);
