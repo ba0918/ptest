@@ -20,6 +20,16 @@ fn exit(passed: usize, failed: usize, not_run: usize) -> u8 {
     }
 }
 
+/// 失敗したテストの再実行コマンド。反例を保存できなければ、同じ失敗が出るとは限らないと添える。
+fn rerun_text(saved: bool, command: &str) -> String {
+    let note = if saved {
+        ""
+    } else {
+        "   反例を保存できなかったので、再実行しても同じ失敗が出るとは限りません。\n"
+    };
+    format!("{note}   再実行: {command}\n")
+}
+
 pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
     let mut plan = ptest_core::plan_run(
@@ -89,10 +99,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
                 Format::Jsonl => print(&(output::fuzz_line(test, counts) + "\n")),
                 Format::Text if test.status == Status::Failed => {
                     print(&output::failed_test_text(paint, &mut sources, test));
-                    if !counts.saved {
-                        print("   反例を保存できませんでした。\n");
-                    }
-                    print(&format!("   再実行: {}\n", output::fuzz_command(test)));
+                    print(&rerun_text(counts.saved, &output::fuzz_command(test)));
                 }
                 Format::Text => print(&output::test_status_text(paint, test)),
             }
@@ -129,5 +136,22 @@ mod tests {
         assert_eq!(exit(0, 0, 2), 2);
         assert_eq!(exit(0, 1, 2), 1);
         assert_eq!(exit(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn rerun_without_a_saved_counterexample_does_not_promise_the_same_failure() {
+        assert_eq!(
+            rerun_text(true, "ptest fuzz a.php"),
+            "   再実行: ptest fuzz a.php\n"
+        );
+        let unsaved = rerun_text(false, "ptest fuzz a.php");
+        assert!(
+            unsaved.contains("同じ失敗が出るとは限りません"),
+            "{unsaved}"
+        );
+        assert!(
+            unsaved.ends_with("   再実行: ptest fuzz a.php\n"),
+            "{unsaved}"
+        );
     }
 }
