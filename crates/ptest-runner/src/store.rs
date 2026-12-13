@@ -142,16 +142,26 @@ pub(crate) fn check_writable(dir: &Path) -> io::Result<()> {
     fs::remove_file(&probe)
 }
 
-fn temporary_file(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
+/// `dir` に新しく作った一時ファイルと、その場所。既にあるもの(リンクを含む)は開かない。止まった前の
+/// プロセスが残したものと名前がぶつかったら、別の名前で作り直す。
+pub(crate) fn temporary_file(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = dir.join(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let file = fs::File::create_new(&path)?;
-    Ok((path, file))
+    let mut attempts = 0;
+    loop {
+        let path = dir.join(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// `dir` から、`test_files` 以外のテストファイルのカバレッジを消す。

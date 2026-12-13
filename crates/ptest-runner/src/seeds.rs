@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::library::PTEST_DIR;
 use crate::protocol::{parse_seed, seed_text};
+use crate::store::temporary_file;
 
 /// 読むファイルの大きさの上限(バイト)。超えるものは、保存した seed が無いものとして扱う。
 const LOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -72,9 +73,10 @@ impl Seeds {
         }
         let dir = root.join(PTEST_DIR);
         fs::create_dir_all(&dir)?;
-        let temporary = dir.join(format!("seeds-{}.tmp", std::process::id()));
-        let written = fs::File::create(&temporary)
-            .and_then(|mut file| file.write_all(encode(self).as_bytes()))
+        // 一時ファイルは新しく作ったものだけを使い、既にあるファイルやリンクの先には書かない
+        let (temporary, mut file) = temporary_file(&dir)?;
+        let written = file
+            .write_all(encode(self).as_bytes())
             .and_then(|()| fs::rename(&temporary, &target));
         if written.is_err() {
             // 書きかけの一時ファイルを残さない(消せなくても、元のエラーを返す)
