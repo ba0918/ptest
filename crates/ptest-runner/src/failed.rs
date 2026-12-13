@@ -44,7 +44,8 @@ impl Failed {
         self.ids.iter().map(String::as_str)
     }
 
-    /// 結果が出たテスト `(ID, 失敗したか)` を反映する(失敗なら足し、そうでなければ消す)。最後に、
+    /// 結果が出たテスト `(ID, 失敗したか)` を反映する(失敗なら足し、そうでなければ消す。組の結果は、組を含まない
+    /// ID の記録も消す)。最後に、
     /// テスト関数の ID が `known`(テストのディレクトリの全てのテスト関数)に無いものを捨てる。
     pub fn update<'a>(
         &mut self,
@@ -52,6 +53,10 @@ impl Failed {
         known: &[String],
     ) {
         for (id, failed) in results {
+            // 組の結果が出たなら、組を作れた(`#[CasesFrom]` のデータの準備の失敗は、組を含まない ID で記録する)
+            if let Some((function, _)) = id.split_once('[') {
+                self.ids.remove(function);
+            }
             if failed {
                 self.ids.insert(id.to_owned());
             } else {
