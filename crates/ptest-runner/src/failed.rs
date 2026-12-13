@@ -45,13 +45,24 @@ impl Failed {
     }
 
     /// 結果が出たテスト `(ID, 失敗したか)` を反映する(失敗なら足し、そうでなければ消す。組の結果は、組を含まない
-    /// ID の記録も消す)。最後に、
+    /// ID の記録も消す)。組が分かった `#[CasesFrom]` のテスト `cases`(テスト関数の ID, 組のキー)は、今の組に
+    /// 無いキーの記録を捨てる(消したか名前を変えた組)。最後に、
     /// テスト関数の ID が `known`(テストのディレクトリの全てのテスト関数)に無いものを捨てる。
     pub fn update<'a>(
         &mut self,
         results: impl IntoIterator<Item = (&'a str, bool)>,
+        cases: &[(String, Vec<String>)],
         known: &[String],
     ) {
+        for (function, labels) in cases {
+            let labels: HashSet<&str> = labels.iter().map(String::as_str).collect();
+            self.ids.retain(|id| {
+                id.strip_prefix(function.as_str())
+                    .and_then(|rest| rest.strip_prefix('['))
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .is_none_or(|label| labels.contains(label))
+            });
+        }
         for (id, failed) in results {
             // 組の結果が出たなら、組を作れた(`#[CasesFrom]` のデータの準備の失敗は、組を含まない ID で記録する)
             if let Some((function, _)) = id.split_once('[') {
@@ -136,7 +147,7 @@ mod tests {
     fn recorded_ids_are_read_back() {
         let mut failed = Failed::default();
         let known = ["T\\a".to_owned(), "T\\b".to_owned()];
-        failed.update([("T\\a", true), ("T\\b[x\n\\y]", true)], &known);
+        failed.update([("T\\a", true), ("T\\b[x\n\\y]", true)], &[], &known);
 
         assert_eq!(decode(&encode(&failed)), Some(failed.clone()));
     }
@@ -145,9 +156,13 @@ mod tests {
     fn a_passed_result_removes_the_record_and_tests_no_longer_there_are_dropped() {
         let mut failed = Failed::default();
         let known = ["T\\a".to_owned(), "T\\b".to_owned()];
-        failed.update([("T\\a", true), ("T\\b[1]", true), ("T\\c", true)], &known);
+        failed.update(
+            [("T\\a", true), ("T\\b[1]", true), ("T\\c", true)],
+            &[],
+            &known,
+        );
 
-        failed.update([("T\\a", false)], &known);
+        failed.update([("T\\a", false)], &[], &known);
 
         assert_eq!(failed.ids().collect::<Vec<_>>(), vec!["T\\b[1]"]);
     }

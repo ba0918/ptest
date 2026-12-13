@@ -251,6 +251,7 @@ pub(crate) fn execute(
         save_failed: None,
         pbt_results: Vec::new(),
         results: Vec::new(),
+        case_labels: Vec::new(),
         bootstrap: options
             .config
             .bootstrap
@@ -341,7 +342,7 @@ pub(crate) fn execute(
         // 実行したテストが無くても、テストのディレクトリから無くなったテストの seed は捨てる
         if fuzz.is_none() {
             save_seeds(options, &[])?;
-            save_failed(options, &[])?;
+            save_failed(options, &[], &[])?;
         }
         0
     } else {
@@ -425,7 +426,11 @@ pub(crate) fn execute(
             None => Ok(()),
         };
         let seeds = if fuzz.is_none() {
-            save_seeds(options, &state.pbt_results).and(save_failed(options, &state.results))
+            save_seeds(options, &state.pbt_results).and(save_failed(
+                options,
+                &state.results,
+                &state.case_labels,
+            ))
         } else {
             Ok(())
         };
@@ -520,11 +525,17 @@ fn initial_count(test: &RunTest) -> usize {
 }
 
 /// 結果が出たテストの、前回失敗したテストの記録を更新する。実行を中止するときも、それまでに結果が出たテストの
-/// 分を反映する。記録は読み直してから、この実行の分だけを変える。
-fn save_failed(options: &RunOptions<'_>, results: &[(String, bool)]) -> Result<(), Problem> {
+/// 分を反映する。記録は読み直してから、この実行の分だけを変える。`case_labels` は、組が分かった
+/// `#[CasesFrom]` のテストの (テスト関数の ID, 組のキー)。
+fn save_failed(
+    options: &RunOptions<'_>,
+    results: &[(String, bool)],
+    case_labels: &[(String, Vec<String>)],
+) -> Result<(), Problem> {
     let mut failed = crate::failed::Failed::load(options.root);
     failed.update(
         results.iter().map(|(id, failed)| (id.as_str(), *failed)),
+        case_labels,
         options.known_tests,
     );
     failed.save(options.root).map_err(|error| {
@@ -586,6 +597,8 @@ struct State<'a> {
     pbt_results: Vec<(String, u64, bool)>,
     /// 結果が出たテスト: (組を含むテストの ID, 失敗したか)。
     results: Vec<(String, bool)>,
+    /// 組が分かった `#[CasesFrom]` のテスト: (テスト関数の ID, 組のキー)。
+    case_labels: Vec<(String, Vec<String>)>,
 }
 
 /// テストの実行に使うスレッドを OS が作らせなかった(プロセスの数の制限など)ので、実行を中止する問題。
@@ -687,10 +700,11 @@ impl State<'_> {
             }
             Event::Cases { file, test, labels } => {
                 let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
+                let (run_file, run_test) = job_target(job_files, file, test);
                 if let Some(saving) = self.saving.as_mut() {
-                    let (run_file, run_test) = job_target(job_files, file, test);
                     saving.cases(file, &run_file.path, &run_test.id, &labels);
                 }
+                self.case_labels.push((run_test.id.clone(), labels.clone()));
                 // 1件と数えていたテストを、組の数で数え直す
                 self.total = self.total - 1 + labels.len();
                 self.cases_from.entry((file, test)).or_insert(labels);
@@ -1029,6 +1043,7 @@ mod tests {
             save_failed: None,
             pbt_results: Vec::new(),
             results: Vec::new(),
+            case_labels: Vec::new(),
         };
         let stopped = Stopped {
             worker: 2,
