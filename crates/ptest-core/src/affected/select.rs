@@ -1,0 +1,392 @@
+//! テストの選び方: 保存したカバレッジと版、今の内容から、影響を受けうるテストを選ぶ。ファイルは読まない。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use super::version::{Current, Version};
+use crate::problem::path_text;
+
+/// 保存したテスト1件(組ごとのテストは組ごと)のカバレッジ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTest {
+    /// テストファイル(保存する形のパス)。
+    pub test_file: PathBuf,
+    /// テストの ID(組ごとのテストは `[キー]` 付き)。
+    pub id: String,
+    /// 版の名前。
+    pub version: String,
+    /// 計装されないまま実行されたファイルがあった実行で取ったか。
+    pub marked: bool,
+    /// 通ったファイル(保存する形のパス)と行。
+    pub hits: Vec<(PathBuf, u32)>,
+}
+
+/// テストの外で通った行の記録。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// 記録を取ったときの版の名前(通った行を関数とファイルに当てるのに使う)。
+    pub version: String,
+    pub hits: Vec<(PathBuf, u32)>,
+}
+
+/// 保存してあるもの。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Saved {
+    pub tests: Vec<SavedTest>,
+    /// 版の名前ごとの版。読めた版だけ。
+    pub versions: HashMap<String, Version>,
+    /// 準備ファイルの読み込み中に通った行。
+    pub bootstrap: Option<Record>,
+    /// テストファイルごとの、読み込み中に通った行。
+    pub loads: HashMap<PathBuf, Record>,
+    /// (テストファイル, `#[CasesFrom]` のテスト関数の ID) ごとの、関数を呼ぶ間に通った行。
+    pub provided: HashMap<(PathBuf, String), Record>,
+}
+
+/// 選ぶ単位: テスト関数1つ(`#[Cases]` のテストは組1つ)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// テストファイル(保存する形のパス)。
+    pub test_file: PathBuf,
+    /// テスト関数の ID(`[キー]` なし)。
+    pub function: String,
+    /// `#[Cases]` の組なら、その `[キー]` 付きの ID。`#[CasesFrom]` のテストなら `None`(全ての組を1つとして選ぶ)。
+    pub case: Option<String>,
+    /// `#[CasesFrom]` のテストか。
+    pub cases_from: bool,
+}
+
+impl Candidate {
+    /// 保存したカバレッジのテストの ID `id` が、この単位のものか。
+    fn owns(&self, id: &str) -> bool {
+        match &self.case {
+            Some(case) => case == id,
+            None if self.cases_from => id
+                .strip_prefix(self.function.as_str())
+                .is_some_and(|rest| rest.starts_with('[')),
+            None => id == self.function,
+        }
+    }
+}
+
+/// 影響が無くても選ぶテスト。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Always {
+    /// 前回の `ptest run` で失敗したテストの ID(組ごとのテストは `[キー]` 付き)。
+    pub failed: HashSet<String>,
+    /// 保存した seed のある PBT のテストの ID。
+    pub seeded: HashSet<String>,
+}
+
+/// 選んだ結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    /// 単位ごとに、選んだか。
+    pub selected: Vec<bool>,
+    /// 全件に戻ったときの理由。
+    pub full_reason: Option<String>,
+    /// 変わったと判定した関数の数(本体が変わった関数)。
+    pub changed_functions: usize,
+    /// 関数の本体の外が変わったと判定したファイルの数。
+    pub changed_files: usize,
+}
+
+/// 版1つと今の内容の違い。
+#[derive(Debug, Default)]
+struct Diff {
+    /// 本体が変わった関数(パス、名前)。版の中で通過記録を持つものだけ。
+    bodies: HashSet<(PathBuf, String)>,
+    /// 関数の本体の外が変わったファイル。
+    outside: BTreeSet<PathBuf>,
+    /// 名前でたどって、どこかを通ったテストを選ぶファイル(関数の本体の外が変わったファイルを含む)。
+    reached: HashSet<PathBuf>,
+    /// 名前でたどって、全てのテストを選ぶテストファイル。
+    test_files: HashSet<PathBuf>,
+    /// 変わったテストファイル。
+    changed_tests: HashSet<PathBuf>,
+    /// 名前を1つも宣言していない、関数の本体の外が変わったファイル(全件に戻る)。
+    nameless: Option<PathBuf>,
+}
+
+impl Diff {
+    /// 版 `version` で、`path` の `line` 行を通ったことが、この違いに当たるか。
+    fn hit(&self, version: &Version, path: &Path, line: u32) -> bool {
+        if self.reached.contains(path) {
+            return true;
+        }
+        version.sources.get(path).is_some_and(|entry| {
+            entry
+                .functions
+                .iter()
+                .filter(|f| f.first <= line && line <= f.last)
+                .any(|f| self.bodies.contains(&(path.to_path_buf(), f.name.clone())))
+        })
+    }
+}
+
+/// `version`(関数の範囲)で読んだ `hits` が、`diff`(`version` とは別の版と今の違いでもよい)に当たるか。
+/// 関数は名前で対応させる。
+fn record_hits(diff: &Diff, version: &Version, hits: &[(PathBuf, u32)]) -> bool {
+    hits.iter()
+        .any(|(path, line)| diff.hit(version, path, *line))
+}
+
+/// PHP の版の major と minor。読めなければ `None`。
+fn minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor_text = parts.next()?;
+    let digits = minor_text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(minor_text.len());
+    Some((major, minor_text[..digits].parse().ok()?))
+}
+
+/// 版 `old` と今 `current` の違い。
+fn diff(old: &Version, current: &Current) -> Diff {
+    let now = &current.version;
+    let mut found = Diff::default();
+    let paths: BTreeSet<&PathBuf> = old.sources.keys().chain(now.sources.keys()).collect();
+    for path in paths {
+        match (old.sources.get(path), now.sources.get(path)) {
+            (Some(before), Some(after)) => {
+                let mut outside = before.outside != after.outside;
+                for function in &before.functions {
+                    let changed = after
+                        .functions
+                        .iter()
+                        .find(|f| f.name == function.name)
+                        .is_none_or(|f| f.body != function.body);
+                    if !changed {
+                        continue;
+                    }
+                    if function.recorded {
+                        found.bodies.insert((path.clone(), function.name.clone()));
+                    } else {
+                        // 通過記録の無い関数は、どのテストも通ったことにならない
+                        outside = true;
+                    }
+                }
+                if outside {
+                    found.outside.insert(path.clone());
+                }
+            }
+            // 足したファイルと消したファイル
+            _ => {
+                found.outside.insert(path.clone());
+            }
+        }
+    }
+    for (path, entry) in &now.tests {
+        if entry.test_file
+            && old
+                .tests
+                .get(path)
+                .is_none_or(|before| before.hash != entry.hash || !before.test_file)
+        {
+            found.changed_tests.insert(path.clone());
+        }
+    }
+    follow_names(old, current, &mut found);
+    found
+}
+
+/// 関数の本体の外が変わったファイルから、名前でたどる。
+fn follow_names(old: &Version, current: &Current, found: &mut Diff) {
+    let now = &current.version;
+    let names_of = |path: &Path| -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for version in [old, now] {
+            if let Some(entry) = version.sources.get(path) {
+                names.extend(entry.names.iter().cloned());
+            }
+            if let Some(entry) = version.tests.get(path) {
+                names.extend(entry.names.iter().cloned());
+            }
+        }
+        names
+    };
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    for path in &found.outside {
+        found.reached.insert(path.clone());
+        visited.insert(path.clone());
+        let names = names_of(path);
+        if names.is_empty() && found.nameless.is_none() {
+            found.nameless = Some(path.clone());
+        }
+        for name in names {
+            if queued.insert(name.clone()) {
+                queue.push_back(name);
+            }
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        let word = name.as_bytes();
+        for (path, words) in &current.words {
+            if !words.all.contains(word) {
+                continue;
+            }
+            let follow = if now.sources.contains_key(path) {
+                found.reached.insert(path.clone());
+                words.outside.contains(word)
+            } else if let Some(entry) = now.tests.get(path) {
+                if entry.test_file {
+                    found.test_files.insert(path.clone());
+                }
+                true
+            } else {
+                false
+            };
+            if follow && visited.insert(path.clone()) {
+                for next in names_of(path) {
+                    if queued.insert(next.clone()) {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `candidates` から、影響を受けうるものを選ぶ。`bootstrap` は、設定に準備ファイルがあるか。
+pub fn select(
+    current: &Current,
+    saved: &Saved,
+    candidates: &[Candidate],
+    always: &Always,
+    bootstrap: bool,
+) -> Selection {
+    let full = |reason: String| Selection {
+        selected: vec![true; candidates.len()],
+        full_reason: Some(reason),
+        changed_functions: 0,
+        changed_files: 0,
+    };
+    // 単位ごとの、保存したカバレッジ(版が読めるもの)
+    let covered: Vec<Vec<&SavedTest>> = candidates
+        .iter()
+        .map(|candidate| {
+            saved
+                .tests
+                .iter()
+                .filter(|t| t.test_file == candidate.test_file && candidate.owns(&t.id))
+                .filter(|t| saved.versions.contains_key(&t.version))
+                .collect()
+        })
+        .collect();
+    let used: BTreeSet<&str> = covered
+        .iter()
+        .flatten()
+        .map(|t| t.version.as_str())
+        .collect();
+    let now = &current.version;
+    for name in &used {
+        let version = &saved.versions[*name];
+        if version.ptest != now.ptest {
+            return full(format!(
+                "保存したカバレッジを取った ptest の版 {} が、今の版 {} と違います",
+                version.ptest, now.ptest
+            ));
+        }
+    }
+    for name in &used {
+        let version = &saved.versions[*name];
+        if minor(&version.php).is_none() || minor(&version.php) != minor(&now.php) {
+            return full(format!(
+                "保存したカバレッジを取った PHP の版 {} が、今の版 {} と minor 版まで同じではありません",
+                version.php, now.php
+            ));
+        }
+    }
+    let mut changed_watch: Option<&PathBuf> = None;
+    for name in &used {
+        let version = &saved.versions[*name];
+        let paths: BTreeSet<&PathBuf> = version.watched.keys().chain(now.watched.keys()).collect();
+        if let Some(path) = paths
+            .into_iter()
+            .find(|p| version.watched.get(*p) != now.watched.get(*p))
+            && changed_watch.is_none_or(|first| path < first)
+        {
+            changed_watch = Some(path);
+        }
+    }
+    if let Some(path) = changed_watch {
+        return full(format!("見張るファイル {} が変わりました", path_text(path)));
+    }
+    if !candidates.is_empty() && covered.iter().all(Vec::is_empty) {
+        return full("保存したカバレッジがありません".to_owned());
+    }
+    let bootstrap_record = saved
+        .bootstrap
+        .as_ref()
+        .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)));
+    if bootstrap && !candidates.is_empty() && bootstrap_record.is_none() {
+        return full("準備ファイルの読み込みで通った行が保存されていません".to_owned());
+    }
+    let diffs: BTreeMap<&str, Diff> = used
+        .iter()
+        .map(|name| (*name, diff(&saved.versions[*name], current)))
+        .collect();
+    if let Some(path) = diffs.values().filter_map(|d| d.nameless.as_ref()).min() {
+        return full(format!(
+            "名前を宣言していないファイル {} の関数の外が変わりました",
+            path_text(path)
+        ));
+    }
+    let mut selected = vec![false; candidates.len()];
+    let mut by_bootstrap = vec![false; candidates.len()];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let tests = &covered[index];
+        if tests.is_empty()
+            || tests.iter().any(|t| t.marked)
+            || always.seeded.contains(&candidate.function)
+            || always.failed.contains(&candidate.function)
+            || always.failed.iter().any(|id| candidate.owns(id))
+        {
+            selected[index] = true;
+            continue;
+        }
+        for test in tests {
+            let version = &saved.versions[&test.version];
+            let diff = &diffs[test.version.as_str()];
+            let load = saved
+                .loads
+                .get(&candidate.test_file)
+                .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)));
+            let provided = saved
+                .provided
+                .get(&(candidate.test_file.clone(), candidate.function.clone()))
+                .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)));
+            let outside = [load, provided]
+                .into_iter()
+                .flatten()
+                .any(|(record, at)| record_hits(diff, at, &record.hits));
+            let booted =
+                bootstrap_record.is_some_and(|(record, at)| record_hits(diff, at, &record.hits));
+            if booted {
+                by_bootstrap[index] = true;
+            }
+            if diff.changed_tests.contains(&candidate.test_file)
+                || diff.test_files.contains(&candidate.test_file)
+                || record_hits(diff, version, &test.hits)
+                || outside
+                || booted
+            {
+                selected[index] = true;
+            }
+        }
+    }
+    if by_bootstrap.iter().any(|b| *b) && selected.iter().all(|s| *s) {
+        return full("準備ファイルの読み込み中に通った関数が変わりました".to_owned());
+    }
+    let functions: HashSet<&(PathBuf, String)> = diffs.values().flat_map(|d| &d.bodies).collect();
+    let files: HashSet<&PathBuf> = diffs.values().flat_map(|d| &d.outside).collect();
+    Selection {
+        selected,
+        full_reason: None,
+        changed_functions: functions.len(),
+        changed_files: files.len(),
+    }
+}
