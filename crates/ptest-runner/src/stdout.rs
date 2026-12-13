@@ -132,10 +132,16 @@ impl Splitter {
     /// 終わりの区切りまで届いた(まだ届いていなければ、これから届く)テストの出力を、古いものから `count` 個
     /// 捨てる。PBT のテストの、結果に使わない試行の出力。
     pub fn skip(&mut self, count: usize) {
-        self.skipping += count;
+        // 数は形の崩れたワーカーの返事からも来るので、溢れさせない
+        self.skipping = self.skipping.saturating_add(count);
         while self.skipping > 0 && self.finished.pop_front().is_some() {
             self.skipping -= 1;
         }
+    }
+
+    /// 捨てると言われたテストの出力が、全て終わりの区切りまで届いて捨て終わったか。
+    pub fn skipped_all(&self) -> bool {
+        self.skipping == 0
     }
 
     /// 終わりの区切りまで届いたテストの出力のうち、最も古いもの。
@@ -144,8 +150,9 @@ impl Splitter {
     }
 
     /// 結果の届かなかったテストの出力: 終わりの区切りまで届いたものがあればそれ、無ければ、開始の
-    /// 区切りの後に届いた分。
+    /// 区切りの後に届いた分。まだ捨てていない数は、次のテストに持ち越さない。
     pub fn take_unfinished(&mut self) -> Vec<u8> {
+        self.skipping = 0;
         match self.finished.pop_front() {
             Some(output) => output,
             None => self.current.take().map(Limited::finish).unwrap_or_default(),
@@ -556,5 +563,21 @@ mod tests {
 
         assert!(output.len() < OUTPUT_LIMIT + 200, "{}", output.len());
         assert!(String::from_utf8_lossy(&output).contains("バイトを省きました"));
+    }
+
+    #[test]
+    fn counts_to_skip_from_a_malformed_worker_neither_overflow_nor_swallow_the_next_test() {
+        let mut splitter = Splitter::new(NONCE);
+        splitter.skip(usize::MAX);
+        splitter.skip(usize::MAX);
+        splitter.skip(2);
+
+        let _unfinished = splitter.take_unfinished();
+        feed_all(
+            &mut splitter,
+            &[&concat(&[&separator("start"), b"next", &separator("end")])],
+        );
+
+        assert_eq!(splitter.take_finished(), Some(b"next".to_vec()));
     }
 }

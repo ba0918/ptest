@@ -428,6 +428,11 @@ impl Worker {
                 };
                 self.process.stdout.lock().splitter.skip(skipped);
             }
+            // 捨てると言われた出力がまだ届いていなければ待つ。届かなければ、残った数を次のテストに持ち越さない
+            // よう、ワーカーを作り直す(最小反例の出力を持つときは、ここまでで出力を待たないため)
+            if kept.is_some() && !self.process.stdout.skipped_all() {
+                self.incomplete = true;
+            }
             let output = match kept {
                 Some(output) => output,
                 None => match self.process.stdout.result_output() {
@@ -1123,12 +1128,25 @@ impl SharedStdout {
     /// 受け取った結果のテストの出力。終わりの区切りがまだ届いていなければ、`END_WAIT` まで待つ。
     /// 届かなければ `None`。待つ間は、標準出力を手放して眠る。
     fn result_output(&self) -> Option<Vec<u8>> {
+        self.wait_for_end(|splitter| splitter.take_finished())
+    }
+
+    /// 捨てると言われたテストの出力を、全て捨て終わったか。終わりの区切りがまだ届いていなければ、
+    /// `END_WAIT` まで待つ。
+    fn skipped_all(&self) -> bool {
+        self.wait_for_end(|splitter| splitter.skipped_all().then_some(()))
+            .is_some()
+    }
+
+    /// `ready` が値を返すまで、標準出力を読みながら `END_WAIT` まで待つ。待つ間は、標準出力を手放して
+    /// 眠る。
+    fn wait_for_end<T>(&self, mut ready: impl FnMut(&mut Splitter) -> Option<T>) -> Option<T> {
         let started = Instant::now();
         loop {
             {
                 let mut stdout = self.lock();
-                if let Some(output) = stdout.splitter.take_finished() {
-                    return Some(output);
+                if let Some(value) = ready(&mut stdout.splitter) {
+                    return Some(value);
                 }
                 if started.elapsed() > END_WAIT {
                     return None;
