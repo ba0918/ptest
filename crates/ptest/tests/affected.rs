@@ -7,6 +7,8 @@
 
 #[path = "affected_cases/inside.rs"]
 mod inside;
+#[path = "affected_cases/names.rs"]
+mod names;
 #[path = "affected_cases/options.rs"]
 mod options;
 #[path = "affected_cases/outside.rs"]
