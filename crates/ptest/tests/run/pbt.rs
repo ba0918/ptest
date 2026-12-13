@@ -744,6 +744,28 @@ fn the_smallest_integer_not_below_500_is_500() {
 }
 
 #[test]
+fn the_failures_are_those_of_the_run_with_the_smallest_counterexample() {
+    let project = pbt_project(
+        "#[Test] function t(Draw $d): void {\n\
+           $x = $d->int(0, 10000, label: 'x');\n\
+           assert_true($x < 500, \"x={$x}\");\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(counterexample(line), vec!["500"]);
+    assert!(
+        line["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("x=500"),
+        "{line}"
+    );
+}
+
+#[test]
 fn running_again_with_the_seed_gives_the_same_counterexample_and_failure() {
     let project = pbt_project(
         "#[Test] function t(Draw $d): void {\n\
