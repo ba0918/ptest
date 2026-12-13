@@ -123,7 +123,7 @@ function tree(Draw $d, int $depth): array
 - 失敗した入力の値の保存(seed だけを保存する)
 - `.ptest/` の外への seed の保存
 - `ptest list` での PBT のテストの印
-- fuzzing(後の仕様。通過記録を手がかりに入力を育てる形を考える)
+- 通過記録を使った探索は [`ptest fuzz`](fuzz.md) で行う
 - 状態を持つテスト(モデルと実装を同じ操作の列で動かして比べる形)のための仕組み(後の仕様)
 
 ## 見送った案
