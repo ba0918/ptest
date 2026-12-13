@@ -7,9 +7,6 @@ namespace Ptest\Internal;
 /** 本体が指示したテスト関数1つ。組があれば、組ごとに実行する。 */
 final class TestFunction
 {
-    /** テストの境界で、循環参照の回収を繰り返す回数の上限。 */
-    private const COLLECT_ROUNDS = Cycles::ROUNDS;
-
     /**
      * 組が失敗したら、同じテスト関数の残りの組を始めずに終わるか(`--fail-fast`)。本体に組ごとに確かめると、
      * 組1件ごとに往復が増えるので、ワーカーが自分で止まる。
@@ -557,7 +554,7 @@ final class TestFunction
     /** 回収が決まった回数の中で終わらなかったことの説明。 */
     private static function unfinished(): string
     {
-        return '循環参照の回収が ' . self::COLLECT_ROUNDS . ' 回で終わりませんでした(デストラクタが、'
+        return '循環参照の回収が ' . Cycles::ROUNDS . ' 回で終わりませんでした(デストラクタが、'
             . '回収のたびに新しい循環参照を作っていないかを確認してください)' . Cycles::note();
     }
 
@@ -645,6 +642,40 @@ final class TestFunction
             $this->judgeBody($test, $thrown);
         }
 
+        self::cleanup($test, $arguments, $thrown);
+        [$problems, $handler] = $this->restoreAfterTest($test, $case, $reporting);
+        Runtime::end();
+
+        if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
+            $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
+        }
+        if ($problems !== []) {
+            $test->record(['kind' => 'harness', 'message' => self::harnessMessage($problems)]);
+        }
+        $duration = hrtime(true) - $start;
+        Output::finish();
+        $outcome = [
+            'failures' => $test->failures,
+            'duration_ns' => $duration,
+            'restart' => $problems !== [] || $handler !== null,
+            'handler' => $handler,
+        ];
+        if (Worker::$coverage) {
+            // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
+            $outcome['hits'] = true;
+        }
+        if (self::$operators) {
+            $outcome['operators'] = Coverage::operators();
+        }
+        if (self::$executed) {
+            $outcome['executed'] = Coverage::executed();
+        }
+        return $outcome;
+    }
+
+    /** @param list<mixed> $arguments */
+    private static function cleanup(TestRun $test, array &$arguments, ?\Throwable &$thrown): void
+    {
         $test->phase = Phase::Cleanup;
         while ($test->cleanups !== []) {
             // 片付けのクロージャは、呼んだ後にここで捨てる
@@ -665,7 +696,11 @@ final class TestFunction
         self::inCleanup($test, static function () use (&$thrown): void {
             $thrown = null;
         });
+    }
 
+    /** @return array{list<string>, ?string} 復旧できなかった問題とエラーハンドラの異常 */
+    private function restoreAfterTest(TestRun $test, ?int $case, int $reporting): array
+    {
         // テストが残したバッファのコールバックとエラーハンドラも、片付けの区間の中で捨てる
         $release = static function (\Closure $step) use ($test): void {
             self::inCleanup($test, $step);
@@ -687,28 +722,7 @@ final class TestFunction
             // ワーカーを作り直すので、回収を省いたテストがあれば、ここで回収する
             $problems[] = self::unfinished();
         }
-        Runtime::end();
-
-        if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
-            $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
-        }
-        if ($problems !== []) {
-            $test->record(['kind' => 'harness', 'message' => self::harnessMessage($problems)]);
-        }
-        $duration = hrtime(true) - $start;
-        Output::finish();
-        $outcome = ['failures' => $test->failures, 'duration_ns' => $duration, 'restart' => $problems !== [] || $handler !== null, 'handler' => $handler];
-        if (Worker::$coverage) {
-            // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
-            $outcome['hits'] = true;
-        }
-        if (self::$operators) {
-            $outcome['operators'] = Coverage::operators();
-        }
-        if (self::$executed) {
-            $outcome['executed'] = Coverage::executed();
-        }
-        return $outcome;
+        return [$problems, $handler];
     }
 
     /**
