@@ -17,7 +17,8 @@ mutant の実行は、全てのテストを1回実行し終えた php ワーカ�
 
 ```
 ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>]
-             [--workers <数>] [--format <text|jsonl>] [--verbose]
+             [--workers <数>] [--seed <seed> | --random-seed]
+             [--format <text|jsonl>] [--verbose]
 ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 ```
 
@@ -26,7 +27,7 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 - `--since` は[差分の実行](#差分の実行)にある。
 - パス、`--id`、`--since` を組み合わせたら、全てを満たす mutant だけを対象にする。
 - どの絞り込みでも、テストは絞り込まない。
-- `--workers` と `--format` の意味は [`ptest run`](test-run.md#ptest-run) と同じである。`--verbose` は[出力](#出力)にある。
+- `--workers`、`--seed`、`--random-seed`、`--format` の意味は [`ptest run`](test-run.md#ptest-run) と同じである。PBT のテストでの扱いは [PBT の ptest mutate での扱い](pbt.md#ptest-mutate-での扱い)にある。`--verbose` は[出力](#出力)にある。
 - `ptest accept` は[確認済みの記録](#確認済みの記録)にある。
 
 ### 終了コード
@@ -185,6 +186,7 @@ mutant 1件について、その mutant のテストを、その mutant を有�
 - 行は通るが、演算子を実行しなかったテストは、その mutant では実行しない。
 - 子の中での順番は、親がそのテストを実行した順である(テストファイルは配られた順、テストはファイルに書いた順)。mutant のテストでないテストは、間に入らない。
 - 子の中でテストが失敗したら(検証の失敗、fatal error による異常終了など、[タイムアウト](#タイムアウト)以外の[失敗の種別](output.md#失敗の種別)の全て)、そのテストを[mutant なしで実行](#mutant-なしでの実行)する。そこで成功したら、その mutant は killed で、残りのテストは実行しない。
+- [PBT のテスト](pbt.md)に渡す入力と試行の数は、[PBT の ptest mutate での扱い](pbt.md#ptest-mutate-での扱い)にある。
 - どのテストも失敗しなかったら、survived である。mutant のテストが1件も無い mutant は、実行せずに survived にする([mutant の状態](#mutant-の状態))。
 - 親どうしの順番は定めない。同じ mutant の複数の親の子を、同時に実行してよい。killed が決まったら、他の親の残りのテストは実行せず、実行中の子の結果は使わない。実行中の子は、途中で止めずに、実行中のテスト1件が終わったところで終わらせる(途中で止めた子が、[開いた接続](#開いた接続)に状態を残さないようにするためである)。複数のテストが失敗し得る mutant で、どのテストが `killed_by` に出るかは、実行ごとに変わってよい。
 

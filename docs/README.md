@@ -13,6 +13,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 ### 製品の仕様(テスト実行の核)
 
 - [テストの書き方](spec/test-writing.md):属性、検証、前準備と片付け、データを変えて繰り返すテスト
+- [PBT のテスト](spec/pbt.md):値を取る関数、縮小、seed の保存と再現、`ptest mutate` での扱い
 - [テストの実行](spec/test-run.md):テストの発見、並列実行、異常時の動き、`ptest run` と `ptest list`
 - [出力](spec/output.md):失敗の種別、JSONL 形式、text 形式、集計
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
