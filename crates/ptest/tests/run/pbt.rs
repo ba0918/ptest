@@ -1262,3 +1262,25 @@ fn only_the_first_trial_decides_that_a_test_draws_nothing() {
     assert_eq!(code, Some(0), "{lines:?}");
     assert_eq!(lines_of(&project, "ran").len(), 6);
 }
+
+#[test]
+fn a_float_with_special_mixes_in_nan_infinities_and_negative_zero() {
+    let project = pbt_project(
+        "#[Test, Runs(2000)] function specials(Draw $d): void {\n\
+           $f = $d->float(0.0, 1.0, special: true);\n\
+           $kind = match (true) { is_nan($f) => 'nan', $f === INF => 'inf', $f === -INF => '-inf', $f === 0.0 && fdiv(1, $f) < 0 => '-0', default => 'finite' };\n\
+           file_put_contents('kinds', $kind . \"\\n\", FILE_APPEND);\n\
+           assert_true($kind !== 'finite' || ($f >= 0.0 && $f <= 1.0), $kind);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+    let kinds: std::collections::BTreeSet<String> =
+        lines_of(&project, "kinds").into_iter().collect();
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        vec!["-0", "-inf", "finite", "inf", "nan"]
+    );
+}
