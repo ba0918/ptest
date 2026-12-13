@@ -304,6 +304,39 @@ fn defaults_cover_the_whole_int_and_mix_in_the_ends_of_the_range() {
 }
 
 #[test]
+fn ranges_ending_at_or_below_zero_give_both_ends_and_shrink_to_the_top() {
+    let project = pbt_project(
+        "#[Test, Runs(500)] function ends(Draw $d): void {\n\
+           file_put_contents('a', $d->int(-1, 0) . \"\\n\", FILE_APPEND);\n\
+           file_put_contents('b', $d->int(-10, -1) . \"\\n\", FILE_APPEND);\n\
+           $t = $d->dateTime(new \\DateTimeImmutable('@-100'), new \\DateTimeImmutable('@0'));\n\
+           file_put_contents('c', $t->getTimestamp() . \"\\n\", FILE_APPEND);\n\
+           assert_true(true);\n\
+         }\n\
+         #[Test] function to_zero(Draw $d): void { $d->int(-10, 0); assert_true(false); }\n\
+         #[Test] function to_minus_one(Draw $d): void { $d->int(-10, -1); assert_true(false); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    for (name, ends) in [
+        ("a", ["-1", "0"]),
+        ("b", ["-10", "-1"]),
+        ("c", ["-100", "0"]),
+    ] {
+        let values = lines_of(&project, name);
+        for end in ends {
+            assert!(values.iter().any(|v| v == end), "{name} {end}");
+        }
+    }
+    assert_eq!(counterexample(test_line(&lines, "T\\to_zero")), vec!["0"]);
+    assert_eq!(
+        counterexample(test_line(&lines, "T\\to_minus_one")),
+        vec!["-1"]
+    );
+}
+
+#[test]
 fn wrong_arguments_throw_invalid_argument_exception_as_an_exception_failure() {
     for call in [
         "$d->int(5, 1)",

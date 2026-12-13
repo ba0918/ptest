@@ -155,10 +155,9 @@ final class Choices
                 $distance = $origin - 1 - $value;
             }
         }
-        if ($below && $up > 0) {
+        // 原点より上に値が無くても向きを選ぶ(向きを決め打ちにすると、原点を取れない)
+        if ($below) {
             $side = $this->record(1, $side);
-        } elseif ($below) {
-            $side = 1;
         }
         $distance = $this->record($side === 1 ? $down : $up, $distance);
         return $side === 1 ? $origin - 1 - $distance : $origin + $distance;
