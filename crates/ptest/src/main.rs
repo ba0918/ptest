@@ -283,7 +283,7 @@ impl TextReporter {
         match outcome.status {
             Status::Failed | Status::FailsWhenRepeated => file.failed += 1,
             Status::Skipped => file.skipped += 1,
-            Status::Passed => {}
+            Status::Passed | Status::NotRun => {}
         }
     }
 }

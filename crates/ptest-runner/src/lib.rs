@@ -3,6 +3,7 @@
 
 pub mod coverage;
 mod failure;
+pub mod fuzz;
 pub mod library;
 pub mod mutate;
 mod paths;

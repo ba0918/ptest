@@ -243,8 +243,25 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
     })
 }
 
+fn choices(value: &Value) -> Result<Option<Vec<i64>>, ProtocolError> {
+    value
+        .get("choices")
+        .map(|list| {
+            list.items()
+                .ok_or_else(|| invalid("choices"))?
+                .map(|v| {
+                    v.as_int()
+                        .filter(|&n| n >= 0)
+                        .ok_or_else(|| invalid("choice"))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
 fn counterexample(value: &Value) -> Result<Counterexample, ProtocolError> {
     Ok(Counterexample {
+        choices: choices(value)?,
         runs: counter(value, "runs")?,
         shrinks: counter(value, "shrinks")?,
         values: value
@@ -301,6 +318,14 @@ impl Reply {
                         Value::Null | Value::Bool(_) | Value::Array(_) => Err(invalid("labels")),
                     })
                     .collect::<Result<_, _>>()?,
+            }),
+            b"next_input" => Ok(Reply::NextInput {
+                choices: choices(value)?,
+                hits: hits(value)?,
+                discarded: value
+                    .get("discarded")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| invalid("discarded"))?,
             }),
             b"trial" => Ok(Reply::Trial {
                 run: value

@@ -438,12 +438,13 @@ pub fn test_status_text(paint: Paint, outcome: &TestOutcome) -> String {
     let mark = match outcome.status {
         Status::Passed => paint.green("✓"),
         Status::Failed | Status::FailsWhenRepeated => paint.red("✗"),
-        Status::Skipped => paint.yellow("○"),
+        Status::Skipped | Status::NotRun => paint.yellow("○"),
     };
     let label = match outcome.status {
         Status::Passed => "成功",
         Status::Failed => "失敗",
         Status::Skipped => "スキップ",
+        Status::NotRun => "未実行",
         Status::FailsWhenRepeated => "2回目に失敗",
     };
     match &outcome.skip_reason {

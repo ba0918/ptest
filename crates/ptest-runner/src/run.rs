@@ -35,6 +35,7 @@ pub enum Status {
     Passed,
     Failed,
     Skipped,
+    NotRun,
     /// `ptest mutate` の2回目に失敗するテスト(mutant が無くても、子の中で失敗した)。
     FailsWhenRepeated,
 }
@@ -45,6 +46,7 @@ impl Status {
             Status::Passed => "passed",
             Status::Failed => "failed",
             Status::Skipped => "skipped",
+            Status::NotRun => "not_run",
             Status::FailsWhenRepeated => "fails_when_repeated",
         }
     }
@@ -175,6 +177,9 @@ pub trait Reporter {
     fn deprecation(&mut self, deprecation: &Deprecation);
     /// テストを実行するワーカーの数が決まった(実行するテストがあるときだけ、テストより前に1回)。
     fn workers(&mut self, _count: usize) {}
+    fn stop_reason(&mut self) -> Option<Problem> {
+        None
+    }
 }
 
 /// 実行の設定。
@@ -211,6 +216,15 @@ pub fn run(
     files: &[RunFile],
     reporter: &mut dyn Reporter,
 ) -> Result<Summary, Problem> {
+    execute(options, files, reporter, None)
+}
+
+pub(crate) fn execute(
+    options: &RunOptions<'_>,
+    files: &[RunFile],
+    reporter: &mut dyn Reporter,
+    fuzz: Option<&crate::fuzz::Campaign<'_>>,
+) -> Result<Summary, Problem> {
     let started = Instant::now();
     let paths = Paths::new(options.root);
     let mut state = State {
@@ -235,7 +249,7 @@ pub fn run(
             .map(|b| paths.display(absolute(options.root, b).as_os_str().as_encoded_bytes())),
     };
     state.reporter.total(state.total);
-    let saved_seeds = (!options.seed_fixed).then(|| Seeds::load(options.root));
+    let saved_seeds = (fuzz.is_none() && !options.seed_fixed).then(|| Seeds::load(options.root));
     let requests = Requests {
         config: options.config,
         seed: options.seed,
@@ -269,6 +283,16 @@ pub fn run(
             .filter(|(_, test)| options.fail_fast || test.skip_reason.is_none())
             .map(|(index, test)| (index, requests.job(test, Mode::Run)))
             .collect();
+        if fuzz.is_some() {
+            for (index, job) in tests {
+                job_files.push((file, vec![index]));
+                jobs.push(FileJob {
+                    file: file.absolute.clone(),
+                    tests: vec![job],
+                });
+            }
+            continue;
+        }
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
         jobs.push(FileJob {
             file: file.absolute.clone(),
@@ -286,8 +310,8 @@ pub fn run(
                 processes: options.preparation.get(),
                 mutate: false,
             })?;
-            state.saving = Some(
-                Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
+            if fuzz.is_none() {
+                let saving = Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
@@ -295,15 +319,18 @@ pub fn run(
                         ),
                         Vec::new(),
                     )
-                })?,
-            );
+                })?;
+                state.saving = Some(saving);
+            }
             Some(prepared.process)
         }
         None => None,
     };
     let workers = if jobs.is_empty() {
         // 実行したテストが無くても、テストのディレクトリから無くなったテストの seed は捨てる
-        save_seeds(options, &[])?;
+        if fuzz.is_none() {
+            save_seeds(options, &[])?;
+        }
         0
     } else {
         let library = library::export(options.root).map_err(|e| e.problem())?;
@@ -339,9 +366,19 @@ pub fn run(
         state
             .reporter
             .workers(options.workers.get().min(jobs.len()));
-        let ran = pool::run_until(&config, jobs, &mut |event| {
-            state.on_event(&job_files, event)
-        })
+        let ran = pool::run_with_campaign(
+            &config,
+            jobs,
+            &mut |event| {
+                let flow = state.on_event(&job_files, event);
+                if let Some(error) = state.reporter.stop_reason() {
+                    state.save_failed = Some(error);
+                    return Flow::Stop;
+                }
+                flow
+            },
+            fuzz,
+        )
         .map_err(|stopped| match stopped.reason {
             StopReason::Requested => state
                 .save_failed
@@ -365,7 +402,11 @@ pub fn run(
             },
             None => Ok(()),
         };
-        let seeds = save_seeds(options, &state.pbt_results);
+        let seeds = if fuzz.is_none() {
+            save_seeds(options, &state.pbt_results)
+        } else {
+            Ok(())
+        };
         if let Some(reports) = &reports {
             tell_skipped(reports, &paths, options.output.as_ref());
             // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
@@ -653,6 +694,7 @@ impl State<'_> {
                     // `ptest run` は作らない
                     Status::Failed | Status::FailsWhenRepeated => self.failed += 1,
                     Status::Skipped => self.skipped += 1,
+                    Status::NotRun => {}
                 }
                 self.reporter.test(&outcome);
             }

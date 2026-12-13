@@ -37,11 +37,26 @@ impl Command {
                 ("type", Value::str("load")),
                 ("file", path_value(file)),
             ]),
-            Command::Run(request) => {
+            Command::Run(request) | Command::Fuzz(request) => {
                 let mut entries = vec![("type", Value::str("run"))];
+                if matches!(self, Command::Fuzz(_)) {
+                    entries.push(("fuzz", Value::Bool(true)));
+                }
                 entries.extend(request_entries(request, None));
                 Value::map(entries)
             }
+            Command::Input { remaining, choices } => Value::map(vec![
+                (
+                    "remaining",
+                    Value::Int(i64::try_from(remaining.as_nanos()).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "choices",
+                    choices.as_ref().map_or(Value::Null, |input| {
+                        Value::list(input.iter().copied().map(Value::Int).collect())
+                    }),
+                ),
+            ]),
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
             Command::LoadHits => Value::map(vec![("type", Value::str("load_hits"))]),
             Command::Sockets => Value::map(vec![("type", Value::str("sockets"))]),

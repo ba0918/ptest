@@ -35,6 +35,11 @@ pub enum Command {
     Load(PathBuf),
     /// テスト関数を実行する。返事は、組ごとの `Result`(`#[CasesFrom]` では先に `Cases`)と、最後の `Done`。
     Run(TestRequest),
+    Fuzz(TestRequest),
+    Input {
+        remaining: std::time::Duration,
+        choices: Option<Vec<i64>>,
+    },
     /// 省いた循環参照の回収が残っていれば、テストの外で行う。このワーカーに配るファイルがもう無いときに
     /// 送る。返事は、組の無い `Result` 1つで、その失敗と出力は、このワーカーの最後のテストの結果に足す。
     Collect,
@@ -151,6 +156,12 @@ pub enum Reply {
     /// PBT のテストの試行を始める。`run` は何件目の試行か(1 から)、`outputs` は、前の返事の後にワーカーが
     /// 終わりの区切りまで書いたテストの出力の数(前の試行のもので、どれも結果に使わない)。
     Trial { run: u64, outputs: usize },
+    /// 前の試行の選択と通過記録を渡し、次の入力を求める。初回は選択なし。
+    NextInput {
+        choices: Option<Vec<i64>>,
+        hits: Vec<u32>,
+        discarded: bool,
+    },
     /// PBT のテストの縮小で見つけた、今までで一番小さい反例(縮小を始める前は、失敗した試行のもの)。
     /// 出力は、本体がこの返事の直前に終わった区切りの対から読んで添える。
     Counterexample(CaseResult),
@@ -239,6 +250,7 @@ pub struct CaseResult {
 /// PBT のテストの、失敗した試行と最小反例。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counterexample {
+    pub choices: Option<Vec<i64>>,
     /// 失敗した試行が何件目か(1 から)。
     pub runs: u64,
     /// 縮小で入力を小さくできた回数。
@@ -261,6 +273,7 @@ impl Counterexample {
     /// 最小反例を持たない失敗(`runs` 件目の試行の途中で、ワーカーが止まったか作り直しを求めた)。
     pub fn without_values(runs: u64) -> Counterexample {
         Counterexample {
+            choices: None,
             runs,
             shrinks: 0,
             values: Vec::new(),
