@@ -192,3 +192,19 @@ fn coverage_percentage_stays_the_same_after_a_function_passed_outside_the_tests_
         );
     }
 }
+
+#[test]
+fn a_cases_from_provider_selects_the_other_tests_of_its_file_even_when_filtered_out() {
+    let project = outside_project();
+    project.coverage();
+
+    project.edit(
+        "src/Table.php",
+        "return [[1], [2]];",
+        "return [[1], [2], [3]];",
+    );
+
+    project
+        .run(&["--affected", "--filter", "also"])
+        .assert_selected(&["T\\A\\also"]);
+}

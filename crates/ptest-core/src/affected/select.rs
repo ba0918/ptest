@@ -380,8 +380,8 @@ pub fn select(
             path_text(path)
         ));
     }
-    // 準備ファイルの記録が当たるかは版ごとに、読み込みの記録は (テストファイル, 版) ごとに、`#[CasesFrom]` の
-    // 記録は (テストファイル, テスト関数, 版) ごとに、1回だけ求める
+    // 準備ファイルの記録が当たるかは版ごとに、読み込みと `#[CasesFrom]` の記録は (テストファイル, 版) ごとに、
+    // 1回だけ求める
     let booted: HashMap<&str, bool> = used
         .iter()
         .map(|name| {
@@ -393,7 +393,12 @@ pub fn select(
         })
         .collect();
     let mut loads: HashMap<(&Path, &str), bool> = HashMap::new();
-    let mut provided: HashMap<(&Path, &str, &str), bool> = HashMap::new();
+    // テストファイルごとの `#[CasesFrom]` の記録(絞り込みで外したテスト関数のものを含む)
+    let mut records_of: HashMap<&Path, Vec<&Record>> = HashMap::new();
+    for ((test_file, _), record) in &saved.provided {
+        records_of.entry(test_file).or_default().push(record);
+    }
+    let mut provided: HashMap<(&Path, &str), bool> = HashMap::new();
     let mut selected = vec![false; candidates.len()];
     let mut by_bootstrap = vec![false; candidates.len()];
     // テストファイルの読み込みの分か `#[CasesFrom]` の分が当たった、テストファイル(そのテストを全て選ぶ)
@@ -420,15 +425,14 @@ pub fn select(
                     .get(&(candidate.test_file.clone(), test.version.clone()))
                     .is_some_and(|hits| record_hits(diff, version, hits))
             });
-            let cases = *provided
-                .entry((file, candidate.function.as_str(), name))
-                .or_insert_with(|| {
+            let cases = *provided.entry((file, name)).or_insert_with(|| {
+                records_of.get(file).into_iter().flatten().any(|record| {
                     saved
-                        .provided
-                        .get(&(candidate.test_file.clone(), candidate.function.clone()))
-                        .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)))
-                        .is_some_and(|(record, at)| record_hits(diff, at, &record.hits))
-                });
+                        .versions
+                        .get(&record.version)
+                        .is_some_and(|at| record_hits(diff, at, &record.hits))
+                })
+            });
             if booted[name] {
                 by_bootstrap[index] = true;
             }
