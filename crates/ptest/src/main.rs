@@ -1,5 +1,5 @@
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod affected;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod arena;
 mod args;
 mod code;
