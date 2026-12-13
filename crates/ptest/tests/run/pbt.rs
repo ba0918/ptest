@@ -1252,6 +1252,28 @@ fn saving_seeds_writes_nothing_outside_ptest() {
 }
 
 #[test]
+fn saving_seeds_does_not_write_through_a_link_in_place_of_the_ptest_directory() {
+    let project = pbt_project("#[Test, Skip('later')] function other(): void {}\n");
+    let outside = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let saved = "ptest seeds 1\n0000000000000001\tT\\gone\n";
+    fs::write(outside.path().join("seeds"), saved).expect("書ける");
+    std::os::unix::fs::symlink(outside.path(), project.dir.path().join(".ptest"))
+        .expect("リンクを作れる");
+
+    project.jsonl(&[]);
+
+    let names: Vec<_> = fs::read_dir(outside.path())
+        .expect("読める")
+        .map(|entry| entry.expect("読める").file_name())
+        .collect();
+    assert_eq!(names, vec!["seeds"]);
+    assert_eq!(
+        fs::read_to_string(outside.path().join("seeds")).expect("読める"),
+        saved
+    );
+}
+
+#[test]
 fn an_isolated_pbt_test_runs_every_trial_and_candidate_in_one_new_process() {
     let project = pbt_project(
         "final class Seen { public static bool $failed = false; }\n\

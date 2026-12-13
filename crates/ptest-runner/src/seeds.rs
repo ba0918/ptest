@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::library::PTEST_DIR;
+use crate::library::{PTEST_DIR, reject_link};
 use crate::protocol::{parse_seed, seed_text};
 use crate::store::temporary_file;
 
@@ -65,13 +65,16 @@ impl Seeds {
         self.seeds.retain(|id, _| known.contains(id.as_str()));
     }
 
-    /// `root` の `.ptest/` に書く。保存する seed が無く、ファイルも無ければ何もしない。
+    /// `root` の `.ptest/` に書く。保存する seed が無く、ファイルも無ければ何もしない。`.ptest/` が
+    /// シンボリックリンクならエラー。
     pub fn save(&self, root: &Path) -> io::Result<()> {
         let target = path(root);
         if self.seeds.is_empty() && !target.exists() {
             return Ok(());
         }
         let dir = root.join(PTEST_DIR);
+        // `.ptest/` がリンクなら、その先(`.ptest/` の外)に書かない
+        reject_link(&dir)?;
         fs::create_dir_all(&dir)?;
         // 一時ファイルは新しく作ったものだけを使い、既にあるファイルやリンクの先には書かない
         let (temporary, mut file) = temporary_file(&dir)?;
