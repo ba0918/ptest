@@ -9,10 +9,12 @@
 
 mod child_result;
 mod judgment;
+mod restart;
 use child_result::{
     UnitEnd, duration_text, exit_text, failed_result, failure_kind, first_result, read_batch,
 };
 use judgment::{Judged, Judgments};
+use restart::{Restart, restart_warm};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -36,9 +38,7 @@ use crate::coverage::unavailable_in_fatal;
 use crate::failure::{load_failure, simple_failure};
 use crate::library;
 use crate::paths::Paths;
-use crate::pool::{
-    self, FileJob, JobTest, ParentHooks, PoolConfig, Replacement, StopReason, Stopped,
-};
+use crate::pool::{self, FileJob, ParentHooks, PoolConfig, Replacement, StopReason, Stopped};
 use crate::protocol::{
     CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
 };
@@ -263,6 +263,21 @@ impl Shared<'_> {
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.options.config.timeout_secs.get())
+    }
+
+    fn parent_config(&self, watch: Option<Arc<Watching>>) -> PoolConfig {
+        let config = self.options.config;
+        PoolConfig {
+            worker: self.worker.clone(),
+            bootstrap: self.bootstrap.clone(),
+            fail_on_warning: config.fail_on_warning,
+            workers: self.options.workers,
+            spin: config.spin,
+            timeout: self.timeout(),
+            fail_fast: false,
+            files_done: false,
+            watch,
+        }
     }
 
     fn requests(&self) -> Requests<'_> {
@@ -1110,7 +1125,6 @@ fn connected_now(shared: &Shared<'_>, before: Option<i64>, worker: &mut Worker) 
     }
 }
 
-/// 読み込みの失敗を、テストの失敗の形にする(`ptest run` と同じ)。
 /// 指示を送り、返事を1つ受け取る。通知は読み飛ばす。
 fn exchange(worker: &mut Worker, command: &Command) -> Result<Reply, WorkerError> {
     worker.send(command)?;
@@ -1208,18 +1222,7 @@ fn record_parent(
     files: &[usize],
     events: &Sender<Event>,
 ) -> Option<RecordedParent> {
-    let config = shared.options.config;
-    let pool_config = PoolConfig {
-        worker: shared.worker.clone(),
-        bootstrap: shared.bootstrap.clone(),
-        fail_on_warning: config.fail_on_warning,
-        workers: shared.options.workers,
-        spin: config.spin,
-        timeout: shared.timeout(),
-        fail_fast: false,
-        files_done: false,
-        watch: shared.options.watch.clone(),
-    };
+    let pool_config = shared.parent_config(shared.options.watch.clone());
     let jobs = files
         .iter()
         .map(|&file| (file, file_job(shared, &shared.files[file], &|_| None)))
@@ -1303,23 +1306,14 @@ fn record_parent(
             return None;
         }
     };
-    let mut restart = Restart {
-        files: files.to_vec(),
-        ..Restart::default()
-    };
+    let mut restart = Restart::new(files);
     // 途中でワーカーを取り替えた親は、原因を問わず、前のテストを実行していないので起動し直す。原因のテストは
     // 実行しない。読み込みの失敗が原因のファイルは、1回も読み込めなかったものだけを読み込まない(読み込めて
     // テストを実行したファイルは、そのテストの状態を残すために読み込む)
     let causes = recorder.causes.into_inner();
     if !causes.is_empty() {
         let loaded = recorder.loaded.borrow();
-        exclude_causes(
-            shared,
-            &causes,
-            &labels.borrow(),
-            |file| !loaded.contains(&file),
-            &mut restart,
-        );
+        restart.exclude(shared, &causes, |file| !loaded.contains(&file));
         if let Some(mut worker) = worker.take() {
             worker.kill();
         }
@@ -1332,289 +1326,6 @@ fn record_parent(
         cold: recorder.cold.into_inner(),
         before: recorder.before.get(),
     })
-}
-
-/// 親のワーカーを取り替えた原因 `causes` を、起動し直すときに除くものとして `restart` に足す: 原因のテストは
-/// 実行せず、読み込めなかったファイルのうち `left_out` が true のものは読み込まない。`labels` は、その実行で
-/// 分かった `#[CasesFrom]` の組。新しく除いたものがあれば true。
-fn exclude_causes(
-    shared: &Shared<'_>,
-    causes: &[Replacement],
-    labels: &CasesLabels,
-    left_out: impl Fn(usize) -> bool,
-    restart: &mut Restart,
-) -> bool {
-    let mut more = false;
-    for cause in causes {
-        match cause {
-            Replacement::Test {
-                file, test, case, ..
-            } => {
-                let unit = recorded_unit(shared, *file, *test, *case, labels);
-                more |= restart.excluded.insert(unit.id);
-            }
-            Replacement::Load { file, .. } if left_out(*file) => {
-                more |= restart.unloaded.insert(*file);
-            }
-            Replacement::Load { .. } => {}
-            Replacement::Unknown => {}
-        }
-    }
-    more
-}
-
-/// 親を起動し直すときに、読み込むものと実行しないもの。
-#[derive(Debug, Default)]
-struct Restart {
-    /// 配られたテストファイル(配った順)。
-    files: Vec<usize>,
-    /// 読み込まないテストファイル(通過記録を取る実行で1回も読み込めなかったものと、起動し直しで読み込みに
-    /// 失敗したもの)。
-    unloaded: HashSet<usize>,
-    /// 実行しないテストの ID(親を止めたテストと、起動し直しで2回目に失敗するテストになったもの)。
-    excluded: HashSet<String>,
-}
-
-/// 番号 `number` の親を起動し直す: 配られたテストファイルを最初から順に読み込み、そのテストを、`restart` が
-/// 除くもの以外、mutant を全て無効にして1回実行する(この実行の記録と結果は使わない)。途中でワーカーを取り替え
-/// たら、その原因のテスト(読み込みの失敗では、そのファイルの全てのテスト)のうち、通過記録を取る実行で成功した
-/// ものを、2回目に失敗するテストとして `events` に送り、除いて、もう一度起動し直す。原因のテストが無い取り替えでは、除かずにもう一度起動し直し、
-/// 次の起動し直しでも起きたら、実行を中止する。`ids` は、テストの ID から [`Recorded`] の位置。続けられなければ、
-/// 実行を中止して `None`。
-fn restart_warm(
-    shared: &Shared<'_>,
-    number: usize,
-    restart: &mut Restart,
-    (recorded, ids): (&[Recorded], &HashMap<String, usize>),
-    events: &Sender<Event>,
-) -> Option<Loaded> {
-    let config = shared.options.config;
-    let pool_config = PoolConfig {
-        worker: shared.worker.clone(),
-        bootstrap: shared.bootstrap.clone(),
-        fail_on_warning: config.fail_on_warning,
-        workers: shared.options.workers,
-        spin: config.spin,
-        // 起動し直した親のテストの上限は、通過記録を取る実行と同じく、設定の上限
-        timeout: shared.timeout(),
-        fail_fast: false,
-        files_done: false,
-        watch: None,
-    };
-    // 前の起動し直しで、原因のテストが無い取り替えが起きたか
-    let mut causeless = false;
-    loop {
-        let jobs = restart
-            .files
-            .iter()
-            .filter(|file| !restart.unloaded.contains(file))
-            .map(|&file| {
-                (
-                    file,
-                    restart_job(shared, file, &restart.excluded, (recorded, ids)),
-                )
-            })
-            .collect();
-        let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
-        let hooks = Restarter {
-            shared,
-            before: Cell::new(None),
-            causes: RefCell::new(Vec::new()),
-        };
-        let on_event = |event: pool::Event| {
-            if let pool::Event::Cases {
-                file,
-                test,
-                labels: found,
-            } = event
-            {
-                labels.borrow_mut().insert((file, test), found.into());
-            }
-        };
-        let served =
-            pool::serve_parent(&pool_config, number, jobs, &hooks, &shared.stop, &on_event);
-        let worker = match served {
-            Ok(worker) => worker,
-            Err(stopped) => {
-                shared.abort(stopped_problem(shared, &stopped));
-                return None;
-            }
-        };
-        if shared.stopping() {
-            return None;
-        }
-        let causes = hooks.causes.into_inner();
-        if causes.is_empty() {
-            let Some(mut worker) = worker else {
-                shared.abort(internal(format!(
-                    "php ワーカー {number} を起動し直せませんでした(ptest の不具合です)。"
-                )));
-                return None;
-            };
-            // 起動し直した親は、その親自身の、準備ファイルの読み込みの前と最初の子を fork する直前とで比べる
-            let connected = connected_now(shared, hooks.before.get(), &mut worker)?;
-            return Some(Loaded { worker, connected });
-        }
-        if let Some(mut worker) = worker {
-            worker.kill();
-        }
-        // 起動し直しで読み込めなかったファイルは、そのテストを全て2回目に失敗するテストにするので、もう読み込まない
-        let excluded_more = exclude_causes(shared, &causes, &labels.borrow(), |_| true, restart);
-        let mut tested = false;
-        for cause in &causes {
-            match cause {
-                Replacement::Test {
-                    file,
-                    test,
-                    case,
-                    result,
-                } => {
-                    tested = true;
-                    let unit = recorded_unit(shared, *file, *test, *case, &labels.borrow());
-                    if let Some(&index) = ids.get(&unit.id) {
-                        report_repeated(shared, &recorded[index], index, number, result, events);
-                    } else {
-                        // 組の一覧が届く前か、関数の呼び直しの途中で親を止めた `#[CasesFrom]` のテストは、通過
-                        // 記録を取る実行で記録した、そのテスト関数の全ての組を、2回目に失敗するテストにする
-                        report_each(shared, recorded, number, result, events, |unit| {
-                            unit.file == *file && unit.test == *test
-                        });
-                    }
-                }
-                // 読み込めなかったファイルの全てのテスト(`#[Isolated]` のテストを含む)
-                Replacement::Load { file, failure } => {
-                    tested = true;
-                    let result = failed_result(failure.clone(), Vec::new(), Duration::ZERO);
-                    report_each(shared, recorded, number, &result, events, |unit| {
-                        unit.file == *file
-                    });
-                }
-                Replacement::Unknown => {}
-            }
-        }
-        let unknown = causes
-            .iter()
-            .any(|cause| matches!(cause, Replacement::Unknown));
-        if (tested && !excluded_more) || (unknown && causeless) {
-            shared.abort(internal(format!(
-                "php ワーカー {number} を起動し直すたびに、同じところで止まりました(ptest の不具合です)。"
-            )));
-            return None;
-        }
-        causeless = unknown;
-    }
-}
-
-/// 通過記録を取る実行で記録したテストのうち、`matches` が true のものを全て、2回目に失敗するテストにする
-/// (失敗の内容は `result`)。
-fn report_each(
-    shared: &Shared<'_>,
-    recorded: &[Recorded],
-    number: usize,
-    result: &CaseResult,
-    events: &Sender<Event>,
-    matches: impl Fn(&Unit) -> bool,
-) {
-    for (index, test) in recorded.iter().enumerate() {
-        if matches(&test.unit) {
-            report_repeated(shared, test, index, number, result, events);
-        }
-    }
-}
-
-/// 起動し直した親に実行させる、テストファイル `file` のテスト: `#[Skip]` と `#[Isolated]` のテストと、ID が
-/// `excluded` にあるテスト(組のあるテストでは、その組。`#[CasesFrom]` のテストでは、どれかの組があれば
-/// テスト関数ごと)は実行しない。
-fn restart_job(
-    shared: &Shared<'_>,
-    file: usize,
-    excluded: &HashSet<String>,
-    (recorded, ids): (&[Recorded], &HashMap<String, usize>),
-) -> FileJob {
-    // PBT のテストは、通過記録を取る実行と同じ数だけ実行する
-    let executions = |test: &RunTest| {
-        ids.get(&test.id)
-            .and_then(|&index| recorded[index].unit.executions)
-    };
-    let mut job = file_job(shared, &shared.files[file], &executions);
-    for (index, entry) in job.tests.iter_mut().enumerate() {
-        let test = &shared.files[file].tests[index];
-        let keep = match entry {
-            JobTest::Skip | JobTest::Isolated(_) => false,
-            JobTest::Run(request) => match &mut request.cases {
-                CasesRequest::Listed { labels, selected } => {
-                    selected.retain(|&case| {
-                        let id = format!(
-                            "{}[{}]",
-                            test.id,
-                            labels.get(case).map_or("", String::as_str)
-                        );
-                        !excluded.contains(&id)
-                    });
-                    !selected.is_empty()
-                }
-                CasesRequest::From(_) => {
-                    let prefix = format!("{}[", test.id);
-                    !excluded
-                        .iter()
-                        .any(|id| *id == test.id || id.starts_with(&prefix))
-                }
-                _ => !excluded.contains(&test.id),
-            },
-        };
-        if !keep {
-            *entry = JobTest::Skip;
-        }
-    }
-    job
-}
-
-/// 起動し直す親に、`ptest run` のワーカーに足して行うこと(子が接続するソケットで待ち、準備ファイルの前に
-/// 開いているソケットを数える)。
-struct Restarter<'s, 'a> {
-    shared: &'s Shared<'a>,
-    /// 最後に起動した親が、準備ファイルを読み込む前に開いていたソケットの数。
-    before: Cell<Option<i64>>,
-    /// 親のワーカーを取り替えた原因(取り替えた順)。
-    causes: RefCell<Vec<Replacement>>,
-}
-
-impl ParentHooks for Restarter<'_, '_> {
-    fn listener(&self) -> &Listener {
-        &self.shared.listener
-    }
-
-    fn started(&self, worker: &mut Worker) -> Result<(), StopReason> {
-        count_before(worker, self.shared.timeout(), &self.before)
-    }
-
-    fn replaced(&self, cause: Replacement) {
-        self.causes.borrow_mut().push(cause);
-    }
-
-    fn collects_every_boundary(&self) -> bool {
-        // 省いた回収で動いたデストラクタの失敗は、保留していた後のテストのものになり、それを親を止めたテストに
-        // すると、ごみを残していないテストが除かれる。境界ごとに回収して、ごみを残したテスト自身の失敗にする
-        true
-    }
-
-    fn loaded(&self, _file: usize, _worker: &mut Worker) -> Result<(), StopReason> {
-        Ok(())
-    }
-
-    fn load_failed(&self, _file: usize, _worker: &mut Worker) {}
-
-    fn load_ended(&self, _file: usize, _worker: &mut Worker) {}
-
-    fn isolated(
-        &self,
-        _file: usize,
-        _test: usize,
-        _request: &TestRequest,
-    ) -> Result<Vec<pool::Event>, StopReason> {
-        // 起動し直した親は `#[Isolated]` のテストを実行しない([`restart_job`] が除く)
-        Ok(Vec::new())
-    }
 }
 
 /// 通過記録を取る実行で、`#[Isolated]` のテスト関数(ファイル `file` のテスト `test`。指示は `request`)を、

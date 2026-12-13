@@ -82,6 +82,22 @@ fn destructor_checking_run() -> Run {
 }
 
 #[test]
+fn restart_skips_only_the_listed_case_that_stopped_the_parent() {
+    let project = source_project("twice", TWICE).tests(
+        "Rows",
+        r#"#[Test, \Ptest\Cases(['bad' => [0], 'good' => [1]])]
+        function rows(int $n): void {
+            if (!$n) { exit(3); }
+            file_put_contents(getenv('MARKS') . '/good', 'x', FILE_APPEND);
+            assert_eq(1, $n);
+        }"#,
+    );
+    let run = project.mutate(&["src/twice.php", "--workers", "1"]);
+    assert_eq!(run.failed_tests(), ["T\\Rows\\rows[bad]"], "{}", run.stdout);
+    assert_eq!(std::fs::read(project.marks().join("good")).unwrap(), b"xx");
+}
+
+#[test]
 fn every_case_of_a_cases_from_test_whose_function_stops_a_parent_started_again_fails_when_repeated()
 {
     // a_exits が親を止めるので、親を起動し直す。b_rows の組を返す関数は、2回目の呼び出し(起動し直した親での
