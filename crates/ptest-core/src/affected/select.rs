@@ -2,9 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::version::{Current, Version};
 use crate::problem::path_text;
+
+/// 通ったファイル(保存する形のパス)と行。パスは、同じファイルのもので共有する(行ごとに複製しない)。
+pub type Hits = Vec<(Arc<Path>, u32)>;
 
 /// 保存したテスト1件(組ごとのテストは組ごと)のカバレッジ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +22,7 @@ pub struct SavedTest {
     /// 計装されないまま実行されたファイルがあった実行で取ったか。
     pub marked: bool,
     /// 通ったファイル(保存する形のパス)と行。
-    pub hits: Vec<(PathBuf, u32)>,
+    pub hits: Hits,
 }
 
 /// テストの外で通った行の記録。
@@ -26,7 +30,7 @@ pub struct SavedTest {
 pub struct Record {
     /// 記録を取ったときの版の名前(通った行を関数とファイルに当てるのに使う)。
     pub version: String,
-    pub hits: Vec<(PathBuf, u32)>,
+    pub hits: Hits,
 }
 
 /// 保存してあるもの。
@@ -36,9 +40,9 @@ pub struct Saved {
     /// 版の名前ごとの版。読めた版だけ。
     pub versions: HashMap<String, Version>,
     /// 準備ファイルの読み込み中に通った行。それを取った実行の版の名前ごと。
-    pub bootstrap: HashMap<String, Vec<(PathBuf, u32)>>,
+    pub bootstrap: HashMap<String, Hits>,
     /// (テストファイル, それを取った実行の版の名前) ごとの、読み込み中に通った行。
-    pub loads: HashMap<(PathBuf, String), Vec<(PathBuf, u32)>>,
+    pub loads: HashMap<(PathBuf, String), Hits>,
     /// (テストファイル, `#[CasesFrom]` のテスト関数の ID) ごとの、関数を呼ぶ間に通った行。
     pub provided: HashMap<(PathBuf, String), Record>,
     /// (テストファイル, `#[CasesFrom]` のテスト関数の ID) ごとの、最後に実行したときの組の `[キー]` の中身。
@@ -132,7 +136,7 @@ impl Diff {
 
 /// `version`(関数の範囲)で読んだ `hits` が、`diff`(`version` とは別の版と今の違いでもよい)に当たるか。
 /// 関数は名前で対応させる。
-fn record_hits(diff: &Diff, version: &Version, hits: &[(PathBuf, u32)]) -> bool {
+fn record_hits(diff: &Diff, version: &Version, hits: &[(Arc<Path>, u32)]) -> bool {
     hits.iter()
         .any(|(path, line)| diff.hit(version, path, *line))
 }

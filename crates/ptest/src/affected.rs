@@ -85,7 +85,9 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
             }
         }
     }
-    let saved = ptest_runner::store::load_saved(root);
+    let test_files: std::collections::BTreeSet<&Path> =
+        candidates.iter().map(|c| c.test_file.as_path()).collect();
+    let saved = ptest_runner::store::load_saved(root, test_files);
     let selection = select(
         current,
         &saved,

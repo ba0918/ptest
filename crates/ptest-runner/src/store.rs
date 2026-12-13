@@ -16,8 +16,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ptest_core::affected::select::{Record, Saved, SavedTest};
+use ptest_core::affected::select::{Hits, Record, Saved, SavedTest};
 use ptest_core::affected::shape::FunctionShape;
 use ptest_core::affected::version::{SourceEntry, TestEntry, Version};
 use ptest_core::problem::Location;
@@ -115,11 +116,11 @@ impl Compact {
         }
     }
 
-    /// 表の位置で持った行を、パスと行にする。
-    fn places(&self, lines: &[(u32, u32)]) -> Vec<(PathBuf, u32)> {
+    /// 表の位置で持った行を、パス(`table` の共有するもの)と行にする。
+    fn places(table: &[Arc<Path>], lines: &[(u32, u32)]) -> Hits {
         lines
             .iter()
-            .map(|&(index, line)| (self.paths[index as usize].clone(), line))
+            .map(|&(index, line)| (Arc::clone(&table[index as usize]), line))
             .collect()
     }
 }
@@ -642,12 +643,19 @@ pub(crate) fn forget_unused_versions(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `root` のプロジェクトに保存してある全てのカバレッジ、テストの外の記録と、それらが指す版。
-pub fn load_saved(root: &Path) -> Saved {
+/// `root` のプロジェクトに保存してある、テストファイル `test_files`(保存する形のパス)のカバレッジと
+/// テストの外の記録、準備ファイルの記録と、それらが指す版。他のテストファイルのカバレッジは読まない。
+pub fn load_saved<'p>(root: &Path, test_files: impl IntoIterator<Item = &'p Path>) -> Saved {
     let dir = dir(root);
     let mut saved = Saved::default();
     let mut wanted: Vec<String> = Vec::new();
-    for compact in compacts(&dir) {
+    for test_file in test_files {
+        let compact = load(&dir, test_file);
+        let table: Vec<Arc<Path>> = compact
+            .paths
+            .iter()
+            .map(|path| Arc::from(path.as_path()))
+            .collect();
         for (id, entry) in &compact.tests {
             wanted.push(entry.version.clone());
             saved.tests.push(SavedTest {
@@ -655,14 +663,14 @@ pub fn load_saved(root: &Path) -> Saved {
                 id: id.clone(),
                 version: entry.version.clone(),
                 marked: entry.marked,
-                hits: compact.places(&entry.lines),
+                hits: Compact::places(&table, &entry.lines),
             });
         }
         for (version, lines) in &compact.loads {
             wanted.push(version.clone());
             saved.loads.insert(
                 (compact.test_file.clone(), version.clone()),
-                compact.places(lines),
+                Compact::places(&table, lines),
             );
         }
         for (id, labels) in &compact.labels {
@@ -676,13 +684,25 @@ pub fn load_saved(root: &Path) -> Saved {
                 (compact.test_file.clone(), id.clone()),
                 Record {
                     version: provided.version.clone(),
-                    hits: compact.places(&provided.lines),
+                    hits: Compact::places(&table, &provided.lines),
                 },
             );
         }
     }
-    saved.bootstrap = load_bootstrap(&dir).into_iter().collect();
-    wanted.extend(saved.bootstrap.keys().cloned());
+    for (version, lines) in load_bootstrap(&dir) {
+        let mut shared: HashMap<PathBuf, Arc<Path>> = HashMap::new();
+        let hits = lines
+            .into_iter()
+            .map(|(path, line)| {
+                let path = shared
+                    .entry(path)
+                    .or_insert_with_key(|path| Arc::from(path.as_path()));
+                (Arc::clone(path), line)
+            })
+            .collect();
+        wanted.push(version.clone());
+        saved.bootstrap.insert(version, hits);
+    }
     wanted.sort();
     wanted.dedup();
     for name in wanted {
