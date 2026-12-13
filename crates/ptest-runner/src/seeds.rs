@@ -6,11 +6,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::library::PTEST_DIR;
 use crate::protocol::{parse_seed, seed_text};
+
+/// 読むファイルの大きさの上限(バイト)。超えるものは、保存した seed が無いものとして扱う。
+const LOAD_LIMIT: usize = 64 * 1024 * 1024;
 
 /// ファイルの初めの行。形式の版を含む。
 const HEADER: &str = "ptest seeds 1";
@@ -27,10 +30,10 @@ pub struct Seeds {
 }
 
 impl Seeds {
-    /// `root` の `.ptest/` に保存した seed。無いか、読めないか、形が違えば空。
+    /// `root` の `.ptest/` に保存した seed。無いか、読めないか、ふつうのファイルでないか、大きすぎるか、
+    /// 形が違えば空。
     pub fn load(root: &Path) -> Seeds {
-        fs::read(path(root))
-            .ok()
+        read_limited(&path(root))
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|text| decode(&text))
             .unwrap_or_default()
@@ -79,6 +82,26 @@ impl Seeds {
         }
         written
     }
+}
+
+/// `file` がふつうのファイルで `LOAD_LIMIT` 以下なら、その中身。FIFO や装置のファイルは、開くと止まったり
+/// 終わりなく読めたりするので、開く前に確かめる。
+fn read_limited(file: &Path) -> Option<Vec<u8>> {
+    if !fs::metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let opened = fs::File::open(file).ok()?;
+    // 確かめてから開くまでに置き換わっていないか、開いたものでも確かめる
+    let metadata = opened.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > LOAD_LIMIT as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    opened
+        .take(LOAD_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= LOAD_LIMIT).then_some(bytes)
 }
 
 fn encode(seeds: &Seeds) -> String {
@@ -131,5 +154,38 @@ mod tests {
             decode("ptest seeds 1\n0000000000000001\tT\\a\n0000000000000002\tT\\a"),
             Some(seeds)
         );
+    }
+
+    /// `root` の `.ptest/` に、`make` で保存した seed のファイルの場所に何かを作り、`load` が 5 秒以内に
+    /// 返した値。
+    fn load_beside(make: impl FnOnce(&Path)) -> Option<Seeds> {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        fs::create_dir(dir.path().join(PTEST_DIR)).expect(".ptest を作れる");
+        make(&path(dir.path()));
+        let root = dir.path().to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ignored = send.send(Seeds::load(&root));
+        });
+        receive.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[test]
+    fn a_fifo_or_a_too_large_file_at_the_place_of_the_seeds_is_read_as_no_seeds_without_blocking() {
+        let fifo = load_beside(|place| {
+            let made = std::process::Command::new("mkfifo")
+                .arg(place)
+                .status()
+                .expect("mkfifo を実行できる");
+            assert!(made.success());
+        });
+        let large = load_beside(|place| {
+            let mut text = format!("{HEADER}\n0000000000000001\tT\\a\n").into_bytes();
+            text.resize(LOAD_LIMIT + 1, b'\n');
+            fs::write(place, text).expect("ファイルを書ける");
+        });
+
+        assert_eq!(fifo, Some(Seeds::default()));
+        assert_eq!(large, Some(Seeds::default()));
     }
 }
