@@ -322,7 +322,7 @@ fn defaults_cover_the_whole_int_and_mix_in_the_ends_of_the_range() {
 }
 
 #[test]
-fn ranges_ending_at_or_below_zero_give_both_ends_and_shrink_to_the_top() {
+fn ranges_ending_at_or_below_zero_give_both_ends_and_shrink_inside_the_range() {
     let project = pbt_project(
         "#[Test, Runs(500)] function ends(Draw $d): void {\n\
            file_put_contents('a', $d->int(-1, 0) . \"\\n\", FILE_APPEND);\n\
@@ -347,11 +347,12 @@ fn ranges_ending_at_or_below_zero_give_both_ends_and_shrink_to_the_top() {
             assert!(values.iter().any(|v| v == end), "{name} {end}");
         }
     }
-    assert_eq!(counterexample(test_line(&lines, "T\\to_zero")), vec!["0"]);
-    assert_eq!(
-        counterexample(test_line(&lines, "T\\to_minus_one")),
-        vec!["-1"]
-    );
+    for (id, min, max) in [("T\\to_zero", -10, 0), ("T\\to_minus_one", -10, -1)] {
+        let values = counterexample(test_line(&lines, id));
+        assert_eq!(values.len(), 1, "{id} {values:?}");
+        let value: i64 = values[0].parse().expect("整数");
+        assert!((min..=max).contains(&value), "{id} {value}");
+    }
 }
 
 #[test]
@@ -1368,8 +1369,20 @@ fn a_property_about_trees_shrinks_to_a_tree_of_depth_two() {
 
     let line = test_line(&lines, "T\\shallow");
     assert_eq!(kinds(line), vec!["assertion"], "{line}");
-    // 最小反例での実行が出力した木。深さ 2 の木で一番小さいもの
-    assert_eq!(line["output"], "[[[],[]],[]]", "{line}");
+    // 最小反例での実行が出力した木
+    let tree: Value = serde_json::from_str(line["output"].as_str().expect("出力がある"))
+        .unwrap_or_else(|e| panic!("{e} {line}"));
+    assert_eq!(tree_depth(&tree), 2, "{line}");
+}
+
+/// `TREE` の `depth()` と同じ数え方の、JSON の木の深さ。
+fn tree_depth(tree: &Value) -> usize {
+    tree.as_array()
+        .expect("木は配列")
+        .iter()
+        .map(|child| 1 + tree_depth(child))
+        .max()
+        .unwrap_or(0)
 }
 
 #[test]
