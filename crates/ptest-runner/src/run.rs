@@ -22,9 +22,8 @@ use crate::coverage::{self, Reports, Setup};
 use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{
-    CaseResult, CasesRequest, Differences, Failure, NoticeKind, PropertyRequest, TestRequest,
-};
+use crate::protocol::{CaseResult, Differences, Failure, NoticeKind};
+use crate::request::{Mode, Requests};
 use crate::saving::Saving;
 use crate::seeds::Seeds;
 use crate::watching::Watching;
@@ -236,7 +235,12 @@ pub fn run(
             .map(|b| paths.display(absolute(options.root, b).as_os_str().as_encoded_bytes())),
     };
     state.reporter.total(state.total);
-    let saved_seeds = Seeds::load(options.root);
+    let saved_seeds = (!options.seed_fixed).then(|| Seeds::load(options.root));
+    let requests = Requests {
+        config: options.config,
+        seed: options.seed,
+        saved: saved_seeds.as_ref(),
+    };
     // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない。
     // `--fail-fast` では、止まった後に位置に来なかったスキップのテストを未実行に数えるので、ワーカーが
     // その位置に来たときに数える。スキップのテストしか無いファイルは配らず、止まらずに終わったときだけ
@@ -262,14 +266,8 @@ pub fn run(
             .tests
             .iter()
             .enumerate()
-            .filter_map(|(index, test)| match test.skip_reason {
-                None if test.isolated.is_some() => Some((
-                    index,
-                    JobTest::Isolated(request(test, options, &saved_seeds)),
-                )),
-                None => Some((index, JobTest::Run(request(test, options, &saved_seeds)))),
-                Some(_) => options.fail_fast.then_some((index, JobTest::Skip)),
-            })
+            .filter(|(_, test)| options.fail_fast || test.skip_reason.is_none())
+            .map(|(index, test)| (index, requests.job(test, Mode::Run)))
             .collect();
         job_files.push((file, tests.iter().map(|(i, _)| *i).collect::<Vec<_>>()));
         jobs.push(FileJob {
@@ -475,33 +473,6 @@ fn save_seeds(options: &RunOptions<'_>, results: &[(String, u64, bool)]) -> Resu
             Vec::new(),
         )
     })
-}
-
-fn request(test: &RunTest, options: &RunOptions<'_>, saved: &Seeds) -> TestRequest {
-    TestRequest {
-        function: test.id.clone(),
-        before_each: test.before_each.clone(),
-        throws: test.throws.clone(),
-        cases: match &test.cases {
-            RunCases::None => CasesRequest::None,
-            RunCases::Listed { labels, selected } => CasesRequest::Listed {
-                labels: labels.clone(),
-                selected: selected.clone(),
-            },
-            RunCases::From(function) => CasesRequest::From(function.clone()),
-        },
-        property: test.property.map(|property| PropertyRequest {
-            seed: if options.seed_fixed {
-                options.seed
-            } else {
-                saved.get(&test.id).unwrap_or(options.seed)
-            },
-            runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
-            shrink: true,
-            timeout: Duration::from_secs(options.config.timeout_secs.get()),
-            executions: None,
-        }),
-    }
 }
 
 struct State<'a> {

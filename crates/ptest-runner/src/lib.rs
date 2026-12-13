@@ -9,6 +9,7 @@ mod paths;
 pub mod pool;
 pub mod property;
 pub mod protocol;
+mod request;
 pub mod run;
 mod saving;
 pub mod seeds;

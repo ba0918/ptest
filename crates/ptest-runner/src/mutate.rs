@@ -40,9 +40,9 @@ use crate::pool::{
     self, FileJob, JobTest, ParentHooks, PoolConfig, Replacement, StopReason, Stopped,
 };
 use crate::protocol::{
-    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, PropertyRequest, Reply,
-    TestRequest,
+    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
 };
+use crate::request::{Mode, Requests};
 use crate::run::{Status, TestOutcome, outcome_of};
 use crate::seeds::Seeds;
 use crate::watching::{Doing, Watching};
@@ -265,21 +265,12 @@ impl Shared<'_> {
         Duration::from_secs(self.options.config.timeout_secs.get())
     }
 
-    /// PBT のテスト `test` の試行の指示。縮小はしない。`executions` があれば、その数だけ実行させる(子と、
-    /// 起動し直した親)。PBT のテストでなければ `None`。
-    fn property(&self, test: &RunTest, executions: Option<u64>) -> Option<PropertyRequest> {
-        let options = self.options;
-        test.property.map(|property| PropertyRequest {
-            seed: if options.seed_fixed {
-                options.seed
-            } else {
-                self.seeds.get(&test.id).unwrap_or(options.seed)
-            },
-            runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
-            shrink: false,
-            timeout: self.timeout(),
-            executions,
-        })
+    fn requests(&self) -> Requests<'_> {
+        Requests {
+            config: self.options.config,
+            seed: self.options.seed,
+            saved: (!self.options.seed_fixed).then_some(&self.seeds),
+        }
     }
 
     /// テスト `unit`([`Recorded`] の位置)が2回目に失敗するテストか。
@@ -1828,31 +1819,19 @@ fn file_job(
     file: &RunFile,
     executions: &dyn Fn(&RunTest) -> Option<u64>,
 ) -> FileJob {
+    let requests = shared.requests();
     FileJob {
         file: file.absolute.clone(),
         tests: file
             .tests
             .iter()
             .map(|test| {
-                let request = TestRequest {
-                    function: test.id.clone(),
-                    before_each: test.before_each.clone(),
-                    throws: test.throws.clone(),
-                    cases: match &test.cases {
-                        RunCases::None => CasesRequest::None,
-                        RunCases::Listed { labels, selected } => CasesRequest::Listed {
-                            labels: labels.clone(),
-                            selected: selected.clone(),
-                        },
-                        RunCases::From(function) => CasesRequest::From(function.clone()),
+                requests.job(
+                    test,
+                    Mode::Mutate {
+                        executions: executions(test),
                     },
-                    property: shared.property(test, executions(test)),
-                };
-                match (&test.skip_reason, &test.isolated) {
-                    (Some(_), _) => JobTest::Skip,
-                    (None, Some(_)) => JobTest::Isolated(request),
-                    (None, None) => JobTest::Run(request),
-                }
+                )
             })
             .collect(),
     }
@@ -2107,13 +2086,13 @@ fn send_failed(
 /// `unit` を実行する子への指示。
 fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
     let test = &shared.files[unit.file].tests[unit.test];
-    TestRequest {
-        function: test.id.clone(),
-        before_each: test.before_each.clone(),
-        throws: test.throws.clone(),
-        cases: unit.cases.clone(),
-        property: shared.property(test, unit.executions),
-    }
+    shared.requests().request(
+        test,
+        unit.cases.clone(),
+        Mode::Mutate {
+            executions: unit.executions,
+        },
+    )
 }
 
 /// 親 `worker` に子を fork させて、mutant `mutant`(0 なら無し)を有効にして `units` を順に実行させる。`limits`
