@@ -366,6 +366,7 @@ pub fn run(
             },
             None => Ok(()),
         };
+        let seeds = save_seeds(options, &state.pbt_results);
         if let Some(reports) = &reports {
             tell_skipped(reports, &paths, options.output.as_ref());
             // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
@@ -382,7 +383,6 @@ pub fn run(
                 ));
             }
         }
-        let seeds = save_seeds(options, &state.pbt_results);
         let workers = ran?;
         saved?;
         seeds?;
