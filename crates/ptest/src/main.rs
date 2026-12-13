@@ -2,6 +2,7 @@
 mod arena;
 mod args;
 mod code;
+mod fuzz;
 mod line_diff;
 mod live;
 mod mutation;
@@ -27,6 +28,7 @@ const EXIT_TEST_FAILED: u8 = 1;
 const EXIT_PRE_RUN_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
+    let started = std::time::Instant::now();
     // スレッドを1つも作らないうちに行う(起動し直すと、このプロセスで行ったことは消える)
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     arena::use_one_arena_under_address_space_limit();
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
     match args::parse(&raw) {
         Ok(Command::List(list)) => finish(run_list(&list), list.format),
         Ok(Command::Run(run)) => finish(run_tests(&run), run.format),
+        Ok(Command::Fuzz(args)) => finish(fuzz::run(&args, started), args.format),
         Ok(Command::Mutate(mutate)) => finish(mutation::mutate(&mutate), mutate.format),
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Help) => {

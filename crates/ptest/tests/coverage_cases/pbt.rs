@@ -3,7 +3,7 @@
 use super::*;
 
 /// `digit($x)` は `$x`(0〜9)ごとに違う行を通る。`mark()` は1行だけ。
-const DIGITS: &str = "<?php\nfunction digit(int $x): int\n{\n    if ($x === 0) {\n        return 0;\n    }\n    if ($x === 1) {\n        return 1;\n    }\n    if ($x === 2) {\n        return 2;\n    }\n    if ($x === 3) {\n        return 3;\n    }\n    if ($x === 4) {\n        return 4;\n    }\n    if ($x === 5) {\n        return 5;\n    }\n    if ($x === 6) {\n        return 6;\n    }\n    if ($x === 7) {\n        return 7;\n    }\n    if ($x === 8) {\n        return 8;\n    }\n    if ($x === 9) {\n        return 9;\n    }\n    return -1;\n}\nfunction mark(): int\n{\n    return 1;\n}\n";
+pub(super) const DIGITS: &str = "<?php\nfunction digit(int $x): int\n{\n    if ($x === 0) {\n        return 0;\n    }\n    if ($x === 1) {\n        return 1;\n    }\n    if ($x === 2) {\n        return 2;\n    }\n    if ($x === 3) {\n        return 3;\n    }\n    if ($x === 4) {\n        return 4;\n    }\n    if ($x === 5) {\n        return 5;\n    }\n    if ($x === 6) {\n        return 6;\n    }\n    if ($x === 7) {\n        return 7;\n    }\n    if ($x === 8) {\n        return 8;\n    }\n    if ($x === 9) {\n        return 9;\n    }\n    return -1;\n}\nfunction mark(): int\n{\n    return 1;\n}\n";
 
 /// `digit()` の、`$x` ごとの `return` の行。
 const RETURNS: [u32; 10] = [5, 8, 11, 14, 17, 20, 23, 26, 29, 32];

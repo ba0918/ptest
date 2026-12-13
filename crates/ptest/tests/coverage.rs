@@ -12,6 +12,8 @@ mod compilation;
 mod configuration;
 #[path = "coverage_cases/extension.rs"]
 mod extension;
+#[path = "coverage_cases/fuzz.rs"]
+mod fuzz;
 #[path = "coverage_cases/instrumentation.rs"]
 mod instrumentation;
 #[path = "coverage_cases/line_records.rs"]

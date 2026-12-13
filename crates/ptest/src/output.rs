@@ -3,6 +3,7 @@
 mod jsonl;
 mod mutation;
 pub(crate) use jsonl::{deprecation_line, error_line, run_test_line, summary_line, test_line};
+pub(crate) use jsonl::{fuzz_line, fuzz_summary};
 pub(crate) use mutation::*;
 
 use ptest_core::check::SelectedTest;
@@ -220,13 +221,15 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
         }
     }
     if let Some(seed) = outcome.seed {
-        text.push_str(&property_text(paint, outcome, seed));
+        text.push_str(&property_text(paint, outcome, Some(seed)));
+    } else if outcome.property.is_some() {
+        text.push_str(&property_text(paint, outcome, None));
     }
     text
 }
 
 /// 失敗した PBT のテストの、最小反例と再現のコマンド。最小反例を持たない失敗では、seed と再現のコマンドだけ。
-fn property_text(paint: Paint, outcome: &TestOutcome, seed: u64) -> String {
+fn property_text(paint: Paint, outcome: &TestOutcome, seed: Option<u64>) -> String {
     let mut text = String::new();
     match outcome
         .property
@@ -258,6 +261,7 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: u64) -> String {
             }
         }
         None => {
+            let Some(seed) = seed else { return text };
             let runs = outcome
                 .property
                 .as_ref()
@@ -269,6 +273,7 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: u64) -> String {
             ));
         }
     }
+    let Some(seed) = seed else { return text };
     text.push_str(&format!(
         "   {} ptest run {} --filter {} --seed {}\n",
         paint.gray("再現:"),
@@ -277,6 +282,14 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: u64) -> String {
         seed_text(seed)
     ));
     text
+}
+
+pub fn fuzz_command(outcome: &TestOutcome) -> String {
+    format!(
+        "ptest fuzz {} --filter {}",
+        shell_word(&path_argument(&path_text(&outcome.file))),
+        shell_word(&outcome.id)
+    )
 }
 
 /// コマンドの引数に書くパス。`-` で始まるパスは、オプションと読まれないよう `./` を付ける。
