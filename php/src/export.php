@@ -69,13 +69,17 @@ final class Export
      */
     public static function value(mixed $value, int $max = self::MAX_TOTAL): string
     {
-        $export = new self($max);
+        return (new self($max))->render($value);
+    }
+
+    private function render(mixed $value): string
+    {
         try {
-            $export->export($value, 0);
+            $this->export($value, 0);
         } catch (\Throwable $error) {
             return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
         }
-        return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+        return $this->full ? $this->text . ' /* 長さの上限に達したので、以降を省略 */' : $this->text;
     }
 
     /**
@@ -88,14 +92,9 @@ final class Export
     public static function brief(mixed $value, int $max, int &$work): string
     {
         $export = new self($max, $work);
-        try {
-            $export->export($value, 0);
-        } catch (\Throwable $error) {
-            return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
-        } finally {
-            $work = $export->work;
-        }
-        return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+        $text = $export->render($value);
+        $work = $export->work;
+        return $text;
     }
 
     /**
@@ -104,14 +103,9 @@ final class Export
     public static function measured(mixed $value, int &$work, int $max = self::MAX_TOTAL): string
     {
         $export = new self($max, self::UNLIMITED);
-        try {
-            $export->export($value, 0);
-        } catch (\Throwable $error) {
-            return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
-        } finally {
-            $work -= self::UNLIMITED - $export->work;
-        }
-        return $export->full ? $export->text . ' /* 長さの上限に達したので、以降を省略 */' : $export->text;
+        $text = $export->render($value);
+        $work -= self::UNLIMITED - $export->work;
+        return $text;
     }
 
     /**
