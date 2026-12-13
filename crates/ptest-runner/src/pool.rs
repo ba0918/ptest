@@ -865,7 +865,12 @@ impl Driver<'_> {
                     JobTest::Run(request) | JobTest::Isolated(request) => request,
                     JobTest::Skip => continue,
                 };
-                campaign.begin(&request.function, rounds);
+                campaign.begin(&request.function, rounds).map_err(|error| {
+                    self.stopped(None, StopReason::Unrecoverable(format!(
+                        "{} の入力を .ptest/fuzz/ から読み込めません({error})。保存データと読み取り権限を確認してください。",
+                        request.function
+                    ).into_bytes()))
+                })?;
                 self.run_isolated(config, (index, &job.file), &job.tests, 0, request)?;
             }
             return Ok(());

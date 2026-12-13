@@ -1,7 +1,7 @@
 //! 1回の実行で通った行だけでコーパスを作り直す。保存するのは選択の並びだけ。
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,6 +18,17 @@ type Input = Vec<i64>;
 const CAPACITY: usize = 128;
 const MAX_CHOICES: usize = 131072;
 const REPLAY_LIMIT: usize = 32;
+const INPUT_BYTES: u64 = 64 * 1024 * 1024;
+
+fn check_size(bytes: u64) -> io::Result<()> {
+    if bytes > INPUT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "探索の保存データが 64 MiB を超えています",
+        ));
+    }
+    Ok(())
+}
 
 fn remaining(limit: Duration, elapsed: Duration) -> Duration {
     limit.saturating_sub(elapsed)
@@ -47,13 +58,14 @@ impl Campaign<'_> {
         (self.elapsed)() >= self.duration
     }
 
-    pub fn begin(&self, id: &str, rounds: usize) {
-        let mut search = Search::load(self.root, id);
+    pub fn begin(&self, id: &str, rounds: usize) -> io::Result<()> {
+        let mut search = Search::load(self.root, id)?;
         search.limit = allocation(self.duration, (self.elapsed)(), rounds);
         self.searches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_owned(), search);
+        Ok(())
     }
 
     pub fn update<T>(&self, id: &str, step: impl FnOnce(&mut Search) -> T) -> T {
@@ -281,25 +293,39 @@ impl Search {
             .join(format!("{}.json", hex(xxh64(id.as_bytes()))))
     }
 
-    fn load(root: &Path, id: &str) -> Self {
+    fn load(root: &Path, id: &str) -> io::Result<Self> {
+        reject_link(&root.join(PTEST_DIR))?;
+        reject_link(&root.join(PTEST_DIR).join("fuzz"))?;
         let path = Self::path(root, id);
-        let read = || {
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
-                return None;
-            }
-            let (name, failure, corpus): (String, Option<Input>, Vec<Input>) =
-                serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-            if name != id
-                || corpus.len() > CAPACITY
-                || corpus.iter().map(Vec::len).sum::<usize>() > MAX_CHOICES
-                || failure.iter().chain(&corpus).flatten().any(|&n| n < 0)
-            {
-                return None;
-            }
-            Some(Self::new(failure, corpus))
+        let meta = match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::new(None, vec![])),
+            other => other?,
         };
-        read().unwrap_or_else(|| Self::new(None, vec![]))
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "探索の保存先が通常のファイルではありません",
+            ));
+        }
+        check_size(meta.len())?;
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(INPUT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        check_size(bytes.len() as u64)?;
+        let (name, failure, corpus): (String, Option<Input>, Vec<Input>) =
+            serde_json::from_slice(&bytes)?;
+        if name != id
+            || corpus.len() > CAPACITY
+            || corpus.iter().map(Vec::len).sum::<usize>() > MAX_CHOICES
+            || failure.iter().chain(&corpus).flatten().any(|&n| n < 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "テストの ID または保存した入力が不正です",
+            ));
+        }
+        Ok(Self::new(failure, corpus))
     }
 
     fn save(&self, root: &Path, id: &str) -> io::Result<()> {
@@ -315,9 +341,10 @@ impl Search {
                 Ok(())
             };
         }
+        let bytes = serde_json::to_vec(&(id, &self.failure, &self.corpus))?;
+        check_size(bytes.len() as u64)?;
         fs::create_dir_all(&dir)?;
         let (temporary, mut file) = temporary_file(&dir)?;
-        let bytes = serde_json::to_vec(&(id, &self.failure, &self.corpus))?;
         let written = file
             .write_all(&bytes)
             .and_then(|()| fs::rename(&temporary, target));
@@ -367,14 +394,24 @@ mod tests {
             search.record(vec![i.into()], &[i], false);
         }
         search.save(dir.path(), "A").expect("保存できる");
-        assert_eq!(Search::load(dir.path(), "B").next(), None);
-        let mut again = Search::load(dir.path(), "A");
+        assert_eq!(
+            Search::load(dir.path(), "B")
+                .expect("別のテストは未保存")
+                .next(),
+            None
+        );
+        let mut again = Search::load(dir.path(), "A").expect("保存した入力を読める");
         assert_eq!(again.next(), Some(vec![42]));
         again.record(vec![42], &[22], false);
         assert_eq!(again.failure, None);
         assert_eq!(again.replay.len(), REPLAY_LIMIT);
         assert_eq!(search.corpus.len(), CAPACITY);
         again.save(dir.path(), "A").expect("保存できる");
-        assert_eq!(Search::load(dir.path(), "A").failure, None);
+        assert_eq!(
+            Search::load(dir.path(), "A")
+                .expect("再保存した入力を読める")
+                .failure,
+            None
+        );
     }
 }

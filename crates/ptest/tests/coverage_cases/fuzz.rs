@@ -257,6 +257,34 @@ fn failures_continue_and_replay_before_generation_without_touching_run_data() {
 }
 
 #[test]
+fn damaged_saved_input_aborts_before_generation_and_is_not_overwritten() {
+    let p = Project::new().tests(
+        "A",
+        r#"
+        #[Test] function t(\Ptest\Draw $d): void {
+            file_put_contents('attempted', 'yes');
+            $d->bool();
+            fail('broken');
+        }
+    "#,
+    );
+    assert_eq!(p.fuzz(&[]).lines[0]["property"]["saved"], true);
+    fs::remove_file(p.root().join("attempted")).expect("試行の記録を消せる");
+    let dir = p.root().join(".ptest/fuzz");
+    for entry in fs::read_dir(dir).expect("保存先がある") {
+        let path = entry.expect("保存した入力").path();
+        if path.is_file() {
+            fs::write(path, []).expect("書き込みが途中で止まった状態にする");
+        }
+    }
+    let run = p.fuzz(&[]);
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    assert_eq!(run.lines[0]["type"], "error");
+    assert!(!p.root().join("attempted").exists());
+    assert_eq!(p.fuzz(&[]).code, Some(2));
+}
+
+#[test]
 fn a_failed_save_reports_the_counterexample_before_aborting() {
     let p = Project::new().tests(
         "A",
