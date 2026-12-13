@@ -29,6 +29,8 @@ pub struct Saving<'a> {
     dir: PathBuf,
     /// この実行の版の名前。
     version: String,
+    /// この実行でカバレッジを書いたテスト: (テストファイル(保存する形), テストの ID)。
+    written: Vec<(PathBuf, Vec<String>)>,
     keys: KeyMap,
     /// テストファイルごとの、ファイルにある全てのテスト関数。
     known: &'a HashMap<PathBuf, Vec<KnownTest>>,
@@ -75,6 +77,7 @@ impl<'a> Saving<'a> {
         Ok(Saving {
             root: root.to_path_buf(),
             version,
+            written: Vec::new(),
             dir,
             keys,
             known,
@@ -241,7 +244,22 @@ impl<'a> Saving<'a> {
         }
     }
 
-    fn write(&self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
+    /// この実行でカバレッジを書いたテストに、計装されないまま実行されたファイルがあった実行で取ったという印を
+    /// 付ける。
+    pub fn mark_written(&self) -> io::Result<()> {
+        for (test_file, ids) in &self.written {
+            let mut saved = store::load(&self.dir, test_file);
+            for id in ids {
+                if let Some(entry) = saved.tests.get_mut(id) {
+                    entry.marked = true;
+                }
+            }
+            store::save(&self.dir, &saved)?;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
         let test_file = stored_path(&self.root, &changes.test_file);
         let mut saved = store::load(&self.dir, &test_file);
         if let Some(known) = self.known.get(&changes.test_file) {
@@ -328,7 +346,17 @@ impl<'a> Saving<'a> {
                 },
             );
         }
-        store::save(&self.dir, &saved).map_err(|error| (changes.test_file.clone(), error))
+        let ids: Vec<String> = changes
+            .results
+            .iter()
+            .filter(|(_, result)| result.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        store::save(&self.dir, &saved).map_err(|error| (changes.test_file.clone(), error))?;
+        if !ids.is_empty() {
+            self.written.push((test_file, ids));
+        }
+        Ok(())
     }
 
     /// テストファイル `test_file` に、テスト関数 `function` が今もあるか。

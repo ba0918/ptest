@@ -60,6 +60,8 @@ pub struct RunPlan {
     /// テストのディレクトリの全ての PBT のテストの ID(パスと `--filter` で絞る前)。保存した seed のうち、
     /// 捨てるものを決めるのに使う。
     pub pbt_tests: Vec<String>,
+    /// テストのディレクトリの全てのテスト関数の ID(パスと `--filter` で絞る前)。
+    pub test_ids: Vec<String>,
     /// 計装する実行の、今の内容(版と名前の索引)。計装しない実行では `None`。
     pub current: Option<affected::version::Current>,
 }
@@ -112,6 +114,12 @@ pub fn plan_run(
     let extension = coverage
         .then(|| extension::check_with(&config.php, root, config.extension.as_deref(), first));
     let pbt_tests = pbt_test_ids(&discovery);
+    let test_ids: Vec<String> = discovery
+        .files
+        .iter()
+        .flat_map(discovery::DiscoveredFile::tests)
+        .map(|test| test.id)
+        .collect();
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
             config,
@@ -120,6 +128,7 @@ pub fn plan_run(
             coverage: None,
             extension: None,
             pbt_tests,
+            test_ids,
             current: None,
         }),
         (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => {
@@ -132,6 +141,7 @@ pub fn plan_run(
                 coverage: Some(plan),
                 extension: Some(extension),
                 pbt_tests,
+                test_ids,
                 current: Some(current),
             })
         }

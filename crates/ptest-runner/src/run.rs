@@ -209,6 +209,9 @@ pub struct RunOptions<'a> {
     pub seed_fixed: bool,
     /// テストのディレクトリの全ての PBT のテストの ID。これに無いテストの保存した seed を捨てる。
     pub pbt_tests: &'a [String],
+    /// テストのディレクトリの全てのテスト関数の ID(パスと `--filter` で絞る前)。前回失敗したテストの記録の
+    /// うち、捨てるものを決めるのに使う。
+    pub known_tests: &'a [String],
     /// 計装した実行で、集計に行カバレッジを出すか(`--affected` では出さない)。
     pub coverage_summary: bool,
     /// 計装した実行で、保存するカバレッジに持たせる版。
@@ -247,6 +250,7 @@ pub(crate) fn execute(
         saving: None,
         save_failed: None,
         pbt_results: Vec::new(),
+        results: Vec::new(),
         bootstrap: options
             .config
             .bootstrap
@@ -337,6 +341,7 @@ pub(crate) fn execute(
         // 実行したテストが無くても、テストのディレクトリから無くなったテストの seed は捨てる
         if fuzz.is_none() {
             save_seeds(options, &[])?;
+            save_failed(options, &[])?;
         }
         0
     } else {
@@ -398,7 +403,16 @@ pub(crate) fn execute(
         let saved = match state.saving.as_mut() {
             Some(saving) => match saving.finish() {
                 Err((test_file, error)) => Err(save_problem(&test_file, &error)),
-                Ok(()) => saving.forget_removed().map_err(|error| {
+                Ok(()) => saving
+                    .forget_removed()
+                    .and_then(|()| {
+                        // 計装されないまま実行されたファイルがあれば、この実行で保存したテストに印を付ける
+                        match reports.as_ref().and_then(Reports::wrapper) {
+                            Some(_) => saving.mark_written(),
+                            None => Ok(()),
+                        }
+                    })
+                    .map_err(|error| {
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
@@ -411,7 +425,7 @@ pub(crate) fn execute(
             None => Ok(()),
         };
         let seeds = if fuzz.is_none() {
-            save_seeds(options, &state.pbt_results)
+            save_seeds(options, &state.pbt_results).and(save_failed(options, &state.results))
         } else {
             Ok(())
         };
@@ -505,6 +519,25 @@ fn initial_count(test: &RunTest) -> usize {
     }
 }
 
+/// 結果が出たテストの、前回失敗したテストの記録を更新する。実行を中止するときも、それまでに結果が出たテストの
+/// 分を反映する。記録は読み直してから、この実行の分だけを変える。
+fn save_failed(options: &RunOptions<'_>, results: &[(String, bool)]) -> Result<(), Problem> {
+    let mut failed = crate::failed::Failed::load(options.root);
+    failed.update(
+        results.iter().map(|(id, failed)| (id.as_str(), *failed)),
+        options.known_tests,
+    );
+    failed.save(options.root).map_err(|error| {
+        Problem::new(
+            ProblemKind::Internal,
+            format!(
+                "失敗したテストの記録を保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+            ),
+            Vec::new(),
+        )
+    })
+}
+
 /// 失敗した PBT のテストの seed を保存し、全ての試行が成功したテストと、テストのディレクトリから無くなった
 /// テストの seed を消す。実行を中止するときも、それまでに結果が出たテストの分を反映する。保存した seed は
 /// 読み直してから、この実行の分だけを変える(同じプロジェクトで同時に動いた実行が保存した seed を消さない)。
@@ -551,6 +584,8 @@ struct State<'a> {
     save_failed: Option<Problem>,
     /// 結果が出た PBT のテスト: (テストの ID, 使った seed, 失敗したか)。
     pbt_results: Vec<(String, u64, bool)>,
+    /// 結果が出たテスト: (組を含むテストの ID, 失敗したか)。
+    results: Vec<(String, bool)>,
 }
 
 /// テストの実行に使うスレッドを OS が作らせなかった(プロセスの数の制限など)ので、実行を中止する問題。
@@ -614,6 +649,7 @@ impl State<'_> {
                 seed: None,
                 property: None,
             };
+            self.results.push((outcome.id.clone(), false));
             self.reporter.test(&outcome);
         }
     }
@@ -708,6 +744,10 @@ impl State<'_> {
                     Status::Skipped => self.skipped += 1,
                     Status::NotRun => {}
                 }
+                self.results.push((
+                    outcome.id.clone(),
+                    matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated),
+                ));
                 self.reporter.test(&outcome);
             }
             Event::Notice {
@@ -988,6 +1028,7 @@ mod tests {
             saving: None,
             save_failed: None,
             pbt_results: Vec::new(),
+            results: Vec::new(),
         };
         let stopped = Stopped {
             worker: 2,

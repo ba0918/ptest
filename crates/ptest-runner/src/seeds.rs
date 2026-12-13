@@ -40,6 +40,11 @@ impl Seeds {
             .unwrap_or_default()
     }
 
+    /// seed を保存したテストの ID。
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.seeds.keys().map(String::as_str)
+    }
+
     /// テスト `id` の保存した seed。
     pub fn get(&self, id: &str) -> Option<u64> {
         self.seeds.get(id).copied()

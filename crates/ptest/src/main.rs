@@ -120,13 +120,9 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(coverage);
     }
-    let chosen = args.affected.then(|| {
-        affected::choose(
-            &root,
-            &plan,
-            &ptest_core::affected::select::Always::default(),
-        )
-    });
+    let chosen = args
+        .affected
+        .then(|| affected::choose(&root, &plan, &affected::always(&root)));
     let (files, affected) = match chosen {
         Some((files, affected)) => (files, Some(affected)),
         None => (plan.files.clone(), None),
@@ -158,6 +154,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         seed: run_seed(args.seed),
         seed_fixed: matches!(args.seed, SeedOption::Fixed(_)),
         pbt_tests: &plan.pbt_tests,
+        known_tests: &plan.test_ids,
         coverage_summary: !args.affected,
         version: plan.current.as_ref().map(|c| &c.version),
     };

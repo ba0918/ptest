@@ -23,6 +23,20 @@ pub struct Affected {
     pub changed_files: usize,
 }
 
+/// 影響が無くても選ぶテスト: 前回の `ptest run` で失敗したテストと、seed を保存した PBT のテスト。
+pub fn always(root: &Path) -> Always {
+    Always {
+        failed: ptest_runner::failed::Failed::load(root)
+            .ids()
+            .map(str::to_owned)
+            .collect(),
+        seeded: ptest_runner::seeds::Seeds::load(root)
+            .ids()
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
 /// 選ぶ単位1つと、それが一覧のどこのものか。
 struct Unit {
     file: usize,

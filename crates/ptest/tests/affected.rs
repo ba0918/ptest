@@ -5,6 +5,8 @@
 //!
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる(`tests/fixtures/php-with-ptest`)。
 
+#[path = "affected_cases/always.rs"]
+mod always;
 #[path = "affected_cases/inside.rs"]
 mod inside;
 #[path = "affected_cases/names.rs"]
@@ -133,14 +135,10 @@ impl Project {
         execution::capture(&mut command, self.logs.path())
     }
 
+    /// `--coverage` で全てのテストのカバレッジを取る。全てのテストが成功すること。
     fn coverage(&self) -> Run {
         let run = self.run(&["--coverage"]);
-        assert!(
-            matches!(run.code, Some(0 | 1)),
-            "{}{}",
-            run.stdout,
-            run.stderr
-        );
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
         run
     }
 

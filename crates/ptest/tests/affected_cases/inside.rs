@@ -71,25 +71,26 @@ fn a_test_left_out_by_the_filter_keeps_the_version_it_was_covered_with() {
 #[test]
 fn after_a_watched_file_changes_every_directory_runs_in_full_until_it_is_covered_again() {
     let project = Project::new();
-    let header = |space: &str| HEADER.replace("namespace T;", &format!("namespace T\\{space};"));
+    // テストファイルは tests/ の1つ下に置くので、src/ はもう1つ上にある
+    let test_file = |space: &str| {
+        let header = HEADER.replace("namespace T;", &format!("namespace T\\{space};"));
+        format!("{header}{}", USES_TWICE.replace("/../src/", "/../../src/"))
+    };
     project
         .file("src/twice.php", TWICE)
-        .file(
-            "tests/Unit/A.php",
-            &format!("{}{USES_TWICE}", header("Unit")),
-        )
-        .file(
-            "tests/Integration/B.php",
-            &format!("{}{USES_TWICE}", header("Integration")),
-        );
+        .file("tests/Unit/A.php", &test_file("Unit"))
+        .file("tests/Integration/B.php", &test_file("Integration"));
+    project.coverage();
     project.coverage();
     project.file("ptest.toml", "# 書き足した\n");
 
     let unit = project.run(&["--affected", "tests/Unit"]);
+    assert_eq!(unit.code, Some(0), "{}", unit.stdout);
     unit.assert_full();
     assert_eq!(unit.ran(), BTreeSet::from(["T\\Unit\\a".to_owned()]));
 
     let integration = project.run(&["--affected", "tests/Integration"]);
+    assert_eq!(integration.code, Some(0), "{}", integration.stdout);
     integration.assert_full();
     assert_eq!(
         integration.ran(),
