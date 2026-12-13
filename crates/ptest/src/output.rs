@@ -613,9 +613,13 @@ fn failure_message(paint: Paint, failure: &FailureOutcome) -> String {
     format!("{}: {}", paint.yellow(failure.kind), failure.message)
 }
 
-/// 期待した値か実際の値の行。複数行の値は、2行目から字下げを揃える。
+/// 複数行の値の、2行目からの字下げの幅の上限。長い名前の反例で、字下げが行の数だけ繰り返されて出力が
+/// 膨らまないようにする。
+const VALUE_INDENT_LIMIT: usize = 40;
+
+/// 期待した値か実際の値の行。複数行の値は、2行目から字下げを揃える(`VALUE_INDENT_LIMIT` まで)。
 fn value_lines(paint: Paint, head: &str, value: &str, expected: bool) -> String {
-    let indent = " ".repeat(style::width(head));
+    let indent = " ".repeat(style::width(head).min(VALUE_INDENT_LIMIT));
     let mut text = String::new();
     for (index, line) in value.split('\n').enumerate() {
         let line = if index == 0 {
