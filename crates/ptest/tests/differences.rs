@@ -350,11 +350,13 @@ fn a_differing_item_deep_in_a_long_list_is_shown_with_its_index() {
 
     let text = project.text();
 
-    let context = |i: u32| format!("    ['id' => {}, 'name' => 'n{i}', 'tags' => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]],", 1000 + i);
-    let mut expected = vec![
-        "  [".to_owned(),
-        "    ... ([0] 〜 [183] は同じ)".to_owned(),
-    ];
+    let context = |i: u32| {
+        format!(
+            "    ['id' => {}, 'name' => 'n{i}', 'tags' => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]],",
+            1000 + i
+        )
+    };
+    let mut expected = vec!["  [".to_owned(), "    ... ([0] 〜 [183] は同じ)".to_owned()];
     expected.extend((184..187).map(context));
     expected.extend(
         [
@@ -378,7 +380,11 @@ fn a_differing_item_deep_in_a_long_list_is_shown_with_its_index() {
     );
     expected.extend((188..191).map(context));
     expected.extend(["    ... ([191] 〜 [299] は同じ)", "  ]"].map(str::to_owned));
-    assert_eq!(diff_of(text_of(&text, "records_changed")), expected, "{text}");
+    assert_eq!(
+        diff_of(text_of(&text, "records_changed")),
+        expected,
+        "{text}"
+    );
 }
 
 #[test]
@@ -999,7 +1005,9 @@ fn arrays_shared_by_reference_and_recursive_arrays_show_each_side_in_every_place
         .collect();
     // 循環して同じ組に戻った所は比べないが、実際の値の側は実際の値で書く
     assert!(
-        actual.iter().any(|l| l.contains("['self' => ") && l.contains("'value' => 2")),
+        actual
+            .iter()
+            .any(|l| l.contains("['self' => ") && l.contains("'value' => 2")),
         "{recursive}"
     );
     assert!(
