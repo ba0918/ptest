@@ -53,7 +53,8 @@ pub struct TestEntry {
     /// テストファイルは空白とコメントを除いたトークンのハッシュ、それ以外はバイトのままのハッシュ。
     pub hash: u64,
     pub test_file: bool,
-    /// 宣言している名前(名前空間なし、小文字)。
+    /// 宣言している名前(名前空間なし、小文字)。テストファイルは、クラス、インターフェース、トレイト、enum
+    /// の名前だけ。
     pub names: Vec<String>,
 }
 
@@ -157,19 +158,27 @@ pub fn stored_path(root: &Path, path: &Path) -> PathBuf {
 
 /// `facts` が宣言している名前(クラス、インターフェース、トレイト、enum、関数、定数)。名前空間なし、小文字。
 fn declared_names(facts: &Facts) -> Vec<String> {
-    let short = |qualified: &str| {
-        qualified
-            .rsplit('\\')
-            .next()
-            .unwrap_or(qualified)
-            .to_ascii_lowercase()
-    };
+    let mut names = class_names(facts);
+    names.extend(facts.functions.iter().map(|f| f.name.to_ascii_lowercase()));
+    names.extend(facts.constants.iter().map(|c| c.to_ascii_lowercase()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// `facts` が宣言しているクラス、インターフェース、トレイト、enum の名前。名前空間なし、小文字。
+fn class_names(facts: &Facts) -> Vec<String> {
     let mut names: Vec<String> = facts
         .class_likes
         .iter()
-        .map(|c| short(&c.qualified_name))
-        .chain(facts.functions.iter().map(|f| f.name.to_ascii_lowercase()))
-        .chain(facts.constants.iter().map(|c| c.to_ascii_lowercase()))
+        .map(|c| {
+            let qualified = c.qualified_name.as_str();
+            qualified
+                .rsplit('\\')
+                .next()
+                .unwrap_or(qualified)
+                .to_ascii_lowercase()
+        })
         .collect();
     names.sort();
     names.dedup();
@@ -226,7 +235,10 @@ pub fn current(
         if test_file {
             test_files.insert(file.file.real.clone());
         }
+        // テストファイルからは、宣言したクラス(インターフェース、トレイト、enum を含む)の名前だけをたどる。
+        // テスト関数の短い名前でたどると、同じ名前のテスト関数を持つ無関係なテストファイルを選ぶ
         let names = match &file.content {
+            FileContent::Parsed(facts) if test_file => class_names(facts),
             FileContent::Parsed(facts) => declared_names(facts),
             _ => Vec::new(),
         };
