@@ -90,7 +90,9 @@ fn encode(seeds: &Seeds) -> String {
 }
 
 fn decode(text: &str) -> Option<Seeds> {
-    let mut lines = text.lines();
+    // 改行で終わらない最後の行は、書きかけで切れたものかもしれないので読まない
+    let mut lines = text.split('\n');
+    lines.next_back();
     if lines.next()? != HEADER {
         return None;
     }
@@ -118,5 +120,16 @@ mod tests {
         assert_eq!(decode("ptest seeds 2\n"), None);
         assert_eq!(decode("ptest seeds 1\n123\tT\\a\n"), None);
         assert_eq!(decode("ptest seeds 1\n0000000000000001 T\\a\n"), None);
+    }
+
+    #[test]
+    fn a_last_record_cut_before_its_newline_is_not_read() {
+        let mut seeds = Seeds::default();
+        seeds.update([("T\\a", 1, true)], false, &["T\\a".to_owned()]);
+
+        assert_eq!(
+            decode("ptest seeds 1\n0000000000000001\tT\\a\n0000000000000002\tT\\a"),
+            Some(seeds)
+        );
     }
 }
