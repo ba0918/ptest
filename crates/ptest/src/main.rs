@@ -32,10 +32,10 @@ fn main() -> ExitCode {
     arena::use_one_arena_under_address_space_limit();
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     match args::parse(&raw) {
-        Ok(Command::List(list)) => run_list(&list),
-        Ok(Command::Run(run)) => run_tests(&run),
-        Ok(Command::Mutate(mutate)) => mutation::mutate(&mutate),
-        Ok(Command::Accept(accept)) => mutation::accept(&accept),
+        Ok(Command::List(list)) => finish(run_list(&list), list.format),
+        Ok(Command::Run(run)) => finish(run_tests(&run), run.format),
+        Ok(Command::Mutate(mutate)) => finish(mutation::mutate(&mutate), mutate.format),
+        Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Help) => {
             write_all(&mut std::io::stdout().lock(), &format!("{}\n", args::USAGE));
             ExitCode::SUCCESS
@@ -62,28 +62,24 @@ fn cpu_count() -> NonZeroUsize {
     std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
 }
 
-fn run_list(args: &ListArgs) -> ExitCode {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(problem) => {
-            report_problems(&[problem], args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
+type CommandResult = Result<ExitCode, Vec<Problem>>;
+
+fn finish(result: CommandResult, format: Format) -> ExitCode {
+    result.unwrap_or_else(|problems| {
+        report_problems(&problems, format);
+        ExitCode::from(EXIT_PRE_RUN_ERROR)
+    })
+}
+
+fn run_list(args: &ListArgs) -> CommandResult {
+    let root = project_root().map_err(|p| vec![p])?;
+    let tests = ptest_core::list_tests(&root, cpu_count(), &args.paths, args.filter.as_deref())?;
+    let text: String = match args.format {
+        Format::Jsonl => tests.iter().map(|t| output::test_line(t) + "\n").collect(),
+        Format::Text => tests.iter().map(output::test_text).collect(),
     };
-    match ptest_core::list_tests(&root, cpu_count(), &args.paths, args.filter.as_deref()) {
-        Ok(tests) => {
-            let text: String = match args.format {
-                Format::Jsonl => tests.iter().map(|t| output::test_line(t) + "\n").collect(),
-                Format::Text => tests.iter().map(output::test_text).collect(),
-            };
-            write_all(&mut std::io::stdout().lock(), &text);
-            ExitCode::SUCCESS
-        }
-        Err(problems) => {
-            report_problems(&problems, args.format);
-            ExitCode::from(EXIT_PRE_RUN_ERROR)
-        }
-    }
+    write_all(&mut std::io::stdout().lock(), &text);
+    Ok(ExitCode::SUCCESS)
 }
 
 /// 短い開始タグ `<?` があるので計装しなかったファイルがあれば、件数と最初のファイルを標準エラー出力に1行出す。
@@ -99,27 +95,15 @@ fn tell_short_tag_files(plan: &ptest_core::coverage::CoveragePlan) {
     }
 }
 
-fn run_tests(args: &RunArgs) -> ExitCode {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(problem) => {
-            report_problems(&[problem], args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
-    let plan = match ptest_core::plan_run(
+fn run_tests(args: &RunArgs) -> CommandResult {
+    let root = project_root().map_err(|p| vec![p])?;
+    let plan = ptest_core::plan_run(
         &root,
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
         args.coverage,
-    ) {
-        Ok(plan) => plan,
-        Err(problems) => {
-            report_problems(&problems, args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
+    )?;
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(coverage);
     }
@@ -162,27 +146,22 @@ fn run_tests(args: &RunArgs) -> ExitCode {
     if let Some(live) = &live {
         live.finish();
     }
-    match result {
-        Ok(summary) => {
-            let out = match args.format {
-                Format::Jsonl => output::summary_line(&summary) + "\n",
-                Format::Text => text.finish(&summary),
-            };
-            write_all(&mut std::io::stdout().lock(), &out);
-            if summary.failed > 0 {
-                ExitCode::from(EXIT_TEST_FAILED)
-            } else {
-                ExitCode::SUCCESS
-            }
+    let summary = result.map_err(|problem| {
+        if args.format == Format::Text {
+            write_all(&mut std::io::stdout().lock(), &text.failures());
         }
-        Err(problem) => {
-            if args.format == Format::Text {
-                write_all(&mut std::io::stdout().lock(), &text.failures());
-            }
-            report_problems(&[problem], args.format);
-            ExitCode::from(EXIT_PRE_RUN_ERROR)
-        }
-    }
+        vec![problem]
+    })?;
+    let out = match args.format {
+        Format::Jsonl => output::summary_line(&summary) + "\n",
+        Format::Text => text.finish(&summary),
+    };
+    write_all(&mut std::io::stdout().lock(), &out);
+    Ok(if summary.failed > 0 {
+        ExitCode::from(EXIT_TEST_FAILED)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 /// ワーカーの標準出力と標準エラー出力を、出た時点で ptest の標準エラー出力に流す。実行中の表示があり、標準

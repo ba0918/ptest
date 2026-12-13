@@ -1,66 +1,36 @@
 //! `ptest mutate` と `ptest accept` の実行と確認済み記録の照合。
 use crate::args::{AcceptArgs, Format, MutateArgs};
 use crate::{
-    EXIT_PRE_RUN_ERROR, EXIT_TEST_FAILED, StderrSink, code, cpu_count, live, output, project_root,
-    report_problems, style, tell_short_tag_files, write_all,
+    CommandResult, EXIT_TEST_FAILED, StderrSink, code, cpu_count, live, output, project_root,
+    style, tell_short_tag_files, write_all,
 };
+use ptest_core::coverage::CoveragePlan;
+use ptest_core::mutation::Chosen;
 use ptest_core::problem::{Problem, ProblemKind};
+use ptest_runner::coverage::{Prepared, Setup, prepare};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
 use ptest_runner::watching::Watching;
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 /// `ptest accept`。
-pub(super) fn accept(args: &AcceptArgs) -> ExitCode {
-    let fail = |problems: &[Problem]| {
-        report_problems(problems, args.format);
-        ExitCode::from(EXIT_PRE_RUN_ERROR)
-    };
+pub(super) fn accept(args: &AcceptArgs) -> CommandResult {
     let Some(reason) = args.reason.as_deref().filter(|r| !r.is_empty()) else {
-        return fail(&[Problem::new(
+        return Err(vec![Problem::new(
             ProblemKind::Usage,
             "--reason に、killed にできないと判断した理由を書いてください。",
             Vec::new(),
         )]);
     };
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(problem) => return fail(&[problem]),
-    };
-    let plan = match ptest_core::plan_accept(&root, cpu_count()) {
-        Ok(plan) => plan,
-        Err(problems) => return fail(&problems),
-    };
-    let prepared = match ptest_runner::coverage::prepare(&ptest_runner::coverage::Setup {
-        root: &root,
-        plan: &plan.coverage,
-        php: &plan.config.php,
-        load_extension: None,
-        processes: cpu_count().get(),
-        mutate: true,
-    }) {
-        Ok(prepared) => prepared,
-        Err(problem) => return fail(&[problem]),
-    };
-    let left_out = left_out_targets(&plan.coverage, &prepared.left_out);
-    let chosen = match ptest_core::mutation::select(
-        &root,
-        &plan.coverage.targets,
-        &left_out,
-        &[],
-        &args.ids,
-    ) {
-        Ok(chosen) => chosen,
-        Err(problem) => return fail(&[problem]),
-    };
-    let mut records = match ptest_core::accepted::load(&root) {
-        Ok(records) => records,
-        Err(problem) => return fail(&[problem]),
-    };
+    let root = project_root().map_err(|p| vec![p])?;
+    let plan = ptest_core::plan_accept(&root, cpu_count())?;
+    let (_, chosen) = prepare_selection(&root, &plan.coverage, &plan.config, None, &[], &args.ids)
+        .map_err(|p| vec![p])?;
+    let mut records = ptest_core::accepted::load(&root).map_err(|p| vec![p])?;
     let mut by_id = HashMap::new();
     for chosen in chosen {
         let (mutant, _) = mutant_of(&plan.coverage, chosen);
@@ -79,9 +49,7 @@ pub(super) fn accept(args: &AcceptArgs) -> ExitCode {
             recorded.push(id.as_str());
         }
     }
-    if let Err(problem) = ptest_core::accepted::save(&root, &records) {
-        return fail(&[problem]);
-    }
+    ptest_core::accepted::save(&root, &records).map_err(|p| vec![p])?;
     let text: String = recorded
         .iter()
         .map(|id| match args.format {
@@ -90,11 +58,32 @@ pub(super) fn accept(args: &AcceptArgs) -> ExitCode {
         })
         .collect();
     write_all(&mut std::io::stdout().lock(), &text);
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
+}
+
+fn prepare_selection(
+    root: &Path,
+    plan: &CoveragePlan,
+    config: &ptest_core::config::Config,
+    load_extension: Option<&std::ffi::OsStr>,
+    paths: &[PathBuf],
+    ids: &[String],
+) -> Result<(Prepared, Vec<Chosen>), Problem> {
+    let prepared = prepare(&Setup {
+        root,
+        plan,
+        php: &config.php,
+        load_extension,
+        processes: cpu_count().get(),
+        mutate: true,
+    })?;
+    let left_out = left_out_targets(plan, &prepared.left_out);
+    let chosen = ptest_core::mutation::select(root, &plan.targets, &left_out, paths, ids)?;
+    Ok((prepared, chosen))
 }
 
 /// 計装の対象のうち、php が構文を受け付けず外したファイルの位置。
-fn left_out_targets(plan: &ptest_core::coverage::CoveragePlan, left_out: &[PathBuf]) -> Vec<usize> {
+fn left_out_targets(plan: &CoveragePlan, left_out: &[PathBuf]) -> Vec<usize> {
     let left_out: HashSet<_> = left_out.iter().collect();
     plan.targets
         .iter()
@@ -106,8 +95,8 @@ fn left_out_targets(plan: &ptest_core::coverage::CoveragePlan, left_out: &[PathB
 
 /// 選んだ mutant と、それがあるファイル。
 fn mutant_of(
-    plan: &ptest_core::coverage::CoveragePlan,
-    chosen: ptest_core::mutation::Chosen,
+    plan: &CoveragePlan,
+    chosen: Chosen,
 ) -> (&ptest_core::mutation::Mutant, &ptest_core::coverage::Target) {
     let target = &plan.targets[chosen.target];
     let mutations = &target
@@ -119,10 +108,7 @@ fn mutant_of(
 }
 
 /// 選んだ mutant を含む関数の中身のハッシュ。
-fn function_hash(
-    plan: &ptest_core::coverage::CoveragePlan,
-    chosen: ptest_core::mutation::Chosen,
-) -> &str {
+fn function_hash(plan: &CoveragePlan, chosen: Chosen) -> &str {
     let (mutant, target) = mutant_of(plan, chosen);
     target
         .mutations
@@ -134,9 +120,9 @@ fn function_hash(
 
 /// 選んだ mutant を含む関数が、`--since` の差分で変わったか。
 fn in_changed_function(
-    plan: &ptest_core::coverage::CoveragePlan,
-    chosen: ptest_core::mutation::Chosen,
-    changes: &std::collections::HashMap<PathBuf, ptest_core::since::Changed>,
+    plan: &CoveragePlan,
+    chosen: Chosen,
+    changes: &HashMap<PathBuf, ptest_core::since::Changed>,
 ) -> bool {
     let (mutant, target) = mutant_of(plan, chosen);
     match changes.get(&target.real) {
@@ -155,7 +141,7 @@ fn in_changed_function(
 }
 
 /// `ptest mutate`。
-pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
+pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
     let started = std::time::Instant::now();
     if !cfg!(unix) {
         let problem = Problem::new(
@@ -163,113 +149,37 @@ pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
             "ptest mutate は fork ができる OS(Linux、macOS など)でだけ使えます。",
             Vec::new(),
         );
-        report_problems(&[problem], args.format);
-        return ExitCode::from(EXIT_PRE_RUN_ERROR);
+        return Err(vec![problem]);
     }
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(problem) => {
-            report_problems(&[problem], args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
-    let plan = match ptest_core::plan_mutate(&root, cpu_count(), &args.paths) {
-        Ok(plan) => plan,
-        Err(problems) => {
-            report_problems(&problems, args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
+    let root = project_root().map_err(|p| vec![p])?;
+    let plan = ptest_core::plan_mutate(&root, cpu_count(), &args.paths)?;
     tell_short_tag_files(&plan.coverage);
-    let prepared = match ptest_runner::coverage::prepare(&ptest_runner::coverage::Setup {
-        root: &root,
-        plan: &plan.coverage,
-        php: &plan.config.php,
-        load_extension: plan.extension.load.as_deref(),
-        processes: cpu_count().get(),
-        mutate: true,
-    }) {
-        Ok(prepared) => prepared,
-        Err(problem) => {
-            report_problems(&[problem], args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
-    let left_out = left_out_targets(&plan.coverage, &prepared.left_out);
-    let chosen = match ptest_core::mutation::select(
+    let (prepared, mut chosen) = prepare_selection(
         &root,
-        &plan.coverage.targets,
-        &left_out,
+        &plan.coverage,
+        &plan.config,
+        plan.extension.load.as_deref(),
         &args.paths,
         &args.ids,
-    ) {
-        Ok(chosen) => chosen,
-        Err(problem) => {
-            report_problems(&[problem], args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
-    let chosen = match &args.since {
-        None => chosen,
-        Some(commit) => match ptest_core::since::changes(&root, commit) {
-            Ok(changes) => chosen
-                .into_iter()
-                .filter(|c| in_changed_function(&plan.coverage, *c, &changes))
-                .collect(),
-            Err(problem) => {
-                report_problems(&[problem], args.format);
-                return ExitCode::from(EXIT_PRE_RUN_ERROR);
-            }
-        },
-    };
-    let records = match ptest_core::accepted::load(&root) {
-        Ok(records) => records,
-        Err(problem) => {
-            report_problems(&[problem], args.format);
-            return ExitCode::from(EXIT_PRE_RUN_ERROR);
-        }
-    };
+    )
+    .map_err(|p| vec![p])?;
+    if let Some(commit) = &args.since {
+        let changes = ptest_core::since::changes(&root, commit).map_err(|p| vec![p])?;
+        chosen.retain(|c| in_changed_function(&plan.coverage, *c, &changes));
+    }
+    let records = ptest_core::accepted::load(&root).map_err(|p| vec![p])?;
     // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
     let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
     let paint = style::Paint { color: terminal };
     let watching = terminal.then(|| Arc::new(Watching::default()));
-    let live = watching.clone().map(|w| {
-        // 親の行に出す、mutant の場所と置き換え
-        let mutants = chosen
-            .iter()
-            .map(|c| {
-                let (mutant, target) = mutant_of(&plan.coverage, *c);
-                format!(
-                    "{}:{}  {} → {}",
-                    ptest_core::problem::path_text(&target.path),
-                    mutant.line,
-                    mutant.operator,
-                    mutant.replacement_operator
-                )
-            })
-            .collect();
-        let live = live::Live::start(paint, ("killed", "survived"), w, mutants);
-        live.set_total(chosen.len());
-        Arc::new(live)
-    });
-    let mut records_by_id = HashMap::new();
-    for record in &records {
-        records_by_id.entry(record.id.as_str()).or_insert(record);
-    }
-    let mut reporter = MutateOutput {
-        format: args.format,
-        verbose: args.verbose,
-        plan: &plan.coverage,
-        chosen: &chosen,
-        summary: output::MutateSummary {
-            mutants: chosen.len(),
-            ..output::MutateSummary::default()
-        },
-        records: records_by_id,
+    let mut reporter = MutateOutput::new(
+        args,
+        &plan.coverage,
+        &chosen,
+        &records,
         paint,
-        sources: code::Sources::default(),
-        live: live.clone(),
-    };
+        watching.clone(),
+    );
     // 対象の mutant が0件なら、通過記録を取る実行もしない
     if !chosen.is_empty() {
         let options = MutateOptions {
@@ -277,53 +187,26 @@ pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
             config: &plan.config,
             php: &plan.php,
             workers: args.workers.unwrap_or(plan.config.workers),
-            output: Arc::new(StderrSink { live: live.clone() }),
+            output: Arc::new(StderrSink {
+                live: reporter.live.clone(),
+            }),
             plan: &plan.coverage,
             process: prepared.process,
             chosen: &chosen,
             watch: watching,
         };
         let ran = mutate::run(&options, &plan.files, &mut reporter);
-        if let Some(live) = &live {
+        if let Some(live) = &reporter.live {
             live.finish();
         }
-        match ran {
-            Ok(ran) => {
-                reporter.summary.tests_failed = ran.tests_failed;
-                reporter.summary.workers = ran.workers;
-            }
-            Err(problem) => {
-                report_problems(&[problem], args.format);
-                return ExitCode::from(EXIT_PRE_RUN_ERROR);
-            }
-        }
+        let ran = ran.map_err(|p| vec![p])?;
+        reporter.summary.tests_failed = ran.tests_failed;
+        reporter.summary.workers = ran.workers;
     }
-    // 絞り込みが無い実行と、パスだけの実行では、対象のファイルにあるはずの、もう無い mutant の記録を出す
-    if !records.is_empty() && args.ids.is_empty() && args.since.is_none() {
-        let scope: Vec<PathBuf> = args
-            .paths
-            .iter()
-            .filter_map(|path| std::fs::canonicalize(root.join(path)).ok())
-            .collect();
-        let ids: std::collections::HashSet<&str> = chosen
-            .iter()
-            .map(|c| mutant_of(&plan.coverage, *c).0.id.as_str())
-            .collect();
-        for record in &records {
-            if ids.contains(record.id.as_str()) {
-                continue;
-            }
-            let in_scope = scope.is_empty()
-                || ptest_core::mutation::path_of_id(&record.id).is_some_and(|path| {
-                    std::fs::canonicalize(root.join(path))
-                        .is_ok_and(|real| scope.iter().any(|s| real.starts_with(s)))
-                });
-            if in_scope {
-                reporter.record(record, "missing");
-            }
-        }
-    }
-    if let Some(live) = &live {
+    reporter.report_missing(&root, args, &records);
+    if chosen.is_empty()
+        && let Some(live) = &reporter.live
+    {
         live.finish();
     }
     let mut summary = reporter.summary;
@@ -333,19 +216,19 @@ pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
         Format::Text => output::mutate_summary_text(paint, &summary),
     };
     write_all(&mut std::io::stdout().lock(), &out);
-    if summary.survived > 0 || summary.tests_failed > 0 {
+    Ok(if summary.survived > 0 || summary.tests_failed > 0 {
         ExitCode::from(EXIT_TEST_FAILED)
     } else {
         ExitCode::SUCCESS
-    }
+    })
 }
 
 /// `ptest mutate` の結果を、分かった時点で出し、状態ごとに数える。
 struct MutateOutput<'a> {
     format: Format,
     verbose: bool,
-    plan: &'a ptest_core::coverage::CoveragePlan,
-    chosen: &'a [ptest_core::mutation::Chosen],
+    plan: &'a CoveragePlan,
+    chosen: &'a [Chosen],
     summary: output::MutateSummary,
     /// 確認済みの記録。
     records: HashMap<&'a str, &'a ptest_core::accepted::Record>,
@@ -356,7 +239,89 @@ struct MutateOutput<'a> {
     live: Option<Arc<live::Live>>,
 }
 
-impl MutateOutput<'_> {
+impl<'a> MutateOutput<'a> {
+    fn new(
+        args: &MutateArgs,
+        plan: &'a CoveragePlan,
+        chosen: &'a [Chosen],
+        records: &'a [ptest_core::accepted::Record],
+        paint: style::Paint,
+        watching: Option<Arc<Watching>>,
+    ) -> Self {
+        let live = watching.map(|w| {
+            // 親の行に出す、mutant の場所と置き換え
+            let mutants = chosen
+                .iter()
+                .map(|c| {
+                    let (mutant, target) = mutant_of(plan, *c);
+                    format!(
+                        "{}:{}  {} → {}",
+                        ptest_core::problem::path_text(&target.path),
+                        mutant.line,
+                        mutant.operator,
+                        mutant.replacement_operator
+                    )
+                })
+                .collect();
+            let live = live::Live::start(paint, ("killed", "survived"), w, mutants);
+            live.set_total(chosen.len());
+            Arc::new(live)
+        });
+        let mut records_by_id = HashMap::new();
+        for record in records {
+            records_by_id.entry(record.id.as_str()).or_insert(record);
+        }
+        Self {
+            format: args.format,
+            verbose: args.verbose,
+            plan,
+            chosen,
+            summary: output::MutateSummary {
+                mutants: chosen.len(),
+                ..output::MutateSummary::default()
+            },
+            records: records_by_id,
+            paint,
+            sources: code::Sources::default(),
+            live,
+        }
+    }
+
+    fn report_missing(
+        &self,
+        root: &Path,
+        args: &MutateArgs,
+        records: &[ptest_core::accepted::Record],
+    ) {
+        // 絞り込みが無い実行と、パスだけの実行では、対象のファイルにあるはずの、もう無い mutant の記録を出す
+        if records.is_empty() || !args.ids.is_empty() || args.since.is_some() {
+            return;
+        }
+        let scope: Vec<PathBuf> = args
+            .paths
+            .iter()
+            .filter_map(|path| std::fs::canonicalize(root.join(path)).ok())
+            .collect();
+        let ids: HashSet<&str> = self
+            .chosen
+            .iter()
+            .map(|c| mutant_of(self.plan, *c).0.id.as_str())
+            .collect();
+        for record in records {
+            if ids.contains(record.id.as_str()) {
+                continue;
+            }
+            let in_scope = scope.is_empty()
+                || ptest_core::mutation::path_of_id(&record.id).is_some_and(|path| {
+                    std::fs::canonicalize(root.join(path))
+                        .is_ok_and(|real| scope.iter().any(|s| real.starts_with(s)))
+                });
+            if in_scope {
+                self.record(record, "missing");
+            }
+        }
+    }
+
     fn record(&self, record: &ptest_core::accepted::Record, state: &str) {
         let text = match self.format {
             Format::Jsonl => output::record_line(&record.id, &record.reason, state) + "\n",
@@ -373,11 +338,7 @@ impl MutateOutput<'_> {
         }
     }
 
-    fn confirmation(
-        &self,
-        chosen: ptest_core::mutation::Chosen,
-        status: MutantStatus,
-    ) -> Confirmation<'_> {
+    fn confirmation(&self, chosen: Chosen, status: MutantStatus) -> Confirmation<'_> {
         let (mutant, _) = mutant_of(self.plan, chosen);
         match self.records.get(mutant.id.as_str()) {
             None => Confirmation::Absent,
