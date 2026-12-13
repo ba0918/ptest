@@ -141,6 +141,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         seed_fixed: matches!(args.seed, SeedOption::Fixed(_)),
         pbt_tests: &plan.pbt_tests,
         coverage_summary: !args.affected,
+        version: plan.current.as_ref().map(|c| &c.version),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,

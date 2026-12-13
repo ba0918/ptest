@@ -20,10 +20,15 @@ use crate::coverage::KeyMap;
 use crate::protocol::{CaseResult, FailureKind};
 use crate::run::CoverageSummary;
 use crate::store;
+use ptest_core::affected::version::{Version, stored_path};
 
 /// 保存するもの。
 pub struct Saving<'a> {
+    /// プロジェクトのルート。保存するパスを、ここからの相対パスにする。
+    root: PathBuf,
     dir: PathBuf,
+    /// この実行の版の名前。
+    version: String,
     keys: KeyMap,
     /// テストファイルごとの、ファイルにある全てのテスト関数。
     known: &'a HashMap<PathBuf, Vec<KnownTest>>,
@@ -49,21 +54,27 @@ struct Changes {
     load: Option<std::collections::BTreeSet<(usize, u32)>>,
     /// `#[CasesFrom]` のテスト関数の ID ごとの、関数を呼ぶ間に通った行。
     provided: HashMap<String, std::collections::BTreeSet<(usize, u32)>>,
+    /// テストファイルの読み込みに失敗した結果があったか(読み込みの記録を消す)。
+    load_failed: bool,
 }
 
 impl<'a> Saving<'a> {
-    /// プロジェクトのルート `root` の置き場所を作り、書き込めるかを確かめる。作れないか書き込めなければ
-    /// エラー(テストを始める前に分かるようにする)。
+    /// プロジェクトのルート `root` の置き場所を作り、書き込めるかを確かめ、この実行の版 `version` を書く。
+    /// 作れないか書き込めなければエラー(テストを始める前に分かるようにする)。
     pub fn new(
         root: &Path,
         keys: KeyMap,
         known: &'a HashMap<PathBuf, Vec<KnownTest>>,
+        version: &Version,
     ) -> io::Result<Saving<'a>> {
         let dir = store::dir(root);
         crate::library::reject_link(&dir)?;
         fs::create_dir_all(&dir)?;
         store::check_writable(&dir)?;
+        let version = store::save_version(&dir, version)?;
         Ok(Saving {
+            root: root.to_path_buf(),
+            version,
             dir,
             keys,
             known,
@@ -81,7 +92,13 @@ impl<'a> Saving<'a> {
             labels: HashMap::new(),
             load: None,
             provided: HashMap::new(),
+            load_failed: false,
         })
+    }
+
+    /// 表の位置 `index` のファイルの、保存する形のパス。
+    fn stored(&self, index: usize) -> PathBuf {
+        stored_path(&self.root, self.keys.path(index))
     }
 
     /// 通過記録のキーを、(ファイルの位置, 行) にする。通過記録を置いた行のキーでないものは除く。
@@ -149,7 +166,12 @@ impl<'a> Saving<'a> {
                 FailureKind::Data => result.seed.is_none(),
                 _ => false,
             });
+        let load_failed = result
+            .failures
+            .iter()
+            .any(|failure| failure.kind == FailureKind::Load);
         let changes = self.changes(file, test_file);
+        changes.load_failed |= load_failed;
         if matches!(test.cases, RunCases::From(_)) && result.case.is_none() {
             changes.wiped.insert(test.id.clone());
         } else if lost {
@@ -174,7 +196,8 @@ impl<'a> Saving<'a> {
         }
     }
 
-    /// まだ書いていない全てのテストファイルを書く。書けなかったものがあれば、最初のもの。
+    /// まだ書いていない全てのテストファイルと、準備ファイルの読み込み中に通った行(ワーカーを起動したとき
+    /// だけ)を書く。書けなかったものがあれば、最初のもの。
     pub fn finish(&mut self) -> Result<(), (PathBuf, io::Error)> {
         let mut first = Ok(());
         for changes in std::mem::take(&mut self.pending).into_values() {
@@ -183,13 +206,31 @@ impl<'a> Saving<'a> {
                 first = written;
             }
         }
+        if let Some(bootstrap) = self.bootstrap.take() {
+            let lines: Vec<(PathBuf, u32)> = bootstrap
+                .into_iter()
+                .map(|(index, line)| (self.stored(index), line))
+                .collect();
+            let written = store::save_bootstrap(&self.dir, &self.version, &lines)
+                .map_err(|error| (PathBuf::from("bootstrap"), error));
+            if first.is_ok() {
+                first = written;
+            }
+        }
         first
     }
 
     /// プロジェクトのテストファイル(絞り込みの前)に今は無いテストファイルの、保存したカバレッジを消す
-    /// (名前を替えたか消したテストファイルの分が、残って読まれないようにする)。
+    /// (名前を替えたか消したテストファイルの分が、残って読まれないようにする)。どこからも指されなくなった
+    /// 版も消す。
     pub fn forget_removed(&self) -> io::Result<()> {
-        store::keep_only(&self.dir, self.known.keys().map(PathBuf::as_path))
+        let stored: Vec<PathBuf> = self
+            .known
+            .keys()
+            .map(|path| stored_path(&self.root, path))
+            .collect();
+        store::keep_only(&self.dir, stored.iter().map(PathBuf::as_path))?;
+        store::forget_unused_versions(&self.dir)
     }
 
     /// 集計に出す行カバレッジ。
@@ -201,10 +242,9 @@ impl<'a> Saving<'a> {
     }
 
     fn write(&self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
-        let mut saved = store::load(&self.dir, &changes.test_file);
-        if !saved.tests.is_empty()
-            && let Some(known) = self.known.get(&changes.test_file)
-        {
+        let test_file = stored_path(&self.root, &changes.test_file);
+        let mut saved = store::load(&self.dir, &test_file);
+        if let Some(known) = self.known.get(&changes.test_file) {
             let known: HashMap<&str, CurrentCases<'_>> = known
                 .iter()
                 .map(|test| {
@@ -222,6 +262,9 @@ impl<'a> Saving<'a> {
                 })
                 .collect();
             saved.tests.retain(|id, _| still_there(id, &known));
+            saved
+                .provided
+                .retain(|id, _| self.known_function(&changes.test_file, id));
         }
         // 表の位置を、保存してあった表の位置に付け替える(無いファイルは表に足す)
         let mut table: HashMap<PathBuf, u32> = saved
@@ -231,30 +274,68 @@ impl<'a> Saving<'a> {
             .map(|(index, path)| (path.clone(), index as u32))
             .collect();
         let mut mapped: HashMap<usize, u32> = HashMap::new();
+        let mut map = |positions: &mut dyn Iterator<Item = (usize, u32)>,
+                       saved: &mut store::Compact| {
+            let mut entries: Vec<(u32, u32)> = positions
+                .map(|(index, line)| {
+                    let at = *mapped.entry(index).or_insert_with(|| {
+                        let path = self.stored(index);
+                        *table.entry(path.clone()).or_insert_with(|| {
+                            saved.paths.push(path);
+                            (saved.paths.len() - 1) as u32
+                        })
+                    });
+                    (at, line)
+                })
+                .collect();
+            entries.sort_unstable();
+            entries
+        };
         for (id, result) in &changes.results {
             match result {
                 Some(positions) => {
-                    let entries = positions
-                        .iter()
-                        .map(|&(index, line)| {
-                            let at = *mapped.entry(index).or_insert_with(|| {
-                                let path = self.keys.path(index);
-                                *table.entry(path.to_path_buf()).or_insert_with(|| {
-                                    saved.paths.push(path.to_path_buf());
-                                    (saved.paths.len() - 1) as u32
-                                })
-                            });
-                            (at, line)
-                        })
-                        .collect();
-                    saved.tests.insert(id.clone(), entries);
+                    let lines = map(&mut positions.iter().copied(), &mut saved);
+                    saved.tests.insert(
+                        id.clone(),
+                        store::Entry {
+                            version: self.version.clone(),
+                            marked: false,
+                            lines,
+                        },
+                    );
                 }
                 None => {
                     saved.tests.remove(id);
                 }
             }
         }
+        if changes.load_failed {
+            saved.load = None;
+        } else if let Some(load) = &changes.load {
+            let lines = map(&mut load.iter().copied(), &mut saved);
+            saved.load = Some(store::Outside {
+                version: self.version.clone(),
+                lines,
+            });
+        }
+        for (function, provided) in &changes.provided {
+            let lines = map(&mut provided.iter().copied(), &mut saved);
+            saved.provided.insert(
+                function.clone(),
+                store::Outside {
+                    version: self.version.clone(),
+                    lines,
+                },
+            );
+        }
         store::save(&self.dir, &saved).map_err(|error| (changes.test_file.clone(), error))
+    }
+
+    /// テストファイル `test_file` に、テスト関数 `function` が今もあるか。
+    fn known_function(&self, test_file: &Path, function: &str) -> bool {
+        self.known
+            .get(test_file)
+            .is_some_and(|tests| tests.iter().any(|t| t.id == function))
     }
 }
 

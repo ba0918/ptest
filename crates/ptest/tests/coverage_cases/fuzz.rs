@@ -35,6 +35,7 @@ impl Project {
             seed_fixed: false,
             pbt_tests: &plan.pbt_tests,
             coverage_summary: true,
+            version: None,
         };
         let clock = || {
             Duration::from_secs(

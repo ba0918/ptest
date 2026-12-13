@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ptest_core::affected::version::Version;
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
 use ptest_core::coverage::CoveragePlan;
@@ -210,6 +211,8 @@ pub struct RunOptions<'a> {
     pub pbt_tests: &'a [String],
     /// 計装した実行で、集計に行カバレッジを出すか(`--affected` では出さない)。
     pub coverage_summary: bool,
+    /// 計装した実行で、保存するカバレッジに持たせる版。
+    pub version: Option<&'a Version>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -313,7 +316,9 @@ pub(crate) fn execute(
                 mutate: false,
             })?;
             if fuzz.is_none() {
-                let saving = Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
+                let empty = Version::default();
+                let version = options.version.unwrap_or(&empty);
+                let saving = Saving::new(options.root, prepared.keys, &plan.tests, version).map_err(|error| {
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
