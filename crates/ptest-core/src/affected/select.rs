@@ -390,3 +390,86 @@ pub fn select(
         changed_files: files.len(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(ptest: &str, php: &str) -> Version {
+        Version {
+            ptest: ptest.to_owned(),
+            php: php.to_owned(),
+            ..Version::default()
+        }
+    }
+
+    /// 2件のテストのうち、2件目だけを版 `other` で取った保存。
+    fn saved(other: Version) -> Saved {
+        let mut versions = HashMap::new();
+        versions.insert("01".to_owned(), version("0.1.0", "8.5.13"));
+        versions.insert("02".to_owned(), other);
+        let test = |id: &str, version: &str| SavedTest {
+            test_file: PathBuf::from("tests/A.php"),
+            id: id.to_owned(),
+            version: version.to_owned(),
+            marked: false,
+            hits: Vec::new(),
+        };
+        Saved {
+            tests: vec![test("T\\a", "01"), test("T\\b", "02")],
+            versions,
+            ..Saved::default()
+        }
+    }
+
+    fn chosen(other: Version) -> Selection {
+        let current = Current {
+            version: version("0.1.0", "8.5.13"),
+            ..Current::default()
+        };
+        let candidate = |id: &str| Candidate {
+            test_file: PathBuf::from("tests/A.php"),
+            function: id.to_owned(),
+            case: None,
+            cases_from: false,
+        };
+        select(
+            &current,
+            &saved(other),
+            &[candidate("T\\a"), candidate("T\\b")],
+            &Always::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_test_covered_on_another_php_patch_version_does_not_run_every_test() {
+        let selection = chosen(version("0.1.0", "8.5.2-dev"));
+
+        assert_eq!(selection.full_reason, None);
+        assert_eq!(selection.selected, vec![false, false]);
+    }
+
+    #[test]
+    fn a_test_covered_on_another_php_minor_version_runs_every_test() {
+        let selection = chosen(version("0.1.0", "8.4.13"));
+
+        assert!(selection.full_reason.is_some());
+        assert_eq!(selection.selected, vec![true, true]);
+    }
+
+    #[test]
+    fn a_test_covered_by_another_ptest_version_runs_every_test() {
+        let selection = chosen(version("0.2.0", "8.5.13"));
+
+        assert!(selection.full_reason.is_some());
+        assert_eq!(selection.selected, vec![true, true]);
+    }
+
+    #[test]
+    fn php_versions_are_compared_by_major_and_minor_only() {
+        assert_eq!(minor("8.5.13-dev"), Some((8, 5)));
+        assert_eq!(minor("8.10"), Some((8, 10)));
+        assert_eq!(minor("eight"), None);
+    }
+}

@@ -5,6 +5,8 @@
 //!
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる(`tests/fixtures/php-with-ptest`)。
 
+#[path = "affected_cases/inside.rs"]
+mod inside;
 #[path = "affected_cases/options.rs"]
 mod options;
 #[path = "affected_cases/outside.rs"]

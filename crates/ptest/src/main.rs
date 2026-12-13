@@ -1,4 +1,5 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod affected;
 mod arena;
 mod args;
 mod code;
@@ -119,6 +120,23 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(coverage);
     }
+    let chosen = args.affected.then(|| {
+        affected::choose(
+            &root,
+            &plan,
+            &ptest_core::affected::select::Always::default(),
+        )
+    });
+    let (files, affected) = match chosen {
+        Some((files, affected)) => (files, Some(affected)),
+        None => (plan.files.clone(), None),
+    };
+    if let (Some(affected), Format::Text) = (&affected, args.format) {
+        write_all(
+            &mut std::io::stdout().lock(),
+            &affected::text_line(affected),
+        );
+    }
     // 実行中の表示は、text 形式で標準出力が端末のときだけ出す
     let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
     let paint = style::Paint { color: terminal };
@@ -159,7 +177,24 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         Format::Jsonl => &mut jsonl,
         Format::Text => &mut text,
     };
-    let result = run::run(&options, &plan.files, reporter);
+    // 選んだテストが無ければ、ワーカーを起動しない(保存したカバレッジも変えない)
+    let result = if affected.as_ref().is_some_and(|a| a.selected == 0) {
+        Ok(run::Summary {
+            total: 0,
+            passed: 0,
+            failed: 0,
+            skipped: 0,
+            not_run: 0,
+            deprecations: 0,
+            warnings: 0,
+            duration_ms: 0.0,
+            workers: 0,
+            collections_skipped: false,
+            coverage: None,
+        })
+    } else {
+        run::run(&options, &files, reporter)
+    };
     if let Some(live) = &live {
         live.finish();
     }
@@ -170,7 +205,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         vec![problem]
     })?;
     let out = match args.format {
-        Format::Jsonl => output::summary_line(&summary) + "\n",
+        Format::Jsonl => output::summary_line(&summary, affected.as_ref()) + "\n",
         Format::Text => text.finish(&summary),
     };
     write_all(&mut std::io::stdout().lock(), &out);
