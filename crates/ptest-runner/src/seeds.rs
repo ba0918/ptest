@@ -182,9 +182,14 @@ mod tests {
             assert!(made.success());
         });
         let large = load_beside(|place| {
-            let mut text = format!("{HEADER}\n0000000000000001\tT\\a\n").into_bytes();
-            text.resize(LOAD_LIMIT + 1, b'\n');
-            fs::write(place, text).expect("ファイルを書ける");
+            // 上限が無ければ、T\\a の seed として読める(最後の、改行で終わらない部分は読まない)
+            fs::write(place, format!("{HEADER}\n0000000000000001\tT\\a\n"))
+                .expect("ファイルを書ける");
+            fs::OpenOptions::new()
+                .write(true)
+                .open(place)
+                .and_then(|file| file.set_len(LOAD_LIMIT as u64 + 1))
+                .expect("ファイルを大きくできる");
         });
 
         assert_eq!(fifo, Some(Seeds::default()));
