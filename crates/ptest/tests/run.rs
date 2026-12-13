@@ -3791,9 +3791,20 @@ fn next_test_starts_only_after_the_isolated_process_has_ended() {
     // 終わってから始まる
     let project = Project::new().tests(
         "A",
-        "#[Test, Isolated] function cleans_up_at_exit(): void { $dir = getcwd() . '/shared'; @mkdir($dir); register_shutdown_function(static function () use ($dir): void { usleep(50000); @unlink(\"$dir/data\"); @rmdir($dir); }); assert_true(true); }\n\
-         #[Test] function uses_the_same_place(): void { $dir = getcwd() . '/shared'; @mkdir($dir); file_put_contents(\"$dir/data\", 'b'); usleep(100000); assert_eq('b', @file_get_contents(\"$dir/data\")); }\n\
-         #[Test, Isolated] function isolated_too(): void { $dir = getcwd() . '/shared'; assert_eq('b', @file_get_contents(\"$dir/data\")); }\n",
+        r#"#[Test, Isolated] function cleans_up_at_exit(): void {
+            file_put_contents('shared', 'busy');
+            register_shutdown_function(static function (): void {
+                file_put_contents('shared', 'released');
+            });
+            assert_true(true);
+        }
+        #[Test] function uses_the_same_place(): void {
+            assert_eq('released', file_get_contents('shared'));
+            file_put_contents('shared', 'reused');
+        }
+        #[Test, Isolated] function isolated_too(): void {
+            assert_eq('reused', file_get_contents('shared'));
+        }"#,
     );
 
     let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
@@ -4042,7 +4053,7 @@ fn strangers_on_the_listener(count: usize, send: &str) -> String {
 fn connections_that_send_no_valid_greeting_do_not_delay_isolated_processes() {
     for (name, send) in [
         ("silent", "''"),
-        ("garbage", "random_bytes(100000)"),
+        ("garbage", "str_repeat('x', 100000)"),
         ("huge length", "\"\\xff\\xff\\xff\\xff\""),
     ] {
         let project = Project::new()
