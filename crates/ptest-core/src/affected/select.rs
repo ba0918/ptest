@@ -365,6 +365,8 @@ pub fn select(
     }
     let mut selected = vec![false; candidates.len()];
     let mut by_bootstrap = vec![false; candidates.len()];
+    // テストファイルの読み込みの分か `#[CasesFrom]` の分が当たった、テストファイル(そのテストを全て選ぶ)
+    let mut outside_files: HashSet<&Path> = HashSet::new();
     for (index, candidate) in candidates.iter().enumerate() {
         let tests = &covered[index];
         if tests.is_empty()
@@ -374,7 +376,6 @@ pub fn select(
             || always.failed.iter().any(|id| candidate.owns(id))
         {
             selected[index] = true;
-            continue;
         }
         for test in tests {
             let version = &saved.versions[&test.version];
@@ -396,14 +397,21 @@ pub fn select(
             if booted {
                 by_bootstrap[index] = true;
             }
+            if outside {
+                outside_files.insert(&candidate.test_file);
+            }
             if diff.changed_tests.contains(&candidate.test_file)
                 || diff.test_files.contains(&candidate.test_file)
                 || record_hits(diff, version, &test.hits)
-                || outside
                 || booted
             {
                 selected[index] = true;
             }
+        }
+    }
+    for (index, candidate) in candidates.iter().enumerate() {
+        if outside_files.contains(candidate.test_file.as_path()) {
+            selected[index] = true;
         }
     }
     if by_bootstrap.iter().any(|b| *b) && selected.iter().all(|s| *s) {

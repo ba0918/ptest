@@ -11,7 +11,8 @@ const CALC: &str = "<?php\nfinal class Calc\n{\n    public static function doubl
 const BOOTSTRAP: &str = "<?php\nrequire __DIR__ . '/src/App.php';\nrequire __DIR__ . '/src/Table.php';\nrequire __DIR__ . '/src/Calc.php';\nApp::configure();\n";
 
 /// 準備ファイルが `App::configure()` を呼び、`tests/A.php` の `#[CasesFrom]` の関数が `Table::rows()` を
-/// 呼ぶプロジェクト。どのテストも `Calc::double()` だけを通る。
+/// 呼ぶプロジェクト。`tests/A.php` には `#[CasesFrom]` を付けないテスト `also` もある。どのテストも
+/// `Calc::double()` だけを通る。
 fn outside_project() -> Project {
     let project = Project::new();
     project
@@ -23,7 +24,8 @@ fn outside_project() -> Project {
         .tests(
             "A",
             "function rows(): array { return \\Table::rows(); }\n\
-             #[Test]\n#[CasesFrom('rows')]\nfunction doubles(int $n): void { assert_eq($n * 2, \\Calc::double($n)); }\n",
+             #[Test]\n#[CasesFrom('rows')]\nfunction doubles(int $n): void { assert_eq($n * 2, \\Calc::double($n)); }\n\
+             #[Test] function also(): void { assert_eq(6, \\Calc::double(3)); }\n",
         )
         .tests(
             "B",
@@ -60,12 +62,14 @@ fn a_function_passed_by_a_cases_from_provider_selects_the_tests_of_that_file() {
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
     assert_eq!(run.affected()["full_reason"], Value::Null, "{}", run.stdout);
     let ran = run.ran();
+    assert!(ran.contains("T\\A\\also"), "{}", run.stdout);
     assert!(
-        !ran.is_empty() && ran.iter().all(|id| id.starts_with("T\\A\\doubles[")),
+        ran.iter().any(|id| id.starts_with("T\\A\\doubles[")),
         "{}",
         run.stdout
     );
-    assert_eq!(run.affected()["selected"], 1, "{}", run.stdout);
+    assert!(!ran.contains("T\\B\\plain"), "{}", run.stdout);
+    assert_eq!(run.affected()["selected"], 2, "{}", run.stdout);
 }
 
 #[test]
