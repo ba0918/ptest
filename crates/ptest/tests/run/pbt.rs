@@ -984,35 +984,43 @@ fn the_text_output_shows_the_counterexample_the_trial_the_shrinks_and_the_comman
 
 #[test]
 fn the_reproduction_command_runs_as_it_is_and_gives_the_same_counterexample() {
-    let project = pbt_project(&after_a_failure(""));
-    let (lines, _) = project.jsonl(&["--random-seed"]);
-    let line = test_line(&lines, "T\\t").clone();
-    let (stdout, _, _) = text(
-        &project,
-        &["--seed", line["property"]["seed"].as_str().unwrap()],
-    );
-    let command =
-        reproduction(&stdout).replacen("ptest", env!("CARGO_BIN_EXE_ptest"), 1) + " --format jsonl";
-    let _ignored = fs::remove_dir_all(project.dir.path().join(".ptest"));
+    // `-` で始まるテストのディレクトリのファイルも、オプションと読まれずにそのまま実行できる
+    for dir in ["tests", "-tests"] {
+        let project = Project::new()
+            .file(
+                &format!("{dir}/p.php"),
+                &format!("{PBT_HEADER}{}", after_a_failure("")),
+            )
+            .file("ptest.toml", &format!("tests = [\"{dir}\"]\n"));
+        let (lines, _) = project.jsonl(&["--random-seed"]);
+        let line = test_line(&lines, "T\\t").clone();
+        let (stdout, _, _) = text(
+            &project,
+            &["--seed", line["property"]["seed"].as_str().unwrap()],
+        );
+        let command = reproduction(&stdout).replacen("ptest", env!("CARGO_BIN_EXE_ptest"), 1)
+            + " --format jsonl";
+        let _ignored = fs::remove_dir_all(project.dir.path().join(".ptest"));
 
-    let output = bounded(
-        Command::new("sh")
-            .arg("-c")
-            .arg(&command)
-            .current_dir(project.dir.path()),
-    );
+        let output = bounded(
+            Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .current_dir(project.dir.path()),
+        );
 
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let again: Vec<Value> = stdout
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let repeated = test_line(&again, "T\\t");
-    assert_eq!(
-        repeated["property"]["counterexample"],
-        line["property"]["counterexample"]
-    );
-    assert_eq!(repeated["failures"][0]["line"], line["failures"][0]["line"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let again: Vec<Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let repeated = test_line(&again, "T\\t");
+        assert_eq!(
+            repeated["property"]["counterexample"], line["property"]["counterexample"],
+            "{command}"
+        );
+        assert_eq!(repeated["failures"][0]["line"], line["failures"][0]["line"]);
+    }
 }
 
 #[test]

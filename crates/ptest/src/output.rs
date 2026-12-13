@@ -572,11 +572,20 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: u64) -> String {
     text.push_str(&format!(
         "   {} ptest run {} --filter {} --seed {}\n",
         paint.gray("再現:"),
-        shell_word(&path_text(&outcome.file)),
+        shell_word(&path_argument(&path_text(&outcome.file))),
         shell_word(&outcome.id),
         seed_text(seed)
     ));
     text
+}
+
+/// コマンドの引数に書くパス。`-` で始まるパスは、オプションと読まれないよう `./` を付ける。
+fn path_argument(path: &str) -> String {
+    if path.starts_with('-') {
+        format!("./{path}")
+    } else {
+        path.to_owned()
+    }
 }
 
 /// POSIX のシェルにそのまま貼れる形。英数字と `/._-` 以外を含むときだけ単一引用符で囲む。
