@@ -2378,10 +2378,10 @@ fn read_unit(
     let mut restart = false;
     for reply in &ran.replies {
         match reply {
+            Reply::Result(_) | Reply::Unrecoverable { .. } if executed.len() >= count => {
+                return Err("指示したテストより多くの結果を返しました");
+            }
             Reply::Result(result) => {
-                if executed.len() >= count {
-                    return Err("指示したテストより多くの結果を返しました");
-                }
                 if !result.failures.is_empty() {
                     let at = executed.len();
                     return Ok((UnitEnd::Failed { at }, executed));
@@ -2553,6 +2553,20 @@ mod tests {
             signal: None,
             output: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_provider_failure_after_all_results_cannot_be_assigned_to_another_test() {
+        let run = ran(
+            vec![
+                passed(),
+                Reply::Unrecoverable {
+                    message: b"provider".to_vec(),
+                },
+            ],
+            ChildEnd::Done,
+        );
+        assert!(read_unit(&run, 1, false).is_err());
     }
 
     #[test]
