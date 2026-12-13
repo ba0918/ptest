@@ -1795,6 +1795,7 @@ fn file_job(file: &RunFile) -> FileJob {
                         },
                         RunCases::From(function) => CasesRequest::From(function.clone()),
                     },
+                    property: None,
                 };
                 match (&test.skip_reason, &test.isolated) {
                     (Some(_), _) => JobTest::Skip,
@@ -2059,6 +2060,7 @@ fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
         before_each: test.before_each.clone(),
         throws: test.throws.clone(),
         cases: unit.cases.clone(),
+        property: None,
     }
 }
 

@@ -37,6 +37,8 @@ pub struct Splitter {
     finished: VecDeque<Vec<u8>>,
     /// 最後に `instructed` を呼んだ後に、区切りが届いたか。
     received: bool,
+    /// これから終わりの区切りまで届くテストの出力のうち、取っておかずに捨てる数。
+    skipping: usize,
 }
 
 impl Splitter {
@@ -56,6 +58,7 @@ impl Splitter {
             current: None,
             finished: VecDeque::new(),
             received: false,
+            skipping: 0,
         }
     }
 
@@ -117,6 +120,15 @@ impl Splitter {
         self.received
     }
 
+    /// 終わりの区切りまで届いた(まだ届いていなければ、これから届く)テストの出力を、古いものから `count` 個
+    /// 捨てる。PBT のテストの、結果に使わない試行の出力。
+    pub fn skip(&mut self, count: usize) {
+        self.skipping += count;
+        while self.skipping > 0 && self.finished.pop_front().is_some() {
+            self.skipping -= 1;
+        }
+    }
+
     /// 終わりの区切りまで届いたテストの出力のうち、最も古いもの。
     pub fn take_finished(&mut self) -> Option<Vec<u8>> {
         self.finished.pop_front()
@@ -169,7 +181,11 @@ impl Splitter {
             Mark::Start => self.current = Some(Limited::new()),
             Mark::End => {
                 if let Some(current) = self.current.take() {
-                    self.finished.push_back(current.finish());
+                    if self.skipping > 0 {
+                        self.skipping -= 1;
+                    } else {
+                        self.finished.push_back(current.finish());
+                    }
                 }
             }
             Mark::Received => {}

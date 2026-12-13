@@ -7,6 +7,7 @@ pub mod library;
 pub mod mutate;
 mod paths;
 pub mod pool;
+pub mod property;
 pub mod protocol;
 pub mod run;
 mod saving;

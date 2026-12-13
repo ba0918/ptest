@@ -61,6 +61,11 @@ const FILES: &[(&str, &str)] = &[
         "src/functions.php",
         include_str!("../../../php/src/functions.php"),
     ),
+    ("src/draw.php", include_str!("../../../php/src/draw.php")),
+    (
+        "src/choices.php",
+        include_str!("../../../php/src/choices.php"),
+    ),
     (
         "src/channel.php",
         include_str!("../../../php/src/channel.php"),

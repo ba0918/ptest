@@ -37,6 +37,9 @@ final class TestFunction
     /** @var list<string> 組の `[キー]` の中身。分かっていれば。 */
     private array $labels = [];
 
+    /** @var array<string, mixed>|null PBT のテストの指示(seed、試行の数)。PBT のテストでなければ null。 */
+    private ?array $property;
+
     /** @param array<string, mixed> $message */
     public function __construct(array $message)
     {
@@ -44,6 +47,7 @@ final class TestFunction
         $this->beforeEach = array_values(array_map('strval', $message['before_each']));
         $this->throws = $message['throws'] === null ? null : (string) $message['throws'];
         $this->cases = $message['cases'];
+        $this->property = $message['property'] ?? null;
     }
 
     /**
@@ -58,6 +62,9 @@ final class TestFunction
         }
         switch ($this->cases['kind']) {
             case 'none':
+                if ($this->property !== null) {
+                    return $this->runProperty($channel);
+                }
                 $arguments = [];
                 return $this->runCase($channel, null, $arguments);
             case 'listed':
@@ -81,6 +88,40 @@ final class TestFunction
     {
         $outcome = $this->execute($arguments, $case);
         $this->sendResult($channel, $case, $outcome);
+        return !$outcome['restart'];
+    }
+
+    /**
+     * PBT のテストを、試行の数だけ、試行ごとに前準備、本体、片付け、テストの境界を行って実行し、結果を1つ
+     * 送る。試行を始める前に、何件目の試行かを本体に知らせる。失敗した試行があれば、残りの試行は行わない。
+     * 通過記録と演算子の記録は、全ての試行を合わせてテスト1件分にする。
+     */
+    private function runProperty(Channel $channel): bool
+    {
+        $seed = (string) $this->property['seed'];
+        $runs = (int) $this->property['runs'];
+        $start = hrtime(true);
+        // 前のテストの出力の数は、本体がそのテストの結果で読み終えている
+        Output::takeFinished();
+        $this->beginCounting();
+        $passed = 0;
+        $executions = 0;
+        do {
+            $channel->send(['type' => 'trial', 'run' => $passed + 1, 'outputs' => Output::takeFinished()]);
+            $choices = Choices::random($seed, $this->function, $executions);
+            $executions++;
+            $arguments = [$choices->draw()];
+            $outcome = $this->execute($arguments, null, false);
+            $choices->close();
+            if ($outcome['restart'] || $outcome['failures'] !== []) {
+                break;
+            }
+            $passed++;
+        } while ($passed < $runs);
+        $outcome['duration_ns'] = hrtime(true) - $start;
+        $this->endCounting($outcome);
+        $outcome['outputs'] = Output::takeFinished();
+        $this->sendResult($channel, null, $outcome);
         return !$outcome['restart'];
     }
 
@@ -486,6 +527,9 @@ final class TestFunction
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
         }
+        if (isset($outcome['outputs'])) {
+            $result['outputs'] = $outcome['outputs'];
+        }
         $this->passed = $this->passed !== false && $result['failures'] === [];
         $channel->send($result);
     }
@@ -593,18 +637,10 @@ final class TestFunction
      * @param list<mixed> $arguments
      * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int}
      */
-    private function execute(array &$arguments, ?int $case): array
+    private function execute(array &$arguments, ?int $case, bool $counted = true): array
     {
-        if (Worker::$coverage) {
-            // テストの外(テストファイルの読み込み、組の値を作る処理など)で通った行は、どのテストにも入れない
-            Hits::clear();
-        }
-        if (self::$operators) {
-            // テストの外で実行した演算子は、どのテストにも入れない
-            Coverage::operators();
-        }
-        if (self::$executed) {
-            Coverage::executed();
+        if ($counted) {
+            $this->beginCounting();
         }
         Output::begin();
         $start = hrtime(true);
@@ -653,13 +689,43 @@ final class TestFunction
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage($problems)]);
         }
         $duration = hrtime(true) - $start;
-        Output::finish();
+        Output::finish($counted);
         $outcome = [
             'failures' => $test->failures,
             'duration_ns' => $duration,
             'restart' => $problems !== [] || $handler !== null,
             'handler' => $handler,
         ];
+        if ($counted) {
+            $this->endCounting($outcome);
+        }
+        return $outcome;
+    }
+
+    /**
+     * テスト1件の通過記録と演算子の記録を始める。テストの外(テストファイルの読み込み、組の値を作る処理など)で
+     * 通った行と実行した演算子は、どのテストにも入れない。
+     */
+    private function beginCounting(): void
+    {
+        if (Worker::$coverage) {
+            Hits::clear();
+        }
+        if (self::$operators) {
+            Coverage::operators();
+        }
+        if (self::$executed) {
+            Coverage::executed();
+        }
+    }
+
+    /**
+     * テスト1件の通過記録と演算子の記録を、結果 `$outcome` に入れる。
+     *
+     * @param array<string, mixed> $outcome
+     */
+    private function endCounting(array &$outcome): void
+    {
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;
@@ -670,7 +736,6 @@ final class TestFunction
         if (self::$executed) {
             $outcome['executed'] = Coverage::executed();
         }
-        return $outcome;
     }
 
     /** @param list<mixed> $arguments */

@@ -9,5 +9,7 @@ require_once __DIR__ . '/src/runtime.php';
 require_once __DIR__ . '/src/equality.php';
 require_once __DIR__ . '/src/export.php';
 require_once __DIR__ . '/src/functions.php';
+require_once __DIR__ . '/src/draw.php';
+require_once __DIR__ . '/src/choices.php';
 
 Ptest\Internal\Runtime::$libraryDir = rtrim((string) realpath(__DIR__), '/') . '/';

@@ -21,7 +21,9 @@ use crate::coverage::{self, Reports, Setup};
 use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
-use crate::protocol::{CaseResult, CasesRequest, Differences, Failure, NoticeKind, TestRequest};
+use crate::protocol::{
+    CaseResult, CasesRequest, Differences, Failure, NoticeKind, PropertyRequest, TestRequest,
+};
 use crate::saving::Saving;
 use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
@@ -171,6 +173,8 @@ pub struct RunOptions<'a> {
     pub load_extension: Option<&'a OsStr>,
     /// ワーカーごとに、実行しているテストを書く場所(実行中の表示のため)。`None` なら書かない。
     pub watch: Option<Arc<Watching>>,
+    /// PBT のテストの試行の入力を決める、実行の seed。
+    pub seed: u64,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -228,8 +232,10 @@ pub fn run(
             .iter()
             .enumerate()
             .filter_map(|(index, test)| match test.skip_reason {
-                None if test.isolated.is_some() => Some((index, JobTest::Isolated(request(test)))),
-                None => Some((index, JobTest::Run(request(test)))),
+                None if test.isolated.is_some() => {
+                    Some((index, JobTest::Isolated(request(test, options))))
+                }
+                None => Some((index, JobTest::Run(request(test, options)))),
                 Some(_) => options.fail_fast.then_some((index, JobTest::Skip)),
             })
             .collect();
@@ -412,7 +418,7 @@ fn initial_count(test: &RunTest) -> usize {
     }
 }
 
-fn request(test: &RunTest) -> TestRequest {
+fn request(test: &RunTest, options: &RunOptions<'_>) -> TestRequest {
     TestRequest {
         function: test.id.clone(),
         before_each: test.before_each.clone(),
@@ -425,6 +431,10 @@ fn request(test: &RunTest) -> TestRequest {
             },
             RunCases::From(function) => CasesRequest::From(function.clone()),
         },
+        property: test.property.map(|property| PropertyRequest {
+            seed: options.seed,
+            runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
+        }),
     }
 }
 

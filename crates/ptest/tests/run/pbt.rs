@@ -178,3 +178,307 @@ fn a_seed_that_is_not_sixteen_hex_digits_or_seed_with_random_seed_is_a_usage_err
         assert!(of_type(&lines, "error").is_empty(), "{args:?}: {lines:?}");
     }
 }
+
+/// プロジェクトのルートのファイル `name` の行。無ければ空。
+fn lines_of(project: &Project, name: &str) -> Vec<String> {
+    fs::read_to_string(project.dir.path().join(name))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 値を1つ取り、試行ごとに `log` に1行書いて成功するテスト `name`。
+fn logging(attributes: &str, name: &str) -> String {
+    format!(
+        "#[Test{attributes}] function {name}(Draw $d): void {{ $x = $d->int(0, 9); file_put_contents('log', \"$x\\n\", FILE_APPEND); assert_true(true); }}\n"
+    )
+}
+
+#[test]
+fn a_pbt_test_runs_pbt_runs_trials_or_the_runs_of_its_attribute_and_counts_as_one_test() {
+    for (attributes, config, expected) in [
+        ("", "", 100),
+        (", Runs(7)", "", 7),
+        ("", "pbt_runs = 13\n", 13),
+    ] {
+        let project = pbt_project(&logging(attributes, "t")).file("ptest.toml", config);
+
+        let (lines, code) = project.jsonl(&[]);
+
+        assert_eq!(code, Some(0), "{lines:?}");
+        assert_eq!(
+            lines_of(&project, "log").len(),
+            expected,
+            "{attributes} {config}"
+        );
+        assert_counts(&lines, 1, 0, 0, 0);
+        assert_eq!(summary(&lines)["total"], 1);
+    }
+}
+
+#[test]
+fn before_each_and_cleanup_run_for_every_trial() {
+    let project = pbt_project(
+        "#[BeforeEach] function setup(): void { file_put_contents('setup', \"s\\n\", FILE_APPEND); }\n\
+         #[Test, Runs(5)] function t(Draw $d): void {\n\
+           $d->bool();\n\
+           cleanup(function (): void { file_put_contents('cleanup', \"c\\n\", FILE_APPEND); });\n\
+           assert_true(true);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(lines_of(&project, "setup").len(), 5);
+    assert_eq!(lines_of(&project, "cleanup").len(), 5);
+}
+
+#[test]
+fn what_a_trial_puts_in_a_context_is_not_left_for_the_next_trial() {
+    let project = pbt_project(
+        "final class Box { public array $items = []; }\n\
+         #[Test, Runs(20)] function t(Draw $d): void {\n\
+           $box = context(Box::class);\n\
+           assert_eq([], $box->items);\n\
+           $box->items[] = $d->int(0, 100);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+}
+
+#[test]
+fn every_drawing_function_gives_values_in_the_range_given_by_its_arguments() {
+    let project = pbt_project(
+        "#[Test, Runs(2000)] function ranges(Draw $d): void {\n\
+           $i = $d->int(-5, 7);\n\
+           assert_true($i >= -5 && $i <= 7, \"int {$i}\");\n\
+           $s = $d->string(2, 4);\n\
+           assert_true(mb_check_encoding($s, 'UTF-8'), 'UTF-8');\n\
+           $n = mb_strlen($s, 'UTF-8');\n\
+           assert_true($n >= 2 && $n <= 4, \"string {$n}\");\n\
+           $a = $d->ascii();\n\
+           assert_true(preg_match('/^[\\x20-\\x7E]*$/', $a) === 1, 'ascii');\n\
+           $b = $d->bytes(1, 3);\n\
+           assert_true(strlen($b) >= 1 && strlen($b) <= 3, 'bytes');\n\
+           $from = new \\DateTimeImmutable('2020-01-01T00:00:00Z');\n\
+           $to = new \\DateTimeImmutable('2020-01-02T00:00:00+09:00');\n\
+           $t = $d->dateTime($from, $to);\n\
+           assert_true($t >= $from && $t <= $to, 'dateTime');\n\
+           assert_eq('UTC', $t->getTimezone()->getName());\n\
+           $l = $d->list(fn () => $d->bool(), 1, 3);\n\
+           assert_true(count($l) >= 1 && count($l) <= 3 && array_is_list($l), 'list');\n\
+           assert_true(in_array($d->choice(['a', 'b', 'c']), ['a', 'b', 'c'], true), 'choice');\n\
+           $f = $d->float(-1.5, 2.5);\n\
+           assert_true(is_finite($f) && $f >= -1.5 && $f <= 2.5, \"float {$f}\");\n\
+           $g = $d->float();\n\
+           assert_true(is_finite($g), 'finite');\n\
+           assert_false($g === 0.0 && fdiv(1, $g) < 0, '-0.0');\n\
+           assert_true(is_bool($d->bool()), 'bool');\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+}
+
+#[test]
+fn defaults_cover_the_whole_int_and_mix_in_the_ends_of_the_range() {
+    let project = pbt_project(
+        "#[Test, Runs(2000)] function ends(Draw $d): void {\n\
+           file_put_contents('whole', $d->int() . \"\\n\", FILE_APPEND);\n\
+           file_put_contents('ranged', $d->int(-5, 1000000) . \"\\n\", FILE_APPEND);\n\
+           $s = mb_strlen($d->string(), 'UTF-8');\n\
+           $l = count($d->list(fn () => $d->int(0, 1)));\n\
+           assert_true($s <= 32 && $l <= 32, \"{$s} {$l}\");\n\
+           $t = $d->dateTime()->getTimestamp();\n\
+           assert_true($t >= 0 && $t <= 4133980799, \"{$t}\");\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+    let whole = lines_of(&project, "whole");
+    for end in [i64::MIN.to_string(), i64::MAX.to_string(), "0".to_owned()] {
+        assert!(whole.contains(&end), "{end}");
+    }
+    let ranged = lines_of(&project, "ranged");
+    for end in ["-5", "1000000", "0"] {
+        assert!(ranged.iter().any(|v| v == end), "{end}");
+    }
+}
+
+#[test]
+fn wrong_arguments_throw_invalid_argument_exception_as_an_exception_failure() {
+    for call in [
+        "$d->int(5, 1)",
+        "$d->string(-1)",
+        "$d->choice([])",
+        "$d->float(NAN, 1.0)",
+        "$d->dateTime(new \\DateTimeImmutable('2020-01-01T00:00:00.700Z'), new \\DateTimeImmutable('2020-01-01T00:00:00.200Z'))",
+    ] {
+        let project = pbt_project(&format!(
+            "#[Test] function t(Draw $d): void {{ $d->bool(); {call}; assert_true(true); }}\n"
+        ));
+
+        let (lines, _) = project.jsonl(&[]);
+
+        let line = test_line(&lines, "T\\t");
+        assert_eq!(kinds(line), vec!["exception"], "{call}: {line}");
+        assert!(
+            line["failures"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("InvalidArgumentException"),
+            "{call}: {line}"
+        );
+    }
+}
+
+#[test]
+fn a_draw_kept_from_an_earlier_trial_throws_logic_exception() {
+    let project = pbt_project(
+        "final class Kept { public static ?Draw $draw = null; }\n\
+         #[Test, Runs(3)] function t(Draw $d): void {\n\
+           $d->bool();\n\
+           if (Kept::$draw !== null) { Kept::$draw->bool(); }\n\
+           Kept::$draw = $d;\n\
+           assert_true(true);\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["exception"], "{line}");
+    assert!(
+        line["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("LogicException"),
+        "{line}"
+    );
+}
+
+#[test]
+fn throws_is_required_of_every_trial() {
+    let project = pbt_project(
+        "#[Test, Runs(20), Throws(\\InvalidArgumentException::class)] function t(Draw $d): void {\n\
+           if ($d->int(0, 3) !== 0) { throw new \\InvalidArgumentException('x'); }\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(1), "{lines:?}");
+    assert_eq!(kinds(test_line(&lines, "T\\t")), vec!["exception"]);
+}
+
+/// 静的な数で1件目の試行だけが、自分自身を指し、デストラクタで `fail()` を呼ぶオブジェクトを残すテスト。
+const FIRST_TRIAL_LEAVES_A_LOOP: &str = "\
+    final class Loop { public ?Loop $self = null; public function __construct() { $this->self = $this; } public function __destruct() { fail('デストラクタ'); } }\n\
+    final class Count { public static int $n = 0; }\n\
+    #[Test, Runs(5)] function t(Draw $d): void {\n\
+      $d->bool();\n\
+      if (++Count::$n === 1) { new Loop(); }\n\
+      assert_true(true);\n\
+    }\n";
+
+#[test]
+fn the_boundary_after_each_trial_makes_a_destructor_failure_a_cleanup_failure() {
+    let project = pbt_project(FIRST_TRIAL_LEAVES_A_LOOP);
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(kinds(test_line(&lines, "T\\t")), vec!["cleanup"]);
+}
+
+#[test]
+fn output_is_that_of_the_last_trial_run() {
+    let project = pbt_project(
+        "final class Count { public static int $n = 0; }\n\
+         #[Test, Runs(5)] function t(Draw $d): void {\n\
+           $d->bool();\n\
+           $n = ++Count::$n;\n\
+           echo \"trial {$n};\";\n\
+           assert_true($n !== 3);\n\
+         }\n\
+         #[Test] function after(): void { echo 'after;'; fail('次のテスト'); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let output = test_line(&lines, "T\\t")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(output.contains("trial 3;"), "{output}");
+    for other in ["trial 1;", "trial 2;", "trial 4;"] {
+        assert!(!output.contains(other), "{output}");
+    }
+    assert_eq!(test_line(&lines, "T\\after")["output"], "after;");
+}
+
+#[test]
+fn duration_includes_every_trial() {
+    let project = pbt_project(
+        "#[Test, Runs(10)] function t(Draw $d): void { $d->bool(); usleep(20000); assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let duration = test_line(&lines, "T\\t")["duration_ms"].as_f64().unwrap();
+    assert!(duration >= 200.0, "{duration}");
+}
+
+/// 試行ごとに取った値を `values-{name}` に書くテスト `name`。
+fn recording(name: &str) -> String {
+    format!(
+        "#[Test, Runs(20)] function {name}(Draw $d): void {{ file_put_contents('values-{name}', $d->int() . ' ' . $d->string(0, 3) . \"\\n\", FILE_APPEND); assert_true(true); }}\n"
+    )
+}
+
+/// `args` で実行して、`name` のテストが取った値の並びを返す。
+fn sequence(project: &Project, name: &str, args: &[&str]) -> Vec<String> {
+    let path = project.dir.path().join(format!("values-{name}"));
+    let _ignored = fs::remove_file(&path);
+    let (lines, code) = project.jsonl(args);
+    assert_eq!(code, Some(0), "{lines:?}");
+    lines_of(project, &format!("values-{name}"))
+}
+
+#[test]
+fn the_seed_decides_the_sequence_of_inputs() {
+    let project = pbt_project(&recording("t"));
+
+    let first = sequence(&project, "t", &[]);
+    assert_eq!(first.len(), 20);
+    assert_eq!(sequence(&project, "t", &[]), first);
+    let fixed = sequence(&project, "t", &["--seed", "00000000deadbeef"]);
+    assert_eq!(
+        sequence(&project, "t", &["--seed", "00000000DEADBEEF"]),
+        fixed
+    );
+    assert_ne!(
+        sequence(&project, "t", &["--seed", "00000000deadbeee"]),
+        fixed
+    );
+    let random = sequence(&project, "t", &["--random-seed"]);
+    assert_ne!(sequence(&project, "t", &["--random-seed"]), random);
+}
+
+#[test]
+fn a_test_selected_together_by_filter_gets_the_same_inputs_as_in_the_whole_run() {
+    let project = pbt_project(&format!("{}{}", recording("a"), recording("ab")));
+
+    let whole = sequence(&project, "ab", &[]);
+    let filtered = sequence(&project, "ab", &["--filter", "T\\a"]);
+
+    assert_eq!(filtered, whole);
+}

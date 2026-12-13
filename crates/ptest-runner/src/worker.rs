@@ -396,10 +396,20 @@ impl Worker {
             }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
-        self.check_deadline = matches!(reply, Reply::Notice(_));
+        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::Trial { .. });
+        if let Reply::Trial { outputs, .. } = reply {
+            self.process.stdout.lock().splitter.skip(outputs);
+        }
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;
+            if let Some(outputs) = result.outputs {
+                self.process
+                    .stdout
+                    .lock()
+                    .splitter
+                    .skip(outputs.saturating_sub(1));
+            }
             let output = match self.process.stdout.result_output() {
                 Some(output) => output,
                 None => {
@@ -679,7 +689,18 @@ impl Worker {
             };
             match &mut reply {
                 Reply::Done => return ChildTalk::Done,
+                Reply::Trial { outputs, .. } => {
+                    self.process.stdout.lock().splitter.skip(*outputs);
+                    continue;
+                }
                 Reply::Result(result) | Reply::Collected(result) => {
+                    if let Some(outputs) = result.outputs {
+                        self.process
+                            .stdout
+                            .lock()
+                            .splitter
+                            .skip(outputs.saturating_sub(1));
+                    }
                     let output = match self.process.stdout.result_output() {
                         Some(output) => output,
                         None => self.process.stdout.lock().splitter.take_unfinished(),

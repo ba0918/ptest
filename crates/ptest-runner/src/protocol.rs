@@ -72,6 +72,22 @@ pub struct TestRequest {
     /// `#[Throws]` のクラス名。
     pub throws: Option<String>,
     pub cases: CasesRequest,
+    /// PBT のテストなら、その試行の指示。組の無いテスト(`CasesRequest::None`)にだけ付ける。
+    pub property: Option<PropertyRequest>,
+}
+
+/// PBT のテストの試行の指示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyRequest {
+    /// そのテストの試行の入力を決める seed。
+    pub seed: u64,
+    /// 試行の数。
+    pub runs: u64,
+}
+
+/// seed の表し方(16 桁の 16 進、小文字)。
+pub fn seed_text(seed: u64) -> String {
+    format!("{seed:016x}")
 }
 
 /// テスト関数の組の扱い。
@@ -182,7 +198,7 @@ fn request_entries(
     request: &TestRequest,
     previous: Option<&TestRequest>,
 ) -> Vec<(&'static str, Value)> {
-    vec![
+    let mut entries = vec![
         ("function", Value::str(&request.function)),
         (
             "before_each",
@@ -196,7 +212,20 @@ fn request_entries(
             "cases",
             cases_value(&request.cases, previous.map(|r| &r.cases)),
         ),
-    ]
+    ];
+    if let Some(property) = &request.property {
+        entries.push((
+            "property",
+            Value::map(vec![
+                ("seed", Value::str(seed_text(property.seed))),
+                (
+                    "runs",
+                    Value::Int(i64::try_from(property.runs).unwrap_or(i64::MAX)),
+                ),
+            ]),
+        ));
+    }
+    entries
 }
 
 fn positions(items: &[usize]) -> Value {
@@ -284,6 +313,9 @@ pub enum Reply {
     },
     /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
     Cases { labels: Vec<Vec<u8>> },
+    /// PBT のテストの試行を始める。`run` は何件目の試行か(1 から)、`outputs` は、前の返事の後にワーカーが
+    /// 終わりの区切りまで書いたテストの出力の数(前の試行のもので、どれも結果に使わない)。
+    Trial { run: u64, outputs: usize },
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
     /// `ptest mutate` の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
@@ -352,6 +384,9 @@ pub struct CaseResult {
     /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
+    /// PBT のテストの結果で、前の返事の後にワーカーが終わりの区切りまで書いたテストの出力の数。最後のものが
+    /// この結果の出力になる。PBT のテストでなければ `None`(出力は1つ)。
+    pub outputs: Option<usize>,
 }
 
 /// 失敗の種別。
@@ -723,7 +758,15 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
                     .ok_or_else(|| invalid("executed"))?,
             ),
         },
+        outputs: match value.get("outputs") {
+            None => None,
+            Some(count) => Some(count_of(count).ok_or_else(|| invalid("outputs"))?),
+        },
     })
+}
+
+fn count_of(value: &Value) -> Option<usize> {
+    value.as_int().and_then(|n| usize::try_from(n).ok())
 }
 
 impl Reply {
@@ -761,6 +804,17 @@ impl Reply {
                         Value::Null | Value::Bool(_) | Value::Array(_) => Err(invalid("labels")),
                     })
                     .collect::<Result<_, _>>()?,
+            }),
+            b"trial" => Ok(Reply::Trial {
+                run: value
+                    .get("run")
+                    .and_then(Value::as_int)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| invalid("run"))?,
+                outputs: value
+                    .get("outputs")
+                    .and_then(count_of)
+                    .ok_or_else(|| invalid("outputs"))?,
             }),
             b"result" => Ok(Reply::Result(case_result(value)?)),
             b"collected" => Ok(Reply::Collected(case_result(value)?)),
@@ -851,6 +905,7 @@ mod tests {
                     labels,
                     selected: vec![],
                 },
+                property: None,
             };
             let requests = (0..count)
                 .map(|i| {
@@ -897,6 +952,7 @@ mod tests {
                 labels: ["0".to_owned(), "bulk".to_owned()].into(),
                 selected: vec![1],
             },
+            property: None,
         });
 
         let value = command.to_value();
@@ -990,6 +1046,7 @@ mod tests {
                 labels: vec![b"a".to_vec(), b"b\xE9".to_vec()],
                 remaining: vec![1],
             },
+            property: None,
         });
 
         let value = command.to_value();

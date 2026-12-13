@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use args::{Command, Format, ListArgs, RunArgs};
+use args::{Command, Format, ListArgs, RunArgs, SeedOption};
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
 use ptest_runner::watching::Watching;
@@ -95,6 +95,15 @@ fn tell_short_tag_files(plan: &ptest_core::coverage::CoveragePlan) {
     }
 }
 
+/// `--seed` と `--random-seed` から決めた、実行の seed。
+fn run_seed(seed: SeedOption) -> u64 {
+    match seed {
+        SeedOption::Default => ptest_runner::property::DEFAULT_SEED,
+        SeedOption::Fixed(seed) => seed,
+        SeedOption::Random => ptest_runner::property::random_seed(),
+    }
+}
+
 fn run_tests(args: &RunArgs) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
     let plan = ptest_core::plan_run(
@@ -125,6 +134,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         coverage: plan.coverage.as_ref(),
         load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
         watch: watching,
+        seed: run_seed(args.seed),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,

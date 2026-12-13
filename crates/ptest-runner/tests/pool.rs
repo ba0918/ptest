@@ -43,6 +43,7 @@ impl Project {
                         before_each: Vec::new(),
                         throws: None,
                         cases: CasesRequest::None,
+                        property: None,
                     })
                 })
                 .collect(),

@@ -53,6 +53,9 @@ final class Output
 
     private static Channel $channel;
 
+    /** 本体にまだ数を知らせていない、終わりの区切りまで書いたテストの出力の数(PBT のテストの試行ごと)。 */
+    private static int $finished = 0;
+
     /** `ptest mutate` の子で、本体に読むよう頼むのを、子の接続にする。 */
     public static function rebind(Channel $channel): void
     {
@@ -233,11 +236,25 @@ final class Output
         return $result;
     }
 
-    /** テスト1件を終えた。終わりの区切りを書く。 */
-    public static function finish(): void
+    /**
+     * テスト1件(PBT のテストでは試行1つ)を終えた。終わりの区切りを書く。`$read` が false なら、本体はこの後
+     * すぐには読まない(PBT のテストの、最後でない試行)ので、本体が読まないまま書いた量を数え続ける。
+     */
+    public static function finish(bool $read = true): void
     {
-        self::$unread = 0;
+        if ($read) {
+            self::$unread = 0;
+        }
+        self::$finished++;
         fwrite(self::$out, self::$end);
+    }
+
+    /** 前に呼んだ後に終わりの区切りまで書いた、テストの出力の数。本体は、最後のもの以外を捨てる。 */
+    public static function takeFinished(): int
+    {
+        $count = self::$finished;
+        self::$finished = 0;
+        return $count;
     }
 
     /** テストを実行しなかった組の、空の出力の区切りを書く。 */

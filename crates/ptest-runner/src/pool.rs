@@ -962,6 +962,7 @@ impl Driver<'_> {
                 | Reply::Reaped { .. }
                 | Reply::WaitFailed { .. }
                 | Reply::SwitchFailed { .. }
+                | Reply::Trial { .. }
                 | Reply::Collected(_)),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
@@ -1129,6 +1130,7 @@ impl Driver<'_> {
                         hits: Vec::new(),
                         operators: None,
                         executed: None,
+                        outputs: None,
                     },
                     Duration::ZERO,
                 );
@@ -1300,6 +1302,7 @@ impl Driver<'_> {
                     | Reply::Reaped { .. }
                     | Reply::WaitFailed { .. }
                     | Reply::SwitchFailed { .. }
+                    | Reply::Trial { .. }
                     | Reply::Collected(_)),
                 ) => {
                     self.release();
@@ -1656,6 +1659,8 @@ impl Driver<'_> {
                 }
             };
             match reply {
+                // 試行を始めた。上限はテスト1件で数えるので、数え直さない
+                Reply::Trial { .. } => continue,
                 Reply::Cases { labels } => {
                     provider = mark.elapsed();
                     let first = progress
@@ -1813,6 +1818,7 @@ fn lost_result(
         hits: Vec::new(),
         operators: None,
         executed: None,
+        outputs: None,
     }
 }
 
@@ -1885,6 +1891,7 @@ fn test_request() -> TestRequest {
         before_each: Vec::new(),
         throws: None,
         cases: crate::protocol::CasesRequest::None,
+        property: None,
     }
 }
 
