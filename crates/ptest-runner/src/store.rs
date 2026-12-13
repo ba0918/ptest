@@ -87,6 +87,9 @@ pub(crate) struct Compact {
     pub loads: BTreeMap<String, Vec<(u32, u32)>>,
     /// `#[CasesFrom]` のテスト関数の ID ごとの、関数を呼ぶ間に通った行。
     pub provided: BTreeMap<String, Outside>,
+    /// `#[CasesFrom]` のテスト関数の ID ごとの、最後に実行したときの組の `[キー]` の中身(カバレッジが欠けた
+    /// 組を見つけるため)。
+    pub labels: BTreeMap<String, Vec<String>>,
 }
 
 impl Compact {
@@ -304,7 +307,7 @@ impl<'a> Table<'a> {
 ///
 /// 印、形式の版、テストファイルのパス、通ったファイルのパスの表、テストの数と、テストごとに ID、版の名前、
 /// 印の有無、行の並び、続いて読み込みの記録の数と、それぞれ版の名前と行の並び、`#[CasesFrom]` の記録の数と、
-/// それぞれ ID、版の名前、行の並びを並べ、最後に、それまでの全体の XXH64 を置く。数は LEB128 の可変長、
+/// それぞれ ID、版の名前、行の並び、`#[CasesFrom]` の組の一覧の数と、それぞれ ID と組の `[キー]` の中身を並べ、最後に、それまでの全体の XXH64 を置く。数は LEB128 の可変長、
 /// バイト列はその長さを前に置く。表には、どれかの行の並びにあるファイルだけを置く。
 fn encode_compact(coverage: &Compact) -> Vec<u8> {
     let mut table = Table::new(&coverage.paths);
@@ -341,6 +344,14 @@ fn encode_compact(coverage: &Compact) -> Vec<u8> {
         put_bytes(&mut out, id.as_bytes());
         put_bytes(&mut out, provided.version.as_bytes());
         table.put_lines(&mut out, &provided.lines);
+    }
+    put_number(&mut out, coverage.labels.len() as u64);
+    for (id, labels) in &coverage.labels {
+        put_bytes(&mut out, id.as_bytes());
+        put_number(&mut out, labels.len() as u64);
+        for label in labels {
+            put_bytes(&mut out, label.as_bytes());
+        }
     }
     let sum = xxh64(&out);
     out.extend_from_slice(&sum.to_le_bytes());
@@ -389,12 +400,18 @@ fn decode_compact(bytes: &[u8]) -> Option<Compact> {
             },
         );
     }
+    let mut labels = BTreeMap::new();
+    for _ in 0..reader.number()? {
+        let id = reader.text()?;
+        labels.insert(id, reader.names()?);
+    }
     reader.finished().then_some(Compact {
         test_file,
         paths,
         tests,
         loads,
         provided,
+        labels,
     })
 }
 
@@ -648,6 +665,11 @@ pub fn load_saved(root: &Path) -> Saved {
                 compact.places(lines),
             );
         }
+        for (id, labels) in &compact.labels {
+            saved
+                .labels
+                .insert((compact.test_file.clone(), id.clone()), labels.clone());
+        }
         for (id, provided) in &compact.provided {
             wanted.push(provided.version.clone());
             saved.provided.insert(
@@ -849,6 +871,7 @@ mod tests {
                 ("00ff".to_owned(), vec![(1, 5)]),
             ]),
             provided,
+            labels: BTreeMap::from([("T\\c".to_owned(), vec!["0".to_owned(), "x]".to_owned()])]),
         }
     }
 

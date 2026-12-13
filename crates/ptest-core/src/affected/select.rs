@@ -41,6 +41,8 @@ pub struct Saved {
     pub loads: HashMap<(PathBuf, String), Vec<(PathBuf, u32)>>,
     /// (テストファイル, `#[CasesFrom]` のテスト関数の ID) ごとの、関数を呼ぶ間に通った行。
     pub provided: HashMap<(PathBuf, String), Record>,
+    /// (テストファイル, `#[CasesFrom]` のテスト関数の ID) ごとの、最後に実行したときの組の `[キー]` の中身。
+    pub labels: HashMap<(PathBuf, String), Vec<String>>,
 }
 
 /// 選ぶ単位: テスト関数1つ(`#[Cases]` のテストは組1つ)。
@@ -269,6 +271,18 @@ fn follow_names(old: &Version, current: &Current, found: &mut Diff) {
     }
 }
 
+/// `#[CasesFrom]` のテスト `candidate` の、最後に実行したときの組のどれかにカバレッジが無いか(組の一覧が
+/// 保存されていなければ、無いものとする)。`tests` は、そのテストの保存したカバレッジ。
+fn lost_case(saved: &Saved, candidate: &Candidate, tests: &[&SavedTest]) -> bool {
+    let key = (candidate.test_file.clone(), candidate.function.clone());
+    saved.labels.get(&key).is_none_or(|labels| {
+        labels.iter().any(|label| {
+            let id = format!("{}[{label}]", candidate.function);
+            !tests.iter().any(|t| t.id == id)
+        })
+    })
+}
+
 /// `candidates` から、影響を受けうるものを選ぶ。`bootstrap` は、設定に準備ファイルがあるか。
 pub fn select(
     current: &Current,
@@ -387,6 +401,7 @@ pub fn select(
             || always.seeded.contains(&candidate.function)
             || always.failed.contains(&candidate.function)
             || always.failed.iter().any(|id| candidate.owns(id))
+            || candidate.cases_from && lost_case(saved, candidate, tests)
         {
             selected[index] = true;
         }

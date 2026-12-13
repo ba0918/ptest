@@ -297,6 +297,15 @@ impl<'a> Saving<'a> {
             saved
                 .provided
                 .retain(|id, _| self.known_function(&changes.test_file, id));
+            saved
+                .labels
+                .retain(|id, _| self.known_function(&changes.test_file, id));
+        }
+        for (function, labels) in &changes.labels {
+            saved.labels.insert(function.clone(), labels.clone());
+        }
+        for function in &changes.wiped {
+            saved.labels.remove(function);
         }
         // 表の位置を、保存してあった表の位置に付け替える(無いファイルは表に足す)
         let mut table: HashMap<PathBuf, u32> = saved

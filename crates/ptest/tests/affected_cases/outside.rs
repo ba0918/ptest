@@ -110,6 +110,43 @@ fn a_function_the_bootstrap_passed_when_a_test_was_covered_selects_it_after_othe
 }
 
 #[test]
+fn a_cases_from_test_with_a_case_whose_coverage_was_lost_is_selected() {
+    let project = Project::new();
+    project
+        .file("data/state.txt", "crash\n")
+        .file("src/Calc.php", CALC)
+        .tests(
+            "A",
+            "function rows(): array { return [[1], [2]]; }\n\
+             #[Test]\n#[CasesFrom('rows')]\nfunction doubles(int $n): void {\n\
+                 require_once __DIR__ . '/../src/Calc.php';\n\
+                 if ($n === 2 && trim(file_get_contents(__DIR__ . '/../data/state.txt')) === 'crash') { exit(1); }\n\
+                 assert_eq($n * 2, \\Calc::double($n));\n\
+             }\n",
+        )
+        .tests(
+            "B",
+            "#[Test] function plain(): void { require_once __DIR__ . '/../src/Calc.php'; assert_eq(4, \\Calc::double(2)); }\n",
+        );
+    let crashed = project.run(&["--coverage"]);
+    assert_eq!(crashed.code, Some(1), "{}{}", crashed.stdout, crashed.stderr);
+    project.file("data/state.txt", "ok\n");
+    let plain = project.run(&[]);
+    assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
+
+    let run = project.affected();
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.affected()["full_reason"], Value::Null, "{}", run.stdout);
+    let ran = run.ran();
+    assert!(
+        !ran.is_empty() && ran.iter().all(|id| id.starts_with("T\\A\\doubles[")),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_function_passed_by_the_bootstrap_runs_every_test() {
     let project = outside_project();
     project.coverage();
