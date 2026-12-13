@@ -96,7 +96,7 @@ fn tell_short_tag_files(plan: &ptest_core::coverage::CoveragePlan) {
 }
 
 /// `--seed` と `--random-seed` から決めた、実行の seed。
-fn run_seed(seed: SeedOption) -> u64 {
+pub(crate) fn run_seed(seed: SeedOption) -> u64 {
     match seed {
         SeedOption::Default => ptest_runner::property::DEFAULT_SEED,
         SeedOption::Fixed(seed) => seed,

@@ -498,6 +498,7 @@ fn request(test: &RunTest, options: &RunOptions<'_>, saved: &Seeds) -> TestReque
             runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
             shrink: true,
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
+            executions: None,
         }),
     }
 }

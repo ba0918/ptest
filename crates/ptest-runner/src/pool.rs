@@ -1135,6 +1135,7 @@ impl Driver<'_> {
                         seed: None,
                         counterexample: None,
                         unrecorded: false,
+                        executions: None,
                     },
                     Duration::ZERO,
                 );
@@ -1845,6 +1846,7 @@ fn lost_result(
         seed: None,
         counterexample: None,
         unrecorded: false,
+        executions: None,
     }
 }
 

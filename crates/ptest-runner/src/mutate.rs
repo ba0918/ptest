@@ -23,7 +23,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ptest_core::check::{RunCases, RunFile};
+use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
@@ -40,9 +40,11 @@ use crate::pool::{
     self, FileJob, JobTest, ParentHooks, PoolConfig, Replacement, StopReason, Stopped,
 };
 use crate::protocol::{
-    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
+    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, PropertyRequest, Reply,
+    TestRequest,
 };
 use crate::run::{Status, TestOutcome, outcome_of};
+use crate::seeds::Seeds;
 use crate::watching::{Doing, Watching};
 
 use crate::worker::{
@@ -75,6 +77,10 @@ pub struct MutateOptions<'a> {
     /// 親ごとに、実行しているテストか mutant を書く場所(実行中の表示のため)。`Some` なら、状態が決まった
     /// mutant を [`MutateReporter::decided`] でも知らせる。
     pub watch: Option<Arc<Watching>>,
+    /// PBT のテストの試行の入力を決める、実行の seed。
+    pub seed: u64,
+    /// `--seed` で seed を指定した実行か(保存した seed を使わない)。
+    pub seed_fixed: bool,
 }
 
 /// mutant の状態(確認済みは、呼び出し側が survived から決める)。
@@ -141,6 +147,9 @@ struct Unit {
     test: usize,
     id: String,
     cases: CasesRequest,
+    /// PBT のテストで、通過記録を取る実行が行った試行の並びの長さ(`assume` で捨てた試行を含む実行の数)。
+    /// 子でもその数だけ実行する。
+    executions: Option<u64>,
 }
 
 /// 通過記録を取る実行の、テスト1件の結果。
@@ -178,6 +187,8 @@ enum Event {
 /// スレッドの間で共有する、実行の状態。
 struct Shared<'a> {
     options: &'a MutateOptions<'a>,
+    /// 保存した seed(読むだけで、保存も削除もしない)。
+    seeds: Seeds,
     files: &'a [RunFile],
     paths: Paths,
     listener: Listener,
@@ -252,6 +263,23 @@ impl Shared<'_> {
 
     fn timeout(&self) -> Duration {
         Duration::from_secs(self.options.config.timeout_secs.get())
+    }
+
+    /// PBT のテスト `test` の試行の指示。縮小はしない。`executions` があれば、その数だけ実行させる(子と、
+    /// 起動し直した親)。PBT のテストでなければ `None`。
+    fn property(&self, test: &RunTest, executions: Option<u64>) -> Option<PropertyRequest> {
+        let options = self.options;
+        test.property.map(|property| PropertyRequest {
+            seed: if options.seed_fixed {
+                options.seed
+            } else {
+                self.seeds.get(&test.id).unwrap_or(options.seed)
+            },
+            runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
+            shrink: false,
+            timeout: self.timeout(),
+            executions,
+        })
     }
 
     /// テスト `unit`([`Recorded`] の位置)が2回目に失敗するテストか。
@@ -332,6 +360,7 @@ fn start_session<'a>(
     let threads = options.workers.get().min(files.len()).max(1);
     Ok(Shared {
         options,
+        seeds: Seeds::load(options.root),
         files,
         paths: Paths::new(options.root),
         listener,
@@ -1202,7 +1231,7 @@ fn record_parent(
     };
     let jobs = files
         .iter()
-        .map(|&file| (file, file_job(&shared.files[file])))
+        .map(|&file| (file, file_job(shared, &shared.files[file], &|_| None)))
         .collect();
     let recorder = Recorder {
         shared,
@@ -1230,7 +1259,8 @@ fn record_parent(
             mut result,
             elapsed,
         } => {
-            let unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
+            let mut unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
+            unit.executions = result.executions;
             let passed = result.failures.is_empty();
             // タイムアウトか異常終了になったテストの通過記録は使わない
             let broken = result
@@ -1387,7 +1417,12 @@ fn restart_warm(
             .files
             .iter()
             .filter(|file| !restart.unloaded.contains(file))
-            .map(|&file| (file, restart_job(shared, file, &restart.excluded)))
+            .map(|&file| {
+                (
+                    file,
+                    restart_job(shared, file, &restart.excluded, (recorded, ids)),
+                )
+            })
             .collect();
         let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
         let hooks = Restarter {
@@ -1499,8 +1534,18 @@ fn report_each(
 /// 起動し直した親に実行させる、テストファイル `file` のテスト: `#[Skip]` と `#[Isolated]` のテストと、ID が
 /// `excluded` にあるテスト(組のあるテストでは、その組。`#[CasesFrom]` のテストでは、どれかの組があれば
 /// テスト関数ごと)は実行しない。
-fn restart_job(shared: &Shared<'_>, file: usize, excluded: &HashSet<String>) -> FileJob {
-    let mut job = file_job(&shared.files[file]);
+fn restart_job(
+    shared: &Shared<'_>,
+    file: usize,
+    excluded: &HashSet<String>,
+    (recorded, ids): (&[Recorded], &HashMap<String, usize>),
+) -> FileJob {
+    // PBT のテストは、通過記録を取る実行と同じ数だけ実行する
+    let executions = |test: &RunTest| {
+        ids.get(&test.id)
+            .and_then(|&index| recorded[index].unit.executions)
+    };
+    let mut job = file_job(shared, &shared.files[file], &executions);
     for (index, entry) in job.tests.iter_mut().enumerate() {
         let test = &shared.files[file].tests[index];
         let keep = match entry {
@@ -1600,6 +1645,7 @@ fn record_isolated(
         test,
         id: id.clone(),
         cases: request.cases.clone(),
+        executions: None,
     };
     let mut events = Vec::new();
     let mut cases = request.cases.clone();
@@ -1775,8 +1821,13 @@ fn record_isolated(
     }
 }
 
-/// テストファイル `file` の、親に実行させるテスト(`#[Skip]` のテストは実行しない)。
-fn file_job(file: &RunFile) -> FileJob {
+/// テストファイル `file` の、親に実行させるテスト(`#[Skip]` のテストは実行しない)。`executions` は、PBT の
+/// テストに実行させる試行の並びの長さ(通過記録を取る実行では `None`)。
+fn file_job(
+    shared: &Shared<'_>,
+    file: &RunFile,
+    executions: &dyn Fn(&RunTest) -> Option<u64>,
+) -> FileJob {
     FileJob {
         file: file.absolute.clone(),
         tests: file
@@ -1795,7 +1846,7 @@ fn file_job(file: &RunFile) -> FileJob {
                         },
                         RunCases::From(function) => CasesRequest::From(function.clone()),
                     },
-                    property: None,
+                    property: shared.property(test, executions(test)),
                 };
                 match (&test.skip_reason, &test.isolated) {
                     (Some(_), _) => JobTest::Skip,
@@ -1852,6 +1903,7 @@ fn recorded_unit(
         test,
         id,
         cases,
+        executions: None,
     }
 }
 
@@ -2060,7 +2112,7 @@ fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
         before_each: test.before_each.clone(),
         throws: test.throws.clone(),
         cases: unit.cases.clone(),
-        property: None,
+        property: shared.property(test, unit.executions),
     }
 }
 

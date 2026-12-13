@@ -194,6 +194,8 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
             process: prepared.process,
             chosen: &chosen,
             watch: watching,
+            seed: crate::run_seed(args.seed),
+            seed_fixed: matches!(args.seed, crate::args::SeedOption::Fixed(_)),
         };
         let ran = mutate::run(&options, &plan.files, &mut reporter);
         if let Some(live) = &reporter.live {

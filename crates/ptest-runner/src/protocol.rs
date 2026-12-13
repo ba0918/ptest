@@ -87,6 +87,9 @@ pub struct PropertyRequest {
     pub shrink: bool,
     /// テスト1件の上限時間。ワーカーは、その 90% が過ぎたら新しい縮小の候補を始めない。
     pub timeout: std::time::Duration,
+    /// 実行する試行の並びの長さ(`ptest mutate` の子と起動し直した親)。あれば、`assume` で捨てた試行も
+    /// 成功として、ちょうどその数だけ実行する(失敗したらそこで終える)。
+    pub executions: Option<u64>,
 }
 
 /// seed の表し方(16 桁の 16 進、小文字)。
@@ -227,6 +230,12 @@ fn request_entries(
                     Value::Int(i64::try_from(property.runs).unwrap_or(i64::MAX)),
                 ),
                 ("shrink", Value::Bool(property.shrink)),
+                (
+                    "executions",
+                    property.executions.map_or(Value::Null, |n| {
+                        Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
+                    }),
+                ),
                 (
                     "timeout_ms",
                     Value::Int(i64::try_from(property.timeout.as_millis()).unwrap_or(i64::MAX)),
@@ -406,6 +415,8 @@ pub struct CaseResult {
     /// ワーカーが止まったので、通過記録が届かなかった(PBT のテストの縮小の候補の途中で止まり、それまでで
     /// 一番小さい反例で報告する結果)。ワーカーは送らない。
     pub unrecorded: bool,
+    /// PBT のテストが行った試行の並びの長さ(`assume` で捨てた試行を含む実行の数)。
+    pub executions: Option<u64>,
 }
 
 /// PBT のテストの、失敗した試行と最小反例。
@@ -834,6 +845,15 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             Some(property) => Some(Box::new(counterexample(property)?)),
         },
         unrecorded: false,
+        executions: match value.get("executions") {
+            None => None,
+            Some(count) => Some(
+                count
+                    .as_int()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .ok_or_else(|| invalid("executions"))?,
+            ),
+        },
     })
 }
 

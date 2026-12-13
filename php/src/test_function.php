@@ -100,6 +100,9 @@ final class TestFunction
     {
         $seed = (string) $this->property['seed'];
         $runs = (int) $this->property['runs'];
+        // ptest mutate の子と起動し直した親は、通過記録を取る実行と同じ並びをちょうど同じ数だけ実行する
+        // (捨てた試行も成功として扱い、10 倍の決まりと、値を取らなければ終える決まりを使わない)
+        $fixed = isset($this->property['executions']) ? (int) $this->property['executions'] : null;
         $start = hrtime(true);
         // 前のテストの出力の数は、本体がそのテストの結果で読み終えている
         Output::takeFinished();
@@ -129,6 +132,15 @@ final class TestFunction
                 $outcome = $this->shrink($channel, $choices, $outcome, $passed + 1, $start);
                 break;
             }
+            if ($fixed !== null) {
+                if ($executions >= $fixed) {
+                    break;
+                }
+                if (!$choices->discarded) {
+                    $passed++;
+                }
+                continue;
+            }
             if ($choices->discarded) {
                 $discarded++;
                 // 値を取らずに捨てた試行は、何度行っても同じく捨てられる
@@ -148,9 +160,10 @@ final class TestFunction
             if ($choices->draws === 0) {
                 break;
             }
-        } while ($passed < $runs);
+        } while ($fixed !== null || $passed < $runs);
         $outcome['duration_ns'] = hrtime(true) - $start;
         $outcome['seed'] = $seed;
+        $outcome['executions'] = $executions;
         $this->endCounting($outcome);
         $outcome['outputs'] = Output::takeFinished();
         $this->sendResult($channel, null, $outcome);
@@ -660,7 +673,7 @@ final class TestFunction
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
         }
-        foreach (['outputs', 'seed', 'property'] as $key) {
+        foreach (['outputs', 'seed', 'property', 'executions'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
