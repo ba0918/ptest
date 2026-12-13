@@ -124,6 +124,9 @@ fn cases_from_problems_are_one_data_failure_without_a_case() {
          function empty_cases(): array { return []; }\n\
          function duplicated(): iterable { yield 'k' => [1]; yield 'k' => [2]; }\n\
          function throws_while_yielding(): iterable { yield [1]; throw new \\RuntimeException('途中'); }\n\
+         class Broken { public function __destruct() { throw new \\RuntimeException('解放'); } }\n\
+         function throws_releasing_key(): iterable { yield new Broken() => [1]; }\n\
+         function throws_releasing_generator(): iterable { yield [1]; return new Broken(); }\n\
          #[Test]\n#[CasesFrom('x')]\nfunction t(int $v): void { assert_true(true); }\n",
     );
 
@@ -135,6 +138,8 @@ fn cases_from_problems_are_one_data_failure_without_a_case() {
         "empty_cases",
         "duplicated",
         "throws_while_yielding",
+        "throws_releasing_key",
+        "throws_releasing_generator",
     ] {
         let replies = session.run(from("t", provider));
         let [Reply::Result(result)] = replies.as_slice() else {

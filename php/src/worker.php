@@ -1654,6 +1654,10 @@ final class TestFunction
                     $rows[] = $row;
                     $position++;
                 }
+                if ($failure === null) {
+                    // 最後のキーやジェネレータの戻り値のデストラクタも、データの準備中に実行する。
+                    unset($key, $data);
+                }
             }
         } catch (\Throwable $error) {
             Cycles::forget($error);
@@ -1663,6 +1667,9 @@ final class TestFunction
         }
         if ($failure !== null) {
             // 誤りより前に読んだ組と、関数が返した値は、テストの引数にならない。1つが投げても残りを捨てる
+            self::discardUnused(static function () use (&$key): void {
+                $key = null;
+            });
             self::discardUnused(static function () use (&$row): void {
                 $row = null;
             });
