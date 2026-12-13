@@ -1,20 +1,31 @@
 use super::*;
 
-/// 遅いテスト(120 ミリ秒)の直後に、`large` がパイプの容量を大きく超えて書く。`large` の結果が届くまでの
+/// 遅いテスト(120 ミリ秒)の直後に、`large` がパイプの容量を超えて書く。`large` の結果が届くまでの
 /// 時間の合計を返し、出力がそのテストのものであることを確かめる。
 fn slow_then_large(large: &str, byte: u8) -> Duration {
     let project = Project::new();
+    let bytes = 96 * 1024;
     let mut session = project.tests(&format!(
-        "#[Test] function slow(): void {{ usleep(120000); assert_true(true); }}\n\
-         #[Test] function large(): void {{ {large}; fail('x'); }}\n"
+        "file_put_contents('pid', getmypid());\n\
+         #[Test] function slow(): void {{ usleep(120000); assert_true(true); }}\n\
+         #[Test] function large(): void {{ $data = str_repeat(chr({byte}), {bytes}); {large}; fail('x'); }}\n"
     ));
+    // Linux では同時に開いているパイプの数によって、1 MiB まで広がることも 8 KiB のままのこともある。
+    // どちらでも読み取りが必要になり、1 ms ごとの読み取りを十数回で終えられる量にする。
+    #[cfg(target_os = "linux")]
+    {
+        let pid = fs::read_to_string(project.dir.path().join("pid")).expect("pid を読める");
+        let pipe = fs::File::open(format!("/proc/{pid}/fd/1")).expect("標準出力のパイプを開ける");
+        let capacity = rustix::pipe::fcntl_setpipe_size(&pipe, 8192).expect("容量を指定できる");
+        assert!(capacity < bytes);
+    }
     let mut total = Duration::ZERO;
     for _ in 0..SLOW_THEN_LARGE_ROUNDS {
         session.result(test("slow"));
         let started = Instant::now();
         let result = session.result(test("large"));
         total += started.elapsed();
-        assert_eq!(result.output, vec![byte; 300 * 1024]);
+        assert_eq!(result.output, vec![byte; bytes]);
     }
     session.quit();
     total
@@ -132,7 +143,7 @@ fn test_that_writes_more_than_the_pipe_holds_without_a_newline_finishes_with_its
 
 #[test]
 fn echo_far_beyond_the_pipe_right_after_a_slow_test_does_not_wait_for_the_reply_timeout() {
-    let total = slow_then_large("echo str_repeat('e', 300 * 1024)", b'e');
+    let total = slow_then_large("echo $data", b'e');
 
     assert!(total < SLOW_THEN_LARGE_LIMIT, "{total:?}");
 }
@@ -140,7 +151,7 @@ fn echo_far_beyond_the_pipe_right_after_a_slow_test_does_not_wait_for_the_reply_
 #[test]
 fn direct_write_far_beyond_the_pipe_right_after_a_slow_test_does_not_wait_for_the_reply_timeout() {
     // 中継を通らないので、ワーカーは読むよう頼めない
-    let total = slow_then_large("fwrite(STDOUT, str_repeat('d', 300 * 1024))", b'd');
+    let total = slow_then_large("fwrite(STDOUT, $data)", b'd');
 
     assert!(total < SLOW_THEN_LARGE_LIMIT, "{total:?}");
 }
