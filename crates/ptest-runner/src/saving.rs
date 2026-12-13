@@ -150,6 +150,33 @@ impl<'a> Saving<'a> {
         id: String,
         result: &CaseResult,
     ) {
+        let load_failed = result
+            .failures
+            .iter()
+            .any(|failure| failure.kind == FailureKind::Load);
+        if matches!(test.cases, RunCases::From(_)) && result.case.is_none() {
+            // 組を作れなかった: 関数が失敗を返したなら、呼ぶ間に通った行は、組を作れたときと同じく関数の記録に
+            // する(割合には含めない)。止まったか読み込めなかったなら、通過記録は届いていない
+            let stopped = result.unrecorded
+                || result.failures.iter().any(|failure| {
+                    matches!(
+                        failure.kind,
+                        FailureKind::Timeout | FailureKind::Crash | FailureKind::Load
+                    )
+                });
+            let found: Vec<(usize, u32)> = self.positions(&result.hits).collect();
+            let changes = self.changes(file, test_file);
+            changes.load_failed |= load_failed;
+            changes.wiped.insert(test.id.clone());
+            if !stopped {
+                changes
+                    .provided
+                    .entry(test.id.clone())
+                    .or_default()
+                    .extend(found);
+            }
+            return;
+        }
         let mut positions = Vec::with_capacity(result.hits.len());
         let mut places = self.keys.places();
         for &key in &result.hits {
@@ -172,15 +199,9 @@ impl<'a> Saving<'a> {
                 FailureKind::Data => result.seed.is_none(),
                 _ => false,
             });
-        let load_failed = result
-            .failures
-            .iter()
-            .any(|failure| failure.kind == FailureKind::Load);
         let changes = self.changes(file, test_file);
         changes.load_failed |= load_failed;
-        if matches!(test.cases, RunCases::From(_)) && result.case.is_none() {
-            changes.wiped.insert(test.id.clone());
-        } else if lost {
+        if lost {
             changes.results.insert(id, None);
         } else {
             changes.results.insert(id, Some(positions));
