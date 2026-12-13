@@ -142,7 +142,18 @@ pub fn plan(
         .filter(|error| !excluded.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
-    let files: Vec<SourceFile> = files.into_iter().filter(|f| !excluded.file(f)).collect();
+    let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
+        files.into_iter().partition(|f| !excluded.file(f));
+    // ルートの `vendor/` の下のファイルは計装しないが、版には入れる(計装しないファイルとして、関数の本体の外の
+    // 変更で比べる)。`ptest mutate` は版を作らない
+    let vendor: Vec<SourceFile> = if mutating {
+        Vec::new()
+    } else {
+        excluded_files
+            .into_iter()
+            .filter(|f| excluded.vendor(f))
+            .collect()
+    };
     let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
     // 読むのは、このスレッドで順に行う。同時に読んでも速くならず、スレッドごとに malloc がアドレス空間を
     // 確保するので、上限(`ulimit -v`)があると、計装のスレッドを作る余地が無くなった
@@ -213,6 +224,21 @@ pub fn plan(
         }
     }
     drop(steps);
+    let vendor_contents: Vec<Read> = vendor.iter().map(read).collect();
+    let vendor_records = on_threads(threads, vendor.len(), |_, index| {
+        match &vendor_contents[index] {
+            Read::Source(bytes) => Some(SourceRecord::vendor(
+                vendor[index].path.clone(),
+                bytes,
+                syntax,
+            )),
+            Read::Failed(_) => None,
+        }
+    })
+    .map_err(thread_problems)?;
+    drop(vendor_contents);
+    sources.extend(vendor_records.into_iter().flatten());
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
     let mut targets = Vec::new();
     let mut short_tag_files = Vec::new();
     for (file, outcome) in files.into_iter().zip(outcomes) {
@@ -301,6 +327,8 @@ struct Excluded {
     files: HashSet<PathBuf>,
     /// ルートの `vendor/` と `.ptest/`。書いたままの形と、リンクを解決した形。
     dirs: Vec<PathBuf>,
+    /// ルートの `vendor/`。書いたままの形と、リンクを解決した形。
+    vendor: [PathBuf; 2],
 }
 
 impl Excluded {
@@ -322,7 +350,21 @@ impl Excluded {
             .iter()
             .flat_map(|dir| [resolved.join(dir), real.join(dir)])
             .collect();
-        Excluded { files, dirs }
+        let vendor = [resolved.join("vendor"), real.join("vendor")];
+        Excluded {
+            files,
+            dirs,
+            vendor,
+        }
+    }
+
+    /// ルートの `vendor/` の下にあり、テストファイルでも準備ファイルでもないファイルか。
+    fn vendor(&self, file: &SourceFile) -> bool {
+        !self.files.contains(&file.real)
+            && self
+                .vendor
+                .iter()
+                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
     }
 
     fn dir(&self, path: &Path) -> bool {

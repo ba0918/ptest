@@ -14,6 +14,7 @@ use crate::config::{CONFIG_FILE, Config};
 use crate::discovery::collect::Facts;
 use crate::discovery::files::{display_path, resolve};
 use crate::discovery::{Discovery, FileContent};
+use crate::php_version::SyntaxVersion;
 use crate::xxh64::xxh64;
 
 /// ptest の版。
@@ -28,7 +29,8 @@ pub struct Version {
     pub ptest: String,
     /// php の `PHP_VERSION`。
     pub php: String,
-    /// `sources` の `.php` ファイル(計装の対象から外したテストファイル、準備ファイル、`vendor/`、`.ptest/` を除く)。
+    /// `sources` の `.php` ファイル(計装の対象から外したテストファイル、準備ファイル、`.ptest/` を除く。ルートの
+    /// `vendor/` の下のものは、計装しないファイルとして入れる)。
     pub sources: BTreeMap<PathBuf, SourceEntry>,
     /// テストのディレクトリの `.php` ファイル(テストファイルとヘルパー)。
     pub tests: BTreeMap<PathBuf, TestEntry>,
@@ -80,13 +82,32 @@ pub struct SourceRecord {
     pub path: PathBuf,
     pub shape: Shape,
     pub words: Words,
+    /// 宣言している名前。`None` なら、テストの発見で解析した `sources` のファイルの名前を使う。
+    pub names: Option<Vec<String>>,
 }
 
 impl SourceRecord {
     /// 関数の表を作ったファイル。
     pub fn shaped(path: PathBuf, bytes: &[u8], shape: Shape) -> SourceRecord {
         let words = words(bytes, &shape.bodies);
-        SourceRecord { path, shape, words }
+        SourceRecord {
+            path,
+            shape,
+            words,
+            names: None,
+        }
+    }
+
+    /// テストの発見で解析しない、計装しないファイル(ルートの `vendor/` の下のもの)。ファイル全体を本体の外と
+    /// して扱い、宣言している名前はここで解析して集める。
+    pub fn vendor(path: PathBuf, bytes: &[u8], syntax: SyntaxVersion) -> SourceRecord {
+        let names = crate::discovery::collect::collect(&crate::instrument::parsable(bytes), syntax)
+            .map(|facts| declared_names(&facts))
+            .unwrap_or_default();
+        SourceRecord {
+            names: Some(names),
+            ..SourceRecord::whole(path, bytes, true)
+        }
     }
 
     /// 関数の表を作れないファイル(計装しなかったもの)。ファイル全体を本体の外として扱う。
@@ -103,6 +124,7 @@ impl SourceRecord {
                 ..Shape::default()
             },
             words: words(bytes, &[]),
+            names: None,
         }
     }
 }
@@ -214,6 +236,7 @@ pub fn current(
         let names = source_facts
             .get(record.path.as_path())
             .map(|facts| declared_names(facts))
+            .or_else(|| record.names.clone())
             .unwrap_or_default();
         current.version.sources.insert(
             path.clone(),
