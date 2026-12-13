@@ -1,17 +1,16 @@
 //! `ptest mutate`: 実行前のエラー、対象の mutant の絞り込み、fork での実行と判定、出力。
 
+#[path = "support/execution.rs"]
+mod execution;
 mod support;
+use execution::{HEADER, fixture};
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-
-const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_false, assert_true, fail};\n";
-
-const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 struct Project {
     _dir: tempfile::TempDir,
@@ -25,12 +24,6 @@ struct Run {
     code: Option<i32>,
     stdout: String,
     stderr: String,
-}
-
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
 }
 
 impl Project {
@@ -86,39 +79,20 @@ impl Project {
     }
 
     fn execute(&self, mut command: Command) -> Run {
-        let stdout = self.logs.path().join("stdout");
-        let stderr = self.logs.path().join("stderr");
-        let mut child = command
+        command
             .env("PTEST_TEST_EXTENSION", support::extension())
-            .env("MARKS", self.marks())
-            .current_dir(self.root())
-            .stdin(Stdio::null())
-            .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
-            .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
-            .spawn()
-            .expect("ptest を起動できる");
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("終了の状態を読める") {
-                break status;
-            }
-            if started.elapsed() > RUN_LIMIT {
-                let _ignored = child.kill();
-                let _ignored = child.wait();
-                panic!("ptest が {RUN_LIMIT:?} で終わらない");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let stdout = fs::read_to_string(&stdout).expect("標準出力は UTF-8");
+            .current_dir(self.root());
+        command.env("MARKS", self.marks());
+        let (code, stdout, stderr) = execution::capture(&mut command, self.logs.path());
         let lines = stdout
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
         Run {
             lines,
-            code: status.code(),
+            code,
             stdout,
-            stderr: String::from_utf8_lossy(&fs::read(&stderr).expect("読める")).into_owned(),
+            stderr,
         }
     }
 }

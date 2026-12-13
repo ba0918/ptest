@@ -6,20 +6,18 @@
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる。設定の `php` を、`-d extension=<ビルドした
 //! もの>` を足して php を起動するスクリプトにする(利用者の設定で拡張を読み込んでいる場合に当たる)。
 
+#[path = "support/execution.rs"]
+mod execution;
 mod support;
+use execution::{HEADER, fixture};
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-
-const HEADER: &str = "<?php\nnamespace T;\nuse Ptest\\{BeforeEach, Cases, CasesFrom, Isolated, Skip, Test};\nuse function Ptest\\{assert_eq, assert_false, assert_true, fail};\n";
-
-/// 1回の実行を待つ上限。
-const RUN_LIMIT: Duration = Duration::from_secs(120);
 
 struct Project {
     /// 一時ディレクトリ。消えないように持つ。
@@ -28,15 +26,6 @@ struct Project {
     root: std::path::PathBuf,
     /// 検査用の出力と、ptest の出力を受けるファイルの置き場。プロジェクトの外に置く。
     logs: tempfile::TempDir,
-}
-
-/// 検査のためのコマンド(`tests/fixtures/`)。検査の中でスクリプトを書いてすぐ実行すると、同時に動く他の検査が
-/// 起動したプロセスに書き込みのファイルが引き継がれ、実行に失敗することがある(Text file busy)ので、実行する
-/// コマンドは置いてあるものだけにする。
-fn fixture(name: &str) -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
 }
 
 /// 設定の `php` を、プロジェクトの `bin/php.sh` を sh で実行するコマンドにして、`bin/php.sh` に `body` を書く。
@@ -136,34 +125,11 @@ impl Project {
 
     /// `command` をプロジェクトのルートで実行し、終了コード、標準出力、標準エラー出力を返す。
     fn execute(&self, mut command: Command, env: &[(&str, &str)]) -> (Option<i32>, String, String) {
-        let stdout = self.logs.path().join("stdout");
-        let stderr = self.logs.path().join("stderr");
-        let mut child = command
+        command
             .env("PTEST_TEST_EXTENSION", support::extension())
-            .envs(env.iter().copied())
-            .current_dir(self.root())
-            .stdin(Stdio::null())
-            .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
-            .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
-            .spawn()
-            .expect("ptest を起動できる");
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("終了の状態を読める") {
-                break status;
-            }
-            if started.elapsed() > RUN_LIMIT {
-                let _ignored = child.kill();
-                let _ignored = child.wait();
-                panic!("ptest が {RUN_LIMIT:?} で終わらない");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        (
-            status.code(),
-            fs::read_to_string(&stdout).expect("標準出力は UTF-8"),
-            String::from_utf8_lossy(&fs::read(&stderr).expect("読める")).into_owned(),
-        )
+            .current_dir(self.root());
+        command.envs(env.iter().copied());
+        execution::capture(&mut command, self.logs.path())
     }
 
     fn coverage(&self) -> Run {
