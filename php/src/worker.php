@@ -1263,12 +1263,8 @@ final class TestFunction
      */
     public static bool $executed = false;
 
-    /** 最後に送った組の結果が、失敗だったか。 */
-    private bool $failed = false;
-
-    /** 送った結果の数と、そのどれかが失敗だったか。 */
-    private int $sent = 0;
-    private bool $anyFailed = false;
+    /** 送った結果が全て成功なら true、失敗があれば false、まだ送っていなければ null。 */
+    private ?bool $passed = null;
 
     private string $function;
     /** @var list<string> */
@@ -1322,24 +1318,20 @@ final class TestFunction
     private function runCase(Channel $channel, ?int $case, array &$arguments): bool
     {
         $outcome = $this->execute($arguments, $case);
-        $result = $this->result($case, $outcome);
-        $this->failed = $result['failures'] !== [];
-        $this->sent++;
-        $this->anyFailed = $this->anyFailed || $this->failed;
-        $channel->send($result);
+        $this->sendResult($channel, $case, $outcome);
         return !$outcome['restart'];
     }
 
     /** 結果を1つ以上返し、どれも成功だったか(テストの外の失敗で、結果を返さずに終わったものを除く)。 */
     public function passed(): bool
     {
-        return $this->sent > 0 && !$this->anyFailed;
+        return $this->passed === true;
     }
 
     /** `--fail-fast` で、失敗した組の後の組を始めないところか。 */
     private function stopsAfterFailure(): bool
     {
-        return self::$failFast && $this->failed;
+        return self::$failFast && $this->passed === false;
     }
 
     private function runListed(Channel $channel): bool
@@ -1533,7 +1525,7 @@ final class TestFunction
                     unset($rows[$index]);
                 });
                 $this->sendUnrun($channel, $index, $failure, 0);
-                if (self::$failFast) {
+                if ($this->stopsAfterFailure()) {
                     break;
                 }
                 continue;
@@ -1701,9 +1693,8 @@ final class TestFunction
 
     /**
      * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int} $outcome
-     * @return array<string, mixed>
      */
-    private function result(?int $case, array $outcome): array
+    private function sendResult(Channel $channel, ?int $case, array $outcome): void
     {
         $result = [
             'type' => 'result',
@@ -1726,7 +1717,8 @@ final class TestFunction
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
         }
-        return $result;
+        $this->passed = $this->passed !== false && $result['failures'] === [];
+        $channel->send($result);
     }
 
     /**
@@ -1738,9 +1730,12 @@ final class TestFunction
     private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
     {
         Output::none();
-        $this->sent++;
-        $this->anyFailed = true;
-        $channel->send($this->result($case, ['failures' => [$failure], 'duration_ns' => $durationNs, 'restart' => false, 'handler' => null]));
+        $this->sendResult($channel, $case, [
+            'failures' => [$failure],
+            'duration_ns' => $durationNs,
+            'restart' => false,
+            'handler' => null,
+        ]);
     }
 
     /**
