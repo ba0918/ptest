@@ -236,6 +236,8 @@ fn next_test_starts_only_after_the_isolated_process_has_ended() {
         r#"#[Test, Isolated] function cleans_up_at_exit(): void {
             file_put_contents('shared', 'busy');
             register_shutdown_function(static function (): void {
+                // 終了を待たずに次のテストを開始する実装なら、busy を観測できるようにする。
+                usleep(100000);
                 file_put_contents('shared', 'released');
             });
             assert_true(true);
