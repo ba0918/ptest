@@ -144,7 +144,7 @@ impl Reporter for Results<'_> {
             if !self.campaign.storage_failed() && stats.trials > 0 {
                 match search.save(self.campaign.root, &outcome.id) {
                     Ok(()) => {
-                        stats.corpus = search.corpus.len();
+                        stats.corpus = search.saved().len();
                         stats.saved = search.found;
                     }
                     Err(error) => {
@@ -348,20 +348,38 @@ impl Search {
         Ok(Self::new(failure, corpus))
     }
 
+    /// 次の実行で試し直す入力。今回試せなかった保存分を先に置く。保存しても読み直さない分は書かない。
+    fn saved(&self) -> Vec<&Input> {
+        let mut size = 0;
+        self.replay
+            .iter()
+            .chain(&self.corpus)
+            .filter(|input| {
+                let fits = size + input.len() <= MAX_CHOICES;
+                if fits {
+                    size += input.len();
+                }
+                fits
+            })
+            .take(REPLAY_LIMIT)
+            .collect()
+    }
+
     fn save(&self, root: &Path, id: &str) -> io::Result<()> {
         let parent = root.join(PTEST_DIR);
         let dir = parent.join("fuzz");
         let target = Self::path(root, id);
         reject_link(&parent)?;
         reject_link(&dir)?;
-        if self.failure.is_none() && self.corpus.is_empty() {
+        let corpus = self.saved();
+        if self.failure.is_none() && corpus.is_empty() {
             return if target.try_exists()? {
                 fs::remove_file(target)
             } else {
                 Ok(())
             };
         }
-        let bytes = serde_json::to_vec(&(id, &self.failure, &self.corpus))?;
+        let bytes = serde_json::to_vec(&(id, &self.failure, &corpus))?;
         check_size(bytes.len() as u64)?;
         fs::create_dir_all(&dir)?;
         let (temporary, mut file) = temporary_file(&dir)?;
@@ -428,6 +446,32 @@ mod tests {
         assert_eq!(search.next(), Some(vec![8]));
         assert_eq!(search.next(), None);
         assert_eq!(search.next(), Some(vec![6]));
+    }
+
+    #[test]
+    fn untried_saved_inputs_are_kept_ahead_of_new_ones_within_the_replay_limit() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let saved: Vec<Input> = (0..5).map(|i| vec![i]).collect();
+        let mut search = Search::new(None, saved);
+        assert_eq!(search.next(), Some(vec![0]));
+        search.record(vec![0], &[1], false);
+        assert_eq!(search.next(), Some(vec![1]));
+        search.record(vec![1], &[2], false);
+        search.save(dir.path(), "A").expect("保存できる");
+        let again = Search::load(dir.path(), "A").expect("保存した入力を読める");
+        assert_eq!(
+            Vec::from(again.replay),
+            [vec![2], vec![3], vec![4], vec![0], vec![1]]
+        );
+
+        let mut many = Search::new(None, vec![]);
+        for i in 0..200 {
+            many.record(vec![i.into()], &[i], false);
+        }
+        assert_eq!(many.saved().len(), REPLAY_LIMIT);
+        let mut large = Search::new(None, vec![vec![0; MAX_CHOICES], vec![1]]);
+        large.replay.push_back(vec![2]);
+        assert_eq!(large.saved(), [&vec![0; MAX_CHOICES]]);
     }
 
     #[test]
