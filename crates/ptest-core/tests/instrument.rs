@@ -1028,17 +1028,23 @@ fn source_longer_than_its_reserved_range_is_an_error() {
     let source = b"<?php\nfunction f() {\n    echo 1;\n}\n";
     let short = KeySpace::new().reserve(2).expect("予約できる");
 
-    let error = instrument(source, SyntaxVersion::Php85, &short).expect_err("範囲が足りない");
-
-    assert!(
-        matches!(
-            error,
-            InstrumentError::KeyRange {
-                lines: 5,
-                reserved: 2
-            }
+    let expected = InstrumentError::KeyRange {
+        lines: 5,
+        reserved: 2,
+    };
+    assert_eq!(
+        instrument(source, SyntaxVersion::Php85, &short),
+        Err(expected.clone())
+    );
+    assert_eq!(
+        ptest_core::instrument::instrument_mutating(
+            source,
+            SyntaxVersion::Php85,
+            &short,
+            "f.php",
+            1
         ),
-        "{error:?}"
+        Err(expected)
     );
 }
 
