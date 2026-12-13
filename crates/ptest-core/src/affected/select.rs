@@ -35,10 +35,10 @@ pub struct Saved {
     pub tests: Vec<SavedTest>,
     /// 版の名前ごとの版。読めた版だけ。
     pub versions: HashMap<String, Version>,
-    /// 準備ファイルの読み込み中に通った行。
-    pub bootstrap: Option<Record>,
-    /// テストファイルごとの、読み込み中に通った行。
-    pub loads: HashMap<PathBuf, Record>,
+    /// 準備ファイルの読み込み中に通った行。それを取った実行の版の名前ごと。
+    pub bootstrap: HashMap<String, Vec<(PathBuf, u32)>>,
+    /// (テストファイル, それを取った実行の版の名前) ごとの、読み込み中に通った行。
+    pub loads: HashMap<(PathBuf, String), Vec<(PathBuf, u32)>>,
     /// (テストファイル, `#[CasesFrom]` のテスト関数の ID) ごとの、関数を呼ぶ間に通った行。
     pub provided: HashMap<(PathBuf, String), Record>,
 }
@@ -346,11 +346,11 @@ pub fn select(
     if !candidates.is_empty() && covered.iter().all(Vec::is_empty) {
         return full("保存したカバレッジがありません".to_owned());
     }
-    let bootstrap_record = saved
-        .bootstrap
-        .as_ref()
-        .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)));
-    if bootstrap && !candidates.is_empty() && bootstrap_record.is_none() {
+    // 準備ファイルの記録は、テストの版ごとに、その版を取った実行のものを使う
+    if bootstrap
+        && !candidates.is_empty()
+        && used.iter().any(|name| !saved.bootstrap.contains_key(*name))
+    {
         return full("準備ファイルの読み込みで通った行が保存されていません".to_owned());
     }
     let diffs: BTreeMap<&str, Diff> = used
@@ -363,6 +363,19 @@ pub fn select(
             path_text(path)
         ));
     }
+    // 準備ファイルの記録が当たるかは版ごとに、読み込みの記録は (テストファイル, 版) ごとに、`#[CasesFrom]` の
+    // 記録は (テストファイル, テスト関数, 版) ごとに、1回だけ求める
+    let booted: HashMap<&str, bool> = used
+        .iter()
+        .map(|name| {
+            let hit = saved.bootstrap.get(*name).is_some_and(|hits| {
+                record_hits(&diffs[name], &saved.versions[*name], hits)
+            });
+            (*name, hit)
+        })
+        .collect();
+    let mut loads: HashMap<(&Path, &str), bool> = HashMap::new();
+    let mut provided: HashMap<(&Path, &str, &str), bool> = HashMap::new();
     let mut selected = vec![false; candidates.len()];
     let mut by_bootstrap = vec![false; candidates.len()];
     // テストファイルの読み込みの分か `#[CasesFrom]` の分が当たった、テストファイル(そのテストを全て選ぶ)
@@ -377,33 +390,36 @@ pub fn select(
         {
             selected[index] = true;
         }
+        let file = candidate.test_file.as_path();
         for test in tests {
-            let version = &saved.versions[&test.version];
-            let diff = &diffs[test.version.as_str()];
-            let load = saved
-                .loads
-                .get(&candidate.test_file)
-                .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)));
-            let provided = saved
-                .provided
-                .get(&(candidate.test_file.clone(), candidate.function.clone()))
-                .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)));
-            let outside = [load, provided]
-                .into_iter()
-                .flatten()
-                .any(|(record, at)| record_hits(diff, at, &record.hits));
-            let booted =
-                bootstrap_record.is_some_and(|(record, at)| record_hits(diff, at, &record.hits));
-            if booted {
+            let name = test.version.as_str();
+            let version = &saved.versions[name];
+            let diff = &diffs[name];
+            let load = *loads.entry((file, name)).or_insert_with(|| {
+                saved
+                    .loads
+                    .get(&(candidate.test_file.clone(), test.version.clone()))
+                    .is_some_and(|hits| record_hits(diff, version, hits))
+            });
+            let cases = *provided
+                .entry((file, candidate.function.as_str(), name))
+                .or_insert_with(|| {
+                    saved
+                        .provided
+                        .get(&(candidate.test_file.clone(), candidate.function.clone()))
+                        .and_then(|r| saved.versions.get(&r.version).map(|v| (r, v)))
+                        .is_some_and(|(record, at)| record_hits(diff, at, &record.hits))
+                });
+            if booted[name] {
                 by_bootstrap[index] = true;
             }
-            if outside {
-                outside_files.insert(&candidate.test_file);
+            if load || cases {
+                outside_files.insert(file);
             }
             if diff.changed_tests.contains(&candidate.test_file)
                 || diff.test_files.contains(&candidate.test_file)
                 || record_hits(diff, version, &test.hits)
-                || booted
+                || booted[name]
             {
                 selected[index] = true;
             }

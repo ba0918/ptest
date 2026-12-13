@@ -7,6 +7,8 @@
 //!   データの準備の失敗になったテストは、前回の分を消す。結果の出なかったテストは、前回の分を残す。
 //! - テストファイルに今は無いテストと組の、前回の分は消す。`#[CasesFrom]` のテストは、組が分かったら、今の
 //!   組に無いキーの前回の分を消す。組に分かれない結果になったら、全ての組の前回の分を消す。
+//! - 準備ファイルとテストファイルの読み込み中に通った行は、この実行の版の記録として置き、前の実行の版の記録は、
+//!   その版のテストが残っている間は残す。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -53,6 +55,7 @@ struct Changes {
     /// 組が分かった `#[CasesFrom]` のテスト関数の ID と、組の `[キー]` の中身。
     labels: HashMap<String, Vec<String>>,
     /// テストファイルの読み込み中に通った行。読み込めたときだけ `Some`(全てのプロセスを合わせたもの)。
+    /// この実行の版の記録として保存する。
     load: Option<std::collections::BTreeSet<(usize, u32)>>,
     /// `#[CasesFrom]` のテスト関数の ID ごとの、関数を呼ぶ間に通った行。
     provided: HashMap<String, std::collections::BTreeSet<(usize, u32)>>,
@@ -210,11 +213,22 @@ impl<'a> Saving<'a> {
             }
         }
         if let Some(bootstrap) = self.bootstrap.take() {
-            let lines: Vec<(PathBuf, u32)> = bootstrap
+            let mut lines: Vec<(PathBuf, u32)> = bootstrap
                 .into_iter()
                 .map(|(index, line)| (self.stored(index), line))
                 .collect();
-            let written = store::save_bootstrap(&self.dir, &self.version, &lines)
+            // 前の実行の記録は、それを取った版のテストが残っている間は残す(絞った実行で、実行しなかった
+            // テストが依存していた関数を見失わない)。同じ版の記録とは合わせる
+            let mut records = store::load_bootstrap(&self.dir);
+            let used = store::test_versions(&self.dir);
+            records.retain(|version, _| used.contains(version));
+            if let Some(before) = records.remove(&self.version) {
+                lines.extend(before);
+                lines.sort();
+                lines.dedup();
+            }
+            records.insert(self.version.clone(), lines);
+            let written = store::save_bootstrap(&self.dir, &records)
                 .map_err(|error| (PathBuf::from("bootstrap"), error));
             if first.is_ok() {
                 first = written;
@@ -328,14 +342,20 @@ impl<'a> Saving<'a> {
             }
         }
         if changes.load_failed {
-            saved.load = None;
+            saved.loads.remove(&self.version);
         } else if let Some(load) = &changes.load {
-            let lines = map(&mut load.iter().copied(), &mut saved);
-            saved.load = Some(store::Outside {
-                version: self.version.clone(),
-                lines,
-            });
+            let mut lines = map(&mut load.iter().copied(), &mut saved);
+            // 同じ版の前の記録とは合わせる(同じ内容を読み込んだもの)
+            if let Some(before) = saved.loads.remove(&self.version) {
+                lines.extend(before);
+                lines.sort_unstable();
+                lines.dedup();
+            }
+            saved.loads.insert(self.version.clone(), lines);
         }
+        // 読み込みの記録は、それを取った版のテストが残っている間だけ持つ
+        let used: HashSet<&str> = saved.tests.values().map(|e| e.version.as_str()).collect();
+        saved.loads.retain(|version, _| used.contains(version.as_str()));
         for (function, provided) in &changes.provided {
             let lines = map(&mut provided.iter().copied(), &mut saved);
             saved.provided.insert(

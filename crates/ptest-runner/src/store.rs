@@ -82,8 +82,9 @@ pub(crate) struct Compact {
     pub paths: Vec<PathBuf>,
     /// テストの ID ごとの、版と通った行。
     pub tests: BTreeMap<String, Entry>,
-    /// テストファイルの読み込み中に通った行。
-    pub load: Option<Outside>,
+    /// テストファイルの読み込み中に通った行。それを取った実行の版の名前ごと(その版のテストが残っている
+    /// 間だけ持つ。絞った実行で読み込みの記録を取り直しても、実行しなかったテストの版の記録を残す)。
+    pub loads: BTreeMap<String, Vec<(u32, u32)>>,
     /// `#[CasesFrom]` のテスト関数の ID ごとの、関数を呼ぶ間に通った行。
     pub provided: BTreeMap<String, Outside>,
 }
@@ -302,7 +303,7 @@ impl<'a> Table<'a> {
 /// 保存する形にする。
 ///
 /// 印、形式の版、テストファイルのパス、通ったファイルのパスの表、テストの数と、テストごとに ID、版の名前、
-/// 印の有無、行の並び、続いて読み込みの記録(有無と、版の名前と行の並び)、`#[CasesFrom]` の記録の数と、
+/// 印の有無、行の並び、続いて読み込みの記録の数と、それぞれ版の名前と行の並び、`#[CasesFrom]` の記録の数と、
 /// それぞれ ID、版の名前、行の並びを並べ、最後に、それまでの全体の XXH64 を置く。数は LEB128 の可変長、
 /// バイト列はその長さを前に置く。表には、どれかの行の並びにあるファイルだけを置く。
 fn encode_compact(coverage: &Compact) -> Vec<u8> {
@@ -310,7 +311,10 @@ fn encode_compact(coverage: &Compact) -> Vec<u8> {
     for entry in coverage.tests.values() {
         table.mark(&entry.lines);
     }
-    for outside in coverage.load.iter().chain(coverage.provided.values()) {
+    for lines in coverage.loads.values() {
+        table.mark(lines);
+    }
+    for outside in coverage.provided.values() {
         table.mark(&outside.lines);
     }
     let mut out = MAGIC.to_vec();
@@ -327,13 +331,10 @@ fn encode_compact(coverage: &Compact) -> Vec<u8> {
         out.push(u8::from(entry.marked));
         table.put_lines(&mut out, &entry.lines);
     }
-    match &coverage.load {
-        Some(load) => {
-            out.push(1);
-            put_bytes(&mut out, load.version.as_bytes());
-            table.put_lines(&mut out, &load.lines);
-        }
-        None => out.push(0),
+    put_number(&mut out, coverage.loads.len() as u64);
+    for (version, lines) in &coverage.loads {
+        put_bytes(&mut out, version.as_bytes());
+        table.put_lines(&mut out, lines);
     }
     put_number(&mut out, coverage.provided.len() as u64);
     for (id, provided) in &coverage.provided {
@@ -372,14 +373,11 @@ fn decode_compact(bytes: &[u8]) -> Option<Compact> {
             },
         );
     }
-    let load = match reader.take(1)? {
-        [0] => None,
-        [1] => Some(Outside {
-            version: reader.text()?,
-            lines: reader.lines(paths.len())?,
-        }),
-        _ => return None,
-    };
+    let mut loads = BTreeMap::new();
+    for _ in 0..reader.number()? {
+        let version = reader.text()?;
+        loads.insert(version, reader.lines(paths.len())?);
+    }
     let mut provided = BTreeMap::new();
     for _ in 0..reader.number()? {
         let id = reader.text()?;
@@ -395,7 +393,7 @@ fn decode_compact(bytes: &[u8]) -> Option<Compact> {
         test_file,
         paths,
         tests,
-        load,
+        loads,
         provided,
     })
 }
@@ -527,54 +525,76 @@ fn load_version(dir: &Path, name: &str) -> Option<Version> {
         .and_then(|bytes| decode_version(&bytes))
 }
 
-/// 準備ファイルの読み込み中に通った行を、版 `version` の記録として `dir` に書く。
+/// 準備ファイルの読み込み中に通った行の記録(それを取った実行の版の名前ごと)を `dir` に書く。
+///
+/// 印、形式の版、記録の数と、記録ごとに版の名前、通ったファイルのパスの表、行の並びを並べ、最後に全体の
+/// XXH64 を置く。
 pub(crate) fn save_bootstrap(
     dir: &Path,
-    version: &str,
-    lines: &[(PathBuf, u32)],
+    records: &BTreeMap<String, Vec<(PathBuf, u32)>>,
 ) -> io::Result<()> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut positions: HashMap<&Path, u32> = HashMap::new();
-    let mut entries = Vec::with_capacity(lines.len());
-    for (path, line) in lines {
-        let index = *positions.entry(path).or_insert_with(|| {
-            paths.push(path.clone());
-            (paths.len() - 1) as u32
-        });
-        entries.push((index, *line));
-    }
-    entries.sort_unstable();
-    let mut table = Table::new(&paths);
-    table.mark(&entries);
     let mut out = BOOTSTRAP_MAGIC.to_vec();
     out.push(VERSION);
-    put_bytes(&mut out, version.as_bytes());
-    put_number(&mut out, table.written.len() as u64);
-    for path in &table.written {
-        put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
+    put_number(&mut out, records.len() as u64);
+    for (version, lines) in records {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut positions: HashMap<&Path, u32> = HashMap::new();
+        let mut entries = Vec::with_capacity(lines.len());
+        for (path, line) in lines {
+            let index = *positions.entry(path).or_insert_with(|| {
+                paths.push(path.clone());
+                (paths.len() - 1) as u32
+            });
+            entries.push((index, *line));
+        }
+        entries.sort_unstable();
+        let mut table = Table::new(&paths);
+        table.mark(&entries);
+        put_bytes(&mut out, version.as_bytes());
+        put_number(&mut out, table.written.len() as u64);
+        for path in &table.written {
+            put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
+        }
+        table.put_lines(&mut out, &entries);
     }
-    table.put_lines(&mut out, &entries);
     let sum = xxh64(&out);
     out.extend_from_slice(&sum.to_le_bytes());
     write_atomic(dir, BOOTSTRAP_FILE, &out)
 }
 
-fn load_bootstrap(dir: &Path) -> Option<Record> {
+/// `dir` の、準備ファイルの読み込み中に通った行の記録(版の名前ごと)。無いか、読めないか、形が違えば空。
+pub(crate) fn load_bootstrap(dir: &Path) -> BTreeMap<String, Vec<(PathBuf, u32)>> {
+    read_bootstrap(dir).unwrap_or_default()
+}
+
+fn read_bootstrap(dir: &Path) -> Option<BTreeMap<String, Vec<(PathBuf, u32)>>> {
     let bytes = fs::read(dir.join(BOOTSTRAP_FILE)).ok()?;
     let mut reader = Reader::checked(&bytes, BOOTSTRAP_MAGIC)?;
-    let version = reader.text()?;
-    let mut paths = Vec::new();
+    let mut records = BTreeMap::new();
     for _ in 0..reader.number()? {
-        paths.push(reader.path()?);
+        let version = reader.text()?;
+        let mut paths = Vec::new();
+        for _ in 0..reader.number()? {
+            paths.push(reader.path()?);
+        }
+        let lines = reader.lines(paths.len())?;
+        records.insert(
+            version,
+            lines
+                .into_iter()
+                .map(|(index, line)| (paths[index as usize].clone(), line))
+                .collect(),
+        );
     }
-    let lines = reader.lines(paths.len())?;
-    reader.finished().then(|| Record {
-        version,
-        hits: lines
-            .into_iter()
-            .map(|(index, line)| (paths[index as usize].clone(), line))
-            .collect(),
-    })
+    reader.finished().then_some(records)
+}
+
+/// `dir` の全てのテストファイルの、保存したテストが指す版の名前。
+pub(crate) fn test_versions(dir: &Path) -> std::collections::HashSet<String> {
+    compacts(dir)
+        .into_iter()
+        .flat_map(|compact| compact.tests.into_values().map(|e| e.version))
+        .collect()
 }
 
 /// `dir` から、どのカバレッジからも準備ファイルの記録からも指されない版を消す。
@@ -582,10 +602,10 @@ pub(crate) fn forget_unused_versions(dir: &Path) -> io::Result<()> {
     let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
     for compact in compacts(dir) {
         used.extend(compact.tests.into_values().map(|e| e.version));
-        used.extend(compact.load.map(|l| l.version));
+        used.extend(compact.loads.into_keys());
         used.extend(compact.provided.into_values().map(|p| p.version));
     }
-    used.extend(load_bootstrap(dir).map(|r| r.version));
+    used.extend(load_bootstrap(dir).into_keys());
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -621,14 +641,11 @@ pub fn load_saved(root: &Path) -> Saved {
                 hits: compact.places(&entry.lines),
             });
         }
-        if let Some(load) = &compact.load {
-            wanted.push(load.version.clone());
+        for (version, lines) in &compact.loads {
+            wanted.push(version.clone());
             saved.loads.insert(
-                compact.test_file.clone(),
-                Record {
-                    version: load.version.clone(),
-                    hits: compact.places(&load.lines),
-                },
+                (compact.test_file.clone(), version.clone()),
+                compact.places(lines),
             );
         }
         for (id, provided) in &compact.provided {
@@ -642,8 +659,8 @@ pub fn load_saved(root: &Path) -> Saved {
             );
         }
     }
-    saved.bootstrap = load_bootstrap(&dir);
-    wanted.extend(saved.bootstrap.as_ref().map(|r| r.version.clone()));
+    saved.bootstrap = load_bootstrap(&dir).into_iter().collect();
+    wanted.extend(saved.bootstrap.keys().cloned());
     wanted.sort();
     wanted.dedup();
     for name in wanted {
@@ -827,10 +844,10 @@ mod tests {
                 PathBuf::from("../shared/c.php"),
             ],
             tests,
-            load: Some(Outside {
-                version: "00ee".to_owned(),
-                lines: vec![(0, 1)],
-            }),
+            loads: BTreeMap::from([
+                ("00ee".to_owned(), vec![(0, 1)]),
+                ("00ff".to_owned(), vec![(1, 5)]),
+            ]),
             provided,
         }
     }

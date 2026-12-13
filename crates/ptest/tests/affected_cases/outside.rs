@@ -73,6 +73,43 @@ fn a_function_passed_by_a_cases_from_provider_selects_the_tests_of_that_file() {
 }
 
 #[test]
+fn a_function_the_bootstrap_passed_when_a_test_was_covered_selects_it_after_others_are_covered_again() {
+    let project = Project::new();
+    project
+        .file("ptest.toml", "bootstrap = \"bootstrap.php\"\n")
+        .file(
+            "bootstrap.php",
+            "<?php\nrequire __DIR__ . '/src/Val.php';\ndefine('V', Val::value());\n",
+        )
+        .file(
+            "src/Val.php",
+            "<?php\nfinal class Val\n{\n    public static function value(): int\n    {\n        return 1;\n    }\n}\n",
+        )
+        .tests(
+            "A",
+            "#[Test] function first(): void { assert_true(true); }\n\
+             #[Test] function second(): void { assert_eq(1, V); }\n",
+        );
+    project.coverage();
+    project.edit("bootstrap.php", "define('V', Val::value());", "define('V', 1);");
+    let first = project.run(&["--coverage", "--filter", "first"]);
+    assert_eq!(first.code, Some(0), "{}{}", first.stdout, first.stderr);
+    project
+        .edit("bootstrap.php", "define('V', 1);", "define('V', Val::value());")
+        .edit("src/Val.php", "return 1;", "return 2;");
+
+    let run = project.run(&["--affected", "--filter", "second"]);
+
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.ran(),
+        BTreeSet::from(["T\\A\\second".to_owned()]),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_function_passed_by_the_bootstrap_runs_every_test() {
     let project = outside_project();
     project.coverage();
