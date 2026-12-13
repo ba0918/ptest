@@ -364,7 +364,9 @@ impl<'a> Saving<'a> {
         }
         // 読み込みの記録は、それを取った版のテストが残っている間だけ持つ
         let used: HashSet<&str> = saved.tests.values().map(|e| e.version.as_str()).collect();
-        saved.loads.retain(|version, _| used.contains(version.as_str()));
+        saved
+            .loads
+            .retain(|version, _| used.contains(version.as_str()));
         for (function, provided) in &changes.provided {
             let lines = map(&mut provided.iter().copied(), &mut saved);
             saved.provided.insert(

@@ -310,7 +310,11 @@ fn watched(
         let (fixed, rest) = watch::split(pattern);
         // ワイルドカードを含まない部分は、ルートにつないで `..` を OS と同じ規則で解決する(リンクをたどって
         // から親へ移る)
-        let top = resolve(&fixed.iter().fold(root.to_path_buf(), |p, part| p.join(part)));
+        let top = resolve(
+            &fixed
+                .iter()
+                .fold(root.to_path_buf(), |p, part| p.join(part)),
+        );
         if !watch::has_wildcard(pattern) {
             if top.is_file() {
                 files.push(top);

@@ -162,8 +162,7 @@ fn diff(old: &Version, current: &Current) -> Diff {
             (Some(before), Some(after)) => {
                 let mut outside = before.outside != after.outside;
                 for function in &before.functions {
-                    let Some(now) = after.functions.iter().find(|f| f.name == function.name)
-                    else {
+                    let Some(now) = after.functions.iter().find(|f| f.name == function.name) else {
                         // 関数の削除は、関数の本体の外の変更
                         outside = true;
                         continue;
@@ -386,9 +385,10 @@ pub fn select(
     let booted: HashMap<&str, bool> = used
         .iter()
         .map(|name| {
-            let hit = saved.bootstrap.get(*name).is_some_and(|hits| {
-                record_hits(&diffs[name], &saved.versions[*name], hits)
-            });
+            let hit = saved
+                .bootstrap
+                .get(*name)
+                .is_some_and(|hits| record_hits(&diffs[name], &saved.versions[*name], hits));
             (*name, hit)
         })
         .collect();

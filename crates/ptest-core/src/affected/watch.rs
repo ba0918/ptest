@@ -54,12 +54,7 @@ fn parts_match(pattern: &[&str], path: &[&str]) -> bool {
 
 /// 部分1つの照合(`/` は含まない)。文字の単位で比べる(`?` は、バイトでなく1文字に当たる)。
 fn part_matches(pattern: &[char], name: &[char]) -> bool {
-    star_match(
-        pattern,
-        name,
-        |c| *c == '*',
-        |c, n| *c == '?' || c == n,
-    )
+    star_match(pattern, name, |c| *c == '*', |c, n| *c == '?' || c == n)
 }
 
 /// `pattern` が `items` の全体に当たるか。`is_star` の要素は0個以上の要素に、それ以外は `one` が当たると
