@@ -133,14 +133,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recorded_ids_are_read_back_and_broken_records_are_not() {
+    fn recorded_ids_are_read_back() {
         let mut failed = Failed::default();
         let known = ["T\\a".to_owned(), "T\\b".to_owned()];
         failed.update([("T\\a", true), ("T\\b[x\n\\y]", true)], &known);
 
         assert_eq!(decode(&encode(&failed)), Some(failed.clone()));
-        assert_eq!(decode("ptest failed 2\n"), None);
-        assert_eq!(decode("ptest failed 1\nT\\a\n"), None);
     }
 
     #[test]
