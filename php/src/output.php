@@ -31,6 +31,8 @@ final class Output
     private static string $start = '';
     private static string $end = '';
     private static string $received = '';
+    private static string $drop = '';
+    private static string $dropEarlier = '';
 
     /** 中継のバッファより下にある(php の設定で開かれた)バッファの深さ。 */
     private static int $base = 0;
@@ -81,6 +83,8 @@ final class Output
         self::$start = "{$prefix}start\n";
         self::$end = "{$prefix}end\n";
         self::$received = "{$prefix}received\n";
+        self::$drop = "{$prefix}drop\n";
+        self::$dropEarlier = "{$prefix}drop-earlier\n";
         self::$base = ob_get_level();
         self::openRelay();
     }
@@ -255,6 +259,24 @@ final class Output
         $count = self::$finished;
         self::$finished = 0;
         return $count;
+    }
+
+    /**
+     * 最後に終わりの区切りまで書いたテストの出力(PBT のテストの、成功した試行か、採らなかった縮小の候補)を、
+     * 結果に使わないと決めた。本体がすぐに手放せるように、捨てる区切りを書く。出力の数には入れたままにする。
+     */
+    public static function drop(): void
+    {
+        fwrite(self::$out, self::$drop);
+    }
+
+    /**
+     * 最後に終わりの区切りまで書いたテストの出力(縮小で採った、より小さい反例の実行)より前の出力を、結果に
+     * 使わないと決めた(前の反例は、新しい反例で置き換わる)。本体がすぐに手放せるように、区切りを書く。
+     */
+    public static function dropEarlier(): void
+    {
+        fwrite(self::$out, self::$dropEarlier);
     }
 
     /** テストを実行しなかった組の、空の出力の区切りを書く。 */

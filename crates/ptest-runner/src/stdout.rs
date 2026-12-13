@@ -2,7 +2,9 @@
 //!
 //! ワーカーは、テスト1件(組1つ)を始める直前に開始の区切りを、終えた直後に終わりの区切りを、
 //! 標準出力に書く。テスト関数の指示を受け取ってから、テストの外の処理(組の値を作る、
-//! `#[CasesFrom]` の関数を呼ぶ)を始める前には、受け取りの区切りを書く。区切りは
+//! `#[CasesFrom]` の関数を呼ぶ)を始める前には、受け取りの区切りを書く。PBT のテストで、結果に
+//! 使わないと決まった試行や縮小の候補の出力の後には、捨てる区切りを、縮小で反例を採った候補の出力の
+//! 後には、それより前の出力を捨てる区切りを書く。区切りは
 //! `\0ptest:<乱数>:<種類>\n` の形で、乱数はワーカーごとに本体が決める。
 
 use std::collections::VecDeque;
@@ -16,13 +18,17 @@ enum Mark {
     Start,
     End,
     Received,
+    Drop,
+    DropEarlier,
 }
 
 /// 区切りの、乱数の後の部分。
-const MARKS: [(Mark, &[u8]); 3] = [
+const MARKS: [(Mark, &[u8]); 5] = [
     (Mark::Start, b"start\n"),
     (Mark::End, b"end\n"),
     (Mark::Received, b"received\n"),
+    (Mark::Drop, b"drop\n"),
+    (Mark::DropEarlier, b"drop-earlier\n"),
 ];
 
 /// ワーカーの標準出力を読んだ順に受け取り、テストの出力を取り出す。
@@ -39,6 +45,8 @@ pub struct Splitter {
     received: bool,
     /// これから終わりの区切りまで届くテストの出力のうち、取っておかずに捨てる数。
     skipping: usize,
+    /// 最後に終わりの区切りまで届いたテストの出力を、`finished` の末尾に置いたか。
+    last_kept: bool,
 }
 
 impl Splitter {
@@ -59,6 +67,7 @@ impl Splitter {
             finished: VecDeque::new(),
             received: false,
             skipping: 0,
+            last_kept: false,
         }
     }
 
@@ -181,11 +190,33 @@ impl Splitter {
             Mark::Start => self.current = Some(Limited::new()),
             Mark::End => {
                 if let Some(current) = self.current.take() {
+                    self.last_kept = self.skipping == 0;
                     if self.skipping > 0 {
                         self.skipping -= 1;
                     } else {
                         self.finished.push_back(current.finish());
                     }
+                }
+            }
+            // 結果に使わないと決まった出力を手放す。ワーカーが知らせる出力の数には入っているので、数えられる
+            // ように空にして残す(縮小の候補が多いと、本体が知らせを読むまでに出力が溜まる)。捨てるのは、
+            // 最後に終わったテストの出力か、それより前の全て
+            Mark::Drop => {
+                if self.last_kept
+                    && let Some(last) = self.finished.back_mut()
+                {
+                    *last = Vec::new();
+                }
+                self.last_kept = false;
+            }
+            Mark::DropEarlier => {
+                // 最後の出力を取り出し済みなら、それより前も取り出し済みで、`finished` は空
+                let earlier = self
+                    .finished
+                    .len()
+                    .saturating_sub(usize::from(self.last_kept));
+                for output in self.finished.iter_mut().take(earlier) {
+                    *output = Vec::new();
                 }
             }
             Mark::Received => {}

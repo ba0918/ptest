@@ -111,6 +111,10 @@ final class TestFunction
         $discarded = 0;
         $executions = 0;
         do {
+            if ($executions > 0) {
+                // 前の試行は成功したか捨てたので、その出力は結果に使わない
+                Output::drop();
+            }
             $channel->send(['type' => 'trial', 'run' => $passed + 1, 'outputs' => Output::takeFinished()]);
             $choices = Choices::random($seed, $this->function, $executions);
             $executions++;
@@ -205,8 +209,10 @@ final class TestFunction
             if ($candidate->discarded || $result['failures'] === []
                 || self::signature($result['failures'][0]) !== $signature
                 || Shrinker::compare($candidate->used, $bestUsed) >= 0) {
+                Output::drop();
                 return null;
             }
+            Output::dropEarlier();
             $shrinks++;
             $result['property'] = self::property($run, $shrinks, $candidate->entries);
             $best = $result;
