@@ -1,0 +1,36 @@
+use crate::paths::Paths;
+use crate::protocol::{Failure, FailureKind};
+use ptest_core::problem::path_text;
+
+/// ワーカーが返した読み込みの失敗を、テストの失敗の形にする。fatal error の場所は、例外の場所と違い
+/// 失敗の場所にしないので、説明に書く。
+pub(crate) fn load_failure(paths: &Paths, mut failure: Failure, fatal: bool) -> Failure {
+    let mut message = "テストファイルの読み込みに失敗しました: "
+        .as_bytes()
+        .to_vec();
+    message.append(&mut paths.relative_in(&failure.message));
+    if fatal && let Some(place) = failure.place.take() {
+        message.extend_from_slice(
+            format!(
+                " ({}:{})",
+                path_text(&paths.display(&place.file)),
+                place.line
+            )
+            .as_bytes(),
+        );
+    }
+    failure.message = message;
+    failure
+}
+
+pub(crate) fn simple_failure(kind: FailureKind, message: String) -> Failure {
+    Failure {
+        kind,
+        message: message.into_bytes(),
+        place: None,
+        expected: None,
+        actual: None,
+        differences: None,
+        trace: None,
+    }
+}

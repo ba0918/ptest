@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 use ptest_core::config::Spin;
 
-use ptest_core::problem::{bytes_text, path_text};
+use ptest_core::problem::bytes_text;
 
+use crate::failure::{load_failure, simple_failure};
 use crate::paths::Paths;
 use crate::protocol::{
     CaseResult, CasesRequest, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
@@ -752,7 +753,7 @@ impl Driver<'_> {
                     return Err(self.stopped(running, StopReason::Coverage(message)));
                 }
                 Ok(reply) => {
-                    result.failures.push(failure(
+                    result.failures.push(simple_failure(
                         FailureKind::Crash,
                         format!("php ワーカーが、省いた循環参照の回収の指示に、結果でない返事をしました: {reply:?}"),
                     ));
@@ -769,7 +770,7 @@ impl Driver<'_> {
                     *live = None;
                 }
                 Err(WorkerError::TimedOut) => {
-                    result.failures.push(failure(
+                    result.failures.push(simple_failure(
                         FailureKind::Timeout,
                         format!(
                             "テストの後に持ち越した循環参照の回収が、上限時間({})を超えたので、php ワーカーを止めました",
@@ -784,7 +785,7 @@ impl Driver<'_> {
                     return Err(self.stopped(running, StopReason::Worker(error)));
                 }
                 Err(error) => {
-                    result.failures.push(failure(
+                    result.failures.push(simple_failure(
                         FailureKind::Crash,
                         format!("php ワーカーに、省いた循環参照の回収を行わせられませんでした: {error:?}"),
                     ));
@@ -1232,7 +1233,7 @@ impl Driver<'_> {
                     let deferred = current.worker.deferred();
                     current.worker.retire();
                     return Ok(Loaded::Failed(Unloaded {
-                        failure: self.load_failure(failure, fatal),
+                        failure: load_failure(self.paths, failure, fatal),
                         deferred,
                     }));
                 }
@@ -1242,7 +1243,7 @@ impl Driver<'_> {
                         parent.load_ended(file, &mut current.worker);
                     }
                     return Ok(Loaded::Failed(Unloaded {
-                        failure: failure(
+                        failure: simple_failure(
                             FailureKind::Load,
                             format!(
                                 "テストファイルの読み込み中に、php ワーカーが終わりました({})",
@@ -1258,7 +1259,7 @@ impl Driver<'_> {
                         parent.load_ended(file, &mut current.worker);
                     }
                     return Ok(Loaded::Failed(Unloaded {
-                        failure: failure(
+                        failure: simple_failure(
                             FailureKind::Load,
                             "テストファイルの読み込み中に、php ワーカーの返事を読めなかったので、本体がワーカーを止めました"
                                 .to_owned(),
@@ -1272,7 +1273,7 @@ impl Driver<'_> {
                         parent.load_ended(file, &mut current.worker);
                     }
                     return Ok(Loaded::Failed(Unloaded {
-                        failure: failure(
+                        failure: simple_failure(
                             FailureKind::Load,
                             format!(
                                 "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
@@ -1579,27 +1580,6 @@ impl Driver<'_> {
         ran
     }
 
-    /// ワーカーが返した読み込みの失敗を、テストの失敗の形にする。fatal error の場所は、例外の場所と違い
-    /// 失敗の場所にしないので、説明に書く。
-    fn load_failure(&self, mut failure: Failure, fatal: bool) -> Failure {
-        let mut message = "テストファイルの読み込みに失敗しました: "
-            .as_bytes()
-            .to_vec();
-        message.append(&mut self.paths.relative_in(&failure.message));
-        if fatal && let Some(place) = failure.place.take() {
-            message.extend_from_slice(
-                format!(
-                    " ({}:{})",
-                    path_text(&self.paths.display(&place.file)),
-                    place.line
-                )
-                .as_bytes(),
-            );
-        }
-        failure.message = message;
-        failure
-    }
-
     /// テスト1件が上限時間を超えた。
     fn timeout_failure(&self, deferred: bool) -> Failure {
         let mut message = format!(
@@ -1609,7 +1589,7 @@ impl Driver<'_> {
         if deferred {
             message.push_str(SKIPPED_LOST);
         }
-        failure(FailureKind::Timeout, message)
+        simple_failure(FailureKind::Timeout, message)
     }
 
     /// ワーカーが、テストの後の循環参照の回収を省いたまま、異常終了の失敗を付けずに終わった(本体が
@@ -1835,18 +1815,6 @@ fn lost_result(
     }
 }
 
-fn failure(kind: FailureKind, message: String) -> Failure {
-    Failure {
-        kind,
-        message: message.into_bytes(),
-        place: None,
-        expected: None,
-        actual: None,
-        differences: None,
-        trace: None,
-    }
-}
-
 /// 循環参照の回収を省いたまま終わったワーカーの失敗の説明に足す文。
 const SKIPPED_LOST: &str = "。このワーカーは、前のテストの後の循環参照の回収を、時間がかかり何も回収しなかったので省いて\
      いました。それらのテストが残したオブジェクトのデストラクタの失敗と出力は、あっても報告されません";
@@ -1861,7 +1829,7 @@ fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
         // 省いた回収で動くはずだったデストラクタは、どのテストの結果にもならない
         message.push_str(SKIPPED_LOST);
     }
-    failure(FailureKind::Crash, message)
+    simple_failure(FailureKind::Crash, message)
 }
 
 /// テストの実行中にワーカーから届いたものを、返事として読めなかったので、本体がワーカーを止めた。
@@ -1872,12 +1840,12 @@ fn unreadable_failure(deferred: bool) -> Failure {
     if deferred {
         message.push_str(SKIPPED_LOST);
     }
-    failure(FailureKind::Crash, message)
+    simple_failure(FailureKind::Crash, message)
 }
 
 /// `#[CasesFrom]` の関数の呼び出しが、上限時間 `limit` を超えたので、ワーカーを止めた(データの準備の失敗)。
 pub(crate) fn provider_timeout_failure(limit: Duration) -> Failure {
-    failure(
+    simple_failure(
         FailureKind::Data,
         format!(
             "#[CasesFrom] の関数の呼び出しが、上限時間({})を超えたので、php ワーカーを止めました",
@@ -1889,7 +1857,7 @@ pub(crate) fn provider_timeout_failure(limit: Duration) -> Failure {
 /// ワーカーを作り直した後の `#[CasesFrom]` の関数の呼び直しが、上限時間 `limit` を超えたので、ワーカーを
 /// 止めた(残りの組のデータの準備の失敗)。
 pub(crate) fn recall_timeout_failure(limit: Duration) -> Failure {
-    failure(
+    simple_failure(
         FailureKind::Data,
         format!(
             "ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが、上限時間({})を超えたので、php ワーカーを止めました",
@@ -1900,7 +1868,7 @@ pub(crate) fn recall_timeout_failure(limit: Duration) -> Failure {
 
 /// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
 fn recall_failure(status: Option<ExitStatus>) -> Failure {
-    failure(
+    simple_failure(
         FailureKind::Data,
         format!(
             "ワーカーを作り直した後に #[CasesFrom] の関数を呼び直している間に、php ワーカーが終わりました({})",

@@ -27,6 +27,7 @@ use ptest_core::problem::{
 };
 
 use crate::coverage::unavailable_in_fatal;
+use crate::failure::{load_failure, simple_failure};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{
@@ -1380,25 +1381,6 @@ fn connected_now(shared: &Shared<'_>, before: Option<i64>, worker: &mut Worker) 
 }
 
 /// 読み込みの失敗を、テストの失敗の形にする(`ptest run` と同じ)。
-fn load_failure(paths: &Paths, mut failure: Failure, fatal: bool) -> Failure {
-    let mut message = "テストファイルの読み込みに失敗しました: "
-        .as_bytes()
-        .to_vec();
-    message.append(&mut paths.relative_in(&failure.message));
-    if fatal && let Some(place) = failure.place.take() {
-        message.extend_from_slice(
-            format!(
-                " ({}:{})",
-                path_text(&paths.display(&place.file)),
-                place.line
-            )
-            .as_bytes(),
-        );
-    }
-    failure.message = message;
-    failure
-}
-
 /// 指示を送り、返事を1つ受け取る。通知は読み飛ばす。
 fn exchange(worker: &mut Worker, command: &Command) -> Result<Reply, WorkerError> {
     worker.send(command)?;
@@ -2743,18 +2725,6 @@ fn read_unit(
             executed.truncate(at);
             Ok((UnitEnd::Failed { at }, executed))
         }
-    }
-}
-
-fn simple_failure(kind: FailureKind, message: String) -> Failure {
-    Failure {
-        kind,
-        message: message.into_bytes(),
-        place: None,
-        expected: None,
-        actual: None,
-        differences: None,
-        trace: None,
     }
 }
 
