@@ -1,18 +1,18 @@
 //! 見張るファイル: 設定の `affected_watch` の書き方の照合。
 
 /// `affected_watch` に書いたパス `pattern` が、プロジェクトのルートからの相対パス `path`(`/` 区切り)の
-/// ファイルに当たるか。
+/// ファイルに当たるか。リンクと `..` を解決しない、字句の上での照合。
 ///
 /// ワイルドカード(`*`、`?`)を含まないパスは、そのファイルか、そのディレクトリの下の全てのファイルに当たる。
 /// `*` は `/` を含まない0文字以上、`?` は `/` 以外の1文字、部分全体の `**` は0個以上の部分に当たる。それ以外の
-/// 文字(`[`、`]`、`!` を含む)は、その文字そのものに当たる。`.` と `..` の部分は、字句の上で取り除く。
+/// 文字(`[`、`]`、`!` を含む)は、その文字そのものに当たる。
 pub fn matches(pattern: &str, path: &str) -> bool {
-    let parts = normalize(pattern);
+    let (fixed, rest) = split(pattern);
     let path: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if !has_wildcard(pattern) {
-        return path.len() >= parts.len() && path[..parts.len()] == parts[..];
+    if path.len() < fixed.len() || path[..fixed.len()] != fixed[..] {
+        return false;
     }
-    parts_match(&parts, &path)
+    !has_wildcard(pattern) || below_matches(&rest, &path[fixed.len()..])
 }
 
 /// `pattern` にワイルドカードがあるか。
@@ -20,19 +20,23 @@ pub fn has_wildcard(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
-/// `/` で区切った部分。空の部分と `.` を除き、`..` はその前の部分と打ち消す(前が無ければ残す)。
-pub fn normalize(pattern: &str) -> Vec<&str> {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in pattern.split('/') {
-        match part {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|last| *last != "..") => {
-                parts.pop();
-            }
-            _ => parts.push(part),
-        }
-    }
-    parts
+/// `/` で区切った部分(空の部分と `.` を除く)を、ワイルドカードを含まない先頭の部分と、残りに分ける。
+/// 先頭の部分は、ルートにつないで、`..` を OS と同じ規則で解決するためのもの(字句の上で打ち消さない)。
+pub fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
+    let parts: Vec<&str> = pattern
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let fixed = parts.iter().take_while(|part| !has_wildcard(part)).count();
+    let rest = parts[fixed..].to_vec();
+    let mut fixed_parts = parts;
+    fixed_parts.truncate(fixed);
+    (fixed_parts, rest)
+}
+
+/// [`split`] の残りの部分 `rest` が、先頭の部分が指すディレクトリからの相対パスの部分 `below` に当たるか。
+pub fn below_matches(rest: &[&str], below: &[&str]) -> bool {
+    parts_match(rest, below)
 }
 
 /// 部分の並びの照合。`**` の部分は0個以上の部分に当たる。
@@ -123,7 +127,7 @@ mod tests {
     fn directory_without_wildcards_matches_every_file_below_it() {
         assert!(matches("config", "config/a.php"));
         assert!(matches("config/", "config/x/y/z.json"));
-        assert!(matches("./config/../config", "config/x.json"));
+        assert!(matches("./config/", "config/x.json"));
         assert!(matches("config/a.php", "config/a.php"));
     }
 

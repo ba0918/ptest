@@ -12,7 +12,7 @@ use super::shape::{FunctionShape, Shape};
 use super::watch;
 use crate::config::{CONFIG_FILE, Config};
 use crate::discovery::collect::Facts;
-use crate::discovery::files::display_path;
+use crate::discovery::files::{display_path, resolve};
 use crate::discovery::{Discovery, FileContent};
 use crate::xxh64::xxh64;
 
@@ -272,33 +272,29 @@ fn watched(
     // テストファイルは、別名(リンク)や `..` を含むパスで見つけても除く
     files.retain(|file| !fs::canonicalize(file).is_ok_and(|real| test_files.contains(&real)));
     for pattern in &config.affected_watch {
-        let parts = watch::normalize(pattern);
+        let (fixed, rest) = watch::split(pattern);
+        // ワイルドカードを含まない部分は、ルートにつないで `..` を OS と同じ規則で解決する(リンクをたどって
+        // から親へ移る)
+        let top = resolve(&fixed.iter().fold(root.to_path_buf(), |p, part| p.join(part)));
         if !watch::has_wildcard(pattern) {
-            let target = parts
-                .iter()
-                .fold(root.to_path_buf(), |p, part| p.join(part));
-            if target.is_file() {
-                files.push(target);
+            if top.is_file() {
+                files.push(top);
             } else {
-                all_files(&target, &mut files);
+                all_files(&top, &mut files);
             }
             continue;
         }
-        let fixed: Vec<&str> = parts
-            .iter()
-            .take_while(|part| !watch::has_wildcard(part))
-            .copied()
-            .collect();
-        let top = fixed
-            .iter()
-            .fold(root.to_path_buf(), |p, part| p.join(part));
         let mut below = Vec::new();
         all_files(&top, &mut below);
         files.extend(below.into_iter().filter(|file| {
-            let stored = stored_path(root, &display_path(root, file));
-            stored
-                .to_str()
-                .is_some_and(|text| watch::matches(pattern, text))
+            let Ok(relative) = file.strip_prefix(&top) else {
+                return false;
+            };
+            let parts: Option<Vec<&str>> = relative
+                .components()
+                .map(|component| component.as_os_str().to_str())
+                .collect();
+            parts.is_some_and(|parts| watch::below_matches(&rest, &parts))
         }));
     }
     files
