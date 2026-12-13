@@ -40,17 +40,19 @@ fn parts_match(pattern: &[&str], path: &[&str]) -> bool {
         None => path.is_empty(),
         Some((&"**", rest)) => (0..=path.len()).any(|skip| parts_match(rest, &path[skip..])),
         Some((first, rest)) => path.split_first().is_some_and(|(name, below)| {
-            part_matches(first.as_bytes(), name.as_bytes()) && parts_match(rest, below)
+            let pattern: Vec<char> = first.chars().collect();
+            let name: Vec<char> = name.chars().collect();
+            part_matches(&pattern, &name) && parts_match(rest, below)
         }),
     }
 }
 
-/// 部分1つの照合(`/` は含まない)。
-fn part_matches(pattern: &[u8], name: &[u8]) -> bool {
+/// 部分1つの照合(`/` は含まない)。文字の単位で比べる(`?` は、バイトでなく1文字に当たる)。
+fn part_matches(pattern: &[char], name: &[char]) -> bool {
     match pattern.split_first() {
         None => name.is_empty(),
-        Some((b'*', rest)) => (0..=name.len()).any(|skip| part_matches(rest, &name[skip..])),
-        Some((b'?', rest)) => name
+        Some(('*', rest)) => (0..=name.len()).any(|skip| part_matches(rest, &name[skip..])),
+        Some(('?', rest)) => name
             .split_first()
             .is_some_and(|(_, after)| part_matches(rest, after)),
         Some((c, rest)) => name
@@ -85,6 +87,8 @@ mod tests {
         assert!(matches("config/?.php", "config/a.php"));
         assert!(!matches("config/?.php", "config/ab.php"));
         assert!(!matches("config?a.php", "config/a.php"));
+        assert!(matches("config/?.txt", "config/あ.txt"));
+        assert!(!matches("config/??.txt", "config/あ.txt"));
     }
 
     #[test]
