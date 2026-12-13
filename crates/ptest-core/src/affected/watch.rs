@@ -35,30 +35,58 @@ pub fn normalize(pattern: &str) -> Vec<&str> {
     parts
 }
 
+/// 部分の並びの照合。`**` の部分は0個以上の部分に当たる。
 fn parts_match(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| parts_match(rest, &path[skip..])),
-        Some((first, rest)) => path.split_first().is_some_and(|(name, below)| {
-            let pattern: Vec<char> = first.chars().collect();
-            let name: Vec<char> = name.chars().collect();
-            part_matches(&pattern, &name) && parts_match(rest, below)
-        }),
-    }
+    let pattern: Vec<Vec<char>> = pattern.iter().map(|part| part.chars().collect()).collect();
+    let path: Vec<Vec<char>> = path.iter().map(|part| part.chars().collect()).collect();
+    let double = ['*', '*'];
+    star_match(
+        &pattern,
+        &path,
+        |part| part[..] == double,
+        |part, name| part_matches(part, name),
+    )
 }
 
 /// 部分1つの照合(`/` は含まない)。文字の単位で比べる(`?` は、バイトでなく1文字に当たる)。
 fn part_matches(pattern: &[char], name: &[char]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some(('*', rest)) => (0..=name.len()).any(|skip| part_matches(rest, &name[skip..])),
-        Some(('?', rest)) => name
-            .split_first()
-            .is_some_and(|(_, after)| part_matches(rest, after)),
-        Some((c, rest)) => name
-            .split_first()
-            .is_some_and(|(n, after)| n == c && part_matches(rest, after)),
+    star_match(
+        pattern,
+        name,
+        |c| *c == '*',
+        |c, n| *c == '?' || c == n,
+    )
+}
+
+/// `pattern` が `items` の全体に当たるか。`is_star` の要素は0個以上の要素に、それ以外は `one` が当たると
+/// いう1個の要素に当たる。最後に見た星の位置からだけやり直すので、星が多くても長さの積の手間で終わる
+/// (星は0個以上の何にでも当たるので、前の星でやり直しても当たる範囲は広がらない)。
+fn star_match<P, I>(
+    pattern: &[P],
+    items: &[I],
+    is_star: impl Fn(&P) -> bool,
+    one: impl Fn(&P, &I) -> bool,
+) -> bool {
+    let (mut p, mut i) = (0, 0);
+    // 最後に見た星の次の位置と、その星に当て始めた要素の位置
+    let mut retry: Option<(usize, usize)> = None;
+    while i < items.len() {
+        if p < pattern.len() && is_star(&pattern[p]) {
+            p += 1;
+            retry = Some((p, i));
+        } else if p < pattern.len() && one(&pattern[p], &items[i]) {
+            p += 1;
+            i += 1;
+        } else if let Some((after, from)) = retry {
+            // 星に1つ多く当てて、やり直す
+            p = after;
+            i = from + 1;
+            retry = Some((after, from + 1));
+        } else {
+            return false;
+        }
     }
+    pattern[p..].iter().all(is_star)
 }
 
 #[cfg(test)]
