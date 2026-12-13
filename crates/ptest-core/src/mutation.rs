@@ -2,6 +2,8 @@
 //!
 //! mutant を作る演算子と mutant の行は、通過記録の計装([`crate::instrument`])と同じ歩き方で決める。
 
+use std::borrow::Cow;
+
 use php_ast::ast::BinaryOp;
 use php_lexer::{Lexer, TokenKind};
 
@@ -105,14 +107,11 @@ fn binding(op: BinaryOp) -> (u8, u8) {
     }
 }
 
-/// 置き換え後の演算子 `replacement` の被演算子のテキスト。元の木で被演算子だった式が、置き換えた式を php として
-/// 読んだときに隣の演算子に取られるなら、括弧で包む。`top` は、その被演算子が括弧の無い二項演算子の式なら、その
-/// 一番外側の演算子。
-fn operand_text(text: &str, top: Option<BinaryOp>, replacement: BinaryOp, left: bool) -> String {
-    if taken(top, replacement, left) {
-        format!("({text})")
+fn operand_text(text: &str, wrap: bool) -> Cow<'_, str> {
+    if wrap {
+        Cow::Owned(format!("({text})"))
     } else {
-        text.to_owned()
+        Cow::Borrowed(text)
     }
 }
 
@@ -256,33 +255,33 @@ pub(crate) struct Found {
 }
 
 /// 解析したテキスト `text` の `start..end` の、空白とコメントを除いたトークンの範囲(バイト)。
-fn token_spans(text: &str, start: u32, end: u32) -> Vec<(usize, usize)> {
+fn token_spans(text: &str, start: u32, end: u32) -> impl Iterator<Item = (usize, usize)> {
     let mut lexer = Lexer::new_at(text, start as usize);
-    let mut out = Vec::new();
-    loop {
-        let token = lexer.next_token();
-        if token.kind == TokenKind::Eof || token.span.start >= end {
-            break;
+    std::iter::from_fn(move || {
+        loop {
+            let token = lexer.next_token();
+            if token.kind == TokenKind::Eof || token.span.start >= end {
+                return None;
+            }
+            if matches!(
+                token.kind,
+                TokenKind::LineComment
+                    | TokenKind::HashComment
+                    | TokenKind::BlockComment
+                    | TokenKind::DocComment
+            ) {
+                continue;
+            }
+            return Some((token.span.start as usize, token.span.end.min(end) as usize));
         }
-        if matches!(
-            token.kind,
-            TokenKind::LineComment
-                | TokenKind::HashComment
-                | TokenKind::BlockComment
-                | TokenKind::DocComment
-        ) {
-            continue;
-        }
-        out.push((token.span.start as usize, token.span.end.min(end) as usize));
-    }
-    out
+    })
 }
 
 /// 元のソース `source` の `start..end` の、空白とコメントを除いたトークンのハッシュ。トークンの区切りは解析した
 /// テキスト `text` で決め、中身は元のバイトで比べる(UTF-8 として正しくないバイトの違いも、別のハッシュになる)。
 fn hash_of(source: &[u8], text: &str, start: u32, end: u32) -> String {
     let mut joined = Vec::new();
-    for (index, (from, to)) in token_spans(text, start, end).into_iter().enumerate() {
+    for (index, (from, to)) in token_spans(text, start, end).enumerate() {
         if index > 0 {
             joined.push(0x1f);
         }
@@ -300,9 +299,8 @@ fn squeeze(text: &str) -> String {
 fn shorten(left: &str, operator: &str, right: &str) -> String {
     const LIMIT: usize = 200;
     const SIDE: usize = 80;
-    let whole = format!("{left} {operator} {right}");
-    if whole.len() <= LIMIT {
-        return whole;
+    if left.len() + operator.len() + right.len() + 2 <= LIMIT {
+        return format!("{left} {operator} {right}");
     }
     let left = if left.len() > SIDE {
         let mut cut = left.len() - SIDE;
@@ -356,7 +354,6 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
             continue;
         };
         let operator_span = token_spans(&text, site.left.1, site.right.0)
-            .into_iter()
             .find(|&(from, to)| !text[from..to].trim().is_empty() && &text[from..to] != ")")
             .unwrap_or((site.left.1 as usize, site.left.1 as usize));
         let operator = text[operator_span.0..operator_span.1].to_owned();
@@ -366,6 +363,8 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
         let right = squeeze(&text[site.right.0 as usize..site.right.1 as usize]);
         for &replacement_op in replaced.iter() {
             let replacement = symbol(replacement_op);
+            let wrap_left = taken(site.left_top, replacement_op, true);
+            let wrap_right = taken(site.right_top, replacement_op, false);
             let base = format!(
                 "{path}{SEPARATOR}{function}{SEPARATOR}{operator}>{replacement}{SEPARATOR}{code}"
             );
@@ -384,19 +383,18 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                 unit: site.unit,
                 original: shorten(&left, &operator, &right),
                 replacement: shorten(
-                    &operand_text(&left, site.left_top, replacement_op, true),
+                    &operand_text(&left, wrap_left),
                     replacement,
-                    &operand_text(&right, site.right_top, replacement_op, false),
+                    &operand_text(&right, wrap_right),
                 ),
                 place: Place {
                     operator: (operator_span.0 as u32, operator_span.1 as u32),
                     wrapped: [
-                        (site.left, site.left_top, true),
-                        (site.right, site.right_top, false),
+                        wrap_left.then_some(site.left),
+                        wrap_right.then_some(site.right),
                     ]
                     .into_iter()
-                    .filter(|&(_, top, left)| taken(top, replacement_op, left))
-                    .map(|(span, _, _)| span)
+                    .flatten()
                     .collect(),
                 },
             });
