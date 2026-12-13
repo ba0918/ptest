@@ -407,3 +407,24 @@ fn a_class_declared_in_a_deleted_test_file_selects_the_test_files_naming_it() {
 
     project.affected().assert_selected(&["T\\Names\\names"]);
 }
+
+#[test]
+fn a_constant_defined_with_named_arguments_in_another_order_selects_the_tests_naming_it() {
+    let project = Project::new();
+    project
+        .file(
+            "src/price.php",
+            "<?php\ndefine(value: 1, constant_name: 'PRICE');\n",
+        )
+        .file("src/twice.php", TWICE)
+        .tests(
+            "Price",
+            "#[Test] function price(): void { require_once __DIR__ . '/../src/price.php'; assert_true(\\PRICE > 0); }\n",
+        )
+        .tests("Other", USES_TWICE);
+    project.coverage();
+
+    project.edit("src/price.php", "value: 1", "value: 2");
+
+    project.affected().assert_selected(&["T\\Price\\price"]);
+}
