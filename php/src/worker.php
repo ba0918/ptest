@@ -66,16 +66,7 @@ final class Channel
         $this->leaveIfForked();
         if (($message['hits'] ?? null) !== true) {
             $body = serialize($message);
-            $frame = pack('N', strlen($body)) . $body;
-            $written = 0;
-            while ($written < strlen($frame)) {
-                $count = @fwrite($this->socket, substr($frame, $written));
-                if ($count === false || $count === 0) {
-                    // 本体が接続を閉じた。続けても結果を受け取る相手がいない
-                    exit(70);
-                }
-                $written += $count;
-            }
+            $this->write(pack('N', strlen($body)) . $body);
             return;
         }
         // `hits` が true なら、通過記録を serialize() に含めず、長さの最上位のビットを立てて、内容の後ろに
