@@ -412,7 +412,14 @@ impl Worker {
                 .lock()
                 .splitter
                 .skip(result.outputs.unwrap_or(1).saturating_sub(1));
-            result.output = self.process.stdout.result_output().unwrap_or_default();
+            result.output = match self.process.stdout.result_output() {
+                Some(output) => output,
+                None => {
+                    // 届かなかった出力が後のテストの出力と取り違えられないよう、ワーカーを作り直す
+                    self.incomplete = true;
+                    Vec::new()
+                }
+            };
             self.counterexample_output = Some(result.output.clone());
         }
         if let Reply::Result(result) = &mut reply {
