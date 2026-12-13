@@ -380,7 +380,7 @@ pub fn run(
                 ));
             }
         }
-        let seeds = save_seeds(options, saved_seeds, &state.pbt_results);
+        let seeds = save_seeds(options, &state.pbt_results);
         let workers = ran?;
         saved?;
         seeds?;
@@ -452,12 +452,10 @@ fn initial_count(test: &RunTest) -> usize {
 }
 
 /// 失敗した PBT のテストの seed を保存し、全ての試行が成功したテストと、テストのディレクトリから無くなった
-/// テストの seed を消す。実行を中止するときも、それまでに結果が出たテストの分を反映する。
-fn save_seeds(
-    options: &RunOptions<'_>,
-    mut seeds: Seeds,
-    results: &[(String, u64, bool)],
-) -> Result<(), Problem> {
+/// テストの seed を消す。実行を中止するときも、それまでに結果が出たテストの分を反映する。保存した seed は
+/// 読み直してから、この実行の分だけを変える(同じプロジェクトで同時に動いた実行が保存した seed を消さない)。
+fn save_seeds(options: &RunOptions<'_>, results: &[(String, u64, bool)]) -> Result<(), Problem> {
+    let mut seeds = Seeds::load(options.root);
     seeds.update(
         results
             .iter()
