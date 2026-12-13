@@ -1144,3 +1144,78 @@ fn an_isolated_pbt_test_runs_every_trial_and_candidate_in_one_new_process() {
     assert!(!lines_of(&project, "shrinking").is_empty());
     assert_ne!(lines_of(&project, "plain"), vec![pids[0].clone()]);
 }
+
+#[test]
+fn the_first_example_of_the_spec_passes() {
+    let project = pbt_project(
+        "function cart_total(int $qty, array $prices): int { $sum = 0; foreach ($prices as $price) { $sum += $price * $qty; } return $sum; }\n\
+         #[Test]\n\
+         #[Runs(500)]\n\
+         function total_is_sum_of_lines(Draw $d): void\n\
+         {\n\
+             $qty    = $d->int(1, 10, label: 'qty');\n\
+             $prices = $d->list(fn () => $d->int(0, 1000), maxLength: 5);\n\
+             $d->assume($prices !== []);\n\
+             assert_eq(array_sum($prices) * $qty, cart_total($qty, $prices));\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+}
+
+/// 仕様の2つ目の例の `tree()`。
+const TREE: &str = "function tree(Draw $d, int $depth): array\n\
+     {\n\
+         if ($depth === 0 || !$d->bool()) {\n\
+             return [];\n\
+         }\n\
+         return [tree($d, $depth - 1), tree($d, $depth - 1)];\n\
+     }\n\
+     function depth(array $tree): int { return $tree === [] ? 0 : 1 + max(array_map('T\\\\depth', $tree)); }\n";
+
+#[test]
+fn the_shapes_of_the_second_example_of_the_spec_are_written_with_plain_code() {
+    let project = pbt_project(&format!(
+        "{TREE}\
+         final class Money {{ public function __construct(public readonly int $amount) {{}} }}\n\
+         #[Test] function shapes(Draw $d): void {{\n\
+           $pair = [$d->int(0, 9), $d->string()];\n\
+           assert_true(is_int($pair[0]) && $pair[0] <= 9 && is_string($pair[1]));\n\
+           $item = ['name' => $d->string(), 'qty' => $d->int(1, 5)];\n\
+           assert_eq(['name', 'qty'], array_keys($item));\n\
+           $price = new Money($d->int(0, 10000));\n\
+           assert_true($price->amount >= 0 && $price->amount <= 10000);\n\
+           $qty = $d->int(1, 9);\n\
+           $discount = $qty >= 5 ? $d->int(0, 10) : 0;\n\
+           assert_true($qty >= 5 || $discount === 0);\n\
+           $value = $d->choice([fn () => $d->int(0, 3), fn () => $d->ascii(1, 2)])();\n\
+           assert_true(is_int($value) || strlen($value) >= 1);\n\
+           assert_true(depth(tree($d, 3)) <= 3);\n\
+         }}\n"
+    ));
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+}
+
+#[test]
+fn a_property_about_trees_shrinks_to_a_tree_of_depth_two() {
+    let project = pbt_project(&format!(
+        "{TREE}\
+         #[Test] function shallow(Draw $d): void {{\n\
+           $tree = tree($d, 4);\n\
+           echo json_encode($tree);\n\
+           assert_true(depth($tree) < 2);\n\
+         }}\n"
+    ));
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let line = test_line(&lines, "T\\shallow");
+    assert_eq!(kinds(line), vec!["assertion"], "{line}");
+    // 最小反例での実行が出力した木。深さ 2 の木で一番小さいもの
+    assert_eq!(line["output"], "[[[],[]],[]]", "{line}");
+}
