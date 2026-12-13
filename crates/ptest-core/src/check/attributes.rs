@@ -8,12 +8,13 @@ use crate::discovery::collect::{AttributeFact, Facts, FunctionFact, Placement, T
 use crate::problem::{Location, Problem, ProblemKind};
 
 /// `#[Test]` の付いた関数にだけ付けられる属性。
-const MODIFIERS: [AttrKind; 5] = [
+const MODIFIERS: [AttrKind; 6] = [
     AttrKind::Cases,
     AttrKind::CasesFrom,
     AttrKind::Throws,
     AttrKind::Skip,
     AttrKind::Isolated,
+    AttrKind::Runs,
 ];
 
 /// 1つのファイルの属性の誤りを全て返す。
@@ -78,7 +79,8 @@ fn check_attribute(found: &mut Found<'_>, attribute: &AttributeFact) {
         | AttrKind::CasesFrom
         | AttrKind::Throws
         | AttrKind::Skip
-        | AttrKind::Isolated => format!(
+        | AttrKind::Isolated
+        | AttrKind::Runs => format!(
             "#[{name}] は #[Test] の付いた関数にだけ付けられます({what}には付けられません)。#[Test] の関数に付けてください。"
         ),
     };
@@ -205,13 +207,66 @@ fn check_test(
             found.add(&[cases.line], message);
         }
     }
-    if function.params > 0 && cases.is_none() && cases_from.is_none() {
+    check_pbt(found, function, attributes);
+    let draw_with_others = function.params > 1 && function.mentions_draw;
+    if function.params > 0
+        && cases.is_none()
+        && cases_from.is_none()
+        && !function.draws
+        && !draw_with_others
+    {
         found.add(
             &[test.line],
             format!(
                 "テスト関数 {} は引数を取りますが、#[Cases] も #[CasesFrom] もありません。組を渡すか、引数を削除してください。",
                 function.qualified_name
             ),
+        );
+    }
+}
+
+/// PBT のテスト(`Ptest\Draw` を受け取るテスト関数)と `#[Runs]` の誤り。
+fn check_pbt(found: &mut Found<'_>, function: &FunctionFact, attributes: &[&AttributeFact]) {
+    let first = |kind: AttrKind| attributes.iter().copied().find(|a| a.kind == kind);
+    let name = &function.qualified_name;
+    if function.draws {
+        for kind in [AttrKind::Cases, AttrKind::CasesFrom] {
+            if let Some(attribute) = first(kind) {
+                found.add(
+                    &[attribute.line],
+                    format!(
+                        "PBT のテスト {name} に #[{}] が付いています。PBT のテストは値を Draw から取るので、組は渡せません。#[{}] を削除するか、Draw の引数を削除してください。",
+                        kind.name(),
+                        kind.name()
+                    ),
+                );
+            }
+        }
+    } else if function.params > 1 && function.mentions_draw {
+        found.add(
+            &[function.line],
+            format!(
+                "テスト関数 {name} は、Ptest\\Draw の他にも引数を取ります。PBT のテストの引数は Draw $d の1つだけにし、他の値は Draw から取ってください。"
+            ),
+        );
+    }
+    let Some(runs) = first(AttrKind::Runs) else {
+        return;
+    };
+    if !function.draws {
+        found.add(
+            &[runs.line],
+            format!(
+                "#[Runs] は PBT のテスト(Ptest\\Draw の引数1つを受け取るテスト関数)にだけ付けられます。{name} に #[Runs] は効かないので、削除してください。"
+            ),
+        );
+    }
+    if let Ok(AttrArgs::Runs(count)) = &runs.args
+        && *count < 1
+    {
+        found.add(
+            &[runs.line],
+            format!("#[Runs] の数が {count} です。試行の数は 1 以上の整数で書いてください。"),
         );
     }
 }
@@ -298,6 +353,7 @@ fn arg_error_text(kind: AttrKind, error: ArgError) -> String {
             AttrKind::BeforeEach | AttrKind::Isolated => {
                 format!("#[{}] は引数を取りません", kind.name())
             }
+            AttrKind::Runs => "#[Runs] には、試行の数を1つ渡してください".to_owned(),
         },
         ArgError::NotString => {
             "表示名、理由、関数名は、文字列をそのまま書いてください(定数や式は使えません)"
@@ -317,6 +373,9 @@ fn arg_error_text(kind: AttrKind, error: ArgError) -> String {
         ArgError::CaseSpread => "組の中に、展開や参照は使えません".to_owned(),
         ArgError::NotUtf8 => {
             "表示名、理由、関数名、組のキーは、エスケープを解釈した後の値も UTF-8 として正しい文字列で書いてください".to_owned()
+        }
+        ArgError::NotInteger => {
+            "#[Runs] の引数は、整数をそのまま書いてください(定数、式、文字列は使えません)".to_owned()
         }
         ArgError::CaseElementKey => {
             "組の要素にキーは書けません。キーを付けずに、引数の順に並べてください".to_owned()

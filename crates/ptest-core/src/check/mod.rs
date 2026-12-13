@@ -120,6 +120,15 @@ pub struct RunTest {
     /// `#[Isolated]` の属性の行。
     pub isolated: Option<u32>,
     pub cases: RunCases,
+    /// PBT のテストなら、その試行の数の指定。
+    pub property: Option<Property>,
+}
+
+/// PBT のテストの、試行の数の指定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Property {
+    /// `#[Runs]` の数。無ければ `None`(設定の `pbt_runs` を使う)。
+    pub runs: Option<u64>,
 }
 
 /// テスト関数の組。
@@ -189,6 +198,9 @@ fn run_test(test: TestInfo, filter: Option<&str>) -> Option<RunTest> {
         skip_reason: test.skip_reason,
         isolated: test.isolated,
         cases,
+        property: test.pbt.then(|| Property {
+            runs: test.runs.and_then(|n| u64::try_from(n).ok()),
+        }),
     })
 }
 

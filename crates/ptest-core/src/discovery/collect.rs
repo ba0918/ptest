@@ -4,7 +4,8 @@ use std::ops::ControlFlow;
 
 use php_ast::ast::{
     Attribute, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
-    FunctionDecl, Ident, Name, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, UseKind,
+    FunctionDecl, Ident, Name, NamespaceBody, Param, PropertyHook, Stmt, StmtKind, TypeHint,
+    TypeHintKind, UseKind,
 };
 use php_ast::resolve::{NameContext, NameResolver, ResolvedName};
 use php_ast::visitor::{
@@ -62,6 +63,11 @@ pub struct FunctionFact {
     pub required_params: usize,
     /// 可変長の引数があるか。
     pub variadic: bool,
+    /// PBT のテストの引数の形か: 引数が1つで、その型が `Ptest\Draw` に解決され、null を許さず、既定値が
+    /// 無く、可変長でも参照渡しでもない。
+    pub draws: bool,
+    /// どれかの引数の型に、`Ptest\Draw` が現れるか(null 許容、合併型、交差型の中を含む)。
+    pub mentions_draw: bool,
 }
 
 /// クラスに類する宣言の種類。この4つは互いに同じ名前を持てない。
@@ -171,6 +177,10 @@ pub struct TestInfo {
     pub cases: Option<Vec<String>>,
     /// `#[CasesFrom]` の関数名(書かれたまま)。
     pub cases_from: Option<String>,
+    /// PBT のテスト(`Ptest\Draw` を受け取るテスト関数)か。
+    pub pbt: bool,
+    /// `#[Runs]` の数。
+    pub runs: Option<i64>,
 }
 
 pub(crate) fn parser_version(syntax: SyntaxVersion) -> PhpVersion {
@@ -361,6 +371,8 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                 throws: None,
                 cases: None,
                 cases_from: None,
+                pbt: function.draws,
+                runs: None,
             };
             for attribute in attrs {
                 if attribute.kind == AttrKind::Isolated {
@@ -380,6 +392,7 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                     AttrArgs::Throws(class) => info.throws = Some(class.clone()),
                     AttrArgs::CasesFrom(function) => info.cases_from = Some(function.clone()),
                     AttrArgs::Cases(cases) => info.cases = Some(case_labels(cases)),
+                    AttrArgs::Runs(count) => info.runs = Some(*count),
                     AttrArgs::Empty => {}
                 }
             }
@@ -563,6 +576,19 @@ impl Collector<'_> {
             .map_or(0, |last| last + 1);
         let line = self.keyword_line(stmt, function.name, TokenKind::Function);
         self.declare(NameKind::Function, "関数", &name, stmt.span.start, line);
+        let is_draw = |hint: &TypeHint<'_, '_>| self.is_draw(hint);
+        let draws = function.params.len() == 1
+            && function.params.iter().all(|param| {
+                param.default.is_none()
+                    && !param.variadic
+                    && !param.by_ref
+                    && param.type_hint.as_ref().is_some_and(is_draw)
+            });
+        let mentions_draw = function
+            .params
+            .iter()
+            .filter_map(|p| p.type_hint.as_ref())
+            .any(|hint| self.mentions_draw(hint));
         let fact = FunctionFact {
             qualified_name: self.qualified(&name),
             name,
@@ -571,9 +597,34 @@ impl Collector<'_> {
             params: function.params.len(),
             required_params,
             variadic: function.params.iter().any(|p| p.variadic),
+            draws,
+            mentions_draw,
         };
         self.facts.functions.push(fact);
         self.facts.functions.len() - 1
+    }
+
+    /// 型が、ちょうど `Ptest\Draw` か(null 許容、合併型、交差型でない)。
+    fn is_draw(&self, hint: &TypeHint<'_, '_>) -> bool {
+        match &hint.kind {
+            TypeHintKind::Named(name) => matches!(
+                self.resolver.resolve_name(name, NameContext::Class),
+                ResolvedName::Fqn(class) if class.eq_ignore_ascii_case("Ptest\\Draw")
+            ),
+            _ => false,
+        }
+    }
+
+    /// 型のどこかに `Ptest\Draw` が現れるか。
+    fn mentions_draw(&self, hint: &TypeHint<'_, '_>) -> bool {
+        match &hint.kind {
+            TypeHintKind::Named(_) => self.is_draw(hint),
+            TypeHintKind::Nullable(inner) => self.mentions_draw(inner),
+            TypeHintKind::Union(types) | TypeHintKind::Intersection(types) => {
+                types.iter().any(|t| self.mentions_draw(t))
+            }
+            _ => false,
+        }
     }
 
     fn record_class_like(&mut self, kind: ClassLikeKind, stmt: &Stmt<'_, '_>, ident: Ident<'_>) {

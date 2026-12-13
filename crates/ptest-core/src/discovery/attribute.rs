@@ -15,10 +15,11 @@ pub enum AttrKind {
     Throws,
     Skip,
     Isolated,
+    Runs,
 }
 
 impl AttrKind {
-    pub const ALL: [AttrKind; 7] = [
+    pub const ALL: [AttrKind; 8] = [
         AttrKind::Test,
         AttrKind::BeforeEach,
         AttrKind::Cases,
@@ -26,6 +27,7 @@ impl AttrKind {
         AttrKind::Throws,
         AttrKind::Skip,
         AttrKind::Isolated,
+        AttrKind::Runs,
     ];
 
     /// 属性のクラス名(名前空間を除く)。
@@ -38,6 +40,7 @@ impl AttrKind {
             AttrKind::Throws => "Throws",
             AttrKind::Skip => "Skip",
             AttrKind::Isolated => "Isolated",
+            AttrKind::Runs => "Runs",
         }
     }
 
@@ -80,6 +83,8 @@ pub enum AttrArgs {
     Throws(String),
     /// `#[Skip('理由')]` の理由。書かれていなければ `None`。
     Skip(Option<String>),
+    /// `#[Runs(数)]` の数。1 未満の数も、そのまま持つ(誤りは検査で判定する)。
+    Runs(i64),
 }
 
 /// `#[Cases]` の組のキー。
@@ -128,6 +133,8 @@ pub enum ArgError {
     CaseElementKey,
     /// 文字列の値が、エスケープを解釈した後に UTF-8 として正しくない。
     NotUtf8,
+    /// `#[Runs]` の引数が、そのまま書いた整数でない。
+    NotInteger,
 }
 
 /// そのまま書いた文字列(式や埋め込みを含まないもの)の、エスケープを解釈した後の値。文字列で
@@ -188,6 +195,24 @@ pub fn read_args(
             [cases] => read_cases(cases).map(AttrArgs::Cases),
             _ => Err(ArgError::Count),
         },
+        AttrKind::Runs => match values.as_slice() {
+            [count] => integer(count).map(AttrArgs::Runs),
+            _ => Err(ArgError::Count),
+        },
+    }
+}
+
+/// そのまま書いた整数(単項の `-` を付けたものを含む)。`#[Cases]` の整数のキーと同じ読み方をする。
+fn integer(expr: &Expr<'_, '_>) -> Result<i64, ArgError> {
+    match &expr.kind {
+        ExprKind::Int(value) => Ok(*value),
+        ExprKind::UnaryPrefix(prefix) if prefix.op == UnaryPrefixOp::Negate => {
+            match prefix.operand.kind {
+                ExprKind::Int(value) => Ok(value.saturating_neg()),
+                _ => Err(ArgError::NotInteger),
+            }
+        }
+        _ => Err(ArgError::NotInteger),
     }
 }
 

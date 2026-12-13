@@ -65,3 +65,12 @@ final class Skip
 final class Isolated
 {
 }
+
+/** PBT のテスト1件で試す試行の数。 */
+#[\Attribute(\Attribute::TARGET_FUNCTION)]
+final class Runs
+{
+    public function __construct(public readonly int $count)
+    {
+    }
+}

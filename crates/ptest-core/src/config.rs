@@ -32,6 +32,8 @@ pub struct Config {
     pub timeout_secs: NonZeroU64,
     pub fail_on_warning: bool,
     pub spin: Spin,
+    /// PBT のテスト1件で試す試行の数(`#[Runs]` の無いテスト)。
+    pub pbt_runs: NonZeroU64,
 }
 
 /// 返事を待つとき、眠る前に短い間だけスピン待ちするか(`spin`)。眠ったプロセスを起こすには時間が
@@ -77,10 +79,11 @@ enum Key {
     Timeout,
     FailOnWarning,
     Spin,
+    PbtRuns,
 }
 
 impl Key {
-    const ALL: [Key; 9] = [
+    const ALL: [Key; 10] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -90,6 +93,7 @@ impl Key {
         Key::Timeout,
         Key::FailOnWarning,
         Key::Spin,
+        Key::PbtRuns,
     ];
 
     fn name(self) -> &'static str {
@@ -103,6 +107,7 @@ impl Key {
             Key::Timeout => "timeout",
             Key::FailOnWarning => "fail_on_warning",
             Key::Spin => "spin",
+            Key::PbtRuns => "pbt_runs",
         }
     }
 
@@ -123,6 +128,7 @@ impl Config {
             timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
             fail_on_warning: true,
             spin: Spin::Auto,
+            pbt_runs: NonZeroU64::new(100).expect("100 は 0 でない"),
         }
     }
 }
@@ -344,6 +350,12 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
                 .and_then(NonZeroU64::new)
                 .ok_or("1 以上の整数(秒)")?;
         }
+        Key::PbtRuns => {
+            config.pbt_runs = positive_integer(value)
+                .and_then(|n| u64::try_from(n).ok())
+                .and_then(NonZeroU64::new)
+                .ok_or("1 以上の整数")?;
+        }
         Key::FailOnWarning => match value {
             DeValue::Boolean(b) => config.fail_on_warning = *b,
             _ => return Err("真偽値(true か false)"),
@@ -424,6 +436,7 @@ mod tests {
                 timeout_secs: NonZeroU64::new(60).unwrap(),
                 fail_on_warning: true,
                 spin: Spin::Auto,
+                pbt_runs: NonZeroU64::new(100).unwrap(),
             }
         );
     }

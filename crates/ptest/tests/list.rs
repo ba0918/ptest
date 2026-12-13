@@ -100,6 +100,32 @@ fn jsonl_test_line_has_the_fields_of_the_specification() {
 }
 
 #[test]
+fn pbt_test_is_one_line_with_the_fields_of_an_ordinary_test() {
+    let project = Project::new().file(
+        "tests/p.php",
+        "<?php\nnamespace P;\nuse Ptest\\{Draw, Runs, Test};\n#[Test, Runs(50)]\nfunction prop(Draw $d): void {}\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(
+        lines,
+        vec![serde_json::json!({
+            "type": "test",
+            "id": "P\\prop",
+            "name": "prop",
+            "file": "tests/p.php",
+            "line": 5,
+            "before_each": [],
+            "isolated": false,
+            "skip_reason": null,
+            "cases_from": null,
+        })]
+    );
+}
+
+#[test]
 fn cases_test_is_one_line_per_case() {
     let project = Project::new().file(
         "tests/t.php",

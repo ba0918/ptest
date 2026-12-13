@@ -8,6 +8,7 @@ mod fail_fast;
 mod handlers;
 mod isolated;
 mod load;
+mod pbt;
 mod report;
 mod restart;
 mod text;

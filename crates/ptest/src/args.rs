@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use ptest_core::problem::bytes_text;
 
 pub const USAGE: &str = "使い方:
-  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--format <text|jsonl>] [--verbose]
+  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
-  ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--format <text|jsonl>] [--verbose]
+  ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
   ptest --help";
 
@@ -19,6 +19,18 @@ pub enum Format {
     #[default]
     Text,
     Jsonl,
+}
+
+/// PBT のテストの seed の決め方(`--seed`、`--random-seed`)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeedOption {
+    /// 何も付けない。決まった既定の seed を使う。
+    #[default]
+    Default,
+    /// `--seed` の値。
+    Fixed(u64),
+    /// `--random-seed`。実行のたびに新しく選ぶ。
+    Random,
 }
 
 /// `ptest list` の引数。
@@ -42,6 +54,7 @@ pub struct RunArgs {
     pub fail_fast: bool,
     /// テスト単位のカバレッジを取るか。
     pub coverage: bool,
+    pub seed: SeedOption,
 }
 
 /// `ptest mutate` の引数。
@@ -56,6 +69,7 @@ pub struct MutateArgs {
     pub workers: Option<NonZeroUsize>,
     pub format: Format,
     pub verbose: bool,
+    pub seed: SeedOption,
 }
 
 /// 読み取ったサブコマンド。
@@ -118,6 +132,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         if options.help {
             return Ok(Command::Help);
         }
+        let seed = options.seed()?;
         Ok(Command::Run(RunArgs {
             paths: options.paths,
             filter: options.filter,
@@ -126,12 +141,14 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             verbose: options.verbose,
             fail_fast: options.fail_fast,
             coverage: options.coverage,
+            seed,
         }))
     } else if subcommand == "mutate" {
         let options = parse_options(rest, Subcommand::Mutate)?;
         if options.help {
             return Ok(Command::Help);
         }
+        let seed = options.seed()?;
         Ok(Command::Mutate(MutateArgs {
             paths: options.paths,
             ids: options.ids,
@@ -139,6 +156,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             workers: options.workers,
             format: options.format,
             verbose: options.verbose,
+            seed,
         }))
     } else if subcommand == "accept" {
         let options = parse_options(rest, Subcommand::Accept)?;
@@ -191,7 +209,31 @@ struct Options {
     ids: Vec<String>,
     reason: Option<String>,
     since: Option<String>,
+    seed: Option<u64>,
+    random_seed: bool,
     help: bool,
+}
+
+impl Options {
+    /// `--seed` と `--random-seed` から決めた seed の決め方。両方あれば誤り。
+    fn seed(&self) -> Result<SeedOption, String> {
+        match (self.seed, self.random_seed) {
+            (Some(_), true) => Err(
+                "--seed と --random-seed は一緒に指定できません。どちらか一方にしてください。"
+                    .to_owned(),
+            ),
+            (Some(seed), false) => Ok(SeedOption::Fixed(seed)),
+            (None, true) => Ok(SeedOption::Random),
+            (None, false) => Ok(SeedOption::Default),
+        }
+    }
+}
+
+/// seed の文字列(ちょうど 16 桁の 16 進。大文字も受け付ける)の値。
+fn seed_value(text: &str) -> Option<u64> {
+    (text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u64::from_str_radix(text, 16).ok())
+        .flatten()
 }
 
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
@@ -274,6 +316,17 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     })?;
                 options.workers = Some(workers);
             }
+            "--seed" if run || mutate => {
+                let value = value()?;
+                let seed = value.to_str().and_then(seed_value).ok_or_else(|| {
+                    format!(
+                        "--seed の値 {} は seed の形ではありません。失敗の出力にある 16 桁の 16 進の seed を指定してください。",
+                        text(value)
+                    )
+                })?;
+                options.seed = Some(seed);
+            }
+            "--random-seed" if run || mutate => options.random_seed = true,
             "--verbose" if run || mutate => options.verbose = true,
             "--fail-fast" if run => options.fail_fast = true,
             "--coverage" if run => options.coverage = true,
@@ -396,6 +449,7 @@ mod tests {
                 verbose: true,
                 fail_fast: false,
                 coverage: false,
+                seed: SeedOption::Default,
             }))
         );
     }
@@ -414,6 +468,7 @@ mod tests {
                 verbose: false,
                 fail_fast: false,
                 coverage: false,
+                seed: SeedOption::Default,
             }))
         );
     }
@@ -491,6 +546,7 @@ mod tests {
                 workers: NonZeroUsize::new(2),
                 format: Format::Jsonl,
                 verbose: true,
+                seed: SeedOption::Default,
             }))
         );
         assert!(parse(&args(&["mutate", "--filter", "x"])).is_err());
