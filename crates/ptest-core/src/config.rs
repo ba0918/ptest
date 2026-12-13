@@ -34,6 +34,8 @@ pub struct Config {
     pub spin: Spin,
     /// PBT のテスト1件で試す試行の数(`#[Runs]` の無いテスト)。
     pub pbt_runs: NonZeroU64,
+    /// `--affected` で、変わったら全件を実行するファイルとディレクトリ(書かれたまま。ワイルドカードを含みうる)。
+    pub affected_watch: Vec<String>,
 }
 
 /// 返事を待つとき、眠る前に短い間だけスピン待ちするか(`spin`)。眠ったプロセスを起こすには時間が
@@ -80,10 +82,11 @@ enum Key {
     FailOnWarning,
     Spin,
     PbtRuns,
+    AffectedWatch,
 }
 
 impl Key {
-    const ALL: [Key; 10] = [
+    const ALL: [Key; 11] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -94,6 +97,7 @@ impl Key {
         Key::FailOnWarning,
         Key::Spin,
         Key::PbtRuns,
+        Key::AffectedWatch,
     ];
 
     fn name(self) -> &'static str {
@@ -108,6 +112,7 @@ impl Key {
             Key::FailOnWarning => "fail_on_warning",
             Key::Spin => "spin",
             Key::PbtRuns => "pbt_runs",
+            Key::AffectedWatch => "affected_watch",
         }
     }
 
@@ -129,6 +134,7 @@ impl Config {
             fail_on_warning: true,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).expect("100 は 0 でない"),
+            affected_watch: Vec::new(),
         }
     }
 }
@@ -140,7 +146,7 @@ pub enum Purpose {
     Plain,
     /// 計装するが、テストを実行しない(`ptest accept`)。`sources` のディレクトリが要る。
     Instrument,
-    /// 計装したコードでテストを実行する(`--coverage` の実行と `ptest mutate`)。`sources` のディレクトリと、
+    /// 計装したコードでテストを実行する(`--coverage` か `--affected` の実行と `ptest mutate`)。`sources` のディレクトリと、
     /// `extension` を書いていればそのファイルが要る。
     InstrumentedRun,
 }
@@ -355,6 +361,13 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
             DeValue::Boolean(b) => config.fail_on_warning = *b,
             _ => return Err("真偽値(true か false)"),
         },
+        Key::AffectedWatch => {
+            config.affected_watch = string_array(value)
+                .ok_or("文字列の配列")?
+                .into_iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+        }
         Key::Spin => {
             config.spin = string(value)
                 .and_then(Spin::from_name)

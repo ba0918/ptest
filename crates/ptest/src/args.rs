@@ -8,7 +8,7 @@ use ptest_core::problem::bytes_text;
 use ptest_runner::property::parse_seed;
 
 pub const USAGE: &str = "使い方:
-  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
+  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
   ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <数>] [--format <text|jsonl>]
   ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
@@ -56,6 +56,8 @@ pub struct RunArgs {
     pub fail_fast: bool,
     /// テスト単位のカバレッジを取るか。
     pub coverage: bool,
+    /// 影響のあるテストだけを実行するか(`--affected`)。
+    pub affected: bool,
     pub seed: SeedOption,
 }
 
@@ -175,6 +177,12 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             return Ok(Command::Help);
         }
         let seed = options.seed()?;
+        if options.coverage && options.affected {
+            return Err(
+                "--coverage と --affected は一緒に指定できません。どちらか一方にしてください。"
+                    .to_owned(),
+            );
+        }
         Ok(Command::Run(RunArgs {
             paths: options.paths,
             filter: options.filter,
@@ -183,6 +191,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             verbose: options.verbose,
             fail_fast: options.fail_fast,
             coverage: options.coverage,
+            affected: options.affected,
             seed,
         }))
     } else if subcommand == "mutate" {
@@ -250,6 +259,7 @@ struct Options {
     verbose: bool,
     fail_fast: bool,
     coverage: bool,
+    affected: bool,
     ids: Vec<String>,
     reason: Option<String>,
     since: Option<String>,
@@ -371,6 +381,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             "--verbose" if run || mutate => options.verbose = true,
             "--fail-fast" if run => options.fail_fast = true,
             "--coverage" if run => options.coverage = true,
+            "--affected" if run => options.affected = true,
             "--help" | "-h" => options.help = true,
             _ => return Err(format!("知らないオプション {option} です。")),
         }
@@ -506,6 +517,7 @@ mod tests {
                 verbose: true,
                 fail_fast: false,
                 coverage: false,
+                affected: false,
                 seed: SeedOption::Default,
             }))
         );
@@ -525,6 +537,7 @@ mod tests {
                 verbose: false,
                 fail_fast: false,
                 coverage: false,
+                affected: false,
                 seed: SeedOption::Default,
             }))
         );
@@ -551,6 +564,16 @@ mod tests {
         };
         assert!(!run.coverage);
         assert!(parse(&args(&["list", "--coverage"])).is_err());
+    }
+
+    #[test]
+    fn affected_is_read_for_run_only_and_not_together_with_coverage() {
+        let Ok(Command::Run(run)) = parse(&args(&["run", "--affected"])) else {
+            panic!();
+        };
+        assert!(run.affected);
+        assert!(parse(&args(&["list", "--affected"])).is_err());
+        assert!(parse(&args(&["run", "--affected", "--coverage"])).is_err());
     }
 
     #[test]

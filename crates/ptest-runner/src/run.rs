@@ -208,6 +208,8 @@ pub struct RunOptions<'a> {
     pub seed_fixed: bool,
     /// テストのディレクトリの全ての PBT のテストの ID。これに無いテストの保存した seed を捨てる。
     pub pbt_tests: &'a [String],
+    /// 計装した実行で、集計に行カバレッジを出すか(`--affected` では出さない)。
+    pub coverage_summary: bool,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -458,7 +460,11 @@ pub(crate) fn execute(
         },
         workers,
         collections_skipped: state.skipping_told,
-        coverage: state.saving.as_ref().map(Saving::summary),
+        coverage: state
+            .saving
+            .as_ref()
+            .filter(|_| options.coverage_summary)
+            .map(Saving::summary),
     })
 }
 

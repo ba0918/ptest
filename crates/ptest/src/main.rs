@@ -114,7 +114,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
-        args.coverage,
+        args.coverage || args.affected,
     )?;
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(coverage);
@@ -140,6 +140,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         seed: run_seed(args.seed),
         seed_fixed: matches!(args.seed, SeedOption::Fixed(_)),
         pbt_tests: &plan.pbt_tests,
+        coverage_summary: !args.affected,
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,
