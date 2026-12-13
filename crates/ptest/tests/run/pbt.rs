@@ -1244,3 +1244,21 @@ fn the_timeout_counts_every_trial_of_the_test_together() {
     );
     assert!(line["property"]["runs"].as_u64().unwrap() > 1, "{line}");
 }
+
+#[test]
+fn only_the_first_trial_decides_that_a_test_draws_nothing() {
+    let project = pbt_project(
+        "final class Count { public static int $n = 0; }\n\
+         #[Test, Runs(5)] function t(Draw $d): void {\n\
+           if (++Count::$n === 1) { $d->bool(); }\n\
+           file_put_contents('ran', \"r\\n\", FILE_APPEND);\n\
+           if (Count::$n === 3) { $d->assume(false); }\n\
+           assert_true(true);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(lines_of(&project, "ran").len(), 6);
+}

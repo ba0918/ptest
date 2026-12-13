@@ -143,11 +143,12 @@ final class TestFunction
             }
             if ($choices->discarded) {
                 $discarded++;
-                // 値を取らずに捨てた試行は、何度行っても同じく捨てられる
-                if ($choices->draws === 0 || $discarded >= $runs * 10) {
+                // 最初の試行で値を取らずに捨てたら、何度行っても同じく捨てられる
+                $nothing = $executions === 1 && $choices->draws === 0;
+                if ($nothing || $discarded >= $runs * 10) {
                     $outcome['failures'][] = [
                         'kind' => 'data',
-                        'message' => $choices->draws === 0
+                        'message' => $nothing
                             ? '値を1つも取らずに assume() で試行を捨てました。条件に合う入力を作れません'
                             : "assume() で捨てた試行が、試行の数({$runs})の 10 倍に達しました。条件に合う入力が少なすぎます",
                     ];
@@ -156,8 +157,8 @@ final class TestFunction
                 continue;
             }
             $passed++;
-            // 値を取らないテストは、何度行っても同じ入力になる
-            if ($choices->draws === 0) {
+            // 最初の試行で値を取らなかったテストは、何度行っても同じ入力になる
+            if ($executions === 1 && $choices->draws === 0) {
                 break;
             }
         } while ($fixed !== null || $passed < $runs);
