@@ -1,4 +1,4 @@
-use crate::protocol::{CasesRequest, TestRequest};
+use crate::protocol::{CaseResult, CasesRequest, TestRequest};
 use ptest_core::problem::bytes_text;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -19,6 +19,8 @@ pub(super) struct Progress {
     last: Option<usize>,
     /// PBT のテストで、最後に始めた試行が何件目か。
     trial: Option<u64>,
+    /// PBT のテストの縮小で、最後に受け取った(今までで一番小さい)反例。
+    counterexample: Option<CaseResult>,
 }
 
 /// ワーカーが終わったときに、テスト関数をどう続けるか。
@@ -110,6 +112,7 @@ impl Progress {
             retried: false,
             last: None,
             trial: None,
+            counterexample: None,
         }
     }
 
@@ -203,6 +206,16 @@ impl Progress {
     /// PBT のテストの `run` 件目の試行を始めた。
     pub(super) fn trial(&mut self, run: u64) {
         self.trial = Some(run);
+    }
+
+    /// PBT のテストの縮小で、今までで一番小さい反例が届いた。
+    pub(super) fn counterexample(&mut self, result: CaseResult) {
+        self.counterexample = Some(result);
+    }
+
+    /// 最後に受け取った反例。取り出した後は持たない。
+    pub(super) fn take_counterexample(&mut self) -> Option<CaseResult> {
+        self.counterexample.take()
     }
 
     /// PBT のテストで、最後に始めた試行が何件目か。

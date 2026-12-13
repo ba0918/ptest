@@ -157,6 +157,8 @@ pub struct Worker {
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
     /// `read_stdout`)が続くと、接続の読み取りが待たずに戻り続け、待つ間に確かめる所を通らないため。
     check_deadline: bool,
+    /// PBT のテストの縮小で、最後に届いた反例の出力。そのテストの結果の出力にする。
+    counterexample_output: Option<Vec<u8>>,
     /// `--coverage` の実行で、wrapper かフィルタを通して読まれたファイルの知らせを受けるもの。
     reports: Option<Reports>,
 }
@@ -282,6 +284,7 @@ impl Worker {
             spin: config.spin,
             deadline: None,
             check_deadline: false,
+            counterexample_output: None,
             reports: config.coverage.as_ref().map(|c| c.reports.clone()),
         })
     }
@@ -396,26 +399,44 @@ impl Worker {
             }
         };
         let mut reply = Reply::from_value(&value).map_err(WorkerError::Protocol)?;
-        self.check_deadline = matches!(reply, Reply::Notice(_) | Reply::Trial { .. });
+        self.check_deadline = matches!(
+            reply,
+            Reply::Notice(_) | Reply::Trial { .. } | Reply::Counterexample(_)
+        );
         if let Reply::Trial { outputs, .. } = reply {
             self.process.stdout.lock().splitter.skip(outputs);
+        }
+        if let Reply::Counterexample(result) = &mut reply {
+            self.process
+                .stdout
+                .lock()
+                .splitter
+                .skip(result.outputs.unwrap_or(1).saturating_sub(1));
+            result.output = self.process.stdout.result_output().unwrap_or_default();
+            self.counterexample_output = Some(result.output.clone());
         }
         if let Reply::Result(result) = &mut reply {
             self.restart |= result.restart;
             self.deferred = result.deferred;
+            // 縮小した PBT のテストの出力は、最小反例を送ったときに読んだもの。その後の候補の出力は捨てる
+            let kept = self.counterexample_output.take();
             if let Some(outputs) = result.outputs {
-                self.process
-                    .stdout
-                    .lock()
-                    .splitter
-                    .skip(outputs.saturating_sub(1));
+                let skipped = if kept.is_some() {
+                    outputs
+                } else {
+                    outputs.saturating_sub(1)
+                };
+                self.process.stdout.lock().splitter.skip(skipped);
             }
-            let output = match self.process.stdout.result_output() {
+            let output = match kept {
                 Some(output) => output,
-                None => {
-                    self.incomplete = true;
-                    self.process.stdout.lock().splitter.take_unfinished()
-                }
+                None => match self.process.stdout.result_output() {
+                    Some(output) => output,
+                    None => {
+                        self.incomplete = true;
+                        self.process.stdout.lock().splitter.take_unfinished()
+                    }
+                },
             };
             // 回収を省いたままの結果は、後の回収で失敗が足されることがあるので、出力も持っておく
             if !result.failures.is_empty() || result.deferred || self.collecting {
@@ -691,6 +712,12 @@ impl Worker {
                 Reply::Done => return ChildTalk::Done,
                 Reply::Trial { outputs, .. } => {
                     self.process.stdout.lock().splitter.skip(*outputs);
+                    continue;
+                }
+                // `ptest mutate` では縮小しないので届かない。届いても、その出力の数だけ捨てて続ける
+                Reply::Counterexample(result) => {
+                    let outputs = result.outputs.unwrap_or(0);
+                    self.process.stdout.lock().splitter.skip(outputs);
                     continue;
                 }
                 Reply::Result(result) | Reply::Collected(result) => {

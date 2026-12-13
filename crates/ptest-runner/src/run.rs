@@ -457,6 +457,8 @@ fn request(test: &RunTest, options: &RunOptions<'_>) -> TestRequest {
         property: test.property.map(|property| PropertyRequest {
             seed: options.seed,
             runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
+            shrink: true,
+            timeout: Duration::from_secs(options.config.timeout_secs.get()),
         }),
     }
 }

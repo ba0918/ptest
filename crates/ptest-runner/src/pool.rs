@@ -963,6 +963,7 @@ impl Driver<'_> {
                 | Reply::WaitFailed { .. }
                 | Reply::SwitchFailed { .. }
                 | Reply::Trial { .. }
+                | Reply::Counterexample(_)
                 | Reply::Collected(_)),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
             Err(Stopped {
@@ -1305,6 +1306,7 @@ impl Driver<'_> {
                     | Reply::WaitFailed { .. }
                     | Reply::SwitchFailed { .. }
                     | Reply::Trial { .. }
+                    | Reply::Counterexample(_)
                     | Reply::Collected(_)),
                 ) => {
                     self.release();
@@ -1486,12 +1488,21 @@ impl Driver<'_> {
                     ),
                 };
                 let mut result = lost_result(case, failure, duration, output);
-                // PBT のテストの試行の途中で止まったら、何件目の試行かと seed を添える(最小反例は無い)
                 if let Some(property) = &request.property {
-                    result.seed = Some(property.seed);
-                    result.counterexample = Some(Box::new(Counterexample::without_values(
-                        progress.trial_run().unwrap_or(1),
-                    )));
+                    match progress.take_counterexample() {
+                        // 縮小の候補の途中で止まったら、それまでで一番小さい反例で元の失敗を報告する
+                        Some(mut best) => {
+                            best.duration_ns = result.duration_ns;
+                            result = best;
+                        }
+                        // 試行の途中で止まったら、何件目の試行かと seed を添える(最小反例は無い)
+                        None => {
+                            result.seed = Some(property.seed);
+                            result.counterexample = Some(Box::new(Counterexample::without_values(
+                                progress.trial_run().unwrap_or(1),
+                            )));
+                        }
+                    }
                 }
                 if !told {
                     told = true;
@@ -1670,6 +1681,7 @@ impl Driver<'_> {
             match reply {
                 // 試行を始めた。上限はテスト1件で数えるので、数え直さない
                 Reply::Trial { run, .. } => progress.trial(run),
+                Reply::Counterexample(result) => progress.counterexample(result),
                 Reply::Cases { labels } => {
                     provider = mark.elapsed();
                     let first = progress

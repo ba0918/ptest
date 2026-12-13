@@ -126,7 +126,7 @@ final class TestFunction
                 break;
             }
             if ($outcome['failures'] !== []) {
-                $outcome['property'] = self::property($passed + 1, 0, $choices->entries);
+                $outcome = $this->shrink($channel, $choices, $outcome, $passed + 1, $start);
                 break;
             }
             if ($choices->discarded) {
@@ -151,13 +151,100 @@ final class TestFunction
         } while ($passed < $runs);
         $outcome['duration_ns'] = hrtime(true) - $start;
         $outcome['seed'] = $seed;
-        if (isset($outcome['property'])) {
-            $outcome['property']['seed'] = $seed;
-        }
         $this->endCounting($outcome);
         $outcome['outputs'] = Output::takeFinished();
         $this->sendResult($channel, null, $outcome);
         return !$outcome['restart'];
+    }
+
+    /**
+     * `$run` 件目の試行で失敗した入力 `$choices` を、元と同じ失敗のまま縮小し、最小反例での実行の結果を返す。
+     * 縮小を始める前と、より小さい反例を採るたびに、その反例を本体に送る(候補の途中でワーカーが止まっても、
+     * 本体がそれまでで一番小さい反例を報告できるように)。テスト関数の実行を始めた `$start` から上限時間の
+     * 90% が過ぎたら、新しい候補を始めない。
+     *
+     * @param array<string, mixed> $outcome 失敗した試行の結果
+     * @return array<string, mixed>
+     */
+    private function shrink(Channel $channel, Choices $choices, array $outcome, int $run, int $start): array
+    {
+        $outcome['property'] = self::property($run, 0, $choices->entries);
+        if (!$this->property['shrink']) {
+            return $outcome;
+        }
+        $this->sendCounterexample($channel, $outcome);
+        $signature = self::signature($outcome['failures'][0]);
+        $limit = $start + (int) $this->property['timeout_ms'] * 900_000;
+        $best = $outcome;
+        $bestUsed = $choices->used;
+        $shrinks = 0;
+        $restart = null;
+        $try = function (array $prefix) use (&$best, &$bestUsed, &$shrinks, &$restart, $signature, $run, $channel): ?array {
+            $candidate = Choices::replay($prefix);
+            $arguments = [$candidate->draw()];
+            $result = $this->execute($arguments, null, false, $candidate);
+            $candidate->close();
+            if ($result['restart']) {
+                $restart = $result;
+                return null;
+            }
+            if ($candidate->discarded || $result['failures'] === []
+                || self::signature($result['failures'][0]) !== $signature
+                || Shrinker::compare($candidate->used, $bestUsed) >= 0) {
+                return null;
+            }
+            $shrinks++;
+            $result['property'] = self::property($run, $shrinks, $candidate->entries);
+            $best = $result;
+            $bestUsed = $candidate->used;
+            $this->sendCounterexample($channel, $best);
+            return $candidate->used;
+        };
+        $more = static function () use (&$restart, $limit): bool {
+            return $restart === null && hrtime(true) < $limit;
+        };
+        (new Shrinker($choices->used, $try, $more))->run();
+        if ($restart !== null) {
+            // 候補のテストの境界が作り直しを求めたら、それまでで一番小さい反例で元の失敗を報告する
+            $best['restart'] = true;
+            $best['handler'] = $restart['handler'];
+        }
+        return $best;
+    }
+
+    /**
+     * 縮小で同じ失敗とみなすための、試行の最初の失敗の特徴。種別と場所(検証、例外、warning と notice)と、
+     * 例外のクラス(説明の先頭の、最初の `: ` の前)。
+     *
+     * @param array<string, mixed> $failure
+     */
+    private static function signature(array $failure): string
+    {
+        $kind = (string) $failure['kind'];
+        $class = in_array($kind, ['exception', 'setup', 'cleanup'], true)
+            ? explode(': ', (string) $failure['message'], 2)[0]
+            : '';
+        return $kind . "\0" . ($failure['file'] ?? '') . "\0" . ($failure['line'] ?? '') . "\0" . $class;
+    }
+
+    /**
+     * 縮小で見つけた、今までで一番小さい反例 `$outcome` を本体に送る。その反例の実行の出力は、本体が
+     * この返事の直前に終わった区切りの対から読む。
+     *
+     * @param array<string, mixed> $outcome
+     */
+    private function sendCounterexample(Channel $channel, array $outcome): void
+    {
+        $channel->send([
+            'type' => 'counterexample',
+            'case' => null,
+            'failures' => $outcome['failures'],
+            'duration_ns' => $outcome['duration_ns'],
+            'restart' => false,
+            'seed' => (string) $this->property['seed'],
+            'property' => $outcome['property'],
+            'outputs' => Output::takeFinished(),
+        ]);
     }
 
     /**

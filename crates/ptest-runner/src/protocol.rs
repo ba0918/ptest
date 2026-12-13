@@ -83,6 +83,10 @@ pub struct PropertyRequest {
     pub seed: u64,
     /// 試行の数。
     pub runs: u64,
+    /// 失敗した入力を縮小するか(`ptest mutate` では縮小しない)。
+    pub shrink: bool,
+    /// テスト1件の上限時間。ワーカーは、その 90% が過ぎたら新しい縮小の候補を始めない。
+    pub timeout: std::time::Duration,
 }
 
 /// seed の表し方(16 桁の 16 進、小文字)。
@@ -222,6 +226,11 @@ fn request_entries(
                     "runs",
                     Value::Int(i64::try_from(property.runs).unwrap_or(i64::MAX)),
                 ),
+                ("shrink", Value::Bool(property.shrink)),
+                (
+                    "timeout_ms",
+                    Value::Int(i64::try_from(property.timeout.as_millis()).unwrap_or(i64::MAX)),
+                ),
             ]),
         ));
     }
@@ -316,6 +325,9 @@ pub enum Reply {
     /// PBT のテストの試行を始める。`run` は何件目の試行か(1 から)、`outputs` は、前の返事の後にワーカーが
     /// 終わりの区切りまで書いたテストの出力の数(前の試行のもので、どれも結果に使わない)。
     Trial { run: u64, outputs: usize },
+    /// PBT のテストの縮小で見つけた、今までで一番小さい反例(縮小を始める前は、失敗した試行のもの)。
+    /// 出力は、本体がこの返事の直前に終わった区切りの対から読んで添える。
+    Counterexample(CaseResult),
     /// テスト1件(組のあるテストでは組1つ)の結果。
     Result(CaseResult),
     /// `ptest mutate` の子で、最後のテストの後に、省いた循環参照の回収を行った結果。その失敗と
@@ -899,6 +911,7 @@ impl Reply {
                     .ok_or_else(|| invalid("outputs"))?,
             }),
             b"result" => Ok(Reply::Result(case_result(value)?)),
+            b"counterexample" => Ok(Reply::Counterexample(case_result(value)?)),
             b"collected" => Ok(Reply::Collected(case_result(value)?)),
             b"done" => Ok(Reply::Done),
             b"load_hits" => Ok(Reply::LoadHits {

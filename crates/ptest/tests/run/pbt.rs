@@ -679,3 +679,181 @@ fn a_trial_that_needs_a_new_worker_is_a_harness_failure_without_a_counterexample
     assert_no_counterexample(line, 2);
     assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
 }
+
+/// 最小反例の値の一覧。
+fn counterexample(line: &Value) -> Vec<String> {
+    line["property"]["counterexample"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{line}"))
+        .iter()
+        .map(|v| v["value"].as_str().expect("value は文字列").to_owned())
+        .collect()
+}
+
+/// 1度失敗した後(縮小の候補の実行)だけ `then` を行い、`x`(0〜10000)が 500 以上なら失敗するテスト。
+fn after_a_failure(then: &str) -> String {
+    format!(
+        "final class Seen {{ public static bool $failed = false; }}\n\
+         #[Test] function t(Draw $d): void {{\n\
+           $x = $d->int(0, 10000, label: 'x');\n\
+           if (Seen::$failed) {{ {then} }}\n\
+           if ($x >= 500) {{ Seen::$failed = true; }}\n\
+           assert_true($x < 500);\n\
+         }}\n\
+         #[Test] function next(): void {{ file_put_contents('pid-next', (string) getmypid()); assert_true(true); }}\n"
+    )
+}
+
+#[test]
+fn the_smallest_list_whose_sum_reaches_1000_sums_to_exactly_1000() {
+    let project = pbt_project(
+        "#[Test] function t(Draw $d): void {\n\
+           $xs = $d->list(fn () => $d->int(0, 1000), 0, 10);\n\
+           assert_true(array_sum($xs) < 1000);\n\
+         }\n\
+         #[Test] function sum_of(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let line = test_line(&lines, "T\\t");
+    let list = &counterexample(line)[0];
+    let sum: i64 = list
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(|item| {
+            item.split("=>")
+                .last()
+                .unwrap()
+                .trim()
+                .parse::<i64>()
+                .unwrap()
+        })
+        .sum();
+    assert_eq!(sum, 1000, "{list}");
+    assert!(line["property"]["shrinks"].as_u64().unwrap() > 0, "{line}");
+}
+
+#[test]
+fn the_smallest_integer_not_below_500_is_500() {
+    let project = pbt_project(&after_a_failure(""));
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(counterexample(test_line(&lines, "T\\t")), vec!["500"]);
+}
+
+#[test]
+fn running_again_with_the_seed_gives_the_same_counterexample_and_failure() {
+    let project = pbt_project(
+        "#[Test] function t(Draw $d): void {\n\
+           $n = $d->int(0, 10);\n\
+           $xs = [];\n\
+           for ($i = 0; $i < $n; $i++) { $xs[] = $d->int(0, 100); }\n\
+           assert_true(array_sum($xs) < 150);\n\
+         }\n",
+    );
+
+    let (first, _) = project.jsonl(&["--random-seed"]);
+    let line = test_line(&first, "T\\t");
+    let seed = line["property"]["seed"].as_str().unwrap().to_owned();
+    let (again, _) = project.jsonl(&["--seed", &seed]);
+    let repeated = test_line(&again, "T\\t");
+
+    assert_eq!(repeated["property"], line["property"]);
+    assert_eq!(repeated["failures"][0]["line"], line["failures"][0]["line"]);
+}
+
+#[test]
+fn shrinking_keeps_the_place_and_the_class_of_the_first_failure() {
+    let lines_project = pbt_project(&after_a_failure(
+        "if ($x < 50) { assert_true(false, 'other'); }",
+    ));
+    let (lines, _) = lines_project.jsonl(&[]);
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(line["failures"][0]["line"], 10, "{line}");
+    assert_eq!(counterexample(line), vec!["500"]);
+
+    let classes = pbt_project(
+        "final class Seen { public static bool $failed = false; }\n\
+         #[Test] function t(Draw $d): void {\n\
+           $x = $d->int(0, 10000, label: 'x');\n\
+           if (Seen::$failed && $x < 50) { throw new \\LogicException('other'); }\n\
+           if ($x >= 500) { Seen::$failed = true; throw new \\RuntimeException('big'); }\n\
+           assert_true(true);\n\
+         }\n",
+    );
+    let (lines, _) = classes.jsonl(&[]);
+    let line = test_line(&lines, "T\\t");
+    assert!(
+        line["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("RuntimeException"),
+        "{line}"
+    );
+    assert_eq!(counterexample(line), vec!["500"]);
+}
+
+#[test]
+fn a_warning_is_shrunk_too() {
+    let project = pbt_project(
+        "#[Test] function t(Draw $d): void {\n\
+           $x = $d->int(0, 10000, label: 'x');\n\
+           $a = [];\n\
+           if ($x >= 500) { $a['missing']; }\n\
+           assert_true(true);\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["warning"]);
+    assert_eq!(counterexample(line), vec!["500"]);
+}
+
+#[test]
+fn shrinking_stops_before_the_timeout_and_reports_the_smallest_so_far() {
+    let project = pbt_project(&after_a_failure("usleep(300000);").replace(
+        "if ($x >= 500) { Seen::$failed = true; }",
+        "if ($x >= 500) { Seen::$failed = true; usleep(300000); file_put_contents('pid-t', (string) getmypid()); }",
+    ))
+    .file("ptest.toml", "timeout = 2\n");
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["assertion"], "{line}");
+    assert!(line["property"].is_object(), "{line}");
+    assert_eq!(lines_of(&project, "pid-t"), lines_of(&project, "pid-next"));
+}
+
+#[test]
+fn a_candidate_that_exits_reports_the_smallest_counterexample_so_far() {
+    let project = pbt_project(&after_a_failure("if ($x < 400) { exit(3); }"));
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["assertion"], "{line}");
+    let x: i64 = counterexample(line)[0].parse().unwrap();
+    assert!(x >= 500, "{line}");
+    assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
+}
+
+#[test]
+fn a_candidate_that_does_not_end_reports_the_smallest_counterexample_so_far() {
+    let project = pbt_project(&after_a_failure("if ($x < 400) { while (true) {} }"))
+        .file("ptest.toml", "timeout = 1\n");
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["assertion"], "{line}");
+    assert!(
+        counterexample(line)[0].parse::<i64>().unwrap() >= 500,
+        "{line}"
+    );
+    assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
+}
