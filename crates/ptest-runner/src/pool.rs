@@ -355,6 +355,17 @@ fn run_until_spawning(
         for message in receiver {
             match message {
                 Message::Event(event) => {
+                    // 保存に失敗しても、中止時に届いていた他のテストの失敗はエラーより前に渡す。
+                    if fuzz.is_some()
+                        && matches!(
+                            first.as_ref().map(|s| &s.reason),
+                            Some(StopReason::Requested)
+                        )
+                        && matches!(&event, Event::Result { result, .. } if !result.failures.is_empty())
+                    {
+                        on_event(event);
+                        continue;
+                    }
                     if first.is_none() && on_event(event) == Flow::Stop {
                         first = Some(Stopped {
                             worker: 0,
@@ -1380,6 +1391,15 @@ impl Driver<'_> {
             let attempt = match self.attempt(worker, file, test, request, &mut progress) {
                 Ok(attempt) => attempt,
                 Err(stopped) => {
+                    // 中止で縮小中のプロセスを止めた場合も、受信済みの最良の反例は失わない。
+                    if self.fuzz.is_some()
+                        && self.stopping()
+                        && !progress.finished()
+                        && let Some(best) = progress.take_counterexample()
+                    {
+                        let elapsed = Duration::from_nanos(best.duration_ns);
+                        self.result(file, test, best, elapsed);
+                    }
                     // 実行を中止するので、省いた回収は行われない
                     if worker.deferred() {
                         self.lost_skipped(config);

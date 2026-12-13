@@ -103,6 +103,7 @@ struct Results<'a> {
     report: &'a mut dyn FnMut(&TestOutcome, Stats),
     reported: HashSet<String>,
     untried: usize,
+    aborted: bool,
     error: Option<Problem>,
 }
 
@@ -123,13 +124,14 @@ impl Reporter for Results<'_> {
             .remove(&outcome.id);
         if let Some(search) = search {
             stats = search.stats;
-            if stats.trials > 0 {
+            if !self.aborted && stats.trials > 0 {
                 match search.save(self.campaign.root, &outcome.id) {
                     Ok(()) => {
                         stats.corpus = search.corpus.len();
                         stats.saved = search.found;
                     }
                     Err(error) => {
+                        self.aborted = true;
                         self.error = Some(Problem::new(
                             ProblemKind::Internal,
                             format!(
@@ -172,6 +174,7 @@ pub fn run(
         report,
         reported: HashSet::new(),
         untried: 0,
+        aborted: false,
         error: None,
     };
     let mut summary = run::execute(options, files, &mut results, Some(&campaign))?;

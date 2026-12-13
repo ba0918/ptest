@@ -285,6 +285,49 @@ fn damaged_saved_input_aborts_before_generation_and_is_not_overwritten() {
 }
 
 #[test]
+fn a_save_error_reports_the_other_workers_failure_in_mid_shrink() {
+    let p = Project::new().tests(
+        "A",
+        r#"
+        #[Test] function busy(\Ptest\Draw $d): void {
+            static $first = true;
+            $d->bool();
+            if (!$first) {
+                fclose(fopen('shrinking', 'w'));
+                fopen('hold', 'r');
+            }
+            $first = false;
+            fail('original');
+        }
+        #[Test] function cannotSave(\Ptest\Draw $d): void {
+            fclose(fopen('shrinking', 'r'));
+            touch('.ptest/fuzz');
+            fail('other');
+        }
+    "#,
+    );
+    assert!(
+        Command::new("mkfifo")
+            .current_dir(p.root())
+            .args(["shrinking", "hold"])
+            .status()
+            .expect("ワーカーの同期用 FIFO を作れる")
+            .success()
+    );
+    let run = p.fuzz(&["--workers", "2"]);
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    let failures = run.failures();
+    assert_eq!(failures.len(), 2, "{}", run.stdout);
+    for failure in failures.values() {
+        assert_eq!(failure["property"]["saved"], false);
+        assert_eq!(failure["failures"][0]["kind"], "assertion");
+    }
+    assert_eq!(failures["T\\A\\busy"]["failures"][0]["message"], "original");
+    assert_eq!(run.lines.len(), 3);
+    assert_eq!(run.lines[2]["type"], "error");
+}
+
+#[test]
 fn a_failed_save_reports_the_counterexample_before_aborting() {
     let p = Project::new().tests(
         "A",
