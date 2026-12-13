@@ -273,47 +273,7 @@ pub fn run(
     files: &[RunFile],
     reporter: &mut dyn MutateReporter,
 ) -> Result<MutateSummary, Problem> {
-    let library = library::export(options.root).map_err(|e| e.problem())?;
-    let ticker = Ticker::start().map_err(|error| thread_problem(&error))?;
-    let listener = Listener::new().map_err(|error| {
-        Problem::new(
-            ProblemKind::Internal,
-            format!("php ワーカーとの接続を待つソケットを作れません({error})。"),
-            Vec::new(),
-        )
-    })?;
-    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let threads = options.workers.get().min(files.len()).max(1);
-    let shared = Shared {
-        options,
-        files,
-        paths: Paths::new(options.root),
-        listener,
-        worker: WorkerConfig {
-            php: options.config.php.clone(),
-            root: options.root.to_path_buf(),
-            library,
-            output: Arc::clone(&options.output),
-            xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
-            ticker: Arc::new(ticker),
-            spin: options.config.spin.enabled(threads, cores),
-            coverage: Some(options.process.clone()),
-        },
-        bootstrap: options.config.bootstrap.as_ref().map(|b| {
-            if b.is_absolute() {
-                b.clone()
-            } else {
-                options.root.join(b)
-            }
-        }),
-        problem: Mutex::new(None),
-        stop: AtomicBool::new(false),
-        unchecked: AtomicBool::new(false),
-        notices: Mutex::new(Vec::new()),
-        repeated: Mutex::new(HashSet::new()),
-        busy: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-    };
+    let shared = start_session(options, files)?;
     let dealt = deal(files, options.workers);
     reporter.workers(dealt.len());
     let mut tests_failed = 0;
@@ -328,145 +288,207 @@ pub fn run(
         Event::Decided(chosen, status) => reporter.decided(chosen, status),
     };
 
-    // 通過記録を取る実行: 親が、配られたテストファイルのテストを自分で1回実行する。全ての親がこれを終えて
-    // から、mutant を実行する
-    let finished = in_parents(&shared, &dealt, &mut report, |number, files, events| {
-        record_parent(&shared, number, files, events)
-    });
-    let mut recorded: Vec<Recorded> = Vec::new();
-    let mut load_hits: HashSet<u32> = HashSet::new();
-    let mut parents: Vec<Mutex<Kept>> = Vec::new();
-    // 親ごとの、通過記録を取る実行を終えた親と、それが準備ファイルの前に開いていたソケットの数
-    let mut finished_workers: Vec<(Option<Worker>, Option<i64>)> = Vec::new();
-    for parent in finished {
-        let (kept, worker) = match parent {
-            Some(parent) => {
-                recorded.extend(parent.tests);
-                load_hits.extend(parent.load_hits);
-                (
-                    Kept {
-                        worker: None,
-                        cold: parent.cold,
-                        restart: parent.restart,
-                    },
-                    (parent.worker, parent.before),
-                )
-            }
-            None => (Kept::default(), (None, None)),
-        };
-        parents.push(Mutex::new(kept));
-        finished_workers.push(worker);
+    let mut baseline = record_baseline(&shared, &dealt, &mut report)?;
+    let judgments = Judgments::prepare(
+        options,
+        &mut baseline.recorded,
+        &baseline.load_hits,
+        baseline.parents.len(),
+        &mut report,
+    )?;
+    run_parallel(&shared, &mut baseline, &judgments, &mut report)?;
+    retry_timeouts(&shared, &mut baseline, &judgments, &mut report)?;
+    for kept in baseline.parents {
+        for loaded in kept.worker.into_iter().chain(kept.cold.into_values()) {
+            let _ignored = loaded.worker.quit_unless(&|| shared.stopping());
+        }
     }
-    finish_phase(&shared, &mut report)?;
-    // 結果の順を、並列の数と順番によらないものにする
-    recorded.sort_by(|a, b| a.unit.id.as_bytes().cmp(b.unit.id.as_bytes()));
-    let ids: HashMap<String, usize> = recorded
-        .iter()
-        .enumerate()
-        .map(|(index, r)| (r.unit.id.clone(), index))
-        .collect();
 
-    // 通過記録を取る実行の途中でワーカーを取り替えた親([`record_parent`] が親を返さない)は、配られた全ての
-    // テストを実行し終えた状態にするため、起動し直す。全ての親がこれを終えてから、mutant を実行する
-    let mut restarting = Vec::new();
-    for (index, slot) in parents.iter_mut().enumerate() {
-        let kept = slot.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let (worker, before) = &mut finished_workers[index];
-        if worker.is_none() {
-            restarting.push(index);
-        } else if let Some(mut worker) = worker.take() {
-            // 通過記録を取る実行を終えた親は、ここが最初の子を fork する直前である
-            let Some(connected) = connected_now(&shared, *before, &mut worker) else {
-                finish_phase(&shared, &mut report)?;
+    judgments.report(&baseline.recorded, &mut report);
+    Ok(MutateSummary {
+        tests_failed,
+        workers: shared.peak.load(Ordering::Relaxed),
+    })
+}
+
+fn start_session<'a>(
+    options: &'a MutateOptions<'a>,
+    files: &'a [RunFile],
+) -> Result<Shared<'a>, Problem> {
+    let library = library::export(options.root).map_err(|e| e.problem())?;
+    let ticker = Ticker::start().map_err(|error| thread_problem(&error))?;
+    let listener = Listener::new().map_err(|error| {
+        Problem::new(
+            ProblemKind::Internal,
+            format!("php ワーカーとの接続を待つソケットを作れません({error})。"),
+            Vec::new(),
+        )
+    })?;
+    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let threads = options.workers.get().min(files.len()).max(1);
+    Ok(Shared {
+        options,
+        files,
+        paths: Paths::new(options.root),
+        listener,
+        worker: WorkerConfig {
+            php: options.config.php.clone(),
+            root: options.root.to_path_buf(),
+            library,
+            output: Arc::clone(&options.output),
+            xdebug_mode: worker_xdebug_mode(&options.php.xdebug_modes),
+            ticker: Arc::new(ticker),
+            spin: options.config.spin.enabled(threads, cores),
+            coverage: Some(options.process.clone()),
+        },
+        bootstrap: options
+            .config
+            .bootstrap
+            .as_ref()
+            .map(|b| options.root.join(b)),
+        problem: Mutex::new(None),
+        stop: AtomicBool::new(false),
+        unchecked: AtomicBool::new(false),
+        notices: Mutex::new(Vec::new()),
+        repeated: Mutex::new(HashSet::new()),
+        busy: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    })
+}
+
+struct Baseline {
+    recorded: Vec<Recorded>,
+    load_hits: HashSet<u32>,
+    parents: Vec<Kept>,
+    ids: HashMap<String, usize>,
+}
+
+fn record_baseline(
+    shared: &Shared<'_>,
+    dealt: &[Vec<usize>],
+    report: &mut dyn FnMut(Event),
+) -> Result<Baseline, Problem> {
+    let finished = in_parents(shared, dealt, report, |number, files, events| {
+        record_parent(shared, number, files, events)
+    });
+    finish_phase(shared, report)?;
+    let mut recorded = Vec::new();
+    let mut load_hits = HashSet::new();
+    let mut parents = Vec::with_capacity(finished.len());
+    for result in finished {
+        let Some(parent) = result else {
+            return Err(internal(
+                "php ワーカーの通過記録を取得できませんでした。".to_owned(),
+            ));
+        };
+        recorded.extend(parent.tests);
+        load_hits.extend(parent.load_hits);
+        // 最初の子を fork する前に、準備ファイルの読み込み前と接続数を比べる。
+        let worker = if let Some(mut worker) = parent.worker {
+            let Some(connected) = connected_now(shared, parent.before, &mut worker) else {
+                finish_phase(shared, report)?;
                 return Err(internal(
                     "php ワーカーとのやり取りを続けられませんでした。".to_owned(),
                 ));
             };
-            kept.worker = Some(Loaded { worker, connected });
-        }
-    }
-    if !restarting.is_empty() {
-        in_parents(&shared, &dealt, &mut report, |number, _, events| {
-            let index = number - 1;
-            if !restarting.contains(&index) {
-                return Some(());
-            }
-            let mut kept = parents[index]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            kept.worker = restart_warm(
-                &shared,
-                number,
-                &mut kept.restart,
-                (&recorded, &ids),
-                events,
-            );
-            Some(())
+            Some(Loaded { worker, connected })
+        } else {
+            None
+        };
+        parents.push(Kept {
+            worker,
+            cold: parent.cold,
+            restart: parent.restart,
         });
     }
-    finish_phase(&shared, &mut report)?;
+    recorded.sort_by(|a, b| a.unit.id.cmp(&b.unit.id));
+    let ids = recorded
+        .iter()
+        .enumerate()
+        .map(|(index, r)| (r.unit.id.clone(), index))
+        .collect();
+    // 途中でワーカーを取り替えた親だけ、テストを実行し終えた状態に戻す。
+    if parents.iter().any(|kept| kept.worker.is_none()) {
+        in_parents(shared, &mut parents, report, |number, kept, events| {
+            if kept.worker.is_none() {
+                kept.worker =
+                    restart_warm(shared, number, &mut kept.restart, (&recorded, &ids), events);
+            }
+        });
+    }
+    finish_phase(shared, report)?;
+    Ok(Baseline {
+        recorded,
+        load_hits,
+        parents,
+        ids,
+    })
+}
 
-    let judgments =
-        Judgments::prepare(options, &mut recorded, &load_hits, dealt.len(), &mut report)?;
-    // mutant の実行: 親ごとの作業のスレッドが、判定が要る mutant を順に見て、自分の親が mutant のテストを
-    // 持つものについて、その親から子を fork する
-    let finished = in_parents(&shared, &dealt, &mut report, |number, _, events| {
-        let index = number - 1;
-        let mut kept = std::mem::take(
-            &mut *parents[index]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        let mut parent = Parent {
-            index,
-            worker: &mut kept.worker,
-            cold: &mut kept.cold,
-            restart: &mut kept.restart,
-            ids: &ids,
-        };
-        for mutant in &judgments.pending {
-            if shared.stopping() {
-                break;
+fn run_parallel(
+    shared: &Shared<'_>,
+    baseline: &mut Baseline,
+    judgments: &Judgments,
+    report: &mut dyn FnMut(Event),
+) -> Result<(), Problem> {
+    in_parents(
+        shared,
+        &mut baseline.parents,
+        report,
+        |number, kept, events| {
+            let mut parent = kept.parent(number - 1, &baseline.ids);
+            for mutant in &judgments.pending {
+                if shared.stopping() {
+                    break;
+                }
+                if watched_mutant(
+                    shared,
+                    &mut parent,
+                    mutant,
+                    &baseline.recorded,
+                    false,
+                    events,
+                )
+                .is_none()
+                {
+                    break;
+                }
+                // 全ての親が終えた mutant は、タイムアウトで実行し直すもの以外、状態が決まった
+                if shared.options.watch.is_some()
+                    && let Some(status) = mutant.parent_finished()
+                {
+                    let _ignored = events.send(Event::Decided(mutant.chosen, status));
+                }
             }
-            if watched_mutant(&shared, &mut parent, mutant, &recorded, false, events).is_none() {
-                break;
-            }
-            // 全ての親が終えた mutant は、タイムアウトで実行し直すもの以外、状態が決まった
-            if shared.options.watch.is_some()
-                && let Some(status) = mutant.parent_finished()
-            {
-                let _ignored = events.send(Event::Decided(mutant.chosen, status));
-            }
-        }
-        *parents[index]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = kept;
-        Some(())
-    });
-    drop(finished);
-    finish_phase(&shared, &mut report)?;
+        },
+    );
+    finish_phase(shared, report)
+}
 
+fn retry_timeouts(
+    shared: &Shared<'_>,
+    baseline: &mut Baseline,
+    judgments: &Judgments,
+    report: &mut dyn FnMut(Event),
+) -> Result<(), Problem> {
     // タイムアウトになった mutant を、他の mutant が全て終わった後に1件ずつ順に、最初から実行し直す。
     // mutant 1件の中でも、親ごとに順に実行する
-    let mut parents: Vec<Kept> = parents
-        .into_iter()
-        .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
-        .collect();
     for mutant in &judgments.pending {
         if !mutant.timed_out() {
             continue;
         }
         mutant.again();
         let (sender, receiver) = mpsc::channel();
-        for (index, kept) in parents.iter_mut().enumerate() {
-            let mut parent = Parent {
-                index,
-                worker: &mut kept.worker,
-                cold: &mut kept.cold,
-                restart: &mut kept.restart,
-                ids: &ids,
-            };
-            let ran = watched_mutant(&shared, &mut parent, mutant, &recorded, true, &sender);
+        for (index, kept) in baseline.parents.iter_mut().enumerate() {
+            let mut parent = kept.parent(index, &baseline.ids);
+            let ran = watched_mutant(
+                shared,
+                &mut parent,
+                mutant,
+                &baseline.recorded,
+                true,
+                &sender,
+            );
             for event in receiver.try_iter() {
                 report(event);
             }
@@ -474,7 +496,7 @@ pub fn run(
                 break;
             }
         }
-        if options.watch.is_some() && !shared.stopping() {
+        if shared.options.watch.is_some() && !shared.stopping() {
             report(Event::Decided(
                 mutant.chosen,
                 if mutant.killed() {
@@ -484,23 +506,12 @@ pub fn run(
                 },
             ));
         }
-        finish_phase(&shared, &mut report)?;
+        finish_phase(shared, report)?;
     }
-    for kept in parents {
-        for loaded in kept.worker.into_iter().chain(kept.cold.into_values()) {
-            let _ignored = loaded.worker.quit_unless(&|| shared.stopping());
-        }
-    }
-
-    judgments.report(&recorded, &mut report);
-    Ok(MutateSummary {
-        tests_failed,
-        workers: shared.peak.load(Ordering::Relaxed),
-    })
+    Ok(())
 }
 
 /// 通過記録を取る実行の後も持っておく、親1つ分の php ワーカー。
-#[derive(Default)]
 struct Kept {
     /// テストを実行した親。
     worker: Option<Loaded>,
@@ -508,6 +519,18 @@ struct Kept {
     cold: HashMap<usize, Loaded>,
     /// テストを実行した親を起動し直すときに、読み込むものと実行しないもの。
     restart: Restart,
+}
+
+impl Kept {
+    fn parent<'a>(&'a mut self, index: usize, ids: &'a HashMap<String, usize>) -> Parent<'a> {
+        Parent {
+            index,
+            worker: &mut self.worker,
+            cold: &mut self.cold,
+            restart: &mut self.restart,
+            ids,
+        }
+    }
 }
 
 /// 作業のスレッドが持つ親。
@@ -1095,22 +1118,22 @@ fn deal(files: &[RunFile], workers: NonZeroUsize) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// 親1つにつき作業のスレッドを1つ作り、`work(親の番号, 配ったファイル, 送り先)` を行う(番号は 1 から)。
+/// 親1つにつき作業のスレッドを1つ作り、`work(親の番号, その親の作業, 送り先)` を行う(番号は 1 から)。
 /// 届いたものは、このスレッドで `report` に渡す。親ごとの結果を返す。
-fn in_parents<T: Send>(
+fn in_parents<J: Send, T: Send>(
     shared: &Shared<'_>,
-    dealt: &[Vec<usize>],
+    jobs: impl IntoIterator<Item = J>,
     report: &mut dyn FnMut(Event),
-    work: impl Fn(usize, &[usize], &Sender<Event>) -> Option<T> + Sync,
-) -> Vec<Option<T>> {
+    work: impl Fn(usize, J, &Sender<Event>) -> T + Sync,
+) -> Vec<T> {
     let (sender, receiver) = mpsc::channel();
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for (index, files) in dealt.iter().enumerate() {
+        for (index, job) in jobs.into_iter().enumerate() {
             let sender = sender.clone();
             let work = &work;
             let started = std::thread::Builder::new()
-                .spawn_scoped(scope, move || work(index + 1, files, &sender));
+                .spawn_scoped(scope, move || work(index + 1, job, &sender));
             match started {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
