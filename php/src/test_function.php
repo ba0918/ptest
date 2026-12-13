@@ -168,18 +168,15 @@ final class TestFunction
             }
         }
         // 選ばれなかった組
-        self::discardUnused(static function () use (&$rows): void {
-            $rows = [];
-        });
+        self::discardValue($rows);
         return true;
     }
 
     private function runFrom(Channel $channel): bool
     {
         $start = hrtime(true);
-        Output::received();
-        $cases = $this->provide((string) $this->cases['function']);
-        if (!$this->settled($channel)) {
+        $cases = $this->provide($channel);
+        if ($cases === null) {
             return true;
         }
         if (isset($cases['failure'])) {
@@ -204,9 +201,8 @@ final class TestFunction
         $labels = array_values(array_map('strval', $this->cases['labels']));
         /** @var list<int> $remaining */
         $remaining = array_values(array_map('intval', $this->cases['remaining']));
-        Output::received();
-        $cases = $this->provide((string) $this->cases['function']);
-        if (!$this->settled($channel)) {
+        $cases = $this->provide($channel);
+        if ($cases === null) {
             return true;
         }
         if (isset($cases['failure'])) {
@@ -221,9 +217,7 @@ final class TestFunction
             $failure = null;
         }
         if ($failure !== null) {
-            self::discardUnused(static function () use (&$cases): void {
-                $cases = null;
-            });
+            self::discardValue($cases);
             foreach ($remaining as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
             }
@@ -235,9 +229,7 @@ final class TestFunction
         unset($cases);
         // 前のワーカーで結果を返した組の値は、テストの引数にならない
         foreach (array_diff(array_keys($rows), $remaining) as $index) {
-            self::discardUnused(static function () use (&$rows, $index): void {
-                unset($rows[$index]);
-            });
+            self::discardRow($rows, $index);
         }
         return $this->runRows($channel, $rows);
     }
@@ -253,9 +245,8 @@ final class TestFunction
         $labels = $this->cases['labels'];
         $case = (int) $this->cases['case'];
         $this->labels = $labels;
-        Output::received();
-        $cases = $this->provide((string) $this->cases['function']);
-        if (!$this->settled($channel)) {
+        $cases = $this->provide($channel);
+        if ($cases === null) {
             return true;
         }
         if (isset($cases['failure'])) {
@@ -267,9 +258,7 @@ final class TestFunction
                 'kind' => 'data',
                 'message' => '#[CasesFrom] の関数が、組の一覧を得たときと違うキーの並びの組を返しました',
             ] + $cases['place'];
-            self::discardUnused(static function () use (&$cases): void {
-                $cases = null;
-            });
+            self::discardValue($cases);
             $this->sendUnrun($channel, $case, $failure, 0);
             return true;
         }
@@ -282,9 +271,7 @@ final class TestFunction
                     unset($rows[$index]);
                     continue;
                 }
-                self::discardUnused(static function () use (&$rows, $index): void {
-                    unset($rows[$index]);
-                });
+                self::discardRow($rows, $index);
             }
         }
         return $this->runRows($channel, $rows);
@@ -313,9 +300,7 @@ final class TestFunction
                     'file' => (string) $reflection->getFileName(),
                     'line' => (int) $reflection->getStartLine(),
                 ];
-                self::discardUnused(static function () use (&$rows, $index): void {
-                    unset($rows[$index]);
-                });
+                self::discardRow($rows, $index);
                 $this->sendUnrun($channel, $index, $failure, 0);
                 if ($this->stopsAfterFailure()) {
                     break;
@@ -332,9 +317,7 @@ final class TestFunction
         }
         // 始めなかった組の値
         if ($rows !== []) {
-            self::discardUnused(static function () use (&$rows): void {
-                $rows = [];
-            });
+            self::discardValue($rows);
         }
         return true;
     }
@@ -362,21 +345,29 @@ final class TestFunction
     /**
      * `#[CasesFrom]` の関数を呼んで、組を全て読み切る。テストの外として扱う。`place` は、組を返した関数の場所。
      *
-     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}
+     * 出力バッファを閉じられなければ、本体に続行できないことを通知して null を返す。
+     *
+     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}|null
      */
-    private function provide(string $name): array
+    private function provide(Channel $channel): ?array
     {
+        Output::received();
         Cycles::outsideBegin();
-        $cases = $this->provideRows($name);
+        $cases = $this->provideRows((string) $this->cases['function']);
         $note = Cycles::outsideEnd();
         if ($note !== '' && isset($cases['failure'])) {
             $cases['failure']['message'] .= $note;
+        }
+        $left = Output::settle();
+        if ($left !== null) {
+            $channel->send(['type' => 'unrecoverable', 'message' => "#[CasesFrom] の関数が、{$left}"]);
+            return null;
         }
         return $cases;
     }
 
     /**
-     * `provide()` の中身。
+     * テスト関数と同じ名前空間を優先してプロバイダを解決し、組の型とキーの重複を検査する。
      *
      * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}
      */
@@ -449,21 +440,11 @@ final class TestFunction
         }
         if ($failure !== null) {
             // 誤りより前に読んだ組と、関数が返した値は、テストの引数にならない。1つが投げても残りを捨てる
-            self::discardUnused(static function () use (&$key): void {
-                $key = null;
-            });
-            self::discardUnused(static function () use (&$row): void {
-                $row = null;
-            });
-            self::discardUnused(static function () use (&$data): void {
-                $data = null;
-            });
-            self::discardUnused(static function () use (&$rows): void {
-                $rows = [];
-            });
-            self::discardUnused(static function () use (&$error): void {
-                $error = null;
-            });
+            self::discardValue($key);
+            self::discardValue($row);
+            self::discardValue($data);
+            self::discardValue($rows);
+            self::discardValue($error);
             return $failure;
         }
         if ($rows === []) {
@@ -598,20 +579,6 @@ final class TestFunction
     {
         return 'テストが、ptest の仕組みを元どおりにできない状態を残したので、php ワーカーを'
             . '作り直しました: ' . implode('。', $problems);
-    }
-
-    /**
-     * `#[CasesFrom]` の関数が残した出力バッファを閉じる。閉じられなければ、続けられないことを本体に
-     * 知らせて、false を返す。
-     */
-    private function settled(Channel $channel): bool
-    {
-        $left = Output::settle();
-        if ($left === null) {
-            return true;
-        }
-        $channel->send(['type' => 'unrecoverable', 'message' => "#[CasesFrom] の関数が、{$left}"]);
-        return false;
     }
 
     /**
@@ -818,6 +785,22 @@ final class TestFunction
             if (!$test->isRecorded($error)) {
                 $test->record(Runtime::exceptionFailure('cleanup', $error));
             }
+        });
+    }
+
+    /** 参照で受け取り、デストラクタが動く最後の参照の解放を discardUnused の中で行う。 */
+    private static function discardValue(mixed &$value): void
+    {
+        self::discardUnused(static function () use (&$value): void {
+            $value = null;
+        });
+    }
+
+    /** @param array<int, array<array-key, mixed>> $rows */
+    private static function discardRow(array &$rows, int $index): void
+    {
+        self::discardUnused(static function () use (&$rows, $index): void {
+            unset($rows[$index]);
         });
     }
 
