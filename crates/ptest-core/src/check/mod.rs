@@ -47,6 +47,20 @@ pub fn check(
     discovery: &Discovery,
     selection: &Selection<'_>,
 ) -> Result<Vec<SelectedTest>, Vec<Problem>> {
+    check_and_select(root, test_dirs, discovery, selection, |file| {
+        selected_tests(file)
+            .into_iter()
+            .filter(|test| selection.filter.is_none_or(|f| test.id.contains(f)))
+    })
+}
+
+fn check_and_select<T, I: IntoIterator<Item = T>>(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    discovery: &Discovery,
+    selection: &Selection<'_>,
+    select_file: impl Fn(&DiscoveredFile) -> I,
+) -> Result<Vec<T>, Vec<Problem>> {
     let mut problems = syntax_problems(discovery);
     let has_syntax_errors = !problems.is_empty();
     problems.extend(duplicate_problems(discovery));
@@ -61,12 +75,11 @@ pub fn check(
     let (scopes, path_problems) = select::scopes(root, test_dirs, selection.paths);
     let has_path_problems = !path_problems.is_empty();
     problems.extend(path_problems);
-    let selected: Vec<SelectedTest> = discovery
+    let selected: Vec<T> = discovery
         .files
         .iter()
         .filter(|file| scopes.is_empty() || scopes.iter().any(|s| s.contains(&file.file)))
-        .flat_map(selected_tests)
-        .filter(|test| selection.filter.is_none_or(|f| test.id.contains(f)))
+        .flat_map(select_file)
         .collect();
     let narrowed = !selection.paths.is_empty() || selection.filter.is_some();
     if narrowed && selected.is_empty() && !has_syntax_errors && !has_path_problems {
@@ -122,62 +135,51 @@ pub enum RunCases {
     From(String),
 }
 
-/// `ptest run` の実行前のエラーを判定し、実行するファイルを返す。`ptest list` と同じ判定に加えて、
-/// 対象のテスト(`#[Skip]` でないもの)に `#[Isolated]` があれば、この版ではまだ実行できないので
-/// 属性の誤りにする。
+/// `ptest list` と同じ検査を行い、対象の組をテスト関数ごとにまとめて返す。
 pub fn check_for_run(
     root: &Path,
     test_dirs: &[PathBuf],
     discovery: &Discovery,
     selection: &Selection<'_>,
 ) -> Result<Vec<RunFile>, Vec<Problem>> {
-    check(root, test_dirs, discovery, selection)?;
-    let (scopes, _) = select::scopes(root, test_dirs, selection.paths);
-    let files: Vec<RunFile> = discovery
-        .files
-        .iter()
-        .filter(|file| scopes.is_empty() || scopes.iter().any(|s| s.contains(&file.file)))
-        .filter_map(|file| {
-            let tests: Vec<RunTest> = file
-                .tests()
-                .into_iter()
-                .filter_map(|test| run_test(test, selection.filter))
-                .collect();
-            (!tests.is_empty()).then(|| RunFile {
-                path: file.file.path.clone(),
-                absolute: file.file.absolute.clone(),
-                tests,
-            })
+    check_and_select(root, test_dirs, discovery, selection, |file| {
+        let tests: Vec<RunTest> = file
+            .tests()
+            .into_iter()
+            .filter_map(|test| run_test(test, selection.filter))
+            .collect();
+        (!tests.is_empty()).then(|| RunFile {
+            path: file.file.path.clone(),
+            absolute: file.file.absolute.clone(),
+            tests,
         })
-        .collect();
-    Ok(files)
+    })
 }
 
 /// テスト関数を、`--filter` で絞り込んで実行の形にする。対象の組が無ければ `None`。
 fn run_test(test: TestInfo, filter: Option<&str>) -> Option<RunTest> {
-    let matches = |id: &str| filter.is_none_or(|f| id.contains(f));
-    let cases = match (&test.cases, &test.cases_from) {
+    let cases = match (test.cases, test.cases_from) {
         (Some(labels), _) => {
             let selected: Vec<usize> = labels
                 .iter()
                 .enumerate()
-                .filter(|(_, label)| matches(&format!("{}[{label}]", test.id)))
+                .filter(|(_, label)| {
+                    filter.is_none_or(|f| format!("{}[{label}]", test.id).contains(f))
+                })
                 .map(|(index, _)| index)
                 .collect();
             if selected.is_empty() {
                 return None;
             }
             RunCases::Listed {
-                labels: labels.as_slice().into(),
+                labels: labels.into(),
                 selected,
             }
         }
-        (None, Some(function)) => RunCases::From(function.clone()),
+        (None, _) if filter.is_some_and(|f| !test.id.contains(f)) => return None,
+        (None, Some(function)) => RunCases::From(function),
         (None, None) => RunCases::None,
     };
-    if matches!(cases, RunCases::None | RunCases::From(_)) && !matches(&test.id) {
-        return None;
-    }
     Some(RunTest {
         id: test.id,
         name: test.name,
@@ -1512,6 +1514,19 @@ mod tests {
             }
         );
         assert_eq!(tests[1].id, "big_from");
+    }
+
+    #[test]
+    fn run_and_list_report_the_same_errors_when_no_case_matches() {
+        let project = Project::new().file(
+            "tests/a.php",
+            "<?php use Ptest\\{Test, Cases}; #[Test, Cases([[1]])] function t($x) {}",
+        );
+        for paths in [&[][..], &["missing.php"][..]] {
+            let filter = Some("t[1]");
+            let errors = run_files(&project, paths, filter).unwrap_err();
+            assert_eq!(errors, project.check(paths, filter).unwrap_err());
+        }
     }
 
     #[test]
