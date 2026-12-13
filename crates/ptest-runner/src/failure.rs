@@ -1,6 +1,7 @@
 use crate::paths::Paths;
-use crate::protocol::{Failure, FailureKind};
+use crate::protocol::{CaseResult, Failure, FailureKind};
 use ptest_core::problem::path_text;
+use std::time::Duration;
 
 /// ワーカーが返した読み込みの失敗を、テストの失敗の形にする。fatal error の場所は、例外の場所と違い
 /// 失敗の場所にしないので、説明に書く。
@@ -32,5 +33,25 @@ pub(crate) fn simple_failure(kind: FailureKind, message: String) -> Failure {
         actual: None,
         differences: None,
         trace: None,
+    }
+}
+
+pub(crate) fn failed_result(failure: Failure, output: Vec<u8>, duration: Duration) -> CaseResult {
+    CaseResult {
+        case: None,
+        failures: vec![failure],
+        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        output,
+        restart: false,
+        handler: None,
+        deferred: false,
+        hits: Vec::new(),
+        operators: None,
+        executed: None,
+        outputs: None,
+        seed: None,
+        counterexample: None,
+        unrecorded: false,
+        executions: None,
     }
 }

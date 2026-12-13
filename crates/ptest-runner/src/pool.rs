@@ -19,12 +19,14 @@ use std::time::{Duration, Instant};
 use ptest_core::config::Spin;
 
 mod progress;
-use progress::{AfterEnd, Lost, Progress};
+mod recovery;
+use progress::{AfterEnd, Progress};
+use recovery::{EndReason, Ended};
 
 use crate::failure::{load_failure, simple_failure};
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, Command, Counterexample, Failure, FailureKind, Notice, Place, Reply, TestRequest,
+    CaseResult, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
 };
 use crate::watching::{Doing, Watching};
 use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
@@ -554,24 +556,7 @@ type Unfinished = (Vec<Option<usize>>, Unloaded);
 enum Attempt {
     /// 全ての結果が届いた。
     Done,
-    /// 結果が揃う前にワーカーが終わった。`elapsed` は、テスト関数の指示を送ってから(返事が届いた後なら、
-    /// 最後に届いた返事から)終わったと分かるまでの時間。
-    Ended {
-        status: Option<ExitStatus>,
-        elapsed: Duration,
-        /// ワーカーが指示を受け取ったことが、標準出力の区切りで分かったか。
-        received: bool,
-        /// 結果の届かなかったテストの出力。
-        output: Vec<u8>,
-        /// ワーカーが最後に標準出力と標準エラー出力に出した内容。
-        last_output: Vec<u8>,
-        /// ワーカーが、前のテストの後の循環参照の回収を省いたまま終わったか。
-        deferred: bool,
-        /// 上限時間を超えたので、本体が止めたか。
-        timed_out: bool,
-        /// 返事を読めなかったので、本体が止めたか。
-        unreadable: bool,
-    },
+    Ended(Ended),
     /// 結果を受け取ったが、その出力の終わりの区切りが届かなかったか、ワーカーが作り直しを求めた。この
     /// ワーカーでは続けない。
     Restart,
@@ -1363,61 +1348,29 @@ impl Driver<'_> {
                     return Err(stopped);
                 }
             };
-            if let Attempt::Done = attempt {
-                return Ok(None);
-            }
-            // 終わったワーカーは、`receive` が終わるのを待ち、出力を読み終えている。作り直すワーカーは、
-            // 終わらせて、最後の区切りの後に書いた内容は捨てる
-            let ended = live.take();
-            let (
-                status,
-                elapsed,
-                received,
-                mut output,
-                last_output,
-                deferred,
-                timed_out,
-                unreadable,
-            ) = match attempt {
+            let ended = match attempt {
                 Attempt::Done => return Ok(None),
                 Attempt::Restart => {
-                    if let Some(ended) = ended {
+                    if let Some(ended) = live.take() {
                         if ended.worker.deferred() {
                             self.lost_skipped(config);
                         }
                         ended.worker.retire();
                     }
                     progress.restarted();
-                    // `--fail-fast` で止まったら、残りの組は始めない(未実行)
                     if progress.finished() || self.halted() {
                         return Ok(None);
                     }
                     continue;
                 }
-                Attempt::Ended {
-                    status,
-                    elapsed,
-                    received,
-                    output,
-                    last_output,
-                    deferred,
-                    timed_out,
-                    unreadable,
-                } => (
-                    status,
-                    elapsed,
-                    received,
-                    output,
-                    last_output,
-                    deferred,
-                    timed_out,
-                    unreadable,
-                ),
+                Attempt::Ended(ended) => ended,
             };
-            let lost = match progress.ended(received) {
+            // receive は終了を待ち、出力を読み終えている。
+            let _worker = live.take();
+            let lost = match progress.ended(ended.received) {
                 AfterEnd::Retry => {
                     self.replaced(|| Replacement::Unknown);
-                    if deferred {
+                    if ended.deferred {
                         self.lost_skipped(config);
                     }
                     if self.halted() {
@@ -1429,112 +1382,16 @@ impl Driver<'_> {
                     let mut stopped = self.stopped(
                         Some(running),
                         StopReason::Worker(WorkerError::Exited {
-                            status,
-                            output: last_output.clone(),
+                            status: ended.reason.status(),
+                            output: ended.last_output.clone(),
                         }),
                     );
-                    stopped.output = Some(last_output);
+                    stopped.output = Some(ended.last_output);
                     return Err(stopped);
                 }
                 AfterEnd::Lost(lost) => lost,
             };
-            // 異常終了かタイムアウトの失敗があれば、その説明に書く
-            if deferred
-                && !lost
-                    .iter()
-                    .any(|l| matches!(l, Lost::Crash(_) | Lost::Provider))
-            {
-                self.lost_skipped(config);
-            }
-            // `#[CasesFrom]` の関数の呼び出しか呼び直しの途中で止まったら、取り替えの原因はテスト関数全体
-            let whole = lost
-                .iter()
-                .any(|l| matches!(l, Lost::Provider | Lost::Data(_)));
-            let mut told = false;
-            for lost in lost {
-                let (case, failure, duration, output) = match lost {
-                    Lost::Crash(case) => (
-                        case,
-                        if timed_out {
-                            self.timeout_failure(deferred)
-                        } else if unreadable {
-                            unreadable_failure(deferred)
-                        } else {
-                            crash_failure(status, deferred)
-                        },
-                        elapsed,
-                        std::mem::take(&mut output),
-                    ),
-                    Lost::Provider if timed_out => {
-                        let mut failure = provider_timeout_failure(self.timeout);
-                        if deferred {
-                            failure.message.extend_from_slice(SKIPPED_LOST.as_bytes());
-                        }
-                        (None, failure, elapsed, Vec::new())
-                    }
-                    Lost::Provider => (
-                        None,
-                        crash_failure(status, deferred),
-                        elapsed,
-                        std::mem::take(&mut output),
-                    ),
-                    Lost::Data(case) => (
-                        Some(case),
-                        if timed_out {
-                            recall_timeout_failure(self.timeout)
-                        } else {
-                            recall_failure(status)
-                        },
-                        Duration::ZERO,
-                        Vec::new(),
-                    ),
-                };
-                let mut result = lost_result(case, failure, duration, output);
-                if let Some(property) = &request.property {
-                    match progress.take_counterexample() {
-                        // 縮小の候補の途中で止まったら、それまでで一番小さい反例で元の失敗を報告する
-                        Some(mut best) => {
-                            best.duration_ns = result.duration_ns;
-                            best.unrecorded = true;
-                            result = best;
-                        }
-                        // 試行の途中で止まったら、何件目の試行かと seed を添える(最小反例は無い)
-                        None => {
-                            result.seed = Some(property.seed);
-                            result.counterexample = Some(Box::new(Counterexample::without_values(
-                                progress.trial_run().unwrap_or(1),
-                            )));
-                        }
-                    }
-                }
-                if !told {
-                    told = true;
-                    self.replaced(|| Replacement::Test {
-                        file,
-                        test,
-                        case: if whole { None } else { case },
-                        result: result.clone(),
-                    });
-                }
-                self.result(file, test, result, duration);
-            }
-            // 全ての組の結果を返した後に終わった。原因は、最後に結果を返した組
-            if !told {
-                self.replaced(|| {
-                    let case = progress.last_case();
-                    let failure = if timed_out {
-                        self.timeout_failure(deferred)
-                    } else {
-                        crash_failure(status, deferred)
-                    };
-                    Replacement::Test {
-                        file,
-                        test,
-                        case,
-                        result: lost_result(case, failure, elapsed, Vec::new()),
-                    }
-                });
-            }
+            self.report_lost(config, running, request, &mut progress, ended, lost);
             if progress.finished() || self.halted() {
                 return Ok(None);
             }
@@ -1605,18 +1462,6 @@ impl Driver<'_> {
         });
         *self.held.borrow_mut() = held;
         ran
-    }
-
-    /// テスト1件が上限時間を超えた。
-    fn timeout_failure(&self, deferred: bool) -> Failure {
-        let mut message = format!(
-            "テストの実行時間が、上限時間({})を超えたので、php ワーカーを止めました",
-            seconds(self.timeout)
-        );
-        if deferred {
-            message.push_str(SKIPPED_LOST);
-        }
-        simple_failure(FailureKind::Timeout, message)
     }
 
     /// ワーカーが、テストの後の循環参照の回収を省いたまま、異常終了の失敗を付けずに終わった(本体が
@@ -1778,40 +1623,25 @@ impl Driver<'_> {
         mark: Instant,
         running: Option<Running>,
     ) -> Result<Attempt, Stopped> {
-        match error {
-            WorkerError::Exited { status, output } if !self.stopping() => Ok(Attempt::Ended {
-                status,
-                elapsed: mark.elapsed(),
-                received: worker.received(),
-                output: worker.crash_output(),
-                last_output: output,
-                deferred: worker.deferred(),
-                timed_out: false,
-                unreadable: false,
-            }),
-            WorkerError::Unreadable { output } if !self.stopping() => Ok(Attempt::Ended {
-                status: None,
-                elapsed: mark.elapsed(),
-                received: worker.received(),
-                output: worker.crash_output(),
-                last_output: output,
-                deferred: worker.deferred(),
-                timed_out: false,
-                unreadable: true,
-            }),
-            WorkerError::TimedOut if !self.stopping() => Ok(Attempt::Ended {
-                status: None,
-                elapsed: mark.elapsed(),
-                // 止めたのは本体なので、指示の前に終わったのではない
-                received: true,
-                output: worker.crash_output(),
-                last_output: worker.last_output(),
-                deferred: worker.deferred(),
-                timed_out: true,
-                unreadable: false,
-            }),
-            error => Err(self.stopped(running, StopReason::Worker(error))),
-        }
+        let (reason, last_output) = match error {
+            WorkerError::Exited { status, output } if !self.stopping() => {
+                (EndReason::Exited(status), Some(output))
+            }
+            WorkerError::Unreadable { output } if !self.stopping() => {
+                (EndReason::Unreadable, Some(output))
+            }
+            WorkerError::TimedOut if !self.stopping() => (EndReason::Timeout, None),
+            error => return Err(self.stopped(running, StopReason::Worker(error))),
+        };
+        Ok(Attempt::Ended(Ended {
+            reason,
+            elapsed: mark.elapsed(),
+            // タイムアウトは本体が止めたので、指示を受け取る前の終了として再試行しない。
+            received: matches!(reason, EndReason::Timeout) || worker.received(),
+            output: worker.crash_output(),
+            last_output: last_output.unwrap_or_else(|| worker.last_output()),
+            deferred: worker.deferred(),
+        }))
     }
 }
 
@@ -1827,32 +1657,6 @@ fn exit_status_text(status: Option<ExitStatus>) -> String {
         Some((None, Some(signal))) => format!("シグナル {signal} で終了"),
         Some((None, None)) => "終了の状態は不明".to_owned(),
         None => "接続が切れた後も終わらなかったので、本体が止めました".to_owned(),
-    }
-}
-
-/// ワーカーが返さなかった、組 `case` の結果(失敗 `failure`)。
-fn lost_result(
-    case: Option<usize>,
-    failure: Failure,
-    duration: Duration,
-    output: Vec<u8>,
-) -> CaseResult {
-    CaseResult {
-        case,
-        failures: vec![failure],
-        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-        output,
-        restart: false,
-        handler: None,
-        deferred: false,
-        hits: Vec::new(),
-        operators: None,
-        executed: None,
-        outputs: None,
-        seed: None,
-        counterexample: None,
-        unrecorded: false,
-        executions: None,
     }
 }
 
@@ -1903,17 +1707,6 @@ pub(crate) fn recall_timeout_failure(limit: Duration) -> Failure {
         format!(
             "ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが、上限時間({})を超えたので、php ワーカーを止めました",
             seconds(limit)
-        ),
-    )
-}
-
-/// 作り直したワーカーで `#[CasesFrom]` の関数を呼び直している間に、ワーカーが終わった。
-fn recall_failure(status: Option<ExitStatus>) -> Failure {
-    simple_failure(
-        FailureKind::Data,
-        format!(
-            "ワーカーを作り直した後に #[CasesFrom] の関数を呼び直している間に、php ワーカーが終わりました({})",
-            exit_status_text(status)
         ),
     )
 }

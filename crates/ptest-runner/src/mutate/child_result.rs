@@ -1,28 +1,8 @@
 //! fork した子から届いた結果と終了状態を、テスト単位の判定に変換する。
-use crate::failure::simple_failure;
+use crate::failure::{failed_result, simple_failure};
 use crate::protocol::{CaseResult, Failure, FailureKind, Reply};
 use crate::worker::{ChildEnd, ForkRun};
 use std::time::Duration;
-
-pub(super) fn failed_result(failure: Failure, output: Vec<u8>, duration: Duration) -> CaseResult {
-    CaseResult {
-        case: None,
-        failures: vec![failure],
-        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
-        output,
-        restart: false,
-        handler: None,
-        deferred: false,
-        hits: Vec::new(),
-        operators: None,
-        executed: None,
-        outputs: None,
-        seed: None,
-        counterexample: None,
-        unrecorded: false,
-        executions: None,
-    }
-}
 
 /// 子1つの実行から、最初のテストの結果を作る。最後のテストの後の、省いた回収の失敗と出力は足す。結果が
 /// 届く前のタイムアウトと異常終了は、その失敗にする(時間は、fork を指示してから止めるまで)。

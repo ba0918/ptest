@@ -10,9 +10,7 @@
 mod child_result;
 mod judgment;
 mod restart;
-use child_result::{
-    UnitEnd, duration_text, exit_text, failed_result, failure_kind, first_result, read_batch,
-};
+use child_result::{UnitEnd, duration_text, exit_text, failure_kind, first_result, read_batch};
 use judgment::{Judged, Judgments};
 use restart::{Restart, restart_warm};
 use std::cell::{Cell, RefCell};
@@ -35,7 +33,7 @@ use ptest_core::problem::{
 };
 
 use crate::coverage::unavailable_in_fatal;
-use crate::failure::{load_failure, simple_failure};
+use crate::failure::{failed_result, load_failure, simple_failure};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{self, FileJob, ParentHooks, PoolConfig, Replacement, StopReason, Stopped};
