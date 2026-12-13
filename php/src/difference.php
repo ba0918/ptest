@@ -532,7 +532,9 @@ final class Difference
         if ($stateA === false || $stateB === false) {
             return false;
         }
-        $this->states[] = [$stateA, $stateB];
+        if ($stateA !== null) {
+            $this->states[] = [$stateA, $stateB];
+        }
         return [true, $stateA, $stateB];
     }
 

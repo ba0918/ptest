@@ -204,8 +204,13 @@ final class Equality
             // ptest から状態が見えない。同じインスタンスでなければ等しくない
             return false;
         }
-        $this->states[] = [$stateA, $stateB];
-        return $this->compare($stateA, $stateB) && $this->compareProperties($a, $b);
+        if ($stateA !== null) {
+            $this->states[] = [$stateA, $stateB];
+            if (!$this->compare($stateA, $stateB)) {
+                return false;
+            }
+        }
+        return $this->compareProperties($a, $b);
     }
 
     private function compareProperties(object $a, object $b): bool
