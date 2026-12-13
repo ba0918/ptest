@@ -1682,9 +1682,15 @@ impl Driver<'_> {
                 }
             };
             match reply {
-                // 試行を始めた。上限はテスト1件で数えるので、数え直さない
-                Reply::Trial { run, .. } => progress.trial(run),
-                Reply::Counterexample(result) => progress.counterexample(result),
+                // 試行を始めた、縮小で小さい反例を見つけた。上限はテスト1件で数えるので、数え直さない
+                Reply::Trial { run, .. } => {
+                    progress.trial(run);
+                    continue;
+                }
+                Reply::Counterexample(result) => {
+                    progress.counterexample(result);
+                    continue;
+                }
                 Reply::Cases { labels } => {
                     provider = mark.elapsed();
                     let first = progress

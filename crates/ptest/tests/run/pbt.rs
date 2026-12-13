@@ -1219,3 +1219,23 @@ fn a_property_about_trees_shrinks_to_a_tree_of_depth_two() {
     // 最小反例での実行が出力した木。深さ 2 の木で一番小さいもの
     assert_eq!(line["output"], "[[[],[]],[]]", "{line}");
 }
+
+#[test]
+fn the_timeout_counts_every_trial_of_the_test_together() {
+    let project = pbt_project(
+        "#[Test, Runs(20)] function t(Draw $d): void { $d->bool(); usleep(200000); assert_true(true); }\n\
+         #[Test] function next(): void { assert_true(true); }\n",
+    )
+    .file("ptest.toml", "timeout = 1\n");
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["timeout"], "{line}");
+    assert_eq!(
+        line["property"]["counterexample"],
+        serde_json::json!([]),
+        "{line}"
+    );
+    assert!(line["property"]["runs"].as_u64().unwrap() > 1, "{line}");
+}
