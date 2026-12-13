@@ -33,3 +33,26 @@ fn a_parent_in_affected_watch_is_resolved_after_the_link_before_it() {
 
     project.affected().assert_full();
 }
+
+#[test]
+fn a_file_matching_a_wildcard_is_watched_even_if_its_name_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let project = Project::new();
+    project
+        .file("ptest.toml", "affected_watch = [\"data/*.txt\"]\n")
+        .file("data/.keep", "")
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+    let file = project
+        .root()
+        .join("data")
+        .join(std::ffi::OsStr::from_bytes(b"\xff.txt"));
+    fs::write(&file, "1\n").expect("書ける");
+    project.coverage();
+    project.affected().assert_selected(&[]);
+
+    fs::write(&file, "2\n").expect("書ける");
+
+    project.affected().assert_full();
+}

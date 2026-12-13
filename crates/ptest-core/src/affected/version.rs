@@ -329,11 +329,13 @@ fn watched(
             let Ok(relative) = file.strip_prefix(&top) else {
                 return false;
             };
-            let parts: Option<Vec<&str>> = relative
+            // UTF-8 として不正なバイトは U+FFFD に置き換えて照合する(`*` と `?` には当たる)
+            let parts: Vec<String> = relative
                 .components()
-                .map(|component| component.as_os_str().to_str())
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
                 .collect();
-            parts.is_some_and(|parts| watch::below_matches(&rest, &parts))
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            watch::below_matches(&rest, &parts)
         }));
     }
     files
