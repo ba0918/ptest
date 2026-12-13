@@ -935,7 +935,15 @@ impl Reply {
                     .ok_or_else(|| invalid("outputs"))?,
             }),
             b"result" => Ok(Reply::Result(case_result(value)?)),
-            b"counterexample" => Ok(Reply::Counterexample(case_result(value)?)),
+            b"counterexample" => {
+                // 反例は失敗した試行のものなので、失敗の無いものは受け取らない(作り直しで、テストが成功に
+                // ならないように)
+                let result = case_result(value)?;
+                if result.failures.is_empty() {
+                    return Err(invalid("failures"));
+                }
+                Ok(Reply::Counterexample(result))
+            }
             b"collected" => Ok(Reply::Collected(case_result(value)?)),
             b"done" => Ok(Reply::Done),
             b"load_hits" => Ok(Reply::LoadHits {
