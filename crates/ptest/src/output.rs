@@ -7,7 +7,8 @@ pub(crate) use mutation::*;
 
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Problem, path_text};
-use ptest_runner::protocol::{Differences, seed_text};
+use ptest_runner::property::seed_text;
+use ptest_runner::protocol::Differences;
 use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
 
 use crate::code::Sources;

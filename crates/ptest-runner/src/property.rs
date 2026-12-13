@@ -16,3 +16,16 @@ pub fn random_seed() -> u64 {
     hasher.write_u32(std::process::id());
     hasher.finish()
 }
+
+/// seed の表し方(16 桁の 16 進、小文字)。
+pub fn seed_text(seed: u64) -> String {
+    format!("{seed:016x}")
+}
+
+/// seed の文字列(16 桁の 16 進)を読む。
+pub fn parse_seed(text: &[u8]) -> Option<u64> {
+    if text.len() != 16 || !text.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(text).ok()?, 16).ok()
+}

@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::library::{PTEST_DIR, reject_link};
-use crate::protocol::{parse_seed, seed_text};
+use crate::property::{parse_seed, seed_text};
 use crate::store::temporary_file;
 
 /// 読むファイルの大きさの上限(バイト)。超えるものは、保存した seed が無いものとして扱う。

@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use ptest_core::problem::bytes_text;
+use ptest_runner::property::parse_seed;
 
 pub const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
@@ -229,13 +230,6 @@ impl Options {
     }
 }
 
-/// seed の文字列(ちょうど 16 桁の 16 進。大文字も受け付ける)の値。
-fn seed_value(text: &str) -> Option<u64> {
-    (text.len() == 16 && text.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| u64::from_str_radix(text, 16).ok())
-        .flatten()
-}
-
 fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, String> {
     let mut options = Options::default();
     let run = subcommand == Subcommand::Run;
@@ -318,7 +312,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             }
             "--seed" if run || mutate => {
                 let value = value()?;
-                let seed = value.to_str().and_then(seed_value).ok_or_else(|| {
+                let seed = parse_seed(value.as_encoded_bytes()).ok_or_else(|| {
                     format!(
                         "--seed の値 {} は seed の形ではありません。失敗の出力にある 16 桁の 16 進の seed を指定してください。",
                         text(value)

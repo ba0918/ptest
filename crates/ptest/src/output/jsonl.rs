@@ -1,7 +1,7 @@
 //! エラー、テスト一覧、実行結果の JSONL への変換。
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
-use ptest_runner::protocol::seed_text;
+use ptest_runner::property::seed_text;
 use ptest_runner::run::{
     Deprecation, FailureOutcome, PropertyOutcome, Status, Summary, TestOutcome,
 };

@@ -8,6 +8,7 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use crate::property::{parse_seed, seed_text};
 use crate::wire::Value;
 
 /// 本体からワーカーへの指示。
@@ -95,11 +96,6 @@ pub struct PropertyRequest {
     /// 実行する試行の並びの長さ(`ptest mutate` の子と起動し直した親)。あれば、`assume` で捨てた試行も
     /// 成功として、ちょうどその数だけ実行する(失敗したらそこで終える)。
     pub executions: Option<u64>,
-}
-
-/// seed の表し方(16 桁の 16 進、小文字)。
-pub fn seed_text(seed: u64) -> String {
-    format!("{seed:016x}")
 }
 
 /// テスト関数の組の扱い。
@@ -270,14 +266,6 @@ impl Counterexample {
             values: Vec::new(),
         }
     }
-}
-
-/// seed の文字列(16 桁の 16 進)を読む。
-pub fn parse_seed(text: &[u8]) -> Option<u64> {
-    if text.len() != 16 || !text.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    u64::from_str_radix(std::str::from_utf8(text).ok()?, 16).ok()
 }
 
 /// 失敗の種別。
