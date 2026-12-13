@@ -1590,6 +1590,13 @@ impl Driver<'_> {
                     return self.after_exit(worker, error, mark, Some(running(progress)));
                 }
             };
+            if self.fuzz.is_some() {
+                worker.set_deadline(crate::fuzz::trial_deadline(
+                    &reply,
+                    Instant::now(),
+                    self.timeout,
+                ));
+            }
             match reply {
                 Reply::NextInput {
                     choices,
@@ -1611,7 +1618,6 @@ impl Driver<'_> {
                 Reply::Trial { run, .. } => {
                     if let Some(campaign) = self.fuzz {
                         campaign.update(&request.function, |s| s.started(run));
-                        self.limit(worker, Instant::now());
                     }
                     progress.trial(run);
                     continue;

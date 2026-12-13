@@ -4,10 +4,10 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::library::{PTEST_DIR, reject_link};
-use crate::protocol::Command;
+use crate::protocol::{Command, Reply};
 use crate::run::{self, Deprecation, Reporter, RunOptions, Status, Summary, TestOutcome};
 use crate::store::temporary_file;
 use ptest_core::check::RunFile;
@@ -36,6 +36,16 @@ fn remaining(limit: Duration, elapsed: Duration) -> Duration {
 
 fn allocation(limit: Duration, elapsed: Duration, tests: usize) -> Duration {
     limit.min(elapsed + remaining(limit, elapsed) / u32::try_from(tests).unwrap_or(u32::MAX))
+}
+
+/// 試行の開始通知から次の入力要求または反例の受信までにだけ timeout を適用する。
+/// 大きな選択列の転送や縮小候補の準備は探索全体の時間枠だけを使う。
+pub(crate) fn trial_deadline(reply: &Reply, now: Instant, timeout: Duration) -> Option<Instant> {
+    if matches!(reply, Reply::Trial { .. }) {
+        now.checked_add(timeout)
+    } else {
+        None
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -361,6 +371,30 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generating_the_next_input_is_outside_both_trial_timeouts() {
+        use crate::protocol::Reply;
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(1);
+        let first = Reply::Trial { run: 1, outputs: 0 };
+        let completed = Reply::NextInput {
+            choices: Some(vec![1]),
+            hits: vec![1],
+            discarded: false,
+        };
+        let next = Reply::Trial { run: 2, outputs: 1 };
+        assert_eq!(
+            trial_deadline(&first, start, timeout),
+            Some(start + timeout)
+        );
+        assert_eq!(
+            trial_deadline(&completed, start + Duration::from_millis(999), timeout),
+            None
+        );
+        let later = start + Duration::from_secs(3);
+        assert_eq!(trial_deadline(&next, later, timeout), Some(later + timeout));
+    }
 
     #[test]
     fn preparation_and_earlier_tests_consume_the_same_budget() {
