@@ -1613,7 +1613,7 @@ final class TestFunction
         ]];
         $labels = [];
         $rows = [];
-        $seen = [];
+        $seen = null;
         $failure = null;
         try {
             $data = $provider();
@@ -1626,13 +1626,20 @@ final class TestFunction
                         $failure = $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
                         break;
                     }
-                    // 文字列のキーと並びの位置は、どちらも ID の [キー] になるので、まとめて重複を調べる
-                    $label = is_string($key) ? $key : (string) $position;
-                    if (isset($seen[$label])) {
-                        $failure = $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
-                        break;
+                    // 位置だけなら重複しない。文字列のキーが初めて現れたら、それまでの位置も含めて調べる。
+                    if (is_string($key)) {
+                        $seen ??= array_fill_keys($labels, true);
+                        $label = $key;
+                    } else {
+                        $label = (string) $position;
                     }
-                    $seen[$label] = true;
+                    if ($seen !== null) {
+                        if (isset($seen[$label])) {
+                            $failure = $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
+                            break;
+                        }
+                        $seen[$label] = true;
+                    }
                     $labels[] = $label;
                     $rows[] = $row;
                     $position++;

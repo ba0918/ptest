@@ -123,6 +123,7 @@ fn cases_from_problems_are_one_data_failure_without_a_case() {
          function not_an_array(): array { return [[1], 2]; }\n\
          function empty_cases(): array { return []; }\n\
          function duplicated(): iterable { yield 'k' => [1]; yield 'k' => [2]; }\n\
+         function future_position(): iterable { yield '2' => [1]; yield [2]; yield [3]; }\n\
          function throws_while_yielding(): iterable { yield [1]; throw new \\RuntimeException('途中'); }\n\
          class Broken { public function __destruct() { throw new \\RuntimeException('解放'); } }\n\
          function throws_releasing_key(): iterable { yield new Broken() => [1]; }\n\
@@ -137,6 +138,7 @@ fn cases_from_problems_are_one_data_failure_without_a_case() {
         "not_an_array",
         "empty_cases",
         "duplicated",
+        "future_position",
         "throws_while_yielding",
         "throws_releasing_key",
         "throws_releasing_generator",
