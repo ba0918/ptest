@@ -379,3 +379,35 @@ fn affected_tells_no_coverage_percentage() {
     assert_eq!(code, Some(0), "{text}");
     assert!(!text.contains("カバレッジ:"), "{text}");
 }
+
+#[test]
+fn a_statement_added_to_an_empty_function_sharing_a_line_with_another_selects_the_test_using_it() {
+    let project = Project::new();
+    project
+        .file(
+            "src/hooks.php",
+            "<?php\nfunction unused(): int { return 1; } function hook(): void {}\n",
+        )
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            "#[Test] function hooks(): void { require_once __DIR__ . '/../src/hooks.php'; \\hook(); assert_true(true); }\n",
+        )
+        .tests("B", USES_TWICE);
+    project.coverage();
+
+    project.edit(
+        "src/hooks.php",
+        "function hook(): void {}",
+        "function hook(): void { throw new \\RuntimeException('壊した'); }",
+    );
+
+    let run = project.affected();
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.ran(),
+        BTreeSet::from(["T\\A\\hooks".to_owned()]),
+        "{}",
+        run.stdout
+    );
+}

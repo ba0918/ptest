@@ -40,9 +40,9 @@ fn named(unit: &Unit) -> bool {
     !unit.name.starts_with('{')
 }
 
-/// 元のソース `source`、解析したテキスト `text`、歩いて見つけた関数 `units`、通過記録を置いた行 `recorded`
-/// (昇順)から、ファイルの形を作る。
-pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], recorded: &[u32]) -> Shape {
+/// 元のソース `source`、解析したテキスト `text`、歩いて見つけた関数 `units`、通過記録を置いた位置(バイト)
+/// `records`(昇順)から、ファイルの形を作る。
+pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) -> Shape {
     let tokens = tokens(text);
     let newlines: Vec<usize> = source
         .iter()
@@ -88,13 +88,14 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], recorded: &[u32])
         };
         let first_line = line_of(unit.start);
         let last_line = line_of(unit.end.saturating_sub(1).max(unit.start));
-        let from = recorded.partition_point(|&l| l < first_line);
+        // 行でなく位置で見る(同じ行の別の関数の記録を、この関数のものと見なさない)
+        let from = records.partition_point(|&at| at < *body_start);
         functions.push(FunctionShape {
             name,
             first: first_line,
             last: last_line,
             body: xxh64(&joined),
-            recorded: recorded.get(from).is_some_and(|&l| l <= last_line),
+            recorded: records.get(from).is_some_and(|&at| at < *body_end),
         });
     }
     let mut outside = Vec::new();

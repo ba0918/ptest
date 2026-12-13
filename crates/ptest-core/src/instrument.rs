@@ -283,7 +283,13 @@ fn instrument_walking(
     } = walk::analyze(source, syntax, switching).map_err(InstrumentError::Syntax)?;
     recorded.sort_unstable();
     recorded.dedup();
-    let shape = crate::affected::shape::shape(source, &parsable(source), &found.units, &recorded);
+    let mut records: Vec<u32> = insertions
+        .iter()
+        .filter(|(_, insertion)| matches!(insertion, Insertion::Record(_)))
+        .map(|(at, _)| *at)
+        .collect();
+    records.sort_unstable();
+    let shape = crate::affected::shape::shape(source, &parsable(source), &found.units, &records);
     let instrumented = Instrumented {
         source: apply(source, &mut insertions, keys),
         lines: recorded,
