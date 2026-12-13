@@ -25,6 +25,7 @@ use crate::protocol::{
     CaseResult, CasesRequest, Differences, Failure, NoticeKind, PropertyRequest, TestRequest,
 };
 use crate::saving::Saving;
+use crate::seeds::Seeds;
 use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
@@ -198,6 +199,10 @@ pub struct RunOptions<'a> {
     pub watch: Option<Arc<Watching>>,
     /// PBT のテストの試行の入力を決める、実行の seed。
     pub seed: u64,
+    /// `--seed` で seed を指定した実行か。保存した seed を使わず、成功したテストの保存した seed を消さない。
+    pub seed_fixed: bool,
+    /// テストのディレクトリの全ての PBT のテストの ID。これに無いテストの保存した seed を捨てる。
+    pub pbt_tests: &'a [String],
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -222,6 +227,7 @@ pub fn run(
         output: Arc::clone(&options.output),
         saving: None,
         save_failed: None,
+        pbt_results: Vec::new(),
         bootstrap: options
             .config
             .bootstrap
@@ -229,6 +235,7 @@ pub fn run(
             .map(|b| paths.display(absolute(options.root, b).as_os_str().as_encoded_bytes())),
     };
     state.reporter.total(state.total);
+    let saved_seeds = Seeds::load(options.root);
     // スキップのテストはワーカーに送らず、ここで数える。対象のテストが無いファイルは配らない。
     // `--fail-fast` では、止まった後に位置に来なかったスキップのテストを未実行に数えるので、ワーカーが
     // その位置に来たときに数える。スキップのテストしか無いファイルは配らず、止まらずに終わったときだけ
@@ -255,10 +262,11 @@ pub fn run(
             .iter()
             .enumerate()
             .filter_map(|(index, test)| match test.skip_reason {
-                None if test.isolated.is_some() => {
-                    Some((index, JobTest::Isolated(request(test, options))))
-                }
-                None => Some((index, JobTest::Run(request(test, options)))),
+                None if test.isolated.is_some() => Some((
+                    index,
+                    JobTest::Isolated(request(test, options, &saved_seeds)),
+                )),
+                None => Some((index, JobTest::Run(request(test, options, &saved_seeds)))),
                 Some(_) => options.fail_fast.then_some((index, JobTest::Skip)),
             })
             .collect();
@@ -372,8 +380,10 @@ pub fn run(
                 ));
             }
         }
+        let seeds = save_seeds(options, saved_seeds, &state.pbt_results);
         let workers = ran?;
         saved?;
+        seeds?;
         workers
     };
     // `--fail-fast` では、失敗を受け取ったら止まる
@@ -441,7 +451,32 @@ fn initial_count(test: &RunTest) -> usize {
     }
 }
 
-fn request(test: &RunTest, options: &RunOptions<'_>) -> TestRequest {
+/// 失敗した PBT のテストの seed を保存し、全ての試行が成功したテストと、テストのディレクトリから無くなった
+/// テストの seed を消す。実行を中止するときも、それまでに結果が出たテストの分を反映する。
+fn save_seeds(
+    options: &RunOptions<'_>,
+    mut seeds: Seeds,
+    results: &[(String, u64, bool)],
+) -> Result<(), Problem> {
+    seeds.update(
+        results
+            .iter()
+            .map(|(id, seed, failed)| (id.as_str(), *seed, *failed)),
+        options.seed_fixed,
+        options.pbt_tests,
+    );
+    seeds.save(options.root).map_err(|error| {
+        Problem::new(
+            ProblemKind::Internal,
+            format!(
+                "失敗した PBT のテストの seed を保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+            ),
+            Vec::new(),
+        )
+    })
+}
+
+fn request(test: &RunTest, options: &RunOptions<'_>, saved: &Seeds) -> TestRequest {
     TestRequest {
         function: test.id.clone(),
         before_each: test.before_each.clone(),
@@ -455,7 +490,11 @@ fn request(test: &RunTest, options: &RunOptions<'_>) -> TestRequest {
             RunCases::From(function) => CasesRequest::From(function.clone()),
         },
         property: test.property.map(|property| PropertyRequest {
-            seed: options.seed,
+            seed: if options.seed_fixed {
+                options.seed
+            } else {
+                saved.get(&test.id).unwrap_or(options.seed)
+            },
             runs: property.runs.unwrap_or(options.config.pbt_runs.get()),
             shrink: true,
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
@@ -484,6 +523,8 @@ struct State<'a> {
     saving: Option<Saving<'a>>,
     /// カバレッジを保存できずに実行を中止するときの問題。
     save_failed: Option<Problem>,
+    /// 結果が出た PBT のテスト: (テストの ID, 使った seed, 失敗したか)。
+    pbt_results: Vec<(String, u64, bool)>,
 }
 
 /// テストの実行に使うスレッドを OS が作らせなかった(プロセスの数の制限など)ので、実行を中止する問題。
@@ -641,6 +682,10 @@ impl State<'_> {
                     saving.result(file, &run_file.path, run_test, id.clone(), &result);
                 }
                 let outcome = self.outcome(id, run_file, run_test, worker, &result);
+                if let Some(seed) = outcome.seed {
+                    self.pbt_results
+                        .push((run_test.id.clone(), seed, !result.failures.is_empty()));
+                }
                 match outcome.status {
                     Status::Passed => self.passed += 1,
                     // `ptest run` は作らない
@@ -920,6 +965,7 @@ mod tests {
             bootstrap: None,
             saving: None,
             save_failed: None,
+            pbt_results: Vec::new(),
         };
         let stopped = Stopped {
             worker: 2,

@@ -11,6 +11,7 @@ pub mod property;
 pub mod protocol;
 pub mod run;
 mod saving;
+pub mod seeds;
 pub mod stdout;
 pub mod store;
 pub mod watching;

@@ -135,6 +135,8 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
         watch: watching,
         seed: run_seed(args.seed),
+        seed_fixed: matches!(args.seed, SeedOption::Fixed(_)),
+        pbt_tests: &plan.pbt_tests,
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,

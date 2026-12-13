@@ -56,6 +56,20 @@ pub struct RunPlan {
     pub coverage: Option<CoveragePlan>,
     /// `--coverage` の実行で、ptest の拡張をワーカーにどう読み込ませるか。`--coverage` でなければ `None`。
     pub extension: Option<ExtensionUse>,
+    /// テストのディレクトリの全ての PBT のテストの ID(パスと `--filter` で絞る前)。保存した seed のうち、
+    /// 捨てるものを決めるのに使う。
+    pub pbt_tests: Vec<String>,
+}
+
+/// テストのディレクトリの全ての PBT のテストの ID。
+pub fn pbt_test_ids(discovery: &discovery::Discovery) -> Vec<String> {
+    discovery
+        .files
+        .iter()
+        .flat_map(discovery::DiscoveredFile::tests)
+        .filter(|test| test.pbt)
+        .map(|test| test.id)
+        .collect()
 }
 
 /// `ptest run` の対象のファイルを求める。実行前のエラーは `ptest list` と同じ判定に、`ptest run`
@@ -94,6 +108,7 @@ pub fn plan_run(
         coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, false));
     let extension = coverage
         .then(|| extension::check_with(&config.php, root, config.extension.as_deref(), first));
+    let pbt_tests = pbt_test_ids(&discovery);
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
             config,
@@ -101,6 +116,7 @@ pub fn plan_run(
             php,
             coverage: None,
             extension: None,
+            pbt_tests,
         }),
         (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => Ok(RunPlan {
             config,
@@ -108,6 +124,7 @@ pub fn plan_run(
             php,
             coverage: Some(plan),
             extension: Some(extension),
+            pbt_tests,
         }),
         (checked, planned, extension) => {
             let mut problems = checked.err().unwrap_or_default();

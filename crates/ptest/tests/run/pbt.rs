@@ -945,3 +945,179 @@ fn a_failure_without_a_counterexample_shows_the_seed_and_the_command_but_no_valu
         assert!(!stdout.contains(" = "), "{stdout}");
     }
 }
+
+/// ほぼ全ての seed で 100 試行の中に失敗する PBT のテスト `t`。
+const ALMOST_ALWAYS_FAILS: &str =
+    "#[Test] function t(Draw $d): void { assert_true($d->int(0, 10000) < 9000); }\n";
+
+/// 同じ名前で、常に成功する PBT のテスト `t`。
+const ALWAYS_PASSES: &str =
+    "#[Test] function t(Draw $d): void { $d->int(0, 10000); assert_true(true); }\n";
+
+/// `args` で実行したときの、テスト `id` の `property.seed`。
+fn seed_of(project: &Project, id: &str, args: &[&str]) -> String {
+    let (lines, _) = project.jsonl(args);
+    test_line(&lines, id)["property"]["seed"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{lines:?}"))
+        .to_owned()
+}
+
+/// 保存した seed の無い、何も付けない実行の seed。
+fn default_seed() -> String {
+    seed_of(&pbt_project(ALMOST_ALWAYS_FAILS), "T\\t", &[])
+}
+
+/// テストファイルを `body` に書き換える。
+fn rewrite(project: &Project, body: &str) {
+    fs::write(
+        project.dir.path().join("tests/p.php"),
+        format!("{PBT_HEADER}{body}"),
+    )
+    .expect("テストファイルを書ける");
+}
+
+#[test]
+fn the_seed_of_a_failed_test_is_used_next_time_until_the_test_passes() {
+    let default = default_seed();
+    let project = pbt_project(ALMOST_ALWAYS_FAILS);
+    let (lines, _) = project.jsonl(&["--random-seed"]);
+    let failed = test_line(&lines, "T\\t")["property"].clone();
+    assert_ne!(failed["seed"], default.as_str());
+
+    let (again, _) = project.jsonl(&[]);
+    assert_eq!(test_line(&again, "T\\t")["property"], failed);
+
+    rewrite(&project, ALWAYS_PASSES);
+    assert_eq!(project.jsonl(&[]).1, Some(0));
+    rewrite(&project, ALMOST_ALWAYS_FAILS);
+    assert_eq!(seed_of(&project, "T\\t", &[]), default);
+}
+
+#[test]
+fn the_seed_of_a_test_that_is_no_longer_a_pbt_test_in_the_test_directory_is_dropped() {
+    let default = default_seed();
+    let renamed = ALMOST_ALWAYS_FAILS.replace("function t(", "function u(");
+    let plain = "#[Test] function t(): void { assert_true(true); }\n";
+    let other = "#[Test] function other(): void { assert_true(true); }\n";
+    for changed in [renamed.as_str(), plain, other] {
+        let project = pbt_project(ALMOST_ALWAYS_FAILS);
+        project.jsonl(&["--random-seed"]);
+
+        rewrite(&project, changed);
+        let (lines, _) = project.jsonl(&[]);
+        if changed == renamed {
+            assert_eq!(
+                test_line(&lines, "T\\u")["property"]["seed"],
+                default.as_str()
+            );
+        }
+        rewrite(&project, ALMOST_ALWAYS_FAILS);
+
+        assert_eq!(seed_of(&project, "T\\t", &[]), default, "{changed}");
+    }
+}
+
+#[test]
+fn the_seed_of_a_test_left_out_of_a_run_is_kept() {
+    let fails_first = "#[Test] function a(): void { assert_true(false); }\n";
+    let other = "#[Test] function other(): void { assert_true(true); }\n";
+    for (args, body) in [
+        (
+            vec!["--filter", "other"],
+            format!("{ALMOST_ALWAYS_FAILS}{other}"),
+        ),
+        (
+            vec![],
+            format!(
+                "{}{other}",
+                ALMOST_ALWAYS_FAILS.replace("#[Test]", "#[Test, Skip('later')]")
+            ),
+        ),
+        (
+            vec!["--fail-fast", "--workers", "1"],
+            format!("{fails_first}{ALMOST_ALWAYS_FAILS}"),
+        ),
+    ] {
+        let project = pbt_project(&format!("{fails_first}{ALMOST_ALWAYS_FAILS}{other}"));
+        let saved = seed_of(&project, "T\\t", &["--random-seed"]);
+
+        rewrite(&project, &body);
+        project.jsonl(&args);
+        rewrite(
+            &project,
+            &format!("{fails_first}{ALMOST_ALWAYS_FAILS}{other}"),
+        );
+
+        assert_eq!(seed_of(&project, "T\\t", &[]), saved, "{args:?}");
+    }
+}
+
+#[test]
+fn a_run_with_seed_does_not_use_saved_seeds_and_does_not_drop_them() {
+    let project = pbt_project(ALMOST_ALWAYS_FAILS);
+    let saved = seed_of(&project, "T\\t", &["--random-seed"]);
+
+    assert_eq!(
+        seed_of(&project, "T\\t", &["--seed", "00000000000000ab"]),
+        "00000000000000ab"
+    );
+    assert_eq!(seed_of(&project, "T\\t", &[]), "00000000000000ab");
+
+    rewrite(&project, ALWAYS_PASSES);
+    assert_eq!(project.jsonl(&["--seed", "00000000000000cd"]).1, Some(0));
+    rewrite(&project, ALMOST_ALWAYS_FAILS);
+    assert_eq!(seed_of(&project, "T\\t", &[]), "00000000000000ab");
+    assert_ne!(saved, "00000000000000ab");
+}
+
+#[test]
+fn the_seed_of_a_trial_that_exits_is_saved() {
+    let project = pbt_project(&stopping_at(3, "exit(3);", ""));
+    let random = seed_of(&project, "T\\t", &["--random-seed"]);
+
+    assert_eq!(seed_of(&project, "T\\t", &[]), random);
+}
+
+#[test]
+fn the_seed_of_a_test_that_discarded_too_many_trials_is_saved() {
+    let project =
+        pbt_project("#[Test] function t(Draw $d): void { $d->int(); $d->assume(false); }\n");
+    let (first, _, _) = text(&project, &["--random-seed"]);
+
+    let (again, _, _) = text(&project, &[]);
+
+    assert_eq!(reproduction(&again), reproduction(&first));
+}
+
+/// `dir` の下のファイルとディレクトリの一覧。`.ptest/` の下は除く。
+fn files_outside_ptest(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).expect("ディレクトリを読める") {
+            let path = entry.expect("ディレクトリを読める").path();
+            if path.file_name().is_some_and(|n| n == ".ptest") {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path.clone());
+            }
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn saving_seeds_writes_nothing_outside_ptest() {
+    let project = pbt_project(ALMOST_ALWAYS_FAILS);
+    project.jsonl(&[]);
+    let before = files_outside_ptest(project.dir.path());
+
+    project.jsonl(&["--random-seed"]);
+    project.jsonl(&[]);
+
+    assert_eq!(files_outside_ptest(project.dir.path()), before);
+}
