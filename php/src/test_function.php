@@ -105,18 +105,37 @@ final class TestFunction
         Output::takeFinished();
         $this->beginCounting();
         $passed = 0;
+        $discarded = 0;
         $executions = 0;
         do {
             $channel->send(['type' => 'trial', 'run' => $passed + 1, 'outputs' => Output::takeFinished()]);
             $choices = Choices::random($seed, $this->function, $executions);
             $executions++;
             $arguments = [$choices->draw()];
-            $outcome = $this->execute($arguments, null, false);
+            $outcome = $this->execute($arguments, null, false, $choices);
             $choices->close();
             if ($outcome['restart'] || $outcome['failures'] !== []) {
                 break;
             }
+            if ($choices->discarded) {
+                $discarded++;
+                // 値を取らずに捨てた試行は、何度行っても同じく捨てられる
+                if ($choices->draws === 0 || $discarded >= $runs * 10) {
+                    $outcome['failures'][] = [
+                        'kind' => 'data',
+                        'message' => $choices->draws === 0
+                            ? '値を1つも取らずに assume() で試行を捨てました。条件に合う入力を作れません'
+                            : "assume() で捨てた試行が、試行の数({$runs})の 10 倍に達しました。条件に合う入力が少なすぎます",
+                    ];
+                    break;
+                }
+                continue;
+            }
             $passed++;
+            // 値を取らないテストは、何度行っても同じ入力になる
+            if ($choices->draws === 0) {
+                break;
+            }
         } while ($passed < $runs);
         $outcome['duration_ns'] = hrtime(true) - $start;
         $this->endCounting($outcome);
@@ -637,7 +656,7 @@ final class TestFunction
      * @param list<mixed> $arguments
      * @return array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int}
      */
-    private function execute(array &$arguments, ?int $case, bool $counted = true): array
+    private function execute(array &$arguments, ?int $case, bool $counted = true, ?Choices $choices = null): array
     {
         if ($counted) {
             $this->beginCounting();
@@ -670,19 +689,27 @@ final class TestFunction
 
         if ($setupPassed) {
             $test->phase = Phase::Body;
+            $before = count($test->failures);
             try {
                 ($this->function)(...$arguments);
             } catch (\Throwable $thrown) {
             }
             Worker::leaveIfForked();
-            $this->judgeBody($test, $thrown);
+            if ($choices?->discarded) {
+                // 捨てた試行は、本体の失敗にも検証なしにもしない(テストのコードが捨てるための例外を捕まえて
+                // 続けた後の失敗も含む)
+                $thrown = null;
+                array_splice($test->failures, $before);
+            } else {
+                $this->judgeBody($test, $thrown);
+            }
         }
 
         self::cleanup($test, $arguments, $thrown);
         [$problems, $handler] = $this->restoreAfterTest($test, $case, $reporting);
         Runtime::end();
 
-        if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === []) {
+        if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === [] && !$choices?->discarded) {
             $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
         }
         if ($problems !== []) {

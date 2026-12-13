@@ -158,5 +158,8 @@ final class Draw
     public function assume(bool $condition): void
     {
         $this->choices->open();
+        if (!$condition) {
+            $this->choices->discard();
+        }
     }
 }

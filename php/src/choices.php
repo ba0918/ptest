@@ -42,6 +42,9 @@ final class Choices
     /** 試行が終わったか。終わった後に値を取ると `LogicException` を投げる。 */
     private bool $closed = false;
 
+    /** `assume(false)` で捨てた試行か。テストのコードが投げた例外を捕まえても、捨てたことは変わらない。 */
+    public bool $discarded = false;
+
     /** @param list<int> $prefix */
     private function __construct(?\Random\Randomizer $random, array $prefix)
     {
@@ -78,6 +81,13 @@ final class Choices
     public function close(): void
     {
         $this->closed = true;
+    }
+
+    /** 試行を捨てる。本体の残りを実行しないように、テストのコードが捕まえにくい例外を投げる。 */
+    public function discard(): never
+    {
+        $this->discarded = true;
+        throw new Discarded();
     }
 
     /** 値を取れるか確かめる。試行が終わった後なら `LogicException` を投げる。 */
@@ -304,5 +314,17 @@ final class Choices
             return chr(0xE0 | $code >> 12) . chr(0x80 | $code >> 6 & 0x3F) . chr(0x80 | $code & 0x3F);
         }
         return chr(0xF0 | $code >> 18) . chr(0x80 | $code >> 12 & 0x3F) . chr(0x80 | $code >> 6 & 0x3F) . chr(0x80 | $code & 0x3F);
+    }
+}
+
+/**
+ * `assume(false)` で試行を捨てたときに投げる。捨てたかどうかは `Choices::$discarded` で判定するので、テストの
+ * コードがこれを捕まえて続けても、その試行は捨てたものとして扱う。
+ */
+final class Discarded extends \Error
+{
+    public function __construct()
+    {
+        parent::__construct('assume() の条件に合わない試行を捨てました');
     }
 }

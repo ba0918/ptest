@@ -482,3 +482,72 @@ fn a_test_selected_together_by_filter_gets_the_same_inputs_as_in_the_whole_run()
 
     assert_eq!(filtered, whole);
 }
+
+#[test]
+fn a_trial_discarded_by_assume_is_not_counted_and_is_not_a_test_without_assertions() {
+    let project = pbt_project(
+        "#[Test, Runs(20)] function t(Draw $d): void {\n\
+           $x = $d->int(0, 1000);\n\
+           $d->assume($x % 2 === 0);\n\
+           file_put_contents('kept', \"$x\\n\", FILE_APPEND);\n\
+           assert_true(true);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+    let kept = lines_of(&project, "kept");
+    assert_eq!(kept.len(), 20);
+    assert!(
+        kept.iter().all(|x| x.parse::<i64>().unwrap() % 2 == 0),
+        "{kept:?}"
+    );
+}
+
+#[test]
+fn assume_is_not_stopped_by_a_catch_in_the_test() {
+    let project = pbt_project(
+        "#[Test, Runs(20)] function t(Draw $d): void {\n\
+           $x = $d->int(0, 1000);\n\
+           try { $d->assume($x % 2 === 0); } catch (\\Throwable) {}\n\
+           assert_true($x % 2 === 0);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+}
+
+#[test]
+fn discarding_ten_times_the_runs_is_a_data_failure() {
+    let project = pbt_project(
+        "#[Test, Runs(7)] function t(Draw $d): void {\n\
+           $d->int();\n\
+           file_put_contents('ran', \"r\\n\", FILE_APPEND);\n\
+           $d->assume(false);\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(1), "{lines:?}");
+    assert_eq!(kinds(test_line(&lines, "T\\t")), vec!["data"]);
+    assert_eq!(lines_of(&project, "ran").len(), 70);
+}
+
+#[test]
+fn a_test_that_draws_nothing_in_its_first_trial_runs_once() {
+    let project = pbt_project(
+        "#[Test] function t(Draw $d): void { file_put_contents('ran', \"r\\n\", FILE_APPEND); assert_true(true); }\n\
+         #[Test] function discarded(Draw $d): void { file_put_contents('discarded', \"r\\n\", FILE_APPEND); $d->assume(false); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    assert_eq!(lines_of(&project, "ran").len(), 1);
+    assert_eq!(test_line(&lines, "T\\t")["status"], "passed");
+    assert_eq!(lines_of(&project, "discarded").len(), 1);
+    assert_eq!(kinds(test_line(&lines, "T\\discarded")), vec!["data"]);
+}
