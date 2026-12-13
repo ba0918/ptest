@@ -30,71 +30,34 @@ pub const ENTRY: &str = "ptest.php";
 /// php ワーカーとして起動するファイル。書き出したディレクトリからの相対パス。
 pub const WORKER: &str = "worker.php";
 
+// 書き出すパスと埋め込むファイルのパスを同じリテラルから作る。
+macro_rules! php_files {
+    ($($path:literal),+ $(,)?) => {
+        &[$(($path, include_str!(concat!("../../../php/", $path)))),+]
+    };
+}
+
 /// 埋め込んだファイル。`php/` からの相対パスと内容。
-const FILES: &[(&str, &str)] = &[
-    ("ptest.php", include_str!("../../../php/ptest.php")),
-    (
-        "src/attributes.php",
-        include_str!("../../../php/src/attributes.php"),
-    ),
-    (
-        "src/runtime.php",
-        include_str!("../../../php/src/runtime.php"),
-    ),
-    (
-        "src/equality.php",
-        include_str!("../../../php/src/equality.php"),
-    ),
-    (
-        "src/export.php",
-        include_str!("../../../php/src/export.php"),
-    ),
-    (
-        "src/difference.php",
-        include_str!("../../../php/src/difference.php"),
-    ),
-    (
-        "src/difference_view.php",
-        include_str!("../../../php/src/difference_view.php"),
-    ),
-    (
-        "src/functions.php",
-        include_str!("../../../php/src/functions.php"),
-    ),
-    ("src/draw.php", include_str!("../../../php/src/draw.php")),
-    (
-        "src/choices.php",
-        include_str!("../../../php/src/choices.php"),
-    ),
-    (
-        "src/shrink.php",
-        include_str!("../../../php/src/shrink.php"),
-    ),
-    (
-        "src/channel.php",
-        include_str!("../../../php/src/channel.php"),
-    ),
-    (
-        "src/errors.php",
-        include_str!("../../../php/src/errors.php"),
-    ),
-    (
-        "src/cycles.php",
-        include_str!("../../../php/src/cycles.php"),
-    ),
-    (
-        "src/test_function.php",
-        include_str!("../../../php/src/test_function.php"),
-    ),
-    (
-        "src/output.php",
-        include_str!("../../../php/src/output.php"),
-    ),
-    (
-        "src/worker.php",
-        include_str!("../../../php/src/worker.php"),
-    ),
-    ("worker.php", include_str!("../../../php/worker.php")),
+const FILES: &[(&str, &str)] = php_files![
+    "ptest.php",
+    "src/attributes.php",
+    "src/runtime.php",
+    "src/equality.php",
+    "src/export.php",
+    "src/difference.php",
+    "src/difference_view.php",
+    "src/functions.php",
+    "src/draw.php",
+    "src/choices.php",
+    "src/shrink.php",
+    "src/channel.php",
+    "src/errors.php",
+    "src/cycles.php",
+    "src/property_run.php",
+    "src/test_function.php",
+    "src/output.php",
+    "src/worker.php",
+    "worker.php",
 ];
 
 /// ライブラリを書き出せなかった。

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ptest\Internal;
 
 /**
- * 失敗した試行の選択の並びを、短く、小さくする。候補の並びを作って `$try` に渡し、`$try` は、その並びで
+ * 失敗した試行の選択の並びを、短く、小さくする。候補と今の反例の並びを `$try` に渡し、`$try` は、候補で
  * 実行して元と同じ失敗になり、使った選択の並びが今の反例より小さければ、使った並びを返す(採らなければ
  * null)。候補の順は並びの内容だけで決まるので、同じ並びからは同じ手順で進む。
  */
@@ -22,7 +22,7 @@ final class Shrinker
 
     /**
      * @param list<int> $best
-     * @param \Closure(list<int>): ?list<int> $try
+     * @param \Closure(list<int>, list<int>): ?list<int> $try
      * @param \Closure(): bool $more 新しい候補を始めてよいか(上限時間の前か)
      */
     public function __construct(array $best, private readonly \Closure $try, private readonly \Closure $more)
@@ -124,7 +124,7 @@ final class Shrinker
             return false;
         }
         $this->tried[$key] = true;
-        $used = ($this->try)($candidate);
+        $used = ($this->try)($candidate, $this->best);
         if ($used === null) {
             return false;
         }
