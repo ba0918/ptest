@@ -14,7 +14,10 @@ final class Shrinker
     /** @var list<int> 今の反例の並び。 */
     private array $best;
 
-    /** @var array<string, true> 試した候補(同じ候補を2回実行しない)。 */
+    /**
+     * @var array<string, true> 試した候補の並びのハッシュ(同じ候補を2回実行しない)。並びそのものを持つと、
+     * 長い並びではメモリが並びの長さの2乗で増える。
+     */
     private array $tried = [];
 
     /**
@@ -116,7 +119,7 @@ final class Shrinker
         if (self::compare($candidate, $this->best) >= 0) {
             return false;
         }
-        $key = implode(',', $candidate);
+        $key = hash('xxh128', implode(',', $candidate), true);
         if (isset($this->tried[$key])) {
             return false;
         }
