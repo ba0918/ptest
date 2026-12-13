@@ -393,20 +393,21 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     let mut written = Vec::new();
     for (index, target) in setup.plan.targets.iter().enumerate() {
         let file = code.join(format!("{index}.php"));
-        let mut bytes = target.code.clone();
+        let mut code = std::borrow::Cow::from(target.code.as_slice());
         if broken.as_ref() == Some(&target.path) {
-            bytes.extend_from_slice(b"\n<?php (");
+            code.to_mut().extend_from_slice(b"\n<?php (");
         }
-        fs::write(&file, &bytes).map_err(|e| unwritable(&file, e))?;
-        written.push((file, Fingerprint::of(&bytes)));
+        fs::write(&file, &code).map_err(|e| unwritable(&file, e))?;
+        written.push((file, Fingerprint::of(&code)));
     }
     let files: Vec<&Path> = written.iter().map(|(file, _)| file.as_path()).collect();
     let left_out = lint(setup, &files)?;
+    let excluded = exclusions(setup.plan, &left_out);
     let mut map = Vec::new();
     for (index, (target, (file, instrumented))) in
         setup.plan.targets.iter().zip(&written).enumerate()
     {
-        if left_out.contains(&index) {
+        if excluded[index] {
             continue;
         }
         for field in [
@@ -450,7 +451,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             reports: Reports::default(),
             hits_dir,
         },
-        keys: KeyMap::new(setup.plan, &left_out),
+        keys: KeyMap::from_exclusions(setup.plan, &excluded),
         left_out: left_out
             .iter()
             .map(|&i| setup.plan.targets[i].path.clone())
@@ -852,15 +853,30 @@ struct KeyedFile {
     lines: Vec<u32>,
 }
 
+/// 拡張に渡す表と本体の逆引き表から同じファイルを除く。
+fn exclusions(plan: &CoveragePlan, left_out: &[usize]) -> Vec<bool> {
+    let mut excluded = vec![false; plan.targets.len()];
+    for &index in left_out {
+        if let Some(slot) = excluded.get_mut(index) {
+            *slot = true;
+        }
+    }
+    excluded
+}
+
 impl KeyMap {
     /// `plan` の対象のうち、位置が `left_out` のものを除いた表。
     pub fn new(plan: &CoveragePlan, left_out: &[usize]) -> KeyMap {
+        Self::from_exclusions(plan, &exclusions(plan, left_out))
+    }
+
+    fn from_exclusions(plan: &CoveragePlan, excluded: &[bool]) -> KeyMap {
         let mut files: Vec<KeyedFile> = plan
             .targets
             .iter()
-            .enumerate()
-            .filter(|(index, _)| !left_out.contains(index))
-            .map(|(_, t)| KeyedFile {
+            .zip(excluded)
+            .filter(|(_, skip)| !**skip)
+            .map(|(t, _)| KeyedFile {
                 base: t.keys.base(),
                 path: t.path.clone(),
                 lines: t.lines.clone(),
@@ -961,6 +977,17 @@ mod tests {
                 "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。ptest.toml の php を確認してください。"
             )
         );
+    }
+
+    #[test]
+    fn excluded_files_leave_gaps_in_keys_but_not_in_file_indices() {
+        let plan = plan(&[("a", 2), ("b", 2), ("c", 2), ("d", 2)]);
+        let map = KeyMap::new(&plan, &[2, 0, 2]);
+        assert_eq!(map.lines_total(), 4);
+        assert_eq!(map.place(2), None);
+        assert_eq!(map.place(3), Some((0, 1)));
+        assert_eq!(map.place(5), None);
+        assert_eq!(map.place(8), Some((1, 2)));
     }
 
     #[test]
