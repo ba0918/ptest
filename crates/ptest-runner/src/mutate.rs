@@ -7,9 +7,11 @@
 //! `#[Isolated]` のテストだけは、テストを実行していない親(テストファイルごと)から fork した子で実行する。
 //! 親1つを(そのファイルのテストを実行していない親と一緒に)、作業のスレッド1つが持つ。
 
+mod judgment;
+use judgment::{Judged, Judgments};
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,7 +40,7 @@ use crate::protocol::{
 };
 use crate::run::{Status, TestOutcome, outcome_of};
 use crate::watching::{Doing, Watching};
-use crate::wire::{Value, write_message};
+
 use crate::worker::{
     ChildEnd, CoverageProcess, ForkError, ForkRun, Listener, OutputSink, Ticker, Worker,
     WorkerConfig, WorkerError,
@@ -158,97 +160,6 @@ struct Recorded {
 
 /// 出力の `tests` に入れるテストの ID の数の上限。
 pub const TESTS_SHOWN: usize = 10;
-
-#[derive(Default)]
-struct LineTests {
-    first: Vec<usize>,
-    total: usize,
-    passing: bool,
-}
-
-impl LineTests {
-    fn add(&mut self, index: usize, passed: bool) {
-        self.total += 1;
-        self.passing |= passed;
-        if self.first.len() < TESTS_SHOWN {
-            self.first.push(index);
-        }
-    }
-
-    fn names(&self, recorded: &[Recorded]) -> Vec<String> {
-        self.first
-            .iter()
-            .map(|&i| recorded[i].unit.id.clone())
-            .collect()
-    }
-}
-
-struct Candidates {
-    lines: HashMap<u32, LineTests>,
-    operators: HashMap<u64, (u32, Vec<usize>)>,
-}
-
-// --id や --since で対象が少ないときは、長い通過記録を全て引くより、対象を二分探索する方が少ない。
-fn for_selected<K: Ord + std::hash::Hash, V>(
-    selected: &mut HashMap<K, V>,
-    sorted: &[K],
-    mut visit: impl FnMut(&mut V),
-) {
-    if selected.capacity() < sorted.len() / 4 {
-        for (key, value) in selected {
-            if sorted.binary_search(key).is_ok() {
-                visit(value);
-            }
-        }
-    } else {
-        for key in sorted {
-            if let Some(value) = selected.get_mut(key) {
-                visit(value);
-            }
-        }
-    }
-}
-
-impl Candidates {
-    // 行を通ったテストは表示用、成功して演算子も実行したテストは判定用。
-    // どちらも選択した mutant に限り、逆引きに移したテストから通過記録を解放する。
-    fn collect(options: &MutateOptions<'_>, recorded: &mut [Recorded]) -> Result<Self, Problem> {
-        let mut lines = HashMap::<u32, LineTests>::new();
-        let mut operators = HashMap::new();
-        for chosen in options.chosen {
-            let target = &options.plan.targets[chosen.target];
-            if let Some((mutations, _)) = &target.mutations {
-                let key = target.keys.base() + mutations.mutants[chosen.mutant].line;
-                lines.entry(key).or_default();
-                operators.insert(chosen.number, (key, Vec::new()));
-            }
-        }
-        for (index, test) in recorded.iter_mut().enumerate() {
-            let ran = test.operators.take();
-            let Some(hits) = test.hits.take() else {
-                continue;
-            };
-            let mut covered = false;
-            for_selected(&mut lines, &hits, |line| {
-                line.add(index, test.passed);
-                covered = true;
-            });
-            if !test.passed || !covered {
-                continue;
-            }
-            let ran = ran.ok_or_else(|| internal(format!(
-                "通過記録を取る実行で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
-                test.unit.id
-            )))?;
-            for_selected(&mut operators, &ran, |(key, units)| {
-                if hits.binary_search(key).is_ok() {
-                    units.push(index);
-                }
-            });
-        }
-        Ok(Self { lines, operators })
-    }
-}
 
 /// 作業のスレッドから、本体のスレッドへ届けるもの。
 enum Event {
@@ -495,59 +406,8 @@ pub fn run(
     }
     finish_phase(&shared, &mut report)?;
 
-    // テストで判定しない mutant の状態を決め、判定が要るものを集める
-    let mut judged: Vec<Judged> = Vec::new();
-    let mut candidates = Candidates::collect(options, &mut recorded)?;
-    for (index, chosen) in options.chosen.iter().enumerate() {
-        let Some((key, mut units)) = candidates.operators.remove(&chosen.number) else {
-            continue;
-        };
-        let line = &candidates.lines[&key];
-        let also_in_load = load_hits.contains(&key);
-        let status = if line.passing {
-            units.is_empty().then_some(MutantStatus::Survived)
-        } else if line.total != 0 {
-            Some(MutantStatus::ExcludedTests)
-        } else if also_in_load {
-            Some(MutantStatus::LoadOnly)
-        } else {
-            Some(MutantStatus::NoTests)
-        };
-        match status {
-            Some(status) => {
-                if options.watch.is_some() {
-                    report(Event::Decided(index, status));
-                }
-                report(Event::Mutant(MutantOutcome {
-                    chosen: index,
-                    status,
-                    tests: line.names(&recorded),
-                    tests_total: line.total,
-                    also_in_load: status != MutantStatus::NoTests && also_in_load,
-                    killed_by: None,
-                    unexecuted: status == MutantStatus::Survived,
-                    not_reaching: Vec::new(),
-                }));
-            }
-            None => {
-                // 子の中での順番は、親がテストを実行した順
-                units.sort_unstable_by_key(|&u| (recorded[u].parent, recorded[u].order));
-                judged.push(Judged {
-                    chosen: index,
-                    number: chosen.number,
-                    key,
-                    also_in_load,
-                    units,
-                    state: Mutex::new(Judging::default()),
-                    running: Mutex::new(Vec::new()),
-                    next: AtomicUsize::new(0),
-                    left: AtomicUsize::new(dealt.len()),
-                });
-            }
-        }
-    }
-
-    drop(candidates.operators);
+    let judgments =
+        Judgments::prepare(options, &mut recorded, &load_hits, dealt.len(), &mut report)?;
     // mutant の実行: 親ごとの作業のスレッドが、判定が要る mutant を順に見て、自分の親が mutant のテストを
     // 持つものについて、その親から子を fork する
     let finished = in_parents(&shared, &dealt, &mut report, |number, _, events| {
@@ -564,7 +424,7 @@ pub fn run(
             restart: &mut kept.restart,
             ids: &ids,
         };
-        for mutant in &judged {
+        for mutant in &judgments.pending {
             if shared.stopping() {
                 break;
             }
@@ -573,8 +433,7 @@ pub fn run(
             }
             // 全ての親が終えた mutant は、タイムアウトで実行し直すもの以外、状態が決まった
             if shared.options.watch.is_some()
-                && mutant.left.fetch_sub(1, Ordering::Relaxed) == 1
-                && let Some(status) = mutant.settled()
+                && let Some(status) = mutant.parent_finished()
             {
                 let _ignored = events.send(Event::Decided(mutant.chosen, status));
             }
@@ -593,7 +452,7 @@ pub fn run(
         .into_iter()
         .map(|slot| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
         .collect();
-    for mutant in &judged {
+    for mutant in &judgments.pending {
         if !mutant.timed_out() {
             continue;
         }
@@ -633,187 +492,11 @@ pub fn run(
         }
     }
 
-    for mutant in judged {
-        let state = mutant
-            .state
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        let (status, killed_by) = match state.verdict {
-            Verdict::Killed(id, kind) => (MutantStatus::Killed, Some((id, kind))),
-            Verdict::Pending | Verdict::TimedOut => (MutantStatus::Survived, None),
-        };
-        let survived = status == MutantStatus::Survived;
-        report(Event::Mutant(MutantOutcome {
-            chosen: mutant.chosen,
-            status,
-            tests: candidates.lines[&mutant.key].names(&recorded),
-            tests_total: candidates.lines[&mutant.key].total,
-            also_in_load: mutant.also_in_load,
-            killed_by,
-            unexecuted: survived && !state.usable,
-            not_reaching: if survived {
-                state.not_reaching.into_iter().collect()
-            } else {
-                Vec::new()
-            },
-        }));
-    }
+    judgments.report(&recorded, &mut report);
     Ok(MutateSummary {
         tests_failed,
         workers: shared.peak.load(Ordering::Relaxed),
     })
-}
-
-/// 判定が要る mutant 1件。
-struct Judged {
-    chosen: usize,
-    number: u64,
-    key: u32,
-    also_in_load: bool,
-    /// mutant のテスト([`Recorded`] の位置)。親ごとに、親が実行した順。
-    units: Vec<usize>,
-    state: Mutex<Judging>,
-    /// この mutant を有効にして実行中の子への接続(子に終わりを指示するため)。
-    running: Mutex<Vec<RunningChild>>,
-    /// 次に登録する子の番号。
-    next: AtomicUsize,
-    /// この mutant をまだ見終えていない親の数(実行中の表示のため)。
-    left: AtomicUsize,
-}
-
-/// mutant を有効にして実行中の子1つ。
-struct RunningChild {
-    id: usize,
-    stream: std::net::TcpStream,
-    /// 終わりを指示したか。
-    told: bool,
-}
-
-/// mutant 1件の判定の途中の状態。
-#[derive(Debug, Default)]
-struct Judging {
-    verdict: Verdict,
-    /// 判定に使えるテストの結果(子の中で成功したテスト)があったか。
-    usable: bool,
-    /// 子の中で成功し、mutant の演算子を1回も実行しなかったテストの ID。
-    not_reaching: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum Verdict {
-    /// まだ失敗したテストが無い。
-    #[default]
-    Pending,
-    /// 失敗したテストの ID と、失敗の種別。
-    Killed(String, &'static str),
-    /// タイムアウトになったので、最後に実行し直す。
-    TimedOut,
-}
-
-impl Judged {
-    fn state(&self) -> std::sync::MutexGuard<'_, Judging> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// 残りのテストを実行しなくてよいか(killed か、実行し直すことが決まった)。
-    fn decided(&self) -> bool {
-        self.state().verdict != Verdict::Pending
-    }
-
-    fn timed_out(&self) -> bool {
-        self.state().verdict == Verdict::TimedOut
-    }
-
-    /// 実行し直す前に、並列の実行での結果を捨てる。
-    fn again(&self) {
-        *self.state() = Judging::default();
-    }
-
-    /// テスト `id` が子の中で成功した。`executed` は、そのテストの間に mutant の演算子が実行された回数。
-    fn passed(&self, id: &str, executed: Option<u64>) {
-        let mut state = self.state();
-        state.usable = true;
-        if executed == Some(0) {
-            state.not_reaching.insert(id.to_owned());
-        }
-    }
-
-    /// テスト `id` の、mutant を有効にした子の中での失敗(種別 `kind`)で killed にする。他の親で killed が
-    /// 決まった後なら何もしない。タイムアウトになった後なら、killed にする(その時に実行中だった子で決まった)。
-    /// 実行中の他の子には、終わりを指示する。
-    fn kill(&self, id: &str, kind: FailureKind) {
-        {
-            let mut state = self.state();
-            if matches!(state.verdict, Verdict::Killed(..)) {
-                return;
-            }
-            state.verdict = Verdict::Killed(id.to_owned(), kind.as_str());
-        }
-        self.tell_running();
-    }
-
-    /// タイムアウトになったので、最後に実行し直すことにする。他の親で決まった後なら何もしない。実行中の他の子
-    /// には、終わりを指示する。
-    fn time_out(&self) {
-        {
-            let mut state = self.state();
-            if state.verdict != Verdict::Pending {
-                return;
-            }
-            state.verdict = Verdict::TimedOut;
-        }
-        self.tell_running();
-    }
-
-    fn killed(&self) -> bool {
-        matches!(self.state().verdict, Verdict::Killed(..))
-    }
-
-    /// 全ての親が見終えた後の状態。タイムアウトで実行し直すなら `None`。
-    fn settled(&self) -> Option<MutantStatus> {
-        match self.state().verdict {
-            Verdict::Killed(..) => Some(MutantStatus::Killed),
-            Verdict::Pending => Some(MutantStatus::Survived),
-            Verdict::TimedOut => None,
-        }
-    }
-
-    /// 実行中の子に、実行中のテスト1件の後で終わるよう指示する(子は、結果を返すたびに確かめる)。
-    fn tell_running(&self) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        for child in running.iter_mut().filter(|child| !child.told) {
-            child.told = true;
-            let stop = Value::map(vec![("type", Value::str("stop"))]);
-            // 書けないのは、子が終わって接続が閉じたとき
-            let _ignored = write_message(&mut child.stream, &stop);
-        }
-    }
-
-    /// 接続した子 `stream` を、実行中の子として覚え、その番号を返す。判定が既に決まっていれば、終わりを指示する。
-    fn register(&self, stream: &std::net::TcpStream) -> Option<usize> {
-        let stream = stream.try_clone().ok()?;
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(RunningChild {
-                id,
-                stream,
-                told: false,
-            });
-        if self.decided() {
-            self.tell_running();
-        }
-        Some(id)
-    }
-
-    /// 終わった子 `id` を外す。
-    fn unregister(&self, id: usize) {
-        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = running.iter().position(|child| child.id == id) {
-            running.swap_remove(at);
-        }
-    }
 }
 
 /// 通過記録を取る実行の後も持っておく、親1つ分の php ワーカー。
