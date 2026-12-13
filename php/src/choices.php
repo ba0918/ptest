@@ -172,6 +172,9 @@ final class Choices
                 return [1 => NAN, 2 => INF, 3 => -INF, 4 => -0.0][$kind];
             }
         }
+        // -0.0 のビット列は負の整数なので、端の -0.0 は 0.0 にそろえる
+        $min = $min == 0.0 ? 0.0 : $min;
+        $max = $max == 0.0 ? 0.0 : $max;
         $origin = $min > 0.0 ? $min : ($max < 0.0 ? $max : 0.0);
         $up = self::bits($max - $origin);
         $down = self::bits($origin - $min);

@@ -277,6 +277,24 @@ fn every_drawing_function_gives_values_in_the_range_given_by_its_arguments() {
 }
 
 #[test]
+fn a_float_range_with_minus_zero_as_an_end_gives_values_in_the_range() {
+    let project = pbt_project(
+        "#[Test, Runs(200)] function zeros(Draw $d): void {\n\
+           $a = $d->float(-1.0, -0.0);\n\
+           assert_true($a >= -1.0 && $a <= 0.0, \"a {$a}\");\n\
+           $b = $d->float(0.0, -0.0);\n\
+           assert_true($b == 0.0, \"b {$b}\");\n\
+           $c = $d->float(-0.0, 1.0);\n\
+           assert_true($c >= 0.0 && $c <= 1.0, \"c {$c}\");\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(0), "{lines:?}");
+}
+
+#[test]
 fn defaults_cover_the_whole_int_and_mix_in_the_ends_of_the_range() {
     let project = pbt_project(
         "#[Test, Runs(2000)] function ends(Draw $d): void {\n\
