@@ -95,7 +95,7 @@ pub struct Selection {
 #[derive(Debug, Default)]
 struct Diff {
     /// 本体が変わった関数(パス、名前)。版の中で通過記録を持つものだけ。
-    bodies: HashSet<(PathBuf, String)>,
+    bodies: HashMap<PathBuf, HashSet<String>>,
     /// 関数の本体の外が変わったファイル。
     outside: BTreeSet<PathBuf>,
     /// 名前でたどって、どこかを通ったテストを選ぶファイル(関数の本体の外が変わったファイルを含む)。
@@ -119,7 +119,11 @@ impl Diff {
                 .functions
                 .iter()
                 .filter(|f| f.first <= line && line <= f.last)
-                .any(|f| self.bodies.contains(&(path.to_path_buf(), f.name.clone())))
+                .any(|f| {
+                    self.bodies
+                        .get(path)
+                        .is_some_and(|names| names.contains(&f.name))
+                })
         })
     }
 }
@@ -161,7 +165,11 @@ fn diff(old: &Version, current: &Current) -> Diff {
                         continue;
                     }
                     if function.recorded {
-                        found.bodies.insert((path.clone(), function.name.clone()));
+                        found
+                            .bodies
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(function.name.clone());
                     } else {
                         // 通過記録の無い関数は、どのテストも通ったことにならない
                         outside = true;
@@ -265,14 +273,23 @@ pub fn select(
         changed_files: 0,
     };
     // 単位ごとの、保存したカバレッジ(版が読めるもの)
+    let mut by_file: HashMap<&Path, Vec<&SavedTest>> = HashMap::new();
+    for test in saved
+        .tests
+        .iter()
+        .filter(|t| saved.versions.contains_key(&t.version))
+    {
+        by_file.entry(&test.test_file).or_default().push(test);
+    }
     let covered: Vec<Vec<&SavedTest>> = candidates
         .iter()
         .map(|candidate| {
-            saved
-                .tests
-                .iter()
-                .filter(|t| t.test_file == candidate.test_file && candidate.owns(&t.id))
-                .filter(|t| saved.versions.contains_key(&t.version))
+            by_file
+                .get(candidate.test_file.as_path())
+                .into_iter()
+                .flatten()
+                .filter(|t| candidate.owns(&t.id))
+                .copied()
                 .collect()
         })
         .collect();
@@ -381,7 +398,11 @@ pub fn select(
     if by_bootstrap.iter().any(|b| *b) && selected.iter().all(|s| *s) {
         return full("準備ファイルの読み込み中に通った関数が変わりました".to_owned());
     }
-    let functions: HashSet<&(PathBuf, String)> = diffs.values().flat_map(|d| &d.bodies).collect();
+    let functions: HashSet<(&PathBuf, &String)> = diffs
+        .values()
+        .flat_map(|d| &d.bodies)
+        .flat_map(|(path, names)| names.iter().map(move |name| (path, name)))
+        .collect();
     let files: HashSet<&PathBuf> = diffs.values().flat_map(|d| &d.outside).collect();
     Selection {
         selected,
