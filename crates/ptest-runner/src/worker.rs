@@ -1147,15 +1147,23 @@ impl SharedStdout {
 
     /// `ready` が値を返すまで、標準出力を読みながら `END_WAIT` まで待つ。待つ間は、標準出力を手放して
     /// 眠る。
-    fn wait_for_end<T>(&self, mut ready: impl FnMut(&mut Splitter) -> Option<T>) -> Option<T> {
+    fn wait_for_end<T>(&self, ready: impl FnMut(&mut Splitter) -> Option<T>) -> Option<T> {
         let started = Instant::now();
+        self.drain_until(ready, || started.elapsed() > END_WAIT)
+    }
+
+    fn drain_until<T>(
+        &self,
+        mut ready: impl FnMut(&mut Splitter) -> Option<T>,
+        mut expired: impl FnMut() -> bool,
+    ) -> Option<T> {
         loop {
             {
                 let mut stdout = self.lock();
                 if let Some(value) = ready(&mut stdout.splitter) {
                     return Some(value);
                 }
-                if started.elapsed() > END_WAIT {
+                if expired() {
                     return None;
                 }
                 if stdout.read_available() == Drained::Some {
@@ -1719,12 +1727,12 @@ mod tests {
             stdout: Mutex::new(stdout_of(AlwaysFull)),
             activity: AtomicU64::new(0),
         };
-        let started = Instant::now();
-
-        let output = stdout.result_output();
-
+        let mut deadlines = [false, true].into_iter();
+        let output = stdout.drain_until(Splitter::take_finished, || {
+            deadlines.next().expect("期限を過ぎた後も読み続けている")
+        });
         assert_eq!(output, None);
-        assert!(started.elapsed() < END_WAIT * 2, "{:?}", started.elapsed());
+        assert_eq!(deadlines.next(), None, "期限の前に読み取りを打ち切った");
     }
 
     /// ループバックの TCP でつないだ組。`POLL_INTERVAL` の読み取りの上限時間を、本体と同じく受け取る側に付ける。
@@ -1744,9 +1752,11 @@ mod tests {
         use std::io::Write as _;
         let (mut sender, receiver) = connected_pair();
         sender.write_all(b"x").expect("write");
-        std::thread::sleep(Duration::from_millis(10));
-
+        let mut byte = [0];
+        assert_eq!(receiver.peek(&mut byte).expect("データの到着を待つ"), 1);
         assert!(spin_until_readable(&receiver).expect("spin"));
+        assert_eq!(receiver.peek(&mut byte).expect("データが残っている"), 1);
+        assert_eq!(byte, *b"x");
     }
 
     #[test]
