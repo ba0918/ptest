@@ -96,6 +96,14 @@ final class Shrinker
                     $low = $middle + 1;
                 }
             }
+            // まず二分探索で大きく縮め、失敗する範囲が飛び飛びでも小さな値を取りこぼさないようにする。
+            for ($small = 0; $small <= 2 && $small < ($this->best[$i] ?? 0); $small++) {
+                $candidate = $this->best;
+                $candidate[$i] = $small;
+                if (!$this->attempt($candidate)) {
+                    return;
+                }
+            }
         }
     }
 

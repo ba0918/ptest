@@ -783,6 +783,20 @@ fn the_smallest_list_whose_sum_reaches_1000_sums_to_exactly_1000() {
 }
 
 #[test]
+fn shrinking_finds_a_small_failure_separated_from_a_failing_interval() {
+    let project = pbt_project(
+        "#[Test] function separated(Draw $d): void {\n\
+           $x = $d->int(0, 10000);\n\
+           assert_false($x === 1 || $x >= 1000);\n\
+         }\n",
+    );
+    let (lines, _) = project.jsonl(&["--seed", "0000000000000000"]);
+    let result = test_line(&lines, "T\\separated");
+    assert_eq!(counterexample(result), vec!["1"]);
+    assert!(result["property"]["shrinks"].as_u64().unwrap() > 0);
+}
+
+#[test]
 fn the_smallest_integer_not_below_500_is_500() {
     let project = pbt_project(&after_a_failure(""));
 
