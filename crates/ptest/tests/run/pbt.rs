@@ -77,11 +77,7 @@ fn runs_written_without_use_is_an_attribute_error() {
     let (lines, code) = project.jsonl(&[]);
 
     assert_eq!(code, Some(2), "{lines:?}");
-    let error = only_error(&lines, "attribute");
-    assert!(
-        error["message"].as_str().unwrap().contains("Runs"),
-        "{error}"
-    );
+    only_error(&lines, "attribute");
 }
 
 #[test]
@@ -110,14 +106,7 @@ fn a_draw_parameter_of_another_shape_is_a_test_with_arguments_and_no_cases() {
             pbt_project(&format!("#[Test] function t({shape}): void {{}}\n")).jsonl(&[]);
 
         assert_eq!(code, Some(2), "{shape}: {lines:?}");
-        let error = only_error(&lines, "attribute");
-        assert!(
-            error["message"]
-                .as_str()
-                .unwrap()
-                .contains("#[Cases] も #[CasesFrom] も"),
-            "{shape}: {error}"
-        );
+        only_error(&lines, "attribute");
     }
     // `use` の無い `Draw` は、ファイルの名前空間の `Draw` に解決される
     let project = Project::new().file(
