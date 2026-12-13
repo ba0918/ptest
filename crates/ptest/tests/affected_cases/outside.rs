@@ -73,7 +73,7 @@ fn a_function_passed_by_a_cases_from_provider_selects_the_tests_of_that_file() {
 }
 
 #[test]
-fn a_function_the_bootstrap_passed_when_a_test_was_covered_selects_it_after_others_are_covered_again() {
+fn a_test_covered_earlier_is_judged_by_the_bootstrap_lines_of_its_own_run() {
     let project = Project::new();
     project
         .file("ptest.toml", "bootstrap = \"bootstrap.php\"\n")
@@ -91,11 +91,19 @@ fn a_function_the_bootstrap_passed_when_a_test_was_covered_selects_it_after_othe
              #[Test] function second(): void { assert_eq(1, V); }\n",
         );
     project.coverage();
-    project.edit("bootstrap.php", "define('V', Val::value());", "define('V', 1);");
+    project.edit(
+        "bootstrap.php",
+        "define('V', Val::value());",
+        "define('V', 1);",
+    );
     let first = project.run(&["--coverage", "--filter", "first"]);
     assert_eq!(first.code, Some(0), "{}{}", first.stdout, first.stderr);
     project
-        .edit("bootstrap.php", "define('V', 1);", "define('V', Val::value());")
+        .edit(
+            "bootstrap.php",
+            "define('V', 1);",
+            "define('V', Val::value());",
+        )
         .edit("src/Val.php", "return 1;", "return 2;");
 
     let run = project.run(&["--affected", "--filter", "second"]);
@@ -129,7 +137,13 @@ fn a_cases_from_test_with_a_case_whose_coverage_was_lost_is_selected() {
             "#[Test] function plain(): void { require_once __DIR__ . '/../src/Calc.php'; assert_eq(4, \\Calc::double(2)); }\n",
         );
     let crashed = project.run(&["--coverage"]);
-    assert_eq!(crashed.code, Some(1), "{}{}", crashed.stdout, crashed.stderr);
+    assert_eq!(
+        crashed.code,
+        Some(1),
+        "{}{}",
+        crashed.stdout,
+        crashed.stderr
+    );
     project.file("data/state.txt", "ok\n");
     let plain = project.run(&[]);
     assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
