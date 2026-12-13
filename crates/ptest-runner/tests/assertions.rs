@@ -710,6 +710,36 @@ out(in_test(static fn () => assert_eq($broken, ghost(1))));
 }
 
 #[test]
+fn nested_assertion_in_a_lazy_initializer_does_not_change_the_outer_difference() {
+    let results = php(
+        VALUE_CLASSES,
+        r#"
+foreach ([false, true] as $nested) {
+    $ghost = (new ReflectionClass(Deferred::class))->newLazyGhost(
+        static function (Deferred $object) use ($nested): void {
+            if ($nested) {
+                try { assert_eq([1], [2]); } catch (\Ptest\AssertionFailed) {}
+            }
+            $object->value = 1;
+        }
+    );
+    // 先頭の値を表示する途中で別の差分を作っても、後続の値を省略する位置は同じ。
+    $wide = array_fill(0, 80, str_repeat("\xff", 100));
+    $result = in_test(static fn () => assert_eq([$ghost, ...array_fill(0, 49, $wide)], []));
+    $outer = end($result['failures']);
+    out([count($result['failures']), array_map('strlen', array_column($outer['differences'], 'expected'))]);
+}
+"#,
+    )
+    .lines();
+    assert_eq!(results[0][0], 1);
+    assert_eq!(results[1][0], 2);
+    let widths = results[0][1].as_array().unwrap();
+    assert!(widths.last().unwrap().as_u64().unwrap() < widths[1].as_u64().unwrap());
+    assert_eq!(results[0][1], results[1][1]);
+}
+
+#[test]
 fn expected_and_actual_show_lazy_objects_with_their_initialized_values() {
     let result = php(
         VALUE_CLASSES,

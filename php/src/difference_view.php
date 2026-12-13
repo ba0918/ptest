@@ -34,15 +34,15 @@ final class DifferenceView
     private const MARK = 5;
 
     /** @var array<int, array<int, true>> 入れ物の番号 => 違いを含んだ子の位置 */
-    private static array $marked = [];
+    private array $marked = [];
     /** @var array<int, array{object, string}> text 形式の行を作る間に書いたオブジェクト(`cell()`)。番号が使い回されないよう、オブジェクトも持つ */
-    private static array $cells = [];
-    /** 書いている間の、値を書く手間の残り(`RENDER`)。書き終えたら `Difference::$render` に戻す。 */
-    private static int $work = 0;
-    /** 書いている報告の違い(違いごとに決めた書き方を持つ)。 */
-    private static ?Difference $current = null;
+    private array $cells = [];
     /** @var array<string, array<string, list<string>>> クラス => そのクラスと親の private プロパティ(`privates()`) */
     private static array $privates = [];
+
+    private function __construct(private readonly Difference $difference)
+    {
+    }
 
     // ---------------------------------------------------------------- 場所と値
 
@@ -125,16 +125,16 @@ final class DifferenceView
      * text 形式の、違いの無い要素の行に入れる値。書く手間を `RENDER` の残りから引く。オブジェクトは、同じインスタンスを
      * 1度だけ書く(同じインスタンスを並べたリストの前後の行で、行の数だけ書き直さないように)。
      */
-    private static function cell(mixed $value): string
+    private function cell(mixed $value): string
     {
         if (!is_object($value)) {
-            return self::cut(Export::brief($value, self::CELL, self::$work), self::CELL);
+            return self::cut(Export::brief($value, self::CELL, $this->difference->render), self::CELL);
         }
         $id = spl_object_id($value);
-        if (!isset(self::$cells[$id])) {
-            self::$cells[$id] = [$value, self::cut(Export::brief($value, self::CELL, self::$work), self::CELL)];
+        if (!isset($this->cells[$id])) {
+            $this->cells[$id] = [$value, self::cut(Export::brief($value, self::CELL, $this->difference->render), self::CELL)];
         }
-        return self::$cells[$id][1];
+        return $this->cells[$id][1];
     }
 
     /**
@@ -143,9 +143,9 @@ final class DifferenceView
      *
      * @param array<string, mixed> $entry
      */
-    private static function whole(array $entry): bool
+    private function whole(array $entry): bool
     {
-        return self::$current === null || (self::$current->whole[$entry['n']] ??= self::$work > 0);
+        return $this->difference->whole[$entry['n']] ??= $this->difference->render > 0;
     }
 
     /**
@@ -154,10 +154,10 @@ final class DifferenceView
      *
      * @param array<string, mixed> $entry
      */
-    private static function single(array $entry, mixed $value, int $max = Export::MAX_TOTAL): string
+    private function single(array $entry, mixed $value, int $max = Export::MAX_TOTAL): string
     {
-        if (self::whole($entry)) {
-            return Export::measured($value, self::$work, $max);
+        if ($this->whole($entry)) {
+            return Export::measured($value, $this->difference->render, $max);
         }
         $spent = 0;
         return Export::brief($value, $max, $spent);
@@ -170,27 +170,27 @@ final class DifferenceView
      * @param array<string, mixed> $entry
      * @return array{string, string}
      */
-    private static function pair(array $entry, ?int $max): array
+    private function pair(array $entry, ?int $max): array
     {
         $expected = $entry['e'];
         $actual = $entry['a'];
         if (is_string($expected) && is_string($actual)) {
-            $short = !self::whole($entry);
+            $short = !$this->whole($entry);
             $at = $entry['at'] ?? null;
             // JSONL と text 形式で同じに書く組は、1度だけ書く(UTF-8 として正しくないバイトの長い文字列では、
             // エスケープが値を書く手間の大半になる)。手間は、書き直したときと同じく両方で引く
-            $kept = self::$current !== null && Export::roomless($at, $short) ? self::$current->literals[$entry['n']] ?? null : null;
+            $kept = Export::roomless($at, $short) ? $this->difference->literals[$entry['n']] ?? null : null;
             [$x, $y] = $kept ?? [
                 Export::differing($expected, $actual, $max, $at, $short),
                 Export::differing($actual, $expected, $max, $at, $short),
             ];
-            if ($kept === null && self::$current !== null && Export::roomless($at, $short)) {
-                self::$current->literals[$entry['n']] = [$x, $y];
+            if ($kept === null && Export::roomless($at, $short)) {
+                $this->difference->literals[$entry['n']] = [$x, $y];
             }
-            self::$work -= Export::literalWork($x) + Export::literalWork($y);
+            $this->difference->render -= Export::literalWork($x) + Export::literalWork($y);
         } else {
-            $x = self::single($entry, $expected, $max ?? Export::MAX_TOTAL);
-            $y = self::single($entry, $actual, $max ?? Export::MAX_TOTAL);
+            $x = $this->single($entry, $expected, $max ?? Export::MAX_TOTAL);
+            $y = $this->single($entry, $actual, $max ?? Export::MAX_TOTAL);
         }
         if ($max !== null) {
             $x = self::cut($x, $max);
@@ -226,23 +226,16 @@ final class DifferenceView
      */
     public static function entries(Difference $difference): array
     {
-        Export::remember();
-        self::$current = $difference;
-        self::$work = $difference->render;
-        try {
-            return self::rows($difference);
-        } finally {
-            Export::forget();
-            $difference->render = self::$work;
-            self::$current = null;
-        }
+        $view = new self($difference);
+        return Export::withCache($view->rows(...));
     }
 
     /**
      * @return list<array<string, string|int>>
      */
-    private static function rows(Difference $difference): array
+    private function rows(): array
     {
+        $difference = $this->difference;
         $rows = [];
         foreach ($difference->entries as $entry) {
             $row = [];
@@ -253,21 +246,21 @@ final class DifferenceView
                 $row['line'] = $entry['line'];
                 $expected = $entry['hasE'] ? [$entry['se'], ...$entry['e']] : null;
                 $actual = $entry['hasA'] ? [$entry['sa'], ...$entry['a']] : null;
-                $short = !self::whole($entry);
+                $short = !$this->whole($entry);
                 foreach (['expected' => [$expected, $actual], 'actual' => [$actual, $expected]] as $side => [$line, $other]) {
                     if ($line !== null) {
                         $row[$side] = Export::lineLiteral($line[0], $line[1], $line[2], $other, $entry['at'] ?? null, $short);
-                        self::$work -= Export::literalWork($row[$side]);
+                        $this->difference->render -= Export::literalWork($row[$side]);
                     }
                 }
             } else {
                 $row['path'] = self::cut($entry['path'], self::LINE);
                 if ($entry['hasE'] && $entry['hasA']) {
-                    [$row['expected'], $row['actual']] = self::pair($entry, null);
+                    [$row['expected'], $row['actual']] = $this->pair($entry, null);
                 } elseif ($entry['hasE']) {
-                    $row['expected'] = self::single($entry, $entry['e']);
+                    $row['expected'] = $this->single($entry, $entry['e']);
                 } else {
-                    $row['actual'] = self::single($entry, $entry['a']);
+                    $row['actual'] = $this->single($entry, $entry['a']);
                 }
             }
             $rows[] = $row;
@@ -284,24 +277,16 @@ final class DifferenceView
      */
     public static function lines(Difference $difference): array
     {
-        Export::remember();
-        self::$current = $difference;
-        self::$work = $difference->render;
-        try {
-            return self::text($difference);
-        } finally {
-            Export::forget();
-            self::$cells = [];
-            $difference->render = self::$work;
-            self::$current = null;
-        }
+        $view = new self($difference);
+        return Export::withCache($view->text(...));
     }
 
     /**
      * @return array{list<string>, list<string>}
      */
-    private static function text(Difference $difference): array
+    private function text(): array
     {
+        $difference = $this->difference;
         // 記録した違い(と、やめた所)の段を、入れ物の番号でつないだ木
         $root = ['kids' => [], 'leaves' => [], 'item' => null];
         $marks = $difference->entries;
@@ -326,7 +311,6 @@ final class DifferenceView
             unset($node);
         }
         // 表示する入れ物の、違いを含んだ子(同じ行として省かない)
-        self::$marked = [];
         $shown = [];
         foreach ($marks as $entry) {
             foreach ($entry['levels'] as $item) {
@@ -335,16 +319,15 @@ final class DifferenceView
         }
         foreach ($difference->marks as $mark => $_) {
             if (isset($shown[$mark & 0xFFFFFFFF])) {
-                self::$marked[$mark & 0xFFFFFFFF][$mark >> 32] = true;
+                $this->marked[$mark & 0xFFFFFFFF][$mark >> 32] = true;
             }
         }
         $E = [];
         $A = [];
-        self::leaves($root['leaves'], '', $E, $A, 0, $stopPath);
+        $this->leaves($root['leaves'], '', $E, $A, 0, $stopPath);
         foreach ($root['kids'] as $kid) {
-            self::node($kid, '', $E, $A, 0, $stopPath);
+            $this->node($kid, '', $E, $A, 0, $stopPath);
         }
-        self::$marked = [];
         $limit = self::LINE - self::MARK;
         foreach ($E as $i => $line) {
             $E[$i] = self::cut($line, $limit);
@@ -373,7 +356,7 @@ final class DifferenceView
      * @param list<string> $A
      * @param array<int, array{int, bool}> $stopPath
      */
-    private static function node(array $tree, string $label, array &$E, array &$A, int $indent, array $stopPath): void
+    private function node(array $tree, string $label, array &$E, array &$A, int $indent, array $stopPath): void
     {
         if (self::full($E, $A)) {
             return;
@@ -386,7 +369,7 @@ final class DifferenceView
                 $hidden = $kid['item']['depth'] - $item['depth'];
                 $range = $hidden > 1 ? $item['seg'] . ' 〜 ' . $kid['item']['before'] : $item['seg'];
                 $E[] = $A[] = $pad . '... (' . $range . ' の ' . $hidden . ' 段を省略)';
-                self::node($kid, $kid['item']['seg'] . ' => ', $E, $A, $indent + 1, $stopPath);
+                $this->node($kid, $kid['item']['seg'] . ' => ', $E, $A, $indent + 1, $stopPath);
             }
             return;
         }
@@ -397,19 +380,19 @@ final class DifferenceView
             $properties = [];
             foreach ($tree['kids'] as $id => $kid) {
                 if ($kid['item']['o'] === -1) {
-                    self::node($kid, '__serialize() => ', $E, $A, $indent + 1, $stopPath);
+                    $this->node($kid, '__serialize() => ', $E, $A, $indent + 1, $stopPath);
                 } else {
                     $properties[$id] = $kid;
                 }
             }
-            self::block(ObjectState::properties($item['e']), ObjectState::properties($item['a']), true, $properties,
-                $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath, null, self::$marked[$item['id']] ?? [], $item['shadowed']);
+            $this->block(ObjectState::properties($item['e']), ObjectState::properties($item['a']), true, $properties,
+                $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath, null, $this->marked[$item['id']] ?? [], $item['shadowed']);
             $E[] = $A[] = $pad . '}';
             return;
         }
         $E[] = $A[] = $pad . $label . '[';
-        self::block($item['e'], $item['a'], false, $tree['kids'], $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath,
-            $item['shift'], self::$marked[$item['id']] ?? [], []);
+        $this->block($item['e'], $item['a'], false, $tree['kids'], $tree['leaves'], $E, $A, $indent + 1, $stop, $stopPath,
+            $item['shift'], $this->marked[$item['id']] ?? [], []);
         $E[] = $A[] = $pad . ']';
     }
 
@@ -480,7 +463,7 @@ final class DifferenceView
      * @param array<int, true> $marked
      * @param array<string, true> $shadowed 宣言したクラスを含めて書くプロパティの名前(`shadowed()`)
      */
-    private static function block(array $cE, array $cA, bool $isProperties, array $kids, array $leaves, array &$E, array &$A,
+    private function block(array $cE, array $cA, bool $isProperties, array $kids, array $leaves, array &$E, array &$A,
         int $indent, ?array $stop, array $stopPath, ?array $shift, array $marked, array $shadowed): void
     {
         $pad = str_repeat('  ', $indent);
@@ -574,9 +557,9 @@ final class DifferenceView
             if (isset($focus[$o])) {
                 $k = $focus[$o]['key'];
                 foreach ($focus[$o]['kids'] ?? [] as $kid) {
-                    self::node($kid, $label($k), $E, $A, $indent, $stopPath);
+                    $this->node($kid, $label($k), $E, $A, $indent, $stopPath);
                 }
-                self::leaves($focus[$o]['leaves'] ?? [], $label($k), $E, $A, $indent, $stopPath);
+                $this->leaves($focus[$o]['leaves'] ?? [], $label($k), $E, $A, $indent, $stopPath);
                 continue;
             }
             // 違いの無い要素
@@ -586,12 +569,12 @@ final class DifferenceView
             $hasA = $ka !== null && array_key_exists($ka, $cA);
             if ($hasE && $hasA && !isset($marked[$o])) {
                 // 比べて等しかった要素。中の map のキーの並び順が違っても、期待した値の側で書いた同じ行にする
-                $E[] = $A[] = $pad . $same($k) . self::cell($cE[$ke]) . ',';
+                $E[] = $A[] = $pad . $same($k) . $this->cell($cE[$ke]) . ',';
                 continue;
             }
             // 片方にしか無いか、違いを別の場所で示す要素。リストでは、それぞれの側の位置を書く
-            $x = $hasE ? $pad . $label($ke) . self::cell($cE[$ke]) . ',' : null;
-            $y = $hasA ? $pad . $label($ka) . self::cell($cA[$ka]) . ',' : null;
+            $x = $hasE ? $pad . $label($ke) . $this->cell($cE[$ke]) . ',' : null;
+            $y = $hasA ? $pad . $label($ka) . $this->cell($cA[$ka]) . ',' : null;
             if (isset($marked[$o]) && $x === $y) {
                 $y .= ' /* 違いを含む(別の場所で表示) */';
             }
@@ -618,10 +601,10 @@ final class DifferenceView
      * @param list<string> $A
      * @param array<int, array{int, bool}> $stopPath
      */
-    private static function leaves(array $leaves, string $label, array &$E, array &$A, int $indent, array $stopPath): void
+    private function leaves(array $leaves, string $label, array &$E, array &$A, int $indent, array $stopPath): void
     {
         if ($leaves !== [] && isset($leaves[0]['line'])) {
-            self::stringBlock($leaves, $label, $E, $A, $indent);
+            $this->stringBlock($leaves, $label, $E, $A, $indent);
             return;
         }
         $pad = str_repeat('  ', $indent);
@@ -633,16 +616,16 @@ final class DifferenceView
             }
             if ($entry['hasE'] && $entry['hasA']) {
                 // 行の長さの上限から字下げとキーの分を引いた長さで切り、違う所が後で切られないようにする
-                [$x, $y] = self::pair($entry, min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)));
+                [$x, $y] = $this->pair($entry, min(self::CELL, self::LINE - self::MARK - strlen($pad . $label . $end)));
                 $E[] = $pad . $label . $x . $end;
                 $A[] = $pad . $label . $y . $end;
                 if (isset($entry['trimmed'])) {
                     self::trimmed($entry['trimmed'], $E, $A, $pad);
                 }
             } elseif ($entry['hasE']) {
-                $E[] = $pad . $label . self::cut(self::single($entry, $entry['e'], self::CELL), self::CELL) . $end;
+                $E[] = $pad . $label . self::cut($this->single($entry, $entry['e'], self::CELL), self::CELL) . $end;
             } else {
-                $A[] = $pad . $label . self::cut(self::single($entry, $entry['a'], self::CELL), self::CELL) . $end;
+                $A[] = $pad . $label . self::cut($this->single($entry, $entry['a'], self::CELL), self::CELL) . $end;
             }
         }
     }
@@ -685,7 +668,7 @@ final class DifferenceView
      * @param list<string> $E
      * @param list<string> $A
      */
-    private static function stringBlock(array $leaves, string $label, array &$E, array &$A, int $indent): void
+    private function stringBlock(array $leaves, string $label, array &$E, array &$A, int $indent): void
     {
         $wrap = $indent > 0 || $label !== '';
         $pad = str_repeat('  ', $indent);
@@ -739,13 +722,13 @@ final class DifferenceView
             // 違う行は、違いを探したときに求めた同じ部分の長さを使い、違いごとに決めた書き方で書く。違いの無い行は、
             // `RENDER` の残りが無ければ短く書く
             $common = $differs ? $entry['at'] : null;
-            $short = $differs ? !self::whole($entry) : self::$work <= 0;
+            $short = $differs ? !$this->whole($entry) : $this->difference->render <= 0;
             // 違う行には、それぞれの側の行番号を書く。その分を、行の長さの上限から引く
             $numberE = $differs && $ie !== null ? self::lineNumber($ie + 1) : '';
             $numberA = $differs && $ia !== null ? self::lineNumber($ia + 1) : '';
             $x = $le === null ? null : Export::line($se, $le[0], $le[1], $differs && $la !== null ? [$sa, ...$la] : null, $room - strlen($numberE), $common, $short);
             $y = $la === null ? null : Export::line($sa, $la[0], $la[1], $differs && $le !== null ? [$se, ...$le] : null, $room - strlen($numberA), $common, $short);
-            self::$work -= ($x === null ? 0 : Export::literalWork($linePad . $x)) + ($y === null ? 0 : Export::literalWork($linePad . $y));
+            $this->difference->render -= ($x === null ? 0 : Export::literalWork($linePad . $x)) + ($y === null ? 0 : Export::literalWork($linePad . $y));
             if ($x !== null && $x === $y && !$differs) {
                 $E[] = $A[] = $linePad . $x;
                 continue;

@@ -51,7 +51,7 @@ final class Export
 
     /**
      * @var array<int, array{object, array{array<array-key, mixed>, int, string, string|null}}>|null
-     *      `remember()` の間に読んだオブジェクトの中身(`contents()`)。オブジェクトも持ち、番号が使い回されないようにする
+     *      `withCache()` の間に読んだオブジェクトの中身(`contents()`)。オブジェクトも持ち、番号が使い回されないようにする
      */
     private static ?array $contents = null;
 
@@ -125,18 +125,22 @@ final class Export
     }
 
     /**
-     * `forget()` までの間、同じオブジェクトの中身を1度だけ読む。プロパティを読む手間はプロパティの数に比例するので、
-     * 1つの報告の中で同じオブジェクトを何度も書くとき(同じインスタンスを並べたリストの前後の行など)に、その数だけ
-     * 読み直さないようにする。その間、オブジェクトの中身は変わらないものとする。
+     * 差分の表示中は、同じオブジェクトのプロパティを何度も読み直さない。lazy object の初期化で
+     * 別の検証が失敗したら、内側の差分を書き終えてから外側のキャッシュに戻す。
+     *
+     * @template T
+     * @param \Closure(): T $render
+     * @return T
      */
-    public static function remember(): void
+    public static function withCache(\Closure $render): mixed
     {
+        $previous = self::$contents;
         self::$contents = [];
-    }
-
-    public static function forget(): void
-    {
-        self::$contents = null;
+        try {
+            return $render();
+        } finally {
+            self::$contents = $previous;
+        }
     }
 
     /** `$piece` を書き足す。入りきらなければ書かずに、上限に達したことにする。 */
