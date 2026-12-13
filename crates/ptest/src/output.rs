@@ -285,11 +285,18 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: Option<u64>) -> Stri
 }
 
 pub fn fuzz_command(outcome: &TestOutcome) -> String {
-    format!(
-        "ptest fuzz {} --filter {}",
-        shell_word(&path_argument(&path_text(&outcome.file))),
-        shell_word(&outcome.id)
-    )
+    let path = match outcome.file.to_str() {
+        Some(text) => shell_word(&path_argument(text)),
+        None => {
+            // 設定のディレクトリを解決した結果は UTF-8 とは限らない。表示用の \xHH と区別して
+            // シェルで元のバイト列を渡す。テストファイルは .php で終わるので末尾の改行は失わない。
+            let bytes = outcome.file.as_os_str().as_encoded_bytes();
+            let prefix = if bytes.starts_with(b"-") { "./" } else { "" };
+            let octal: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+            format!("\"{prefix}$(printf '{octal}')\"")
+        }
+    };
+    format!("ptest fuzz {path} --filter {}", shell_word(&outcome.id))
 }
 
 /// コマンドの引数に書くパス。`-` で始まるパスは、オプションと読まれないよう `./` を付ける。

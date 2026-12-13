@@ -270,6 +270,46 @@ fn a_failed_save_reports_the_counterexample_before_aborting() {
 }
 
 #[test]
+fn rerun_selects_the_same_test_in_a_non_utf8_path() {
+    use std::os::unix::ffi::OsStrExt;
+    let p = Project::new()
+        .tests(
+            "A",
+            "#[Test] function check(\\Ptest\\Draw $d): void { fail('original'); }",
+        )
+        .file(
+            "tests/other.php",
+            &format!(
+                "{}#[Test] function checkMore(\\Ptest\\Draw $d): void {{ fail('other'); }}",
+                HEADER.replace("namespace T;", "namespace T\\A;")
+            ),
+        );
+    let dir = p.root().join(std::ffi::OsStr::from_bytes(b"a '\xff"));
+    fs::create_dir_all(dir.join("sub")).expect("ディレクトリを作れる");
+    std::os::unix::fs::symlink(dir.join("sub"), p.root().join("link")).expect("リンクを作れる");
+    fs::rename(p.root().join("tests"), dir.join("cases")).expect("テストを移動できる");
+    let p = p.file("ptest.toml", "tests = ['link/../cases']\n");
+    let run = p.fuzz(&[]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let failures = run.failures();
+    let rerun = failures["T\\A\\check"]["property"]["rerun"]
+        .as_str()
+        .expect("再実行コマンド");
+    let mut shell = Command::new("sh");
+    shell
+        .arg("-c")
+        .arg(format!(
+            "{} --format jsonl",
+            rerun.replacen("ptest", "\"$0\"", 1)
+        ))
+        .arg(env!("CARGO_BIN_EXE_ptest"));
+    let again = p.run_command(shell, &[]);
+    assert_eq!(again.code, Some(1), "{}", again.stdout);
+    assert_eq!(again.summary()["total"], 1);
+    assert_eq!(again.lines[0]["id"], "T\\A\\check");
+}
+
+#[test]
 fn requires_extension_before_executing() {
     let p = Project::new().file("ptest.toml", "php = \"php\"\n").tests(
         "A",
