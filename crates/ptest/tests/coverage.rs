@@ -20,6 +20,8 @@ mod line_records;
 mod missing_code;
 #[path = "coverage_cases/opcache.rs"]
 mod opcache;
+#[path = "coverage_cases/pbt.rs"]
+mod pbt;
 #[path = "coverage_cases/prepend.rs"]
 mod prepend;
 #[path = "coverage_cases/resources.rs"]

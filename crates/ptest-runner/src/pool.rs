@@ -1134,6 +1134,7 @@ impl Driver<'_> {
                         outputs: None,
                         seed: None,
                         counterexample: None,
+                        unrecorded: false,
                     },
                     Duration::ZERO,
                 );
@@ -1493,6 +1494,7 @@ impl Driver<'_> {
                         // 縮小の候補の途中で止まったら、それまでで一番小さい反例で元の失敗を報告する
                         Some(mut best) => {
                             best.duration_ns = result.duration_ns;
+                            best.unrecorded = true;
                             result = best;
                         }
                         // 試行の途中で止まったら、何件目の試行かと seed を添える(最小反例は無い)
@@ -1842,6 +1844,7 @@ fn lost_result(
         outputs: None,
         seed: None,
         counterexample: None,
+        unrecorded: false,
     }
 }
 

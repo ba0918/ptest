@@ -1121,3 +1121,26 @@ fn saving_seeds_writes_nothing_outside_ptest() {
 
     assert_eq!(files_outside_ptest(project.dir.path()), before);
 }
+
+#[test]
+fn an_isolated_pbt_test_runs_every_trial_and_candidate_in_one_new_process() {
+    let project = pbt_project(
+        "final class Seen { public static bool $failed = false; }\n\
+         #[Test, Isolated] function t(Draw $d): void {\n\
+           $x = $d->int(0, 10000);\n\
+           file_put_contents('pids', getmypid() . \"\\n\", FILE_APPEND);\n\
+           if (Seen::$failed) { file_put_contents('shrinking', getmypid() . \"\\n\", FILE_APPEND); }\n\
+           if ($x >= 500) { Seen::$failed = true; }\n\
+           assert_true($x < 500);\n\
+         }\n\
+         #[Test] function plain(): void { file_put_contents('plain', (string) getmypid()); assert_true(true); }\n",
+    );
+
+    project.jsonl(&[]);
+
+    let pids = lines_of(&project, "pids");
+    assert!(pids.len() > 1, "{pids:?}");
+    assert!(pids.iter().all(|p| p == &pids[0]), "{pids:?}");
+    assert!(!lines_of(&project, "shrinking").is_empty());
+    assert_ne!(lines_of(&project, "plain"), vec![pids[0].clone()]);
+}

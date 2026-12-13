@@ -98,13 +98,14 @@ impl<'a> Saving<'a> {
         }
         positions.sort_unstable();
         positions.dedup();
-        // データの準備の失敗では、テストは実行されていない(空のカバレッジは「どの行も通らない」と区別できない)
-        let lost = result.failures.iter().any(|failure| {
-            matches!(
-                failure.kind,
-                FailureKind::Timeout | FailureKind::Crash | FailureKind::Load | FailureKind::Data
-            )
-        });
+        // データの準備の失敗では、テストは実行されていない(空のカバレッジは「どの行も通らない」と区別できない)。
+        // PBT のテストの種別 data の失敗(assume で捨てた試行が多すぎる)は、試行を実行している
+        let lost = result.unrecorded
+            || result.failures.iter().any(|failure| match failure.kind {
+                FailureKind::Timeout | FailureKind::Crash | FailureKind::Load => true,
+                FailureKind::Data => result.seed.is_none(),
+                _ => false,
+            });
         let changes = self.changes(file, test_file);
         if matches!(test.cases, RunCases::From(_)) && result.case.is_none() {
             changes.wiped.insert(test.id.clone());

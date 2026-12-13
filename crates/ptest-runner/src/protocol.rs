@@ -403,6 +403,9 @@ pub struct CaseResult {
     pub seed: Option<u64>,
     /// PBT のテストが試行の失敗で失敗したときの、失敗した試行と最小反例。
     pub counterexample: Option<Box<Counterexample>>,
+    /// ワーカーが止まったので、通過記録が届かなかった(PBT のテストの縮小の候補の途中で止まり、それまでで
+    /// 一番小さい反例で報告する結果)。ワーカーは送らない。
+    pub unrecorded: bool,
 }
 
 /// PBT のテストの、失敗した試行と最小反例。
@@ -830,6 +833,7 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             None => None,
             Some(property) => Some(Box::new(counterexample(property)?)),
         },
+        unrecorded: false,
     })
 }
 
