@@ -59,7 +59,7 @@ enum Phase {
 }
 
 /// ワーカーが終わって失われた結果。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lost {
     /// その組(組の無いテストでは `None`)は、異常終了(本体が止めたなら、タイムアウト)。
     Crash(Option<usize>),
