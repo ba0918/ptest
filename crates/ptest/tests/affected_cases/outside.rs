@@ -44,3 +44,59 @@ fn lines_passed_outside_the_tests_are_not_counted_in_the_coverage() {
     assert_eq!(coverage["lines_total"], 3, "{}", run.stdout);
     assert_eq!(coverage["lines_covered"], 1, "{}", run.stdout);
 }
+
+#[test]
+fn a_function_passed_by_a_cases_from_provider_selects_the_tests_of_that_file() {
+    let project = outside_project();
+    project.coverage();
+
+    project.edit(
+        "src/Table.php",
+        "return [[1], [2]];",
+        "return [[1], [2], [3]];",
+    );
+
+    let run = project.affected();
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.affected()["full_reason"], Value::Null, "{}", run.stdout);
+    let ran = run.ran();
+    assert!(
+        !ran.is_empty() && ran.iter().all(|id| id.starts_with("T\\A\\doubles[")),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.affected()["selected"], 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_function_passed_by_the_bootstrap_runs_every_test() {
+    let project = outside_project();
+    project.coverage();
+
+    project.edit("src/App.php", "return 1;", "return 2 - 1;");
+
+    let run = project.affected();
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    run.assert_full();
+    assert!(run.ran().contains("T\\B\\plain"), "{}", run.stdout);
+}
+
+#[test]
+fn coverage_percentage_stays_the_same_after_a_function_passed_outside_the_tests_changes() {
+    let project = outside_project();
+    let before = project.coverage();
+
+    project
+        .edit("src/Table.php", "return [[1], [2]];", "return [[2], [1]];")
+        .edit("src/App.php", "return 1;", "return 2 - 1;");
+    let after = project.coverage();
+
+    for key in ["lines_total", "lines_covered"] {
+        assert_eq!(
+            before.summary()["coverage"][key],
+            after.summary()["coverage"][key],
+            "{}",
+            after.stdout
+        );
+    }
+}
