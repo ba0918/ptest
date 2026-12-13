@@ -1,0 +1,321 @@
+//! fork した子から届いた結果と終了状態を、テスト単位の判定に変換する。
+use crate::failure::simple_failure;
+use crate::protocol::{CaseResult, Failure, FailureKind, Reply};
+use crate::worker::{ChildEnd, ForkRun};
+use std::time::Duration;
+
+pub(super) fn failed_result(failure: Failure, output: Vec<u8>, duration: Duration) -> CaseResult {
+    CaseResult {
+        case: None,
+        failures: vec![failure],
+        duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+        output,
+        restart: false,
+        handler: None,
+        deferred: false,
+        hits: Vec::new(),
+        operators: None,
+        executed: None,
+    }
+}
+
+/// 子1つの実行から、最初のテストの結果を作る。最後のテストの後の、省いた回収の失敗と出力は足す。結果が
+/// 届く前のタイムアウトと異常終了は、その失敗にする(時間は、fork を指示してから止めるまで)。
+pub(super) fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
+    let mut result = None;
+    for reply in &ran.replies {
+        match reply {
+            Reply::Result(found) if result.is_none() => result = Some(found.clone()),
+            Reply::Collected(collected) => {
+                if let Some(result) = result.as_mut() {
+                    result.failures.extend(collected.failures.iter().cloned());
+                    result.output.extend_from_slice(&collected.output);
+                }
+            }
+            // `#[CasesFrom]` の関数が、ptest の仕組みを元どおりにできない状態を残した。子はこの後使わないので、
+            // 実行を中止せずに、データの準備の失敗にする
+            Reply::Unrecoverable { message } if result.is_none() => {
+                result = Some(failed_result(
+                    Failure {
+                        kind: FailureKind::Data,
+                        message: message.clone(),
+                        place: None,
+                        expected: None,
+                        actual: None,
+                        differences: None,
+                        trace: None,
+                    },
+                    Vec::new(),
+                    ran.elapsed,
+                ));
+            }
+            _ => {}
+        }
+    }
+    match (&ran.end, result) {
+        (ChildEnd::Done, Some(result)) => result,
+        // 結果を返した後に止まった子(省いた回収の途中など)
+        (ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. }, Some(result))
+            if !result.failures.is_empty() =>
+        {
+            result
+        }
+        (ChildEnd::Done, None) => failed_result(
+            simple_failure(
+                FailureKind::Crash,
+                "テストを実行した子が、結果を返さずに終わりを返しました".to_owned(),
+            ),
+            Vec::new(),
+            ran.elapsed,
+        ),
+        (ChildEnd::TimedOut { output }, _) => failed_result(
+            simple_failure(
+                FailureKind::Timeout,
+                format!(
+                    "テストの実行時間が、上限時間({})を超えたので、テストを実行した子のプロセスを止めました",
+                    duration_text(limit)
+                ),
+            ),
+            output.clone(),
+            ran.elapsed,
+        ),
+        (
+            ChildEnd::Crashed {
+                exited,
+                signal,
+                output,
+            },
+            _,
+        ) => {
+            let status = exit_text(*exited, *signal);
+            failed_result(
+                simple_failure(
+                    FailureKind::Crash,
+                    format!("テストを実行した子のプロセスが、結果を返さずに終わりました({status})"),
+                ),
+                output.clone(),
+                ran.elapsed,
+            )
+        }
+    }
+}
+
+/// 子の終了の状態の説明。
+pub(super) fn exit_text(exited: Option<i64>, signal: Option<i64>) -> String {
+    match (exited, signal) {
+        (Some(code), _) => format!("終了コード {code}"),
+        (None, Some(signal)) => format!("シグナル {signal} で終了"),
+        (None, None) => "終了の状態は不明".to_owned(),
+    }
+}
+
+/// 失敗したテストで終わった子([`read_batch`] が `UnitEnd::Failed` を返したもの)の、その失敗の種別(複数あれば
+/// 最初のもの)。
+pub(super) fn failure_kind(ran: &ForkRun) -> FailureKind {
+    for reply in &ran.replies {
+        match reply {
+            Reply::Result(result) | Reply::Collected(result) => {
+                if let Some(failure) = result.failures.first() {
+                    return failure.kind;
+                }
+            }
+            Reply::Unrecoverable { .. } => return FailureKind::Data,
+            _ => {}
+        }
+    }
+    match ran.end {
+        ChildEnd::TimedOut { .. } => FailureKind::Timeout,
+        ChildEnd::Done | ChildEnd::Crashed { .. } => FailureKind::Crash,
+    }
+}
+
+pub(super) fn duration_text(limit: Duration) -> String {
+    if limit.subsec_millis() == 0 {
+        format!("{} 秒", limit.as_secs())
+    } else {
+        format!("{:.3} 秒", limit.as_secs_f64())
+    }
+}
+
+/// 子の終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnitEnd {
+    /// 指示した全てのテストが成功した。
+    Passed,
+    /// `at` 番目のテストが失敗した(子が異常終了かタイムアウトで止まったときは、結果を返していない最初の
+    /// テスト。全ての結果を返した後に止まったときは、最後のテスト。作り直しを求める結果を返した後に止まった
+    /// ときは、その結果を返したテスト)。
+    Failed { at: usize },
+    /// `next` 番目より前のテストが成功し、その最後のテストの境界が作り直しを求めた。
+    Restart { next: usize },
+    /// `next` 番目より前のテストが成功し、本体の指示で、子が次のテストを始めずに終わった。
+    Stopped { next: usize },
+}
+
+/// 子(`count` 件のテストを指示した)の返事を読む。終わり方と、成功したテストごとの、有効な mutant の演算子が
+/// 実行された回数(子の中で失敗にしたテストのものは含めない)を返す。`told` は、子に終わりを指示したことが
+/// あるか。テストの結果として扱えなければ、その説明。
+pub(super) fn read_batch(
+    ran: &ForkRun,
+    count: usize,
+    told: bool,
+) -> Result<(UnitEnd, Vec<Option<u64>>), &'static str> {
+    let mut executed = Vec::new();
+    // 作り直しを求めた結果を返した(子は、次のテストを始めずに終わる)
+    let mut restart = false;
+    for reply in &ran.replies {
+        match reply {
+            Reply::Result(_) | Reply::Unrecoverable { .. } if executed.len() >= count => {
+                return Err("指示したテストより多くの結果を返しました");
+            }
+            Reply::Result(result) => {
+                if !result.failures.is_empty() {
+                    let at = executed.len();
+                    return Ok((UnitEnd::Failed { at }, executed));
+                }
+                executed.push(result.executed);
+                if result.restart {
+                    restart = true;
+                    break;
+                }
+            }
+            // `#[CasesFrom]` の関数が、続けられない状態を残した(データの準備の失敗)
+            Reply::Unrecoverable { .. } => {
+                let at = executed.len();
+                return Ok((UnitEnd::Failed { at }, executed));
+            }
+            // 最後のテストの後の、省いた回収の失敗は、最後のテストの失敗にする
+            Reply::Collected(result) if !result.failures.is_empty() => {
+                let at = executed.len().saturating_sub(1);
+                executed.truncate(at);
+                return Ok((UnitEnd::Failed { at }, executed));
+            }
+            _ => {}
+        }
+    }
+    match ran.end {
+        ChildEnd::Done if executed.len() == count => Ok((UnitEnd::Passed, executed)),
+        ChildEnd::Done if restart => Ok((
+            UnitEnd::Restart {
+                next: executed.len(),
+            },
+            executed,
+        )),
+        ChildEnd::Done if told => Ok((
+            UnitEnd::Stopped {
+                next: executed.len(),
+            },
+            executed,
+        )),
+        ChildEnd::Done => Err("テストの結果を返さずに終わりを返しました"),
+        ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. } => {
+            // 作り直しを求めた後に止まったなら、その結果を返したテスト(次のテストは始まっていない)
+            let at = if restart {
+                executed.len() - 1
+            } else {
+                executed.len().min(count.saturating_sub(1))
+            };
+            executed.truncate(at);
+            Ok((UnitEnd::Failed { at }, executed))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn success(restart: bool) -> Reply {
+        Reply::Result(CaseResult {
+            failures: Vec::new(),
+            restart,
+            ..failed_result(
+                simple_failure(FailureKind::Assertion, String::new()),
+                Vec::new(),
+                Duration::ZERO,
+            )
+        })
+    }
+
+    fn ran(replies: Vec<Reply>, end: ChildEnd) -> ForkRun {
+        ForkRun {
+            arrivals: vec![Duration::ZERO; replies.len()],
+            replies,
+            end,
+            elapsed: Duration::ZERO,
+        }
+    }
+
+    fn crashed() -> ChildEnd {
+        ChildEnd::Crashed {
+            exited: Some(255),
+            signal: None,
+            output: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_provider_failure_after_all_results_cannot_be_assigned_to_another_test() {
+        let run = ran(
+            vec![
+                success(false),
+                Reply::Unrecoverable {
+                    message: b"provider".to_vec(),
+                },
+            ],
+            ChildEnd::Done,
+        );
+        assert!(read_batch(&run, 1, false).is_err());
+    }
+
+    #[test]
+    fn a_child_that_stops_after_all_results_fails_its_last_test() {
+        let run = ran(vec![success(false), success(false)], crashed());
+
+        assert_eq!(
+            read_batch(&run, 2, false).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
+    }
+
+    #[test]
+    fn a_child_that_stops_before_a_result_fails_the_first_test_without_one() {
+        let run = ran(
+            vec![success(false)],
+            ChildEnd::TimedOut { output: Vec::new() },
+        );
+
+        assert_eq!(
+            read_batch(&run, 3, false).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
+    }
+
+    #[test]
+    fn a_passing_result_that_asks_for_a_new_worker_continues_after_it() {
+        let run = ran(vec![success(false), success(true)], ChildEnd::Done);
+
+        assert_eq!(
+            read_batch(&run, 3, false).map(|r| r.0),
+            Ok(UnitEnd::Restart { next: 2 })
+        );
+        assert_eq!(read_batch(&run, 2, false).map(|r| r.0), Ok(UnitEnd::Passed));
+    }
+
+    #[test]
+    fn a_child_that_ends_without_all_results_and_without_asking_for_a_new_worker_is_a_problem() {
+        let run = ran(vec![success(false)], ChildEnd::Done);
+
+        assert!(read_batch(&run, 2, false).is_err());
+    }
+
+    #[test]
+    fn a_child_told_to_stop_that_ends_without_all_results_stops_after_its_last_result() {
+        let run = ran(vec![success(false)], ChildEnd::Done);
+
+        assert_eq!(
+            read_batch(&run, 2, true).map(|r| r.0),
+            Ok(UnitEnd::Stopped { next: 1 })
+        );
+    }
+}
