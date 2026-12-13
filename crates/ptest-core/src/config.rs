@@ -173,9 +173,21 @@ pub fn load_for(
             return Err(vec![Problem::new(ProblemKind::Config, message, Vec::new())]);
         }
     };
-    problems.extend(check_tests_dirs(root, &config, &written));
+    problems.extend(missing_dirs(
+        root,
+        &config.tests,
+        Key::Tests,
+        "テスト",
+        &written,
+    ));
     if purpose != Purpose::Plain {
-        problems.extend(check_sources_dirs(root, &config, &written));
+        problems.extend(missing_dirs(
+            root,
+            &config.sources,
+            Key::Sources,
+            "計装の対象",
+            &written,
+        ));
     }
     if purpose == Purpose::InstrumentedRun {
         problems.extend(check_extension(root, &config, &written));
@@ -197,32 +209,22 @@ pub fn load_for(
     }
 }
 
-fn check_tests_dirs(root: &Path, config: &Config, written: &Written) -> Vec<Problem> {
-    config
-        .tests
+fn missing_dirs(
+    root: &Path,
+    dirs: &[PathBuf],
+    key: Key,
+    label: &str,
+    written: &Written,
+) -> Vec<Problem> {
+    dirs
         .iter()
         .filter(|dir| !root.join(dir).is_dir())
         .map(|dir| {
             let message = format!(
-                "テストのディレクトリ {} がありません。ディレクトリを作るか、{CONFIG_FILE} の tests を直してください。",
-                dir.display()
+                "{label}のディレクトリ {} がありません。ディレクトリを作るか、{CONFIG_FILE} の {} を直してください。",
+                dir.display(), key.name()
             );
-            Problem::new(ProblemKind::Config, message, written.location(Key::Tests))
-        })
-        .collect()
-}
-
-fn check_sources_dirs(root: &Path, config: &Config, written: &Written) -> Vec<Problem> {
-    config
-        .sources
-        .iter()
-        .filter(|dir| !root.join(dir).is_dir())
-        .map(|dir| {
-            let message = format!(
-                "計装の対象のディレクトリ {} がありません。ディレクトリを作るか、{CONFIG_FILE} の sources を直してください。",
-                dir.display()
-            );
-            Problem::new(ProblemKind::Config, message, written.location(Key::Sources))
+            Problem::new(ProblemKind::Config, message, written.location(key))
         })
         .collect()
 }
@@ -340,21 +342,14 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         }
         Key::Workers => {
             config.workers = positive_integer(value)
-                .and_then(|n| usize::try_from(n).ok())
-                .and_then(NonZeroUsize::new)
+                .and_then(|n| NonZeroUsize::try_from(n).ok())
                 .ok_or("1 以上の整数")?;
         }
         Key::Timeout => {
-            config.timeout_secs = positive_integer(value)
-                .and_then(|n| u64::try_from(n).ok())
-                .and_then(NonZeroU64::new)
-                .ok_or("1 以上の整数(秒)")?;
+            config.timeout_secs = positive_integer(value).ok_or("1 以上の整数(秒)")?;
         }
         Key::PbtRuns => {
-            config.pbt_runs = positive_integer(value)
-                .and_then(|n| u64::try_from(n).ok())
-                .and_then(NonZeroU64::new)
-                .ok_or("1 以上の整数")?;
+            config.pbt_runs = positive_integer(value).ok_or("1 以上の整数")?;
         }
         Key::FailOnWarning => match value {
             DeValue::Boolean(b) => config.fail_on_warning = *b,
@@ -386,13 +381,14 @@ fn string_array(value: &DeValue<'_>) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
-fn positive_integer(value: &DeValue<'_>) -> Option<i64> {
+fn positive_integer(value: &DeValue<'_>) -> Option<NonZeroU64> {
     let DeValue::Integer(integer) = value else {
         return None;
     };
     i64::from_str_radix(integer.as_str(), integer.radix())
         .ok()
-        .filter(|n| *n >= 1)
+        .and_then(|n| u64::try_from(n).ok())
+        .and_then(NonZeroU64::new)
 }
 
 /// 設定ファイルの中のバイト位置を、場所にする。
@@ -406,272 +402,4 @@ fn config_location(text: &str, offset: usize) -> Location {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    const CPUS: NonZeroUsize = NonZeroUsize::new(6).unwrap();
-
-    fn project() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        fs::create_dir(dir.path().join("tests")).unwrap();
-        dir
-    }
-
-    #[test]
-    fn defaults_apply_without_a_config_file() {
-        let dir = project();
-
-        let config = load(dir.path(), CPUS).unwrap();
-
-        assert_eq!(
-            config,
-            Config {
-                tests: vec![PathBuf::from("tests")],
-                sources: vec![PathBuf::from("src")],
-                php: "php".to_owned(),
-                bootstrap: None,
-                extension: None,
-                workers: CPUS,
-                timeout_secs: NonZeroU64::new(60).unwrap(),
-                fail_on_warning: true,
-                spin: Spin::Auto,
-                pbt_runs: NonZeroU64::new(100).unwrap(),
-            }
-        );
-    }
-
-    #[test]
-    fn the_former_mutate_items_are_unknown_items() {
-        for text in ["preload = false\n", "allow_inherited_connections = true\n"] {
-            let dir = project();
-            write_config(&dir, text);
-
-            let problems = problems(&dir);
-
-            assert_eq!(problems.len(), 1, "{text}: {problems:?}");
-            assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
-            assert!(
-                problems[0].message.contains("知らない項目"),
-                "{text}: {problems:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn spin_accepts_auto_on_and_off() {
-        for (text, expected) in [("auto", Spin::Auto), ("on", Spin::On), ("off", Spin::Off)] {
-            let dir = project();
-            write_config(&dir, &format!("spin = \"{text}\"\n"));
-
-            let config = load(dir.path(), CPUS).unwrap();
-
-            assert_eq!(config.spin, expected, "{text}");
-        }
-    }
-
-    #[test]
-    fn spin_other_than_auto_on_and_off_is_a_config_error() {
-        for text in ["\"fast\"", "\"On\"", "true", "1"] {
-            let dir = project();
-            write_config(&dir, &format!("spin = {text}\n"));
-
-            let problems = problems(&dir);
-
-            assert_eq!(problems.len(), 1, "{text}: {problems:?}");
-            assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
-        }
-    }
-
-    #[test]
-    fn spin_auto_is_on_while_twice_the_workers_fit_in_the_cores() {
-        assert!(Spin::Auto.enabled(1, 2));
-        assert!(Spin::Auto.enabled(5, 10));
-        assert!(!Spin::Auto.enabled(6, 10));
-        assert!(!Spin::Auto.enabled(1, 1));
-        assert!(!Spin::Auto.enabled(10, 10));
-    }
-
-    #[test]
-    fn spin_on_and_off_do_not_depend_on_workers_or_cores() {
-        assert!(Spin::On.enabled(10, 1));
-        assert!(!Spin::Off.enabled(1, 64));
-    }
-
-    fn write_config(dir: &tempfile::TempDir, text: &str) {
-        fs::write(dir.path().join(CONFIG_FILE), text).unwrap();
-    }
-
-    #[test]
-    fn written_items_override_defaults_and_the_rest_stay_default() {
-        let dir = project();
-        write_config(&dir, "php = \"php8.5\"\nworkers = 3\n");
-
-        let config = load(dir.path(), CPUS).unwrap();
-
-        assert_eq!(config.php, "php8.5");
-        assert_eq!(config.workers, NonZeroUsize::new(3).unwrap());
-        assert_eq!(config.tests, vec![PathBuf::from("tests")]);
-        assert_eq!(config.timeout_secs, NonZeroU64::new(60).unwrap());
-    }
-
-    fn problems(dir: &tempfile::TempDir) -> Vec<Problem> {
-        load(dir.path(), CPUS).unwrap_err()
-    }
-
-    fn config_problem_at(line: u32) -> impl Fn(&Problem) -> bool {
-        move |p| {
-            p.kind == ProblemKind::Config
-                && p.locations
-                    == vec![Location {
-                        file: PathBuf::from(CONFIG_FILE),
-                        line,
-                    }]
-        }
-    }
-
-    #[test]
-    fn invalid_toml_is_a_config_error() {
-        let dir = project();
-        write_config(&dir, "workers = 3\nphp = = \"php\"\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(config_problem_at(2)(&problems[0]), "{problems:?}");
-    }
-
-    #[test]
-    fn unknown_item_is_a_config_error() {
-        let dir = project();
-        write_config(&dir, "php = \"php\"\ntest = [\"tests\"]\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(config_problem_at(2)(&problems[0]), "{problems:?}");
-        assert!(problems[0].message.contains("test"), "{problems:?}");
-    }
-
-    #[test]
-    fn value_of_a_different_type_is_a_config_error() {
-        let dir = project();
-        write_config(&dir, "workers = \"many\"\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
-    }
-
-    #[test]
-    fn zero_workers_is_a_config_error() {
-        let dir = project();
-        write_config(&dir, "workers = 0\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
-    }
-
-    #[test]
-    fn zero_timeout_is_a_config_error() {
-        let dir = project();
-        write_config(&dir, "timeout = 0\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
-    }
-
-    #[test]
-    fn missing_tests_directory_is_a_config_error() {
-        let dir = tempfile::tempdir().unwrap();
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(problems[0].kind, ProblemKind::Config);
-        assert!(problems[0].message.contains("tests"), "{problems:?}");
-    }
-
-    #[test]
-    fn unknown_item_and_missing_tests_directory_are_both_reported() {
-        let dir = project();
-        write_config(&dir, "tests = [\"tests\", \"spec\"]\nbogus = 1\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
-        assert!(problems[0].message.contains("spec"), "{problems:?}");
-        assert!(config_problem_at(2)(&problems[1]), "{problems:?}");
-        assert!(problems[1].message.contains("bogus"), "{problems:?}");
-    }
-
-    #[test]
-    fn written_bootstrap_that_does_not_exist_is_a_config_error() {
-        let dir = project();
-        write_config(&dir, "bootstrap = \"tests/bootstrap.php\"\n");
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(config_problem_at(1)(&problems[0]), "{problems:?}");
-    }
-
-    #[test]
-    fn missing_default_bootstrap_means_no_bootstrap() {
-        let dir = project();
-
-        let config = load(dir.path(), CPUS).unwrap();
-
-        assert_eq!(config.bootstrap, None);
-    }
-
-    #[test]
-    fn existing_default_bootstrap_is_used() {
-        let dir = project();
-        fs::create_dir(dir.path().join("vendor")).unwrap();
-        fs::write(dir.path().join("vendor/autoload.php"), "<?php\n").unwrap();
-
-        let config = load(dir.path(), CPUS).unwrap();
-
-        assert_eq!(config.bootstrap, Some(PathBuf::from("vendor/autoload.php")));
-    }
-
-    #[test]
-    fn unreadable_config_file_is_a_config_error() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = project();
-        write_config(&dir, "php = \"php\"\n");
-        let file = dir.path().join(CONFIG_FILE);
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        if fs::read(&file).is_ok() {
-            // 権限を無視できる利用者(root など)では、この状況を作れない
-            return;
-        }
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(problems[0].kind, ProblemKind::Config);
-    }
-
-    #[test]
-    fn config_file_that_is_a_dangling_link_is_a_config_error() {
-        let dir = project();
-        std::os::unix::fs::symlink(
-            dir.path().join("missing.toml"),
-            dir.path().join(CONFIG_FILE),
-        )
-        .unwrap();
-
-        let problems = problems(&dir);
-
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(problems[0].kind, ProblemKind::Config);
-    }
-}
+mod tests;
