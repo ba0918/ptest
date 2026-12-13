@@ -116,11 +116,15 @@ impl Compact {
         }
     }
 
-    /// 表の位置で持った行を、パス(`table` の共有するもの)と行にする。
+    /// 表の位置で持った行を、パス(`table` の共有するもの)ごとの行にする。続けて並んだ同じファイルの行を
+    /// まとめる。
     fn places(table: &[Arc<Path>], lines: &[(u32, u32)]) -> Hits {
         lines
-            .iter()
-            .map(|&(index, line)| (Arc::clone(&table[index as usize]), line))
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|run| {
+                let path = Arc::clone(&table[run[0].0 as usize]);
+                (path, run.iter().map(|&(_, line)| line).collect())
+            })
             .collect()
     }
 }
@@ -703,14 +707,11 @@ pub fn load_saved<'p>(root: &Path, test_files: impl IntoIterator<Item = &'p Path
         }
     }
     for (version, lines) in load_bootstrap(&dir) {
-        let mut shared: HashMap<PathBuf, Arc<Path>> = HashMap::new();
         let hits = lines
-            .into_iter()
-            .map(|(path, line)| {
-                let path = shared
-                    .entry(path)
-                    .or_insert_with_key(|path| Arc::from(path.as_path()));
-                (Arc::clone(path), line)
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|run| {
+                let path: Arc<Path> = Arc::from(run[0].0.as_path());
+                (path, run.iter().map(|&(_, line)| line).collect())
             })
             .collect();
         wanted.push(version.clone());

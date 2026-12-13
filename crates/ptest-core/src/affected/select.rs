@@ -7,8 +7,9 @@ use std::sync::Arc;
 use super::version::{Current, Version};
 use crate::problem::path_text;
 
-/// 通ったファイル(保存する形のパス)と行。パスは、同じファイルのもので共有する(行ごとに複製しない)。
-pub type Hits = Vec<(Arc<Path>, u32)>;
+/// 通ったファイル(保存する形のパス)ごとの、そのファイルで通った行。パスは、同じファイルのもので共有する。
+/// 同じファイルが2回以上現れてもよい。
+pub type Hits = Vec<(Arc<Path>, Box<[u32]>)>;
 
 /// 保存したテスト1件(組ごとのテストは組ごと)のカバレッジ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,30 +116,36 @@ struct Diff {
 }
 
 impl Diff {
-    /// 版 `version` で、`path` の `line` 行を通ったことが、この違いに当たるか。
-    fn hit(&self, version: &Version, path: &Path, line: u32) -> bool {
+    /// 版 `version` で、`path` の `lines` の行のどれかを通ったことが、この違いに当たるか。
+    fn hit(&self, version: &Version, path: &Path, lines: &[u32]) -> bool {
+        if lines.is_empty() {
+            return false;
+        }
         if self.reached.contains(path) {
             return true;
         }
+        // 本体が変わった関数の無いファイルは、行を見ない
+        let Some(names) = self.bodies.get(path) else {
+            return false;
+        };
         version.sources.get(path).is_some_and(|entry| {
             entry
                 .functions
                 .iter()
-                .filter(|f| f.first <= line && line <= f.last)
-                .any(|f| {
-                    self.bodies
-                        .get(path)
-                        .is_some_and(|names| names.contains(&f.name))
-                })
+                .filter(|f| names.contains(&f.name))
+                .any(|f| lines.iter().any(|&line| f.first <= line && line <= f.last))
         })
     }
 }
 
 /// `version`(関数の範囲)で読んだ `hits` が、`diff`(`version` とは別の版と今の違いでもよい)に当たるか。
 /// 関数は名前で対応させる。
-fn record_hits(diff: &Diff, version: &Version, hits: &[(Arc<Path>, u32)]) -> bool {
+fn record_hits(diff: &Diff, version: &Version, hits: &Hits) -> bool {
+    if diff.reached.is_empty() && diff.bodies.is_empty() {
+        return false;
+    }
     hits.iter()
-        .any(|(path, line)| diff.hit(version, path, *line))
+        .any(|(path, lines)| diff.hit(version, path, lines))
 }
 
 /// PHP の版の major と minor。読めなければ `None`。
