@@ -315,8 +315,15 @@ fn defaults_cover_the_whole_int_and_mix_in_the_ends_of_the_range() {
     for end in [i64::MIN.to_string(), i64::MAX.to_string(), "0".to_owned()] {
         assert!(whole.contains(&end), "{end}");
     }
+    for value in ["-1", "1", "-128", "127", "256"] {
+        assert!(whole.iter().any(|v| v == value), "missing {value}");
+    }
+    assert!(whole.iter().any(|v| {
+        let n = v.parse::<i64>().unwrap();
+        (1 << 40..i64::MAX - 1).contains(&n)
+    }));
     let ranged = lines_of(&project, "ranged");
-    for end in ["-5", "1000000", "0"] {
+    for end in ["-5", "1000000", "0", "-4", "999999"] {
         assert!(ranged.iter().any(|v| v == end), "{end}");
     }
 }

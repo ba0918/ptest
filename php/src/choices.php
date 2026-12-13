@@ -17,6 +17,12 @@ final class Choices
     /** `string()` が出す文字の数(サロゲートを除く全ての符号位置)。 */
     public const CHARACTERS = 0x110000 - 0x800;
 
+    private const INTEGER_BOUNDARIES = [
+        -129, -128, -127, -10, -2, 2, 10, 100,
+        127, 128, 129, 255, 256, 257, 32767, 32768, 65535, 65536,
+        2147483647, 2147483648, 4294967295, 4294967296,
+    ];
+
     private ?\Random\Randomizer $random;
 
     /** @var list<int> 縮小の候補の並び。新しい入力を作る試行では空。 */
@@ -146,6 +152,11 @@ final class Choices
                 0 => $origin,
                 1 => $min,
                 2 => $max,
+                3 => $origin < $max ? $origin + 1 : $origin,
+                4 => $origin > $min ? $origin - 1 : $origin,
+                5 => $min < $max ? $min + 1 : $min,
+                6 => $min < $max ? $max - 1 : $max,
+                7, 8, 9, 10 => self::boundary($this->random, $min, $max),
                 default => $this->random->getInt($min, $max),
             };
             if ($value >= $origin) {
@@ -161,6 +172,13 @@ final class Choices
         }
         $distance = $this->record($side === 1 ? $down : $up, $distance);
         return $side === 1 ? $origin - 1 - $distance : $origin + $distance;
+    }
+
+    private static function boundary(\Random\Randomizer $random, int $min, int $max): int
+    {
+        $value = self::INTEGER_BOUNDARIES[$random->getInt(0, count(self::INTEGER_BOUNDARIES) - 1)];
+        // 範囲外の候補を端に丸めると、狭い範囲で端に集中する。
+        return $min <= $value && $value <= $max ? $value : $random->getInt($min, $max);
     }
 
     /** `$min` 以上 `$max` 以下の有限の浮動小数点(`$special` なら NaN、無限大、-0.0 も)。 */
