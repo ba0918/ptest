@@ -156,12 +156,13 @@ fn diff(old: &Version, current: &Current) -> Diff {
             (Some(before), Some(after)) => {
                 let mut outside = before.outside != after.outside;
                 for function in &before.functions {
-                    let changed = after
-                        .functions
-                        .iter()
-                        .find(|f| f.name == function.name)
-                        .is_none_or(|f| f.body != function.body);
-                    if !changed {
+                    let Some(now) = after.functions.iter().find(|f| f.name == function.name)
+                    else {
+                        // 関数の削除は、関数の本体の外の変更
+                        outside = true;
+                        continue;
+                    };
+                    if now.body == function.body {
                         continue;
                     }
                     if function.recorded {
