@@ -138,9 +138,22 @@ fn file_name(test_file: &Path) -> String {
     )
 }
 
+/// 通常のファイル(リンクの先を含む)なら、その内容。FIFO などの特殊なファイルは開かない(開くと止まる
+/// ことがある)。
+fn read_regular(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    let path = path.as_ref();
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "通常のファイルではありません",
+        ));
+    }
+    fs::read(path)
+}
+
 /// `dir` にある、テストファイル `test_file` のカバレッジ。無いか、読めないか、形が違えば空。
 pub(crate) fn load(dir: &Path, test_file: &Path) -> Compact {
-    fs::read(dir.join(file_name(test_file)))
+    read_regular(dir.join(file_name(test_file)))
         .ok()
         .and_then(|bytes| decode_compact(&bytes))
         .filter(|saved| saved.test_file == test_file)
@@ -242,7 +255,7 @@ fn compacts(dir: &Path) -> Vec<Compact> {
     entries
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|e| e == EXTENSION))
-        .filter_map(|entry| fs::read(entry.path()).ok())
+        .filter_map(|entry| read_regular(entry.path()).ok())
         .filter_map(|bytes| decode_compact(&bytes))
         .collect()
 }
@@ -526,7 +539,7 @@ pub fn decode_version(bytes: &[u8]) -> Option<Version> {
 pub(crate) fn save_version(dir: &Path, version: &Version) -> io::Result<String> {
     let (name, bytes) = encode_version(version);
     let file = format!("{name}.{VERSION_EXTENSION}");
-    if fs::read(dir.join(&file)).ok().as_deref() != Some(bytes.as_slice()) {
+    if read_regular(dir.join(&file)).ok().as_deref() != Some(bytes.as_slice()) {
         write_atomic(dir, &file, &bytes)?;
     }
     Ok(name)
@@ -538,7 +551,7 @@ fn load_version(dir: &Path, name: &str) -> Option<Version> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    fs::read(dir.join(format!("{name}.{VERSION_EXTENSION}")))
+    read_regular(dir.join(format!("{name}.{VERSION_EXTENSION}")))
         .ok()
         .and_then(|bytes| decode_version(&bytes))
 }
@@ -586,7 +599,7 @@ pub(crate) fn load_bootstrap(dir: &Path) -> BTreeMap<String, Vec<(PathBuf, u32)>
 }
 
 fn read_bootstrap(dir: &Path) -> Option<BTreeMap<String, Vec<(PathBuf, u32)>>> {
-    let bytes = fs::read(dir.join(BOOTSTRAP_FILE)).ok()?;
+    let bytes = read_regular(dir.join(BOOTSTRAP_FILE)).ok()?;
     let mut reader = Reader::checked(&bytes, BOOTSTRAP_MAGIC)?;
     let mut records = BTreeMap::new();
     for _ in 0..reader.number()? {
