@@ -18,12 +18,19 @@ pub struct Sources {
 /// 読んだファイル1つ。
 pub struct File {
     bytes: Vec<u8>,
-    lines: Vec<String>,
     /// 各行の始まりのバイト位置(0 と、改行の次の位置)。位置から行を二分探索で引く。
     starts: Vec<usize>,
 }
 
 impl File {
+    fn shown_line(&self, index: usize) -> String {
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.bytes.len(), |next| next - 1);
+        shown_line(&self.bytes[self.starts[index]..end])
+    }
+
     /// 中身(読んだとおりのバイト)。
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -53,17 +60,13 @@ impl Sources {
             .as_ref()
     }
 
-    /// `path`(プロジェクトのルートからの相対パスか、絶対パス)の全ての行([`shown_line`] にしたもの)。
-    /// 読めなければ `None`。
-    pub fn lines(&mut self, path: &Path) -> Option<&[String]> {
-        self.file(path).map(|file| file.lines.as_slice())
-    }
-
     /// `path` の `first` 行目から `last` 行目までに、前後 [`AROUND`] 行を足した範囲の行(行番号と中身)。
     /// ファイルを読めないか、`first` がファイルに無ければ `None`。
     pub fn around(&mut self, path: &Path, first: u32, last: u32) -> Option<Vec<(u32, String)>> {
-        let lines = self.lines(path)?;
-        let count = u32::try_from(lines.len()).ok()?;
+        let file = self.file(path)?;
+        // 末尾の改行の次の位置は line_range で使うが、表示する行には数えない。
+        let count = file.starts.len() - usize::from(file.bytes.ends_with(b"\n"));
+        let count = u32::try_from(count).ok()?;
         if first == 0 || first > count {
             return None;
         }
@@ -71,7 +74,7 @@ impl Sources {
         let end = last.saturating_add(AROUND).min(count);
         Some(
             (start..=end)
-                .map(|n| (n, lines[(n - 1) as usize].clone()))
+                .map(|n| (n, file.shown_line((n - 1) as usize)))
                 .collect(),
         )
     }
@@ -85,11 +88,6 @@ pub fn shown_line(line: &[u8]) -> String {
 
 fn read(path: &Path) -> Option<File> {
     let bytes = std::fs::read(path).ok()?;
-    let mut lines: Vec<String> = bytes.split(|&b| b == b'\n').map(shown_line).collect();
-    // 最後の改行の後の、空の行は数えない
-    if bytes.ends_with(b"\n") {
-        lines.pop();
-    }
     let starts = std::iter::once(0)
         .chain(
             bytes
@@ -99,11 +97,7 @@ fn read(path: &Path) -> Option<File> {
                 .map(|(at, _)| at + 1),
         )
         .collect();
-    Some(File {
-        bytes,
-        lines,
-        starts,
-    })
+    Some(File { bytes, starts })
 }
 
 #[cfg(test)]
@@ -154,9 +148,15 @@ mod tests {
     fn bytes_that_are_not_utf8_are_written_as_hex_and_tabs_as_spaces() {
         let (_dir, path) = source("a\u{9}b\r\n");
         let mut sources = Sources::default();
-        assert_eq!(sources.lines(&path), Some(&["a    b".to_owned()][..]));
-        std::fs::write(&path, b"x\xE9\n").expect("書ける");
+        assert_eq!(
+            sources.around(&path, 1, 1),
+            Some(vec![(1, "a    b".to_owned())])
+        );
+        std::fs::write(&path, b"x\xE9").expect("書ける");
         let mut sources = Sources::default();
-        assert_eq!(sources.lines(&path), Some(&["x\\xE9".to_owned()][..]));
+        assert_eq!(
+            sources.around(&path, 1, 1),
+            Some(vec![(1, "x\\xE9".to_owned())])
+        );
     }
 }
