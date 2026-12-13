@@ -17,34 +17,18 @@ pub enum Op {
 /// `a` を `b` にする、行の数が最小の差分。違う行が続く所では、`Removed` をまとめて先に、`Added` をその後に
 /// 並べる。
 pub fn diff<T: PartialEq>(a: &[T], b: &[T]) -> Vec<Op> {
-    let max = a.len() + b.len() + 2;
     let mut differ = Differ {
         a,
         b,
-        forward: vec![0; 2 * max + 1],
-        backward: vec![0; 2 * max + 1],
+        forward: Vec::new(),
+        backward: Vec::new(),
         ops: Vec::with_capacity(a.len().max(b.len())),
+        next_a: 0,
+        next_b: 0,
     };
     differ.conquer(0..a.len(), 0..b.len());
-    group(differ.ops)
-}
-
-/// 違う行が続く所を、`Removed` が先、`Added` が後になるように並べ直す。
-fn group(ops: Vec<Op>) -> Vec<Op> {
-    let mut out = Vec::with_capacity(ops.len());
-    let mut added = Vec::new();
-    for op in ops {
-        match op {
-            Op::Same(_) => {
-                out.append(&mut added);
-                out.push(op);
-            }
-            Op::Removed(_) => out.push(op),
-            Op::Added(_) => added.push(op),
-        }
-    }
-    out.append(&mut added);
-    out
+    differ.changes_until(a.len(), b.len());
+    differ.ops
 }
 
 /// 差分を作る途中の状態。`forward` と `backward` は、中央の snake を探すときの、対角線ごとの到達点。
@@ -54,47 +38,62 @@ struct Differ<'s, T> {
     forward: Vec<isize>,
     backward: Vec<isize>,
     ops: Vec<Op>,
+    next_a: usize,
+    next_b: usize,
 }
 
 impl<T: PartialEq> Differ<'_, T> {
-    /// `a[xs]` と `b[ys]` の差分を `ops` に足す。
+    /// 次の共通部分まで待つと、分割をまたぐ変更も削除、追加の順に直接書ける。
+    fn changes_until(&mut self, x: usize, y: usize) {
+        self.ops.extend((self.next_a..x).map(Op::Removed));
+        self.ops.extend((self.next_b..y).map(Op::Added));
+    }
+
+    fn common(&mut self, x: usize, y: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.changes_until(x, y);
+        self.ops.extend((x..x + len).map(Op::Same));
+        self.next_a = x + len;
+        self.next_b = y + len;
+    }
+
+    /// `a[xs]` と `b[ys]` の共通部分を先頭から順に見つける。
     fn conquer(&mut self, xs: Range<usize>, ys: Range<usize>) {
         let (a, b) = (self.a, self.b);
         let (mut a0, mut a1, mut b0, mut b1) = (xs.start, xs.end, ys.start, ys.end);
         // 先頭と末尾の同じ行を除く
         while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
-            self.ops.push(Op::Same(a0));
             a0 += 1;
             b0 += 1;
         }
+        self.common(xs.start, ys.start, a0 - xs.start);
         let mut suffix = 0;
         while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] {
             a1 -= 1;
             b1 -= 1;
             suffix += 1;
         }
-        if a0 == a1 {
-            self.ops.extend((b0..b1).map(Op::Added));
-        } else if b0 == b1 {
-            self.ops.extend((a0..a1).map(Op::Removed));
-        } else {
+        if a0 < a1 && b0 < b1 {
+            let size = 2 * (a1 - a0 + b1 - b0 + 2) + 1;
+            if self.forward.len() < size {
+                self.forward.resize(size, 0);
+                self.backward.resize(size, 0);
+            }
             let (x0, y0, x1, y1) = middle_snake(
                 &a[a0..a1],
                 &b[b0..b1],
                 &mut self.forward,
                 &mut self.backward,
             );
-            if (x0, y0) == (0, 0) && (x1, y1) == (a1 - a0, b1 - b0) {
-                // 分割が進まない(起きないはずの形)。全て違う行にする
-                self.ops.extend((a0..a1).map(Op::Removed));
-                self.ops.extend((b0..b1).map(Op::Added));
-            } else {
+            if (x0, y0) != (0, 0) || (x1, y1) != (a1 - a0, b1 - b0) {
                 self.conquer(a0..a0 + x0, b0..b0 + y0);
-                self.ops.extend((a0 + x0..a0 + x1).map(Op::Same));
+                self.common(a0 + x0, b0 + y0, x1 - x0);
                 self.conquer(a0 + x1..a1, b0 + y1..b1);
             }
         }
-        self.ops.extend((a1..a1 + suffix).map(Op::Same));
+        self.common(a1, b1, suffix);
     }
 }
 
