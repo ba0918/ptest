@@ -3,6 +3,7 @@
 //! ワーカーから届いたバイト列(メッセージ、標準出力、パス)は、ここで出力に使う文字列にする。
 //! UTF-8 として正しくないバイトは `\xHH` で表し、パスはプロジェクトのルートからの相対パスにする。
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -222,7 +223,7 @@ pub fn run(
         skipped: 0,
         deprecations: 0,
         warnings: 0,
-        cases_from: Vec::new(),
+        cases_from: HashMap::new(),
         skipping_told: false,
         output: Arc::clone(&options.output),
         saving: None,
@@ -512,8 +513,8 @@ struct State<'a> {
     skipped: usize,
     deprecations: usize,
     warnings: usize,
-    /// 組が分かった `#[CasesFrom]` のテスト: (ファイルの位置, テストの位置, 組の `[キー]` の中身)。
-    cases_from: Vec<(usize, usize, Vec<String>)>,
+    /// `#[CasesFrom]` の (ファイルの位置, テストの位置) ごとの組のキー。
+    cases_from: HashMap<(usize, usize), Vec<String>>,
     /// テストの後の循環参照の回収を省いたことを、標準エラー出力に出したか。実行ごとに1回だけ出す。
     skipping_told: bool,
     /// ワーカーの標準出力と標準エラー出力の渡し先。ワーカーを作り直した理由もここに出す。
@@ -593,19 +594,9 @@ impl State<'_> {
         }
     }
 
-    /// ワーカーに渡したファイルとテストの位置から、元のファイルとテスト。
-    fn target<'b>(
-        &self,
-        job_files: &'b JobFiles<'_>,
-        file: usize,
-        test: usize,
-    ) -> (&'b RunFile, &'b RunTest) {
-        job_target(job_files, file, test)
-    }
-
     /// 実行中のテストの、組を含む ID。
     fn id(&self, job_files: &JobFiles<'_>, running: Running) -> String {
-        let (_, test) = self.target(job_files, running.file, running.test);
+        let (_, test) = job_target(job_files, running.file, running.test);
         match running.case {
             None => test.id.clone(),
             Some(case) => format!(
@@ -616,23 +607,22 @@ impl State<'_> {
         }
     }
 
-    fn label(&self, test: &RunTest, file: usize, index: usize, case: usize) -> String {
+    fn label<'a>(&'a self, test: &'a RunTest, file: usize, index: usize, case: usize) -> &'a str {
         match &test.cases {
-            RunCases::Listed { labels, .. } => labels.get(case).cloned().unwrap_or_default(),
+            RunCases::Listed { labels, .. } => labels.get(case),
             RunCases::From(_) => self
                 .cases_from
-                .iter()
-                .find(|(f, t, _)| *f == file && *t == index)
-                .and_then(|(_, _, labels)| labels.get(case).cloned())
-                .unwrap_or_default(),
-            RunCases::None => String::new(),
+                .get(&(file, index))
+                .and_then(|labels| labels.get(case)),
+            RunCases::None => None,
         }
+        .map_or("", String::as_str)
     }
 
     fn on_event(&mut self, job_files: &JobFiles<'_>, event: Event) -> Flow {
         match event {
             Event::Skipped { file, test } => {
-                let (run_file, run_test) = self.target(job_files, file, test);
+                let (run_file, run_test) = job_target(job_files, file, test);
                 self.report_skipped(run_file, run_test);
             }
             Event::Cases { file, test, labels } => {
@@ -643,7 +633,7 @@ impl State<'_> {
                 }
                 // 1件と数えていたテストを、組の数で数え直す
                 self.total = self.total - 1 + labels.len();
-                self.cases_from.push((file, test, labels));
+                self.cases_from.entry((file, test)).or_insert(labels);
                 self.reporter.total(self.total);
             }
             Event::Result {
@@ -682,7 +672,7 @@ impl State<'_> {
                 if let Some(saving) = self.saving.as_mut() {
                     saving.result(file, &run_file.path, run_test, id.clone(), &result);
                 }
-                let outcome = self.outcome(id, run_file, run_test, worker, &result);
+                let outcome = outcome_of(self.paths, id, (run_file, run_test), worker, &result);
                 if let Some(seed) = outcome.seed {
                     self.pbt_results
                         .push((run_test.id.clone(), seed, !result.failures.is_empty()));
@@ -722,17 +712,6 @@ impl State<'_> {
             }
         }
         Flow::Continue
-    }
-
-    fn outcome(
-        &self,
-        id: String,
-        file: &RunFile,
-        test: &RunTest,
-        worker: usize,
-        result: &CaseResult,
-    ) -> TestOutcome {
-        outcome_of(self.paths, id, (file, test), worker, result)
     }
 
     /// 実行を続けられなくなったときの問題。
@@ -960,7 +939,7 @@ mod tests {
             skipped: 0,
             deprecations: 0,
             warnings: 0,
-            cases_from: Vec::new(),
+            cases_from: HashMap::new(),
             skipping_told: false,
             output: Arc::new(crate::worker::CollectedOutput::default()),
             bootstrap: None,

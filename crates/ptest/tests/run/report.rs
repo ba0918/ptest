@@ -163,6 +163,33 @@ fn counts_of_the_summary_add_up_to_the_total_with_skips_and_cases() {
 }
 
 #[test]
+fn case_labels_belong_to_their_file_and_test_even_at_the_same_position() {
+    let project = Project::new()
+        .tests(
+            "A",
+            "function p() { yield 'one' => [1]; }
+            function q() { yield 'two' => [2]; }
+            #[Test, CasesFrom('p')] function first(int $n): void { assert_eq(1, $n); }
+            #[Test, CasesFrom('q')] function second(int $n): void { assert_eq(2, $n); }",
+        )
+        .tests(
+            "B",
+            "function p() { yield 'three' => [3]; }
+            #[Test, CasesFrom('p')] function first(int $n): void { assert_eq(3, $n); }",
+        );
+    let (lines, code) = project.jsonl(&["--verbose"]);
+    assert_eq!(code, Some(0), "{lines:?}");
+    assert_eq!(
+        ids(&of_type(&lines, "test")),
+        [
+            "T\\A\\first[one]",
+            "T\\A\\second[two]",
+            "T\\B\\first[three]"
+        ]
+    );
+}
+
+#[test]
 fn cases_from_test_whose_cases_cannot_be_made_counts_as_one_failure_without_a_key() {
     let project = Project::new().tests(
         "A",
