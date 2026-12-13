@@ -3,8 +3,8 @@
 declare(strict_types=1);
 
 // assert_eq の失敗の、値の違いの計算(`Difference`)を、重い値で測る。1回の実行で1つの値を測り、結果を JSON の
-// 1行で出す。値の一覧は変更の合意(docs/changes/assert-diff-bounded.md)の「どんな値でも決まった時間とメモリで
-// 終わる」の重い値。
+// 1行で出す。値の一覧は、仕様(docs/spec/output.md の「値の違い」)が決めた時間の上限を、重い値で確かめるための
+// もの。
 //
 //   php bench/differences.php list
 //       値の名前の一覧。
