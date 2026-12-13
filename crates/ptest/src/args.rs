@@ -10,6 +10,7 @@ use ptest_runner::property::parse_seed;
 pub const USAGE: &str = "使い方:
   ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
+  ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <数>] [--format <text|jsonl>]
   ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
   ptest --help";
@@ -76,12 +77,40 @@ pub struct MutateArgs {
 /// 読み取ったサブコマンド。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Fuzz(FuzzArgs),
     List(ListArgs),
     Run(RunArgs),
     Mutate(MutateArgs),
     Accept(AcceptArgs),
     /// `--help`、`-h`、`help`。使い方を表示する。
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzArgs {
+    pub paths: Vec<PathBuf>,
+    pub filter: Option<String>,
+    pub workers: Option<NonZeroUsize>,
+    pub duration: Option<u64>,
+    pub format: Format,
+}
+
+fn seconds(value: &str) -> Option<u64> {
+    let (number, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;
+    let factor = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        _ => return None,
+    };
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    number
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(factor)
+        .filter(|&n| n > 0)
 }
 
 /// `ptest accept` の引数。
@@ -126,6 +155,18 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         Ok(Command::List(ListArgs {
             paths: options.paths,
             filter: options.filter,
+            format: options.format,
+        }))
+    } else if subcommand == "fuzz" {
+        let options = parse_options(rest, Subcommand::Fuzz)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
+        Ok(Command::Fuzz(FuzzArgs {
+            paths: options.paths,
+            filter: options.filter,
+            workers: options.workers,
+            duration: options.duration,
             format: options.format,
         }))
     } else if subcommand == "run" {
@@ -192,6 +233,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
 /// どのサブコマンドの引数を読むか。使えるオプションが違う。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Subcommand {
+    Fuzz,
     List,
     Run,
     Mutate,
@@ -200,6 +242,7 @@ enum Subcommand {
 
 #[derive(Default)]
 struct Options {
+    duration: Option<u64>,
     paths: Vec<PathBuf>,
     filter: Option<String>,
     workers: Option<NonZeroUsize>,
@@ -297,7 +340,11 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     )
                 })?;
             }
-            "--workers" if run || mutate => {
+            "--duration" if subcommand == Subcommand::Fuzz => {
+                options.duration = Some(value()?.to_str().and_then(seconds).ok_or_else(||
+                    "--duration は正の整数に s、m、h のどれかを付けて指定してください(例: 30s)。".to_owned())?);
+            }
+            "--workers" if run || mutate || subcommand == Subcommand::Fuzz => {
                 let value = value()?;
                 let workers = value
                     .to_str()
@@ -365,6 +412,22 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<OsString> {
         list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn fuzz_duration_is_a_positive_integer_with_a_unit() {
+        for (value, seconds) in [("2s", 2), ("2m", 120), ("1h", 3600)] {
+            let Ok(Command::Fuzz(options)) = parse(&args(&["fuzz", "--duration", value])) else {
+                panic!("{value}")
+            };
+            assert_eq!(options.duration, Some(seconds));
+        }
+        for value in ["", "0s", "3", "+4h", "1.5s", "1d", "18446744073709551615m"] {
+            assert!(parse(&args(&["fuzz", "--duration", value])).is_err());
+        }
+        for option in ["--verbose", "--random-seed", "--coverage", "--fail-fast"] {
+            assert!(parse(&args(&["fuzz", option])).is_err());
+        }
     }
 
     #[test]

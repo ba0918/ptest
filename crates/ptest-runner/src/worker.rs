@@ -316,7 +316,7 @@ impl Worker {
     }
 
     pub fn send(&mut self, command: &Command) -> Result<(), WorkerError> {
-        if let Command::Run(_) | Command::Fork { .. } = command {
+        if let Command::Run(_) | Command::Fuzz(_) | Command::Fork { .. } = command {
             self.process.stdout.lock().splitter.instructed();
         }
         self.collecting = matches!(command, Command::Collect);
@@ -444,6 +444,7 @@ impl Worker {
             }
             let output = match kept {
                 Some(output) => output,
+                None if result.outputs == Some(0) => Vec::new(),
                 None => match self.process.stdout.result_output() {
                     Some(output) => output,
                     None => {

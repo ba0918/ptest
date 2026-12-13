@@ -6,6 +6,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 |---|---|
 | `spec/` | 仕様。何を作り、何を満たせば完了かを書く |
 | `plans/` | 実装計画 |
+| `changes/` | 作業ブランチで実装する変更と確認方法 |
 | `notes/` | 調査や PoC の結果。内容が仕様に取り込まれたら削除する |
 
 ## 現在有効な文書
@@ -14,6 +15,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 
 - [テストの書き方](spec/test-writing.md):属性、検証、前準備と片付け、データを変えて繰り返すテスト
 - [PBT のテスト](spec/pbt.md):値を取る関数、縮小、seed の保存と再現、`ptest mutate` での扱い
+- [ptest fuzz](spec/fuzz.md):通過記録を使った入力の探索と再実行
 - [テストの実行](spec/test-run.md):テストの発見、並列実行、異常時の動き、`ptest run` と `ptest list`
 - [出力](spec/output.md):失敗の種別、JSONL 形式、text 形式、集計
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル

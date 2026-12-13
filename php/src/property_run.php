@@ -34,13 +34,38 @@ final class PropertyRun
         $passed = 0;
         $discarded = 0;
         $executions = 0;
+        $fuzz = isset($this->property['fuzz']);
+        $limit = null;
+        $previous = null;
         do {
+            if ($fuzz) {
+                $message = ['type' => 'next_input', 'discarded' => $previous?->discarded ?? false];
+                if ($previous !== null) {
+                    $message['choices'] = $previous->used;
+                    $message['hits'] = true;
+                }
+                // 本体と時計の原点を共有しない。通信にかかった時間も残り時間から引く。
+                $sent = hrtime(true);
+                $channel->send($message);
+                $input = $channel->receive();
+                $limit = $sent + $input['remaining'];
+                $choices = isset($input['choices'])
+                    ? Choices::replay($input['choices'])
+                    : Choices::random($seed, $this->function, $executions);
+                Hits::clear();
+                if (hrtime(true) >= $limit) {
+                    $outcome ??= ['failures' => [], 'restart' => false, 'handler' => null];
+                    break;
+                }
+            } else {
+                $choices = Choices::random($seed, $this->function, $executions);
+            }
             if ($executions > 0) {
                 // 前の試行は成功したか捨てたので、その出力は結果に使わない
                 Output::drop();
             }
-            $channel->send(['type' => 'trial', 'run' => $passed + 1, 'outputs' => Output::takeFinished()]);
-            $choices = Choices::random($seed, $this->function, $executions);
+            $run = ($fuzz ? $executions : $passed) + 1;
+            $channel->send(['type' => 'trial', 'run' => $run, 'outputs' => Output::takeFinished()]);
             $executions++;
             $outcome = ($this->trial)($choices);
             if ($outcome['restart']) {
@@ -51,12 +76,16 @@ final class PropertyRun
                         'message' => 'テストの境界で ptest の仕組みを元どおりにできず、php ワーカーを作り直すことになったので、残りの試行を続けられませんでした: ' . $outcome['handler'],
                     ];
                 }
-                $outcome['property'] = self::property($passed + 1, 0, []);
+                $outcome['property'] = self::property($run, 0, []);
                 break;
             }
             if ($outcome['failures'] !== []) {
-                $outcome = $this->shrink($channel, $choices, $outcome, $passed + 1, $start);
+                $outcome = $this->shrink($channel, $choices, $outcome, $run, $start, $limit);
                 break;
+            }
+            if ($fuzz) {
+                $previous = $choices;
+                continue;
             }
             if ($fixed !== null) {
                 if ($executions >= $fixed) {
@@ -87,7 +116,7 @@ final class PropertyRun
             if ($executions === 1 && $choices->draws === 0) {
                 break;
             }
-        } while ($fixed !== null || $passed < $runs);
+        } while ($fuzz || $fixed !== null || $passed < $runs);
         $outcome['duration_ns'] = hrtime(true) - $start;
         $outcome['seed'] = $seed;
         $outcome['executions'] = $executions;
@@ -103,20 +132,34 @@ final class PropertyRun
      * @param array<string, mixed> $outcome 失敗した試行の結果
      * @return array<string, mixed>
      */
-    private function shrink(Channel $channel, Choices $choices, array $outcome, int $run, int $start): array
+    private function shrink(Channel $channel, Choices $choices, array $outcome, int $run, int $start, int|float|null $limit): array
     {
         $outcome['property'] = self::property($run, 0, $choices->entries);
         if (!$this->property['shrink']) {
             return $outcome;
         }
+        $fuzz = $limit !== null;
+        if ($fuzz) {
+            $outcome['property']['choices'] = $choices->used;
+        }
         $this->sendCounterexample($channel, $outcome);
         $signature = self::signature($outcome['failures'][0]);
-        $limit = $start + (int) $this->property['timeout_ms'] * 900_000;
+        $limit ??= $start + (int) $this->property['timeout_ms'] * 900_000;
         $best = $outcome;
         $shrinks = 0;
         $restart = null;
-        $try = function (array $prefix, array $bestUsed) use (&$best, &$shrinks, &$restart, $signature, $run, $channel): ?array {
+        $try = function (array $prefix, array $bestUsed) use (&$best, &$shrinks, &$restart, $signature, $run, $channel, $fuzz, &$limit): ?array {
             $candidate = Choices::replay($prefix);
+            if ($fuzz) {
+                Hits::clear();
+                $sent = hrtime(true);
+                $channel->send(['type' => 'next_input', 'discarded' => false]);
+                $limit = $sent + $channel->receive()['remaining'];
+                if (hrtime(true) >= $limit) {
+                    return null;
+                }
+                $channel->send(['type' => 'trial', 'run' => $run, 'outputs' => Output::takeFinished()]);
+            }
             $result = ($this->trial)($candidate);
             if ($result['restart']) {
                 $restart = $result;
@@ -131,11 +174,14 @@ final class PropertyRun
             Output::dropEarlier();
             $shrinks++;
             $result['property'] = self::property($run, $shrinks, $candidate->entries);
+            if ($fuzz) {
+                $result['property']['choices'] = $candidate->used;
+            }
             $best = $result;
             $this->sendCounterexample($channel, $best);
             return $candidate->used;
         };
-        $more = static function () use (&$restart, $limit): bool {
+        $more = static function () use (&$restart, &$limit): bool {
             return $restart === null && hrtime(true) < $limit;
         };
         (new Shrinker($choices->used, $try, $more))->run();

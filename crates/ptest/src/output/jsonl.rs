@@ -214,8 +214,12 @@ fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
 
 /// `ptest run` のテスト1件の結果を、JSONL の `test` の行にする(改行なし)。
 pub fn run_test_line(outcome: &TestOutcome) -> String {
+    serde_json::to_string(&test_result(outcome)).expect("テスト結果は JSON にできる")
+}
+
+fn test_result(outcome: &TestOutcome) -> RunTestLine<'_> {
     let failed = matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated);
-    let line = RunTestLine {
+    RunTestLine {
         line_type: "test",
         id: &outcome.id,
         name: &outcome.name,
@@ -230,8 +234,31 @@ pub fn run_test_line(outcome: &TestOutcome) -> String {
             .then(|| outcome.property.as_ref().map(property_line))
             .flatten(),
         skip_reason: outcome.skip_reason.as_deref(),
-    };
-    serde_json::to_string(&line).expect("文字列と数と配列だけを持つ値は、常に JSON にできる")
+    }
+}
+
+pub fn fuzz_line(outcome: &TestOutcome, stats: ptest_runner::fuzz::Stats) -> String {
+    let mut line = serde_json::json!(test_result(outcome));
+    line["trials"] = stats.trials.into();
+    line["discarded"] = stats.discarded.into();
+    line["corpus"] = stats.corpus.into();
+    if outcome.status == Status::Failed {
+        if let Some(property) = line["property"].as_object_mut() {
+            property.remove("seed");
+        }
+        line["property"]["saved"] = stats.saved.into();
+        line["property"]["rerun"] = super::fuzz_command(outcome).into();
+    }
+    line.to_string()
+}
+
+pub fn fuzz_summary(summary: &Summary, seconds: u64, stats: ptest_runner::fuzz::Stats) -> String {
+    let mut line = serde_json::json!(counts(summary));
+    line["duration_secs"] = seconds.into();
+    line["trials"] = stats.trials.into();
+    line["discarded"] = stats.discarded.into();
+    line["corpus"] = stats.corpus.into();
+    line.to_string()
 }
 
 #[derive(Serialize)]
@@ -262,7 +289,11 @@ struct CoverageLine {
 
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
 pub fn summary_line(summary: &Summary) -> String {
-    let line = SummaryLine {
+    serde_json::to_string(&counts(summary)).expect("集計は JSON にできる")
+}
+
+fn counts(summary: &Summary) -> SummaryLine {
+    SummaryLine {
         line_type: "summary",
         total: summary.total,
         passed: summary.passed,
@@ -280,8 +311,7 @@ pub fn summary_line(summary: &Summary) -> String {
             // 10 倍の整数から作るので、JSON の数は小数第1位までの短い形になる
             percent: coverage.percent_tenths().map(|t| t as f64 / 10.0),
         }),
-    };
-    serde_json::to_string(&line).expect("数と真偽値だけを持つ値は、常に JSON にできる")
+    }
 }
 
 #[derive(Serialize)]

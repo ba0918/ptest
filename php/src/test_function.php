@@ -48,6 +48,9 @@ final class TestFunction
         $this->throws = $message['throws'] === null ? null : (string) $message['throws'];
         $this->cases = $message['cases'];
         $this->property = $message['property'] ?? null;
+        if (isset($message['fuzz'])) {
+            $this->property['fuzz'] = true;
+        }
     }
 
     /**

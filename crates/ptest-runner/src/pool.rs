@@ -242,7 +242,16 @@ pub fn run_until(
     jobs: Vec<FileJob>,
     on_event: &mut dyn FnMut(Event) -> Flow,
 ) -> Result<usize, Stopped> {
-    run_until_spawning(config, jobs, on_event, &|_| true)
+    run_with_campaign(config, jobs, on_event, None)
+}
+
+pub(crate) fn run_with_campaign(
+    config: &PoolConfig,
+    jobs: Vec<FileJob>,
+    on_event: &mut dyn FnMut(Event) -> Flow,
+    fuzz: Option<&crate::fuzz::Campaign<'_>>,
+) -> Result<usize, Stopped> {
+    run_until_spawning(config, jobs, on_event, &|_| true, fuzz)
 }
 
 /// [`run_until`]。`may_spawn(n)` が偽なら、ワーカー n を動かすスレッドを作れなかったものとして扱う
@@ -252,6 +261,7 @@ fn run_until_spawning(
     jobs: Vec<FileJob>,
     on_event: &mut dyn FnMut(Event) -> Flow,
     may_spawn: &dyn Fn(usize) -> bool,
+    fuzz: Option<&crate::fuzz::Campaign<'_>>,
 ) -> Result<usize, Stopped> {
     let count = config.workers.get().min(jobs.len());
     if count == 0 {
@@ -292,12 +302,13 @@ fn run_until_spawning(
             let listener = Arc::clone(&listener);
             let (queue, stop, halt, paths) = (&queue, &stop, &halt, &paths);
             let registry = Arc::clone(&stoppers);
-            let shared = isolated.then(|| Arc::clone(&listener));
+            let shared = (isolated || fuzz.is_some()).then(|| Arc::clone(&listener));
             let drive = move || {
                 let sink = |message: Message| {
                     let _ignored = sender.send(message);
                 };
                 let mut driver = Driver {
+                    fuzz,
                     number,
                     sink: &sink,
                     stop,
@@ -344,6 +355,14 @@ fn run_until_spawning(
         for message in receiver {
             match message {
                 Message::Event(event) => {
+                    // 保存データの読み書きで中止しても、受信済みの失敗はエラーより前に渡す。
+                    if first.is_some()
+                        && fuzz.is_some_and(|campaign| campaign.storage_failed())
+                        && matches!(&event, Event::Result { result, .. } if !result.failures.is_empty())
+                    {
+                        on_event(event);
+                        continue;
+                    }
                     if first.is_none() && on_event(event) == Flow::Stop {
                         first = Some(Stopped {
                             worker: 0,
@@ -392,6 +411,7 @@ pub fn serve_parent(
         }
     };
     let mut driver = Driver {
+        fuzz: None,
         number,
         sink: &sink,
         stop,
@@ -443,6 +463,7 @@ pub fn serve_parent(
 
 /// ワーカー1つを動かすスレッドの状態。
 struct Driver<'a> {
+    fuzz: Option<&'a crate::fuzz::Campaign<'a>>,
     number: usize,
     /// 呼び出し側に渡すもの。
     sink: &'a dyn Fn(Message),
@@ -838,6 +859,30 @@ impl Driver<'_> {
         listener: Arc<Listener>,
         queue: &Mutex<VecDeque<(usize, FileJob)>>,
     ) -> Result<(), Stopped> {
+        if let Some(campaign) = self.fuzz {
+            // 1件ずつ新しいプロセスで実行する。同じファイルのテストにも並列で時間を配れる。
+            while !self.stopping() && !campaign.expired() {
+                let next = queue.lock().ok().and_then(|mut q| {
+                    let rounds = q.len().div_ceil(config.workers.get());
+                    q.pop_front().map(|job| (job, rounds))
+                });
+                let Some(((index, job), rounds)) = next else {
+                    break;
+                };
+                let request = match &job.tests[0] {
+                    JobTest::Run(request) | JobTest::Isolated(request) => request,
+                    JobTest::Skip => continue,
+                };
+                campaign.begin(&request.function, rounds).map_err(|error| {
+                    self.stopped(None, StopReason::Unrecoverable(format!(
+                        "{} の入力を .ptest/fuzz/ から読み込めません({error})。保存データと読み取り権限を確認してください。",
+                        request.function
+                    ).into_bytes()))
+                })?;
+                self.run_isolated(config, (index, &job.file), &job.tests, 0, request)?;
+            }
+            return Ok(());
+        }
         let started = Worker::start_on(&listener, &config.worker, self.number, &|| self.stopping());
         // テストを実行する間は、待つソケットを開いたままにしない
         drop(listener);
@@ -948,6 +993,7 @@ impl Driver<'_> {
                 | Reply::WaitFailed { .. }
                 | Reply::SwitchFailed { .. }
                 | Reply::Trial { .. }
+                | Reply::NextInput { .. }
                 | Reply::Counterexample(_)
                 | Reply::Collected(_)),
             ) => Err(failed(self.unexpected(None, &reply), &mut worker)),
@@ -1293,6 +1339,7 @@ impl Driver<'_> {
                     | Reply::WaitFailed { .. }
                     | Reply::SwitchFailed { .. }
                     | Reply::Trial { .. }
+                    | Reply::NextInput { .. }
                     | Reply::Counterexample(_)
                     | Reply::Collected(_)),
                 ) => {
@@ -1341,6 +1388,15 @@ impl Driver<'_> {
             let attempt = match self.attempt(worker, file, test, request, &mut progress) {
                 Ok(attempt) => attempt,
                 Err(stopped) => {
+                    // 中止で縮小中のプロセスを止めた場合も、受信済みの最良の反例は失わない。
+                    if self.fuzz.is_some()
+                        && self.stopping()
+                        && !progress.finished()
+                        && let Some(best) = progress.take_counterexample()
+                    {
+                        let elapsed = Duration::from_nanos(best.duration_ns);
+                        self.result(file, test, best, elapsed);
+                    }
                     // 実行を中止するので、省いた回収は行われない
                     if worker.deferred() {
                         self.lost_skipped(config);
@@ -1516,7 +1572,12 @@ impl Driver<'_> {
         self.limit(worker, mark);
         self.release();
         self.tell_started(request, progress);
-        if let Err(error) = worker.send(&Command::Run(progress.request(request))) {
+        let command = if self.fuzz.is_some() {
+            Command::Fuzz(progress.request(request))
+        } else {
+            Command::Run(progress.request(request))
+        };
+        if let Err(error) = worker.send(&command) {
             return self.after_exit(worker, error, mark, Some(running(progress)));
         }
         loop {
@@ -1526,13 +1587,47 @@ impl Driver<'_> {
                     return self.after_exit(worker, error, mark, Some(running(progress)));
                 }
             };
+            if self.fuzz.is_some() {
+                worker.set_deadline(crate::fuzz::trial_deadline(
+                    &reply,
+                    Instant::now(),
+                    self.timeout,
+                ));
+            }
             match reply {
-                // 試行を始めた、縮小で小さい反例を見つけた。上限はテスト1件で数えるので、数え直さない
+                Reply::NextInput {
+                    choices,
+                    hits,
+                    discarded,
+                } => {
+                    let Some(campaign) = self.fuzz else {
+                        return Err(mismatch(
+                            progress,
+                            "探索中ではないのに次の入力を求められました".to_owned(),
+                        ));
+                    };
+                    let input = campaign.input(&request.function, choices, &hits, discarded);
+                    if let Err(error) = worker.send(&input) {
+                        return self.after_exit(worker, error, mark, Some(running(progress)));
+                    }
+                    continue;
+                }
                 Reply::Trial { run, .. } => {
+                    if let Some(campaign) = self.fuzz {
+                        campaign.update(&request.function, |s| s.started(run));
+                    }
                     progress.trial(run);
                     continue;
                 }
-                Reply::Counterexample(result) => {
+                Reply::Counterexample(mut result) => {
+                    if let Some(campaign) = self.fuzz
+                        && let Some(input) = result
+                            .counterexample
+                            .as_mut()
+                            .and_then(|c| c.choices.take())
+                    {
+                        campaign.update(&request.function, |s| s.best(input));
+                    }
                     progress.counterexample(result);
                     continue;
                 }
@@ -1809,6 +1904,7 @@ mod tests {
             jobs,
             &mut |_| Flow::Continue,
             &|_| false,
+            None,
         );
 
         assert!(stopped_for_a_thread(&ran), "{ran:?}");
@@ -1866,6 +1962,7 @@ mod tests {
             jobs,
             &mut |_| Flow::Continue,
             &may_spawn,
+            None,
         );
 
         assert!(running.get(), "ワーカー 1 がテスト A を始めない");
