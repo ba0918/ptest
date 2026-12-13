@@ -2224,6 +2224,28 @@ impl Project {
 }
 
 #[test]
+fn accept_reports_each_id_once_in_argument_order() {
+    let project = weak_project();
+    let run = project.mutate(&[]);
+    let mutants = run.mutants();
+    let first = mutants[0]["id"].as_str().expect("ID");
+    let second = mutants[1]["id"].as_str().expect("ID");
+    let accepted = project.accept(&[second, first, second, "--reason", "r"]);
+    let ids: Vec<_> = accepted
+        .of_type("record")
+        .into_iter()
+        .map(|r| r["id"].as_str().expect("ID"))
+        .collect();
+    assert_eq!(ids, [second, first]);
+    assert_eq!(
+        ptest_core::accepted::load(project.root())
+            .expect("読める")
+            .len(),
+        2
+    );
+}
+
+#[test]
 fn an_accepted_survived_mutant_counts_as_accepted_and_the_run_ends_with_zero() {
     let project = weak_project();
     let id = project.survived_id();

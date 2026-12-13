@@ -8,6 +8,7 @@ use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
 use ptest_runner::watching::Watching;
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -60,23 +61,23 @@ pub(super) fn accept(args: &AcceptArgs) -> ExitCode {
         Ok(records) => records,
         Err(problem) => return fail(&[problem]),
     };
-    let mut recorded: Vec<String> = Vec::new();
+    let mut by_id = HashMap::new();
+    for chosen in chosen {
+        let (mutant, _) = mutant_of(&plan.coverage, chosen);
+        by_id.entry(mutant.id.as_str()).or_insert(chosen);
+    }
+    records.retain(|r| !by_id.contains_key(r.id.as_str()));
+    // 同じ ID が複数回指定されても、最初の位置で一度だけ出力する。
+    let mut recorded = Vec::new();
     for id in &args.ids {
-        if recorded.contains(id) {
-            continue;
+        if let Some(chosen) = by_id.remove(id.as_str()) {
+            records.push(ptest_core::accepted::Record {
+                id: id.clone(),
+                reason: reason.to_owned(),
+                function_hash: function_hash(&plan.coverage, chosen).to_owned(),
+            });
+            recorded.push(id.as_str());
         }
-        let Some(hash) = chosen.iter().find_map(|c| {
-            (mutant_of(&plan.coverage, *c).0.id == *id).then(|| function_hash(&plan.coverage, *c))
-        }) else {
-            continue;
-        };
-        records.retain(|r| r.id != *id);
-        records.push(ptest_core::accepted::Record {
-            id: id.clone(),
-            reason: reason.to_owned(),
-            function_hash: hash,
-        });
-        recorded.push(id.clone());
     }
     if let Err(problem) = ptest_core::accepted::save(&root, &records) {
         return fail(&[problem]);
@@ -94,6 +95,7 @@ pub(super) fn accept(args: &AcceptArgs) -> ExitCode {
 
 /// 計装の対象のうち、php が構文を受け付けず外したファイルの位置。
 fn left_out_targets(plan: &ptest_core::coverage::CoveragePlan, left_out: &[PathBuf]) -> Vec<usize> {
+    let left_out: HashSet<_> = left_out.iter().collect();
     plan.targets
         .iter()
         .enumerate()
@@ -120,13 +122,13 @@ fn mutant_of(
 fn function_hash(
     plan: &ptest_core::coverage::CoveragePlan,
     chosen: ptest_core::mutation::Chosen,
-) -> String {
+) -> &str {
     let (mutant, target) = mutant_of(plan, chosen);
     target
         .mutations
         .as_ref()
         .and_then(|(m, _)| m.functions.get(mutant.unit))
-        .map(|f| f.hash.clone())
+        .map(|f| f.hash.as_str())
         .unwrap_or_default()
 }
 
@@ -250,6 +252,10 @@ pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
         live.set_total(chosen.len());
         Arc::new(live)
     });
+    let mut records_by_id = HashMap::new();
+    for record in &records {
+        records_by_id.entry(record.id.as_str()).or_insert(record);
+    }
     let mut reporter = MutateOutput {
         format: args.format,
         verbose: args.verbose,
@@ -259,7 +265,7 @@ pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
             mutants: chosen.len(),
             ..output::MutateSummary::default()
         },
-        records: &records,
+        records: records_by_id,
         paint,
         sources: code::Sources::default(),
         live: live.clone(),
@@ -293,7 +299,7 @@ pub(super) fn mutate(args: &MutateArgs) -> ExitCode {
         }
     }
     // 絞り込みが無い実行と、パスだけの実行では、対象のファイルにあるはずの、もう無い mutant の記録を出す
-    if args.ids.is_empty() && args.since.is_none() {
+    if !records.is_empty() && args.ids.is_empty() && args.since.is_none() {
         let scope: Vec<PathBuf> = args
             .paths
             .iter()
@@ -342,7 +348,7 @@ struct MutateOutput<'a> {
     chosen: &'a [ptest_core::mutation::Chosen],
     summary: output::MutateSummary,
     /// 確認済みの記録。
-    records: &'a [ptest_core::accepted::Record],
+    records: HashMap<&'a str, &'a ptest_core::accepted::Record>,
     paint: style::Paint,
     /// mutant と失敗の場所の前後のコードを読むファイル。
     sources: code::Sources,
@@ -367,14 +373,28 @@ impl MutateOutput<'_> {
         }
     }
 
-    /// survived の mutant のうち、確認済みの記録があり、関数が変わっていないもの(accepted)か。
-    fn accepted(&self, chosen: ptest_core::mutation::Chosen) -> bool {
+    fn confirmation(
+        &self,
+        chosen: ptest_core::mutation::Chosen,
+        status: MutantStatus,
+    ) -> Confirmation<'_> {
         let (mutant, _) = mutant_of(self.plan, chosen);
-        self.records
-            .iter()
-            .find(|r| r.id == mutant.id)
-            .is_some_and(|r| r.function_hash == function_hash(self.plan, chosen))
+        match self.records.get(mutant.id.as_str()) {
+            None => Confirmation::Absent,
+            Some(record) if status != MutantStatus::Survived => Confirmation::Unneeded(record),
+            Some(record) if record.function_hash != function_hash(self.plan, chosen) => {
+                Confirmation::Stale(record)
+            }
+            Some(_) => Confirmation::Accepted,
+        }
     }
+}
+
+enum Confirmation<'a> {
+    Absent,
+    Unneeded(&'a ptest_core::accepted::Record),
+    Stale(&'a ptest_core::accepted::Record),
+    Accepted,
 }
 
 impl MutateReporter for MutateOutput<'_> {
@@ -402,7 +422,11 @@ impl MutateReporter for MutateOutput<'_> {
 
     fn decided(&mut self, chosen: usize, status: MutantStatus) {
         if let Some(live) = &self.live {
-            let survived = status == MutantStatus::Survived && !self.accepted(self.chosen[chosen]);
+            let survived = status == MutantStatus::Survived
+                && !matches!(
+                    self.confirmation(self.chosen[chosen], status),
+                    Confirmation::Accepted
+                );
             live.finished(status == MutantStatus::Killed, survived);
         }
     }
@@ -420,26 +444,17 @@ impl MutateReporter for MutateOutput<'_> {
 
     fn mutant(&mut self, outcome: &MutantOutcome) {
         let chosen = self.chosen[outcome.chosen];
-        let (mutant, _) = mutant_of(self.plan, chosen);
-        let record = self.records.iter().find(|r| r.id == mutant.id);
-        let mut accepted = false;
-        match (outcome.status, record) {
-            (MutantStatus::Survived, Some(record)) => {
-                if record.function_hash == function_hash(self.plan, chosen) {
-                    accepted = true;
-                } else {
-                    self.record(record, "stale");
+        match self.confirmation(chosen, outcome.status) {
+            Confirmation::Absent => {}
+            Confirmation::Unneeded(record) => self.record(record, "unneeded"),
+            Confirmation::Stale(record) => self.record(record, "stale"),
+            Confirmation::Accepted => {
+                self.summary.accepted += 1;
+                if self.verbose {
+                    self.write_mutant(outcome, "accepted");
                 }
+                return;
             }
-            (_, Some(record)) => self.record(record, "unneeded"),
-            (_, None) => {}
-        }
-        if accepted {
-            self.summary.accepted += 1;
-            if self.verbose {
-                self.write_mutant(outcome, "accepted");
-            }
-            return;
         }
         let status = match outcome.status {
             MutantStatus::Killed => {
