@@ -60,7 +60,8 @@ const CASES = [
     'list600', 'records', 'linked7000', 'linked30000', 'nested30000', 'nontail30000', 'dag', 'entities1000',
     'entities3000', 'sharedmapFirst', 'wideMapNested', 'firstThenDates', 'firstThenObjects', 'firstThenArrayObjects',
     'firstThenDeep', 'firstThenLinked30000', 'firstThenSmallArrays', 'trimNested30000', 'trimNested30000Deep',
-    'trimLinked7000', 'trimBig', 'recMissing5000', 'wideObjectAll20k', 'wideObjectAll200k', 'wideObjectFirst200k',
+    'trimLinked7000', 'trimBig', 'recMissing5000', 'wideMissing800', 'wideMissing2000', 'wideMissing3000',
+    'wideMissing6000', 'wideEnd800', 'wideFront3000', 'wideObjectAll20k', 'wideObjectAll200k', 'wideObjectFirst200k',
     'sharedWideObject20k', 'sharedWideObject200k', 'distinctSharedObjects', 'distinctSharedLongObjects',
     'distinctSharedWideObjects', 'distinctSharedWiderObjects', 'distinctSharedDeepObjects', 'distinctSharedLongStrings',
     'distinctSharedBinaryStrings', 'distinctThenObjects', 'mismatchedClasses', 'mismatchedDense', 'longStrings',
@@ -526,6 +527,32 @@ function corpus(string $case, bool $actual, bool $equal = false): mixed
             $out = [];
             for ($i = 0; $i < 50; $i++) {
                 $out[] = str_repeat(chr(97 + $i % 26), 4 << 20) . ($d === 1 ? 'Y' : 'X');
+            }
+            return $out;
+        case 'wideMissing800':
+        case 'wideMissing2000':
+        case 'wideMissing3000':
+        case 'wideMissing6000':
+        case 'wideEnd800':
+        case 'wideFront3000':
+            // id、20 個の文字列、入れ子の配列を持つレコードの、名前の数の件数のリスト。実際の値の側で、Missing は
+            // 真ん中の1件、Front は先頭の1件が抜け、End は最後の1件の項目が1つ違う
+            $n = (int) preg_replace('/\\D/', '', $case);
+            $skip = str_contains($case, 'Front') ? 0 : intdiv($n, 2);
+            $out = [];
+            for ($i = 0; $i < $n; $i++) {
+                if ($d === 1 && $i === $skip && !str_contains($case, 'End')) {
+                    continue;
+                }
+                $row = ['id' => $i];
+                for ($f = 0; $f < 20; $f++) {
+                    $row['field' . $f] = 'value ' . $i . '/' . $f;
+                }
+                $row['tags'] = ['a' . $i, 'b', ['c' => $i]];
+                if ($d === 1 && $i === $n - 1 && str_contains($case, 'End')) {
+                    $row['field3'] = 'changed';
+                }
+                $out[] = $row;
             }
             return $out;
         case 'recMissing5000':
