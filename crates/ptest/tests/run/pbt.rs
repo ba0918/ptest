@@ -840,6 +840,42 @@ fn shrinking_keeps_the_place_and_the_class_of_the_first_failure() {
 }
 
 #[test]
+fn shrinking_keeps_the_class_thrown_against_throws_and_ignores_the_message_of_a_cleanup_assertion()
+{
+    let throws = pbt_project(
+        "final class Seen { public static bool $failed = false; }\n\
+         #[Test, Throws(\\DomainException::class)] function t(Draw $d): void {\n\
+           $x = $d->int(0, 10000, label: 'x');\n\
+           $other = Seen::$failed && $x < 50;\n\
+           if ($x >= 500 || $other) { Seen::$failed = true; throw $other ? new \\LogicException('other') : new \\RuntimeException('big'); }\n\
+           throw new \\DomainException('expected');\n\
+         }\n",
+    );
+    let (lines, _) = throws.jsonl(&[]);
+    let line = test_line(&lines, "T\\t");
+    assert!(
+        line["failures"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("RuntimeException"),
+        "{line}"
+    );
+    assert_eq!(counterexample(line), vec!["500"]);
+
+    let cleanup = pbt_project(
+        "#[Test] function t(Draw $d): void {\n\
+           $x = $d->int(0, 10000, label: 'x');\n\
+           cleanup(function () use ($x): void { if ($x >= 500) { fail(\"x={$x}\"); } });\n\
+           assert_true(true);\n\
+         }\n",
+    );
+    let (lines, _) = cleanup.jsonl(&[]);
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["cleanup"], "{line}");
+    assert_eq!(counterexample(line), vec!["500"]);
+}
+
+#[test]
 fn a_warning_is_shrunk_too() {
     let project = pbt_project(
         "#[Test] function t(Draw $d): void {\n\

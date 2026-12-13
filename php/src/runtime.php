@@ -189,13 +189,17 @@ final class Runtime
         throw $error;
     }
 
-    /** 例外による失敗の内容。 */
+    /**
+     * 例外による失敗の内容。`class` は投げられた例外のクラスで、ワーカーの中で使う(縮小で同じ失敗かを
+     * 見る)。本体は読まない。
+     */
     public static function exceptionFailure(string $kind, \Throwable $error): array
     {
         $trace = Trace::ofThrowable($error);
         $failure = [
             'kind' => $kind,
             'message' => Trace::describe($error),
+            'class' => $error::class,
         ];
         if (Trace::isLibraryFile($error->getFile())) {
             if ($trace !== []) {

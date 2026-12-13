@@ -228,17 +228,14 @@ final class TestFunction
 
     /**
      * 縮小で同じ失敗とみなすための、試行の最初の失敗の特徴。種別と場所(検証、例外、warning と notice)と、
-     * 例外のクラス(説明の先頭の、最初の `: ` の前)。
+     * 例外で失敗したときは、投げられた例外のクラス。
      *
      * @param array<string, mixed> $failure
      */
     private static function signature(array $failure): string
     {
-        $kind = (string) $failure['kind'];
-        $class = in_array($kind, ['exception', 'setup', 'cleanup'], true)
-            ? explode(': ', (string) $failure['message'], 2)[0]
-            : '';
-        return $kind . "\0" . ($failure['file'] ?? '') . "\0" . ($failure['line'] ?? '') . "\0" . $class;
+        return $failure['kind'] . "\0" . ($failure['file'] ?? '') . "\0" . ($failure['line'] ?? '')
+            . "\0" . ($failure['class'] ?? '');
     }
 
     /**
