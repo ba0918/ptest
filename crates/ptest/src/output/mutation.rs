@@ -1,4 +1,5 @@
-use super::{LocationLine, Mark, code_line, location_line, value_lines};
+use super::jsonl::{LocationLine, location_line};
+use super::{Mark, code_line, value_lines};
 use crate::code::{Sources, shown_line};
 use crate::style::{self, Paint};
 use ptest_core::problem::path_text;

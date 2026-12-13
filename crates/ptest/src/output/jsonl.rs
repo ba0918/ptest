@@ -1,0 +1,310 @@
+//! エラー、テスト一覧、実行結果の JSONL への変換。
+use ptest_core::check::SelectedTest;
+use ptest_core::problem::{Location, Problem, path_text};
+use ptest_runner::protocol::seed_text;
+use ptest_runner::run::{
+    Deprecation, FailureOutcome, PropertyOutcome, Status, Summary, TestOutcome,
+};
+use serde::Serialize;
+
+#[derive(Serialize)]
+pub(super) struct LocationLine {
+    file: String,
+    line: u32,
+}
+
+#[derive(Serialize)]
+struct ErrorLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    kind: &'static str,
+    message: &'a str,
+    locations: Vec<LocationLine>,
+}
+
+pub(super) fn location_line(location: &Location) -> LocationLine {
+    LocationLine {
+        file: path_text(&location.file),
+        line: location.line,
+    }
+}
+
+/// 実行前のエラー1件を、JSONL の `error` の行にする(改行なし)。
+pub fn error_line(problem: &Problem) -> String {
+    // 標準出力だけを読む利用者には、止まったプロセスが出していた内容が、ここにしか届かない
+    let combined;
+    let message = if problem.output.is_empty() {
+        &problem.message
+    } else {
+        combined = format!(
+            "{}\nワーカーが最後に出した内容:\n{}",
+            problem.message, problem.output
+        );
+        &combined
+    };
+    let line = ErrorLine {
+        line_type: "error",
+        kind: problem.kind.as_str(),
+        message,
+        locations: problem.locations.iter().map(location_line).collect(),
+    };
+    serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
+}
+
+#[derive(Serialize)]
+struct TestLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    id: &'a str,
+    name: &'a str,
+    file: String,
+    line: u32,
+    before_each: &'a [String],
+    isolated: bool,
+    skip_reason: Option<&'a str>,
+    cases_from: Option<&'a str>,
+}
+
+/// 対象のテスト1件を、`ptest list` の JSONL の `test` の行にする(改行なし)。
+pub fn test_line(test: &SelectedTest) -> String {
+    let line = TestLine {
+        line_type: "test",
+        id: &test.id,
+        name: &test.name,
+        file: path_text(&test.file),
+        line: test.line,
+        before_each: &test.before_each,
+        isolated: test.isolated,
+        skip_reason: test.skip_reason.as_deref(),
+        cases_from: test.cases_from.as_deref(),
+    };
+    serde_json::to_string(&line).expect("文字列と整数と真偽値だけを持つ値は、常に JSON にできる")
+}
+
+#[derive(Serialize)]
+struct RunTestLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    id: &'a str,
+    name: &'a str,
+    file: String,
+    line: u32,
+    status: &'static str,
+    duration_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failures: Option<Vec<FailureLine<'a>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    property: Option<PropertyLine<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PropertyLine<'a> {
+    seed: String,
+    runs: u64,
+    shrinks: u64,
+    counterexample: Vec<DrawnLine<'a>>,
+}
+
+#[derive(Serialize)]
+struct DrawnLine<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
+    value: &'a str,
+}
+
+fn property_line(property: &PropertyOutcome) -> PropertyLine<'_> {
+    PropertyLine {
+        seed: seed_text(property.seed),
+        runs: property.runs,
+        shrinks: property.shrinks,
+        counterexample: property
+            .counterexample
+            .iter()
+            .map(|drawn| DrawnLine {
+                label: drawn.label.as_deref(),
+                file: drawn.location.as_ref().map(|l| path_text(&l.file)),
+                line: drawn.location.as_ref().map(|l| l.line),
+                value: &drawn.value,
+            })
+            .collect(),
+    }
+}
+
+#[derive(Serialize)]
+struct FailureLine<'a> {
+    kind: &'static str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    differences: Option<Vec<DifferenceLine<'a>>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    differences_stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<Vec<TraceLine<'a>>>,
+}
+
+#[derive(Serialize)]
+struct DifferenceLine<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actual: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct TraceLine<'a> {
+    file: String,
+    line: u32,
+    function: &'a str,
+}
+
+fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
+    FailureLine {
+        kind: failure.kind,
+        message: &failure.message,
+        file: failure.location.as_ref().map(|l| path_text(&l.file)),
+        line: failure.location.as_ref().map(|l| l.line),
+        expected: failure.expected.as_deref(),
+        actual: failure.actual.as_deref(),
+        differences: failure.differences.as_ref().map(|d| {
+            d.entries
+                .iter()
+                .map(|entry| DifferenceLine {
+                    path: entry.path.as_deref(),
+                    line: entry.line,
+                    expected: entry.expected.as_deref(),
+                    actual: entry.actual.as_deref(),
+                })
+                .collect()
+        }),
+        differences_stopped: failure.differences.as_ref().is_some_and(|d| d.stopped),
+        trace: failure.trace.as_ref().map(|frames| {
+            frames
+                .iter()
+                .map(|frame| TraceLine {
+                    file: path_text(&frame.location.file),
+                    line: frame.location.line,
+                    function: &frame.function,
+                })
+                .collect()
+        }),
+    }
+}
+
+/// `ptest run` のテスト1件の結果を、JSONL の `test` の行にする(改行なし)。
+pub fn run_test_line(outcome: &TestOutcome) -> String {
+    let failed = matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated);
+    let line = RunTestLine {
+        line_type: "test",
+        id: &outcome.id,
+        name: &outcome.name,
+        file: path_text(&outcome.file),
+        line: outcome.line,
+        status: outcome.status.as_str(),
+        duration_ms: outcome.duration_ms,
+        worker: outcome.worker,
+        failures: failed.then(|| outcome.failures.iter().map(failure_line).collect()),
+        output: outcome.output.as_deref(),
+        property: failed
+            .then(|| outcome.property.as_ref().map(property_line))
+            .flatten(),
+        skip_reason: outcome.skip_reason.as_deref(),
+    };
+    serde_json::to_string(&line).expect("文字列と数と配列だけを持つ値は、常に JSON にできる")
+}
+
+#[derive(Serialize)]
+struct SummaryLine {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    total: usize,
+    passed: usize,
+    failed: usize,
+    skipped: usize,
+    not_run: usize,
+    deprecations: usize,
+    warnings: usize,
+    duration_ms: f64,
+    workers: usize,
+    collections_skipped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage: Option<CoverageLine>,
+}
+
+#[derive(Serialize)]
+struct CoverageLine {
+    lines_total: u64,
+    lines_covered: u64,
+    /// 小数第1位までの割合。分母が 0 なら null。
+    percent: Option<f64>,
+}
+
+/// 集計を、JSONL の `summary` の行にする(改行なし)。
+pub fn summary_line(summary: &Summary) -> String {
+    let line = SummaryLine {
+        line_type: "summary",
+        total: summary.total,
+        passed: summary.passed,
+        failed: summary.failed,
+        skipped: summary.skipped,
+        not_run: summary.not_run,
+        deprecations: summary.deprecations,
+        warnings: summary.warnings,
+        duration_ms: summary.duration_ms,
+        workers: summary.workers,
+        collections_skipped: summary.collections_skipped,
+        coverage: summary.coverage.map(|coverage| CoverageLine {
+            lines_total: coverage.lines_total,
+            lines_covered: coverage.lines_covered,
+            // 10 倍の整数から作るので、JSON の数は小数第1位までの短い形になる
+            percent: coverage.percent_tenths().map(|t| t as f64 / 10.0),
+        }),
+    };
+    serde_json::to_string(&line).expect("数と真偽値だけを持つ値は、常に JSON にできる")
+}
+
+#[derive(Serialize)]
+struct DeprecationLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+}
+
+/// deprecation 1件を、JSONL の `deprecation` の行にする(改行なし)。
+pub fn deprecation_line(deprecation: &Deprecation) -> String {
+    let line = DeprecationLine {
+        line_type: "deprecation",
+        message: &deprecation.message,
+        file: deprecation.location.as_ref().map(|l| path_text(&l.file)),
+        line: deprecation.location.as_ref().map(|l| l.line),
+        id: deprecation.id.as_deref(),
+    };
+    serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
+}
