@@ -200,7 +200,7 @@ fn diff(old: &Version, current: &Current) -> Diff {
     found
 }
 
-/// 関数の本体の外が変わったファイルから、名前でたどる。
+/// 関数の本体の外が変わったファイルと、変わったテストファイルから、名前でたどる。
 fn follow_names(old: &Version, current: &Current, found: &mut Diff) {
     let now = &current.version;
     let names_of = |path: &Path| -> BTreeSet<String> {
@@ -226,6 +226,16 @@ fn follow_names(old: &Version, current: &Current, found: &mut Diff) {
             found.nameless = Some(path.clone());
         }
         for name in names {
+            if queued.insert(name.clone()) {
+                queue.push_back(name);
+            }
+        }
+    }
+    // 変わったテストファイルが宣言したクラスも、名前でたどる(テストファイルの多くは名前を宣言しないので、
+    // 名前の無いファイルの規則は当てない)
+    for path in &found.changed_tests {
+        visited.insert(path.clone());
+        for name in names_of(path) {
             if queued.insert(name.clone()) {
                 queue.push_back(name);
             }

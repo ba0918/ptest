@@ -361,3 +361,27 @@ fn an_added_class_file_and_a_deleted_one_select_the_tests_passing_files_that_nam
         run.stderr
     );
 }
+
+#[test]
+fn a_class_declared_in_a_changed_test_file_selects_the_test_files_naming_it() {
+    let project = Project::new();
+    project
+        .file("src/twice.php", TWICE)
+        .tests(
+            "Rates",
+            "final class RateTable\n{\n    public const R = 1;\n}\n\
+             #[Test] function rates(): void { assert_true(RateTable::R > 0); }\n",
+        )
+        .tests(
+            "Names",
+            "#[Test] function names(): void { assert_eq('T\\\\Rates\\\\RateTable', \\T\\Rates\\RateTable::class); }\n",
+        )
+        .tests("Other", USES_TWICE);
+    project.coverage();
+
+    project.edit("tests/Rates.php", "R = 1", "R = 2");
+
+    project
+        .affected()
+        .assert_selected(&["T\\Rates\\rates", "T\\Names\\names"]);
+}
