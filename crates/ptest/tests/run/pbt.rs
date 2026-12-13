@@ -857,3 +857,91 @@ fn a_candidate_that_does_not_end_reports_the_smallest_counterexample_so_far() {
     );
     assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
 }
+
+/// text 形式の出力から、`ptest run` で始まる再現のコマンドの行を取り出す。
+fn reproduction(stdout: &str) -> String {
+    let start = stdout
+        .find("ptest run ")
+        .unwrap_or_else(|| panic!("再現のコマンドがありません: {stdout}"));
+    stdout[start..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[test]
+fn the_text_output_shows_the_counterexample_the_trial_the_shrinks_and_the_command() {
+    let project = pbt_project(&after_a_failure("").replace(
+        "$x = $d->int(0, 10000, label: 'x');",
+        "$x = $d->int(0, 10000, label: 'x'); $d->bool();",
+    ));
+    let (lines, _) = project.jsonl(&[]);
+    let property = test_line(&lines, "T\\t")["property"].clone();
+
+    let (stdout, _, _) = text(&project, &[]);
+
+    assert!(stdout.contains("x = 500"), "{stdout}");
+    assert!(stdout.contains("tests/p.php:7 = false"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("{} 件目", property["runs"])),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("縮小 {} 回", property["shrinks"])),
+        "{stdout}"
+    );
+    assert!(
+        reproduction(&stdout).contains(property["seed"].as_str().unwrap()),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn the_reproduction_command_runs_as_it_is_and_gives_the_same_counterexample() {
+    let project = pbt_project(&after_a_failure(""));
+    let (lines, _) = project.jsonl(&["--random-seed"]);
+    let line = test_line(&lines, "T\\t").clone();
+    let (stdout, _, _) = text(
+        &project,
+        &["--seed", line["property"]["seed"].as_str().unwrap()],
+    );
+    let command =
+        reproduction(&stdout).replacen("ptest", env!("CARGO_BIN_EXE_ptest"), 1) + " --format jsonl";
+    let _ignored = fs::remove_dir_all(project.dir.path().join(".ptest"));
+
+    let output = bounded(
+        Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(project.dir.path()),
+    );
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let again: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let repeated = test_line(&again, "T\\t");
+    assert_eq!(
+        repeated["property"]["counterexample"],
+        line["property"]["counterexample"]
+    );
+    assert_eq!(repeated["failures"][0]["line"], line["failures"][0]["line"]);
+}
+
+#[test]
+fn a_failure_without_a_counterexample_shows_the_seed_and_the_command_but_no_values() {
+    for body in [
+        stopping_at(3, "exit(3);", ""),
+        "#[Test] function t(Draw $d): void { $d->int(label: 'x'); $d->assume(false); }\n"
+            .to_owned(),
+    ] {
+        let project = pbt_project(&body);
+
+        let (stdout, _, _) = text(&project, &[]);
+
+        assert!(reproduction(&stdout).contains("--seed "), "{stdout}");
+        assert!(!stdout.contains(" = "), "{stdout}");
+    }
+}

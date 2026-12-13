@@ -519,7 +519,77 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
             text.push_str(&format!("   {} {line}\n", paint.gray("│")));
         }
     }
+    if let Some(seed) = outcome.seed {
+        text.push_str(&property_text(paint, outcome, seed));
+    }
     text
+}
+
+/// 失敗した PBT のテストの、最小反例と再現のコマンド。最小反例を持たない失敗では、seed と再現のコマンドだけ。
+fn property_text(paint: Paint, outcome: &TestOutcome, seed: u64) -> String {
+    let mut text = String::new();
+    match outcome
+        .property
+        .as_ref()
+        .filter(|p| !p.counterexample.is_empty())
+    {
+        Some(property) => {
+            text.push_str(&format!(
+                "\n   {}\n",
+                paint.gray(&format!(
+                    "最小反例({} 件目の試行、縮小 {} 回)",
+                    property.runs, property.shrinks
+                ))
+            ));
+            for drawn in &property.counterexample {
+                let name = match (&drawn.label, &drawn.location) {
+                    (Some(label), _) => label.clone(),
+                    (None, Some(location)) => {
+                        format!("{}:{}", path_text(&location.file), location.line)
+                    }
+                    (None, None) => "?".to_owned(),
+                };
+                text.push_str(&value_lines(
+                    paint,
+                    &format!("{name} = "),
+                    &drawn.value,
+                    false,
+                ));
+            }
+        }
+        None => {
+            let runs = outcome
+                .property
+                .as_ref()
+                .map(|p| format!("({} 件目の試行)", p.runs))
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "\n   {}\n",
+                paint.gray(&format!("seed: {}{runs}", seed_text(seed)))
+            ));
+        }
+    }
+    text.push_str(&format!(
+        "   {} ptest run {} --filter {} --seed {}\n",
+        paint.gray("再現:"),
+        shell_word(&path_text(&outcome.file)),
+        shell_word(&outcome.id),
+        seed_text(seed)
+    ));
+    text
+}
+
+/// POSIX のシェルにそのまま貼れる形。英数字と `/._-` 以外を含むときだけ単一引用符で囲む。
+fn shell_word(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
 }
 
 /// 失敗の種別と説明の行。検証の関数の名前で始まる説明は、その名前を種別の代わりに示す。
