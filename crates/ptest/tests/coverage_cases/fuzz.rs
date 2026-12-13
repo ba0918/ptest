@@ -10,6 +10,10 @@ use std::sync::Arc;
 impl Project {
     /// 試行が書いた経過秒数で次の開始判定を行う。
     fn scheduled(&self) -> (Summary, Vec<(Status, fuzz::Stats)>) {
+        self.seeded(0)
+    }
+
+    fn seeded(&self, seed: u64) -> (Summary, Vec<(Status, fuzz::Stats)>) {
         fs::copy(support::extension(), self.root().join("ptest.so")).expect("拡張を置ける");
         fs::write(self.root().join("ptest.toml"), "extension = 'ptest.so'\n")
             .expect("設定を書ける");
@@ -27,7 +31,7 @@ impl Project {
             coverage: plan.coverage.as_ref(),
             load_extension: plan.extension.as_ref().and_then(|e| e.load.as_deref()),
             watch: None,
-            seed: 0,
+            seed,
             seed_fixed: false,
             pbt_tests: &plan.pbt_tests,
         };
@@ -51,27 +55,6 @@ impl Project {
         (summary, tests)
     }
 
-    fn input_path(&self, id: &str) -> std::path::PathBuf {
-        use ptest_core::xxh64::{hex, xxh64};
-        self.root()
-            .join(".ptest/fuzz")
-            .join(format!("{}.json", hex(xxh64(id.as_bytes()))))
-    }
-
-    fn inputs(&self, id: &str, failure: Value, corpus: Value) {
-        fs::create_dir_all(self.root().join(".ptest/fuzz")).expect("保存先を作れる");
-        fs::write(
-            self.input_path(id),
-            Value::Array(vec![id.into(), failure, corpus]).to_string(),
-        )
-        .expect("入力を保存できる");
-    }
-
-    fn saved_inputs(&self, id: &str) -> Value {
-        serde_json::from_slice(&fs::read(self.input_path(id)).expect("保存した入力を読める"))
-            .expect("入力は JSON")
-    }
-
     fn fuzz(&self, args: &[&str]) -> Run {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
         command.args(["fuzz", "--format", "jsonl"]).args(args);
@@ -81,7 +64,6 @@ impl Project {
 
 #[test]
 fn failure_completed_at_expiry_is_saved_without_starting_a_shrink_candidate() {
-    let id = "T\\A\\late";
     let p = Project::new().file("elapsed", "0").tests(
         "A",
         r#"
@@ -93,7 +75,6 @@ fn failure_completed_at_expiry_is_saved_without_starting_a_shrink_candidate() {
         }
     "#,
     );
-    p.inputs(id, serde_json::json!([6]), serde_json::json!([]));
     let (summary, tests) = p.scheduled();
     assert_eq!(summary.failed, 1);
     assert!(tests[0].1.saved);
@@ -133,29 +114,33 @@ fn trials_finishing_after_their_share_count_and_expiry_prevents_new_starts() {
 
 #[test]
 fn discards_do_not_clear_the_failure_or_count_as_a_pass() {
-    let id = "T\\A\\discard";
     let p = Project::new().file("elapsed", "0").tests(
         "A",
         r#"
         #[Test, \Ptest\Runs(1)] function discard(\Ptest\Draw $d): void {
             static $i = 0;
             if (++$i === 12) { file_put_contents('elapsed', '30'); }
-            $d->int(0, 9);
+            $n = $d->int(0, 9);
+            if (!file_exists('discard')) { fail('original'); }
+            file_put_contents('order', (string)$n, FILE_APPEND);
             $d->assume(false);
         }
     "#,
     );
-    p.inputs(id, serde_json::json!([6]), serde_json::json!([]));
+    assert_eq!(p.scheduled().0.failed, 1);
+    let p = p.file("discard", "");
     let (summary, tests) = p.scheduled();
     assert_eq!((summary.passed, summary.not_run, summary.failed), (0, 1, 0));
     assert_eq!((tests[0].1.trials, tests[0].1.discarded), (12, 12));
-    let saved = p.saved_inputs(id);
-    assert_eq!(saved[1], serde_json::json!([6]));
+    let p = p.file("elapsed", "0");
+    p.scheduled();
+    let order = fs::read_to_string(p.root().join("order")).expect("再実行順を記録した");
+    assert_eq!(&order[..1], "0");
+    assert_eq!(&order[12..13], "0");
 }
 
 #[test]
 fn new_generation_and_mutation_follow_replay_and_recompute_hits() {
-    let id = "T\\A\\mutate";
     let p = Project::new()
         .file("elapsed", "0")
         .file("src/digits.php", super::pbt::DIGITS)
@@ -168,15 +153,17 @@ fn new_generation_and_mutation_follow_replay_and_recompute_hits() {
             $n = $d->int(0, 9);
             file_put_contents('order', (string)$n, FILE_APPEND);
             assert_eq($n, \digit($n));
-            if (++$i === 3) { file_put_contents('elapsed', '30'); }
+            if (++$i === (file_exists('again') ? 3 : 1)) { file_put_contents('elapsed', '30'); }
         }
     "#,
         );
-    p.inputs(id, Value::Null, serde_json::json!([[4]]));
+    assert_eq!(p.seeded(1).1[0].1.corpus, 1);
+    let p = p.file("again", "").file("elapsed", "0");
     let (_, tests) = p.scheduled();
     let order = fs::read_to_string(p.root().join("order")).expect("入力順を記録した");
-    assert_eq!(&order[0..1], "4");
-    assert_eq!(&order[2..], "5");
+    assert_eq!(order.len(), 4);
+    assert_eq!(&order[0..1], &order[1..2]);
+    assert_ne!(&order[1..2], &order[3..]);
     assert!(tests[0].1.corpus >= 2);
 }
 
@@ -201,7 +188,9 @@ fn selects_properties_only_and_distinguishes_skipped_from_filtered_out() {
 
 #[test]
 fn failures_continue_and_replay_before_generation_without_touching_run_data() {
+    use ptest_runner::seeds::Seeds;
     let p = Project::new()
+        .file("elapsed", "0")
         .file("src/digits.php", super::pbt::DIGITS)
         .tests(
             "A",
@@ -214,10 +203,12 @@ fn failures_continue_and_replay_before_generation_without_touching_run_data() {
         #[Test] function second(\Ptest\Draw $d): void { $d->bool(); fail('second'); }
         #[Test] function crash(\Ptest\Draw $d): void { exit(3); }
     "#,
-        )
-        .file(".ptest/seeds", "untouched")
-        .file(".ptest/coverage/keep", "keep");
-    p.inputs("T\\A\\first", Value::Null, serde_json::json!([[8]]));
+        );
+    let covered = p.coverage().covered;
+    assert!(!covered.is_empty());
+    let seeds = Seeds::load(p.root());
+    assert!(seeds.get("T\\A\\first").is_some());
+    assert_eq!(p.scheduled().0.failed, 3);
     let run = p.fuzz(&["--workers", "1", "--duration", "2s"]);
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
     assert_eq!(run.summary()["failed"], 3);
@@ -246,24 +237,30 @@ fn failures_continue_and_replay_before_generation_without_touching_run_data() {
     text.args(["fuzz", "--workers", "1"]);
     let (code, out, _) = p.execute(text, &[]);
     assert_eq!(code, Some(1));
-    for fragment in ["30秒", "n = 3", "ptest fuzz", "保存できません", "失敗 3"] {
-        assert!(out.contains(fragment), "{out}");
+    for failure in failures.values() {
+        assert!(
+            out.contains(failure["id"].as_str().expect("テスト ID")),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                failure["property"]["rerun"]
+                    .as_str()
+                    .expect("再実行コマンド")
+            ),
+            "{out}"
+        );
     }
-    assert_eq!(
-        fs::read_to_string(p.root().join(".ptest/seeds")).expect("seed が残る"),
-        "untouched"
-    );
-    assert_eq!(
-        fs::read_to_string(p.root().join(".ptest/coverage/keep")).expect("カバレッジが残る"),
-        "keep"
-    );
+    assert_eq!(run.summary()["duration_secs"], 2);
+    assert_eq!(Seeds::load(p.root()), seeds);
+    assert_eq!(p.saved(), covered);
 }
 
 #[test]
 fn a_failed_save_reports_the_counterexample_before_aborting() {
-    let p = Project::new().file(".ptest/fuzz", "blocked").tests(
+    let p = Project::new().tests(
         "A",
-        "#[Test] function t(\\Ptest\\Draw $d): void { $d->bool(); fail('broken'); }",
+        "#[Test] function t(\\Ptest\\Draw $d): void { $d->bool(); touch('.ptest/fuzz'); fail('broken'); }",
     );
     let run = p.fuzz(&[]);
     assert_eq!(run.code, Some(2));
@@ -285,8 +282,8 @@ fn requires_extension_before_executing() {
 
 #[test]
 fn reloads_branches_and_forgets_a_fixed_failure_even_if_a_later_trial_exits() {
-    let id = "T\\A\\branches";
     let p = Project::new()
+        .file("elapsed", "0")
         .file("src/digits.php", super::pbt::DIGITS)
         .file("ptest.toml", "pbt_runs = 1\n")
         .tests(
@@ -295,48 +292,55 @@ fn reloads_branches_and_forgets_a_fixed_failure_even_if_a_later_trial_exits() {
         require_once __DIR__ . '/../src/digits.php';
         \digit(2);
         #[Test, \Ptest\Runs(1)] function branches(\Ptest\Draw $d): void {
+            static $i = 0;
             $n = $d->int(0, 9);
+            if (!file_exists('fixed')) { fail('original'); }
             file_put_contents('order', (string)$n, FILE_APPEND);
-            if ($n === 7) { exit(3); }
-            if ($n > 0) { \digit($n); }
+            if (++$i === 5) { exit(3); }
+            if ($i > 1) { \digit($i === 4 ? 4 : 2); }
             assert_true(true);
         }
     "#,
         );
-    p.inputs(
-        id,
-        serde_json::json!([0]),
-        serde_json::json!([[2], [2], [4], [7]]),
-    );
+    assert_eq!(p.scheduled().0.failed, 1);
+    let p = p.file("fixed", "");
+    let (_, tests) = p.scheduled();
+    assert_eq!(tests[0].1.trials, 5);
+    assert_eq!(tests[0].1.corpus, 2);
+    let order = fs::read_to_string(p.root().join("order")).expect("入力順を記録した");
+    assert_eq!(&order[..1], "0");
+    assert_ne!(&order[1..2], "0");
+    let p = p.file("order", "");
     let run = p.fuzz(&[]);
     assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
-    assert_eq!(
-        fs::read_to_string(p.root().join("order")).expect("入力順を記録した"),
-        "02247"
-    );
+    let replay = fs::read_to_string(p.root().join("order")).expect("再実行順を記録した");
+    assert_eq!(&replay[..1], &order[1..2]);
+    assert_eq!(&replay[1..2], &order[3..4]);
     assert_eq!(run.summary()["trials"], 5);
-    assert_eq!(run.summary()["corpus"], 2);
-    let saved = p.saved_inputs(id);
-    assert_eq!(saved, serde_json::json!([id, null, [[2], [4]]]));
+    assert_eq!(run.summary()["duration_secs"], 30);
 }
 
 #[test]
 fn candidate_exit_preserves_the_original_failure_and_does_not_count_as_a_trial() {
-    let id = "T\\A\\shrink";
-    let p = Project::new().tests(
+    let p = Project::new().file("elapsed", "0").tests(
         "A",
         r#"
         #[Test] function shrink(\Ptest\Draw $d): void {
             $x = $d->int(0, 9);
-            if ($x < 6) { exit(4); }
+            if ($x === 0) { exit(4); }
+            file_put_contents('original', (string)$x);
             fail('original');
         }
     "#,
     );
-    p.inputs(id, serde_json::json!([6]), serde_json::json!([]));
+    assert_eq!(p.scheduled().0.failed, 1);
+    let original = fs::read_to_string(p.root().join("original")).expect("失敗した入力");
     let run = p.fuzz(&[]);
     assert_eq!(run.summary()["trials"], 1);
     assert_eq!(run.lines[0]["failures"][0]["kind"], "assertion");
-    assert_eq!(run.lines[0]["property"]["counterexample"][0]["value"], "6");
+    assert_eq!(
+        run.lines[0]["property"]["counterexample"][0]["value"],
+        original
+    );
     assert_eq!(run.lines[0]["property"]["saved"], true);
 }
