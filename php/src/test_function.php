@@ -114,7 +114,19 @@ final class TestFunction
             $arguments = [$choices->draw()];
             $outcome = $this->execute($arguments, null, false, $choices);
             $choices->close();
-            if ($outcome['restart'] || $outcome['failures'] !== []) {
+            if ($outcome['restart']) {
+                // 残りの試行を続けるワーカーが無いので、成功とは言えない
+                if ($outcome['failures'] === []) {
+                    $outcome['failures'][] = [
+                        'kind' => 'harness',
+                        'message' => 'テストの境界で ptest の仕組みを元どおりにできず、php ワーカーを作り直すことになったので、残りの試行を続けられませんでした: ' . $outcome['handler'],
+                    ];
+                }
+                $outcome['property'] = self::property($passed + 1, 0, []);
+                break;
+            }
+            if ($outcome['failures'] !== []) {
+                $outcome['property'] = self::property($passed + 1, 0, $choices->entries);
                 break;
             }
             if ($choices->discarded) {
@@ -138,10 +150,25 @@ final class TestFunction
             }
         } while ($passed < $runs);
         $outcome['duration_ns'] = hrtime(true) - $start;
+        $outcome['seed'] = $seed;
+        if (isset($outcome['property'])) {
+            $outcome['property']['seed'] = $seed;
+        }
         $this->endCounting($outcome);
         $outcome['outputs'] = Output::takeFinished();
         $this->sendResult($channel, null, $outcome);
         return !$outcome['restart'];
+    }
+
+    /**
+     * 失敗した試行 `$runs` 件目と、最小反例で取った値 `$values`。
+     *
+     * @param list<array<string, mixed>> $values
+     * @return array<string, mixed>
+     */
+    private static function property(int $runs, int $shrinks, array $values): array
+    {
+        return ['runs' => $runs, 'shrinks' => $shrinks, 'counterexample' => $values];
     }
 
     /** 結果を1つ以上返し、どれも成功だったか(テストの外の失敗で、結果を返さずに終わったものを除く)。 */
@@ -546,8 +573,10 @@ final class TestFunction
         if (isset($outcome['hits'])) {
             $result['hits'] = $outcome['hits'];
         }
-        if (isset($outcome['outputs'])) {
-            $result['outputs'] = $outcome['outputs'];
+        foreach (['outputs', 'seed', 'property'] as $key) {
+            if (isset($outcome[$key])) {
+                $result[$key] = $outcome[$key];
+            }
         }
         $this->passed = $this->passed !== false && $result['failures'] === [];
         $channel->send($result);

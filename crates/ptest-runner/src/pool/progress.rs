@@ -17,6 +17,8 @@ pub(super) struct Progress {
     retried: bool,
     /// 最後に結果が届いた組。
     last: Option<usize>,
+    /// PBT のテストで、最後に始めた試行が何件目か。
+    trial: Option<u64>,
 }
 
 /// ワーカーが終わったときに、テスト関数をどう続けるか。
@@ -107,6 +109,7 @@ impl Progress {
             phase,
             retried: false,
             last: None,
+            trial: None,
         }
     }
 
@@ -195,6 +198,16 @@ impl Progress {
         self.phase = Phase::Between;
         self.last = case;
         Ok(())
+    }
+
+    /// PBT のテストの `run` 件目の試行を始めた。
+    pub(super) fn trial(&mut self, run: u64) {
+        self.trial = Some(run);
+    }
+
+    /// PBT のテストで、最後に始めた試行が何件目か。
+    pub(super) fn trial_run(&self) -> Option<u64> {
+        self.trial
     }
 
     /// 最後に結果が届いた組。

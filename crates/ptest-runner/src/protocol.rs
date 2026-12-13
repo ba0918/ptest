@@ -387,6 +387,50 @@ pub struct CaseResult {
     /// PBT のテストの結果で、前の返事の後にワーカーが終わりの区切りまで書いたテストの出力の数。最後のものが
     /// この結果の出力になる。PBT のテストでなければ `None`(出力は1つ)。
     pub outputs: Option<usize>,
+    /// PBT のテストが使った seed。PBT のテストでなければ `None`。
+    pub seed: Option<u64>,
+    /// PBT のテストが試行の失敗で失敗したときの、失敗した試行と最小反例。
+    pub counterexample: Option<Box<Counterexample>>,
+}
+
+/// PBT のテストの、失敗した試行と最小反例。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counterexample {
+    /// 失敗した試行が何件目か(1 から)。
+    pub runs: u64,
+    /// 縮小で入力を小さくできた回数。
+    pub shrinks: u64,
+    /// 最小反例で取った値。取った順。最小反例を持たない失敗(異常終了、タイムアウト、作り直し)では空。
+    pub values: Vec<Drawn>,
+}
+
+/// 最小反例で取った値1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drawn {
+    pub label: Option<Vec<u8>>,
+    /// 値を取る関数を呼んだ場所。
+    pub place: Option<Place>,
+    /// 値を `expected` と同じ作り方で文字列にしたもの。
+    pub value: Vec<u8>,
+}
+
+impl Counterexample {
+    /// 最小反例を持たない失敗(`runs` 件目の試行の途中で、ワーカーが止まったか作り直しを求めた)。
+    pub fn without_values(runs: u64) -> Counterexample {
+        Counterexample {
+            runs,
+            shrinks: 0,
+            values: Vec::new(),
+        }
+    }
+}
+
+/// seed の文字列(16 桁の 16 進)を読む。
+pub fn parse_seed(text: &[u8]) -> Option<u64> {
+    if text.len() != 16 || !text.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(text).ok()?, 16).ok()
 }
 
 /// 失敗の種別。
@@ -762,6 +806,44 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             None => None,
             Some(count) => Some(count_of(count).ok_or_else(|| invalid("outputs"))?),
         },
+        seed: match value.get("seed") {
+            None => None,
+            Some(seed) => Some(
+                seed.as_bytes()
+                    .and_then(parse_seed)
+                    .ok_or_else(|| invalid("seed"))?,
+            ),
+        },
+        counterexample: match value.get("property") {
+            None => None,
+            Some(property) => Some(Box::new(counterexample(property)?)),
+        },
+    })
+}
+
+fn counterexample(value: &Value) -> Result<Counterexample, ProtocolError> {
+    let count = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_int)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| invalid(key))
+    };
+    Ok(Counterexample {
+        runs: count("runs")?,
+        shrinks: count("shrinks")?,
+        values: value
+            .get("counterexample")
+            .and_then(Value::items)
+            .ok_or_else(|| invalid("counterexample"))?
+            .map(|drawn| {
+                Ok(Drawn {
+                    label: optional_bytes(drawn, "label")?,
+                    place: place(drawn)?,
+                    value: bytes(drawn, "value")?,
+                })
+            })
+            .collect::<Result<_, _>>()?,
     })
 }
 

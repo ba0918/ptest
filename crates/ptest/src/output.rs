@@ -5,8 +5,10 @@ pub(crate) use mutation::*;
 
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
-use ptest_runner::protocol::Differences;
-use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
+use ptest_runner::protocol::{Differences, seed_text};
+use ptest_runner::run::{
+    Deprecation, FailureOutcome, PropertyOutcome, Status, Summary, TestOutcome,
+};
 use serde::Serialize;
 
 use crate::code::Sources;
@@ -138,7 +140,46 @@ struct RunTestLine<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    property: Option<PropertyLine<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     skip_reason: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PropertyLine<'a> {
+    seed: String,
+    runs: u64,
+    shrinks: u64,
+    counterexample: Vec<DrawnLine<'a>>,
+}
+
+#[derive(Serialize)]
+struct DrawnLine<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
+    value: &'a str,
+}
+
+fn property_line(property: &PropertyOutcome) -> PropertyLine<'_> {
+    PropertyLine {
+        seed: seed_text(property.seed),
+        runs: property.runs,
+        shrinks: property.shrinks,
+        counterexample: property
+            .counterexample
+            .iter()
+            .map(|drawn| DrawnLine {
+                label: drawn.label.as_deref(),
+                file: drawn.location.as_ref().map(|l| path_text(&l.file)),
+                line: drawn.location.as_ref().map(|l| l.line),
+                value: &drawn.value,
+            })
+            .collect(),
+    }
 }
 
 #[derive(Serialize)]
@@ -227,6 +268,9 @@ pub fn run_test_line(outcome: &TestOutcome) -> String {
         worker: outcome.worker,
         failures: failed.then(|| outcome.failures.iter().map(failure_line).collect()),
         output: outcome.output.as_deref(),
+        property: failed
+            .then(|| outcome.property.as_ref().map(property_line))
+            .flatten(),
         skip_reason: outcome.skip_reason.as_deref(),
     };
     serde_json::to_string(&line).expect("文字列と数と配列だけを持つ値は、常に JSON にできる")

@@ -67,6 +67,29 @@ pub struct TestOutcome {
     /// 失敗したテストが標準出力に書いた内容。
     pub output: Option<String>,
     pub skip_reason: Option<String>,
+    /// PBT のテストが使った seed。PBT のテストを実行したときだけ。
+    pub seed: Option<u64>,
+    /// PBT のテストが試行の失敗で失敗したときの、失敗した試行と最小反例。
+    pub property: Option<PropertyOutcome>,
+}
+
+/// PBT のテストの、失敗した試行と最小反例。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertyOutcome {
+    pub seed: u64,
+    /// 失敗した試行が何件目か(1 から)。
+    pub runs: u64,
+    pub shrinks: u64,
+    /// 最小反例で取った値。取った順。
+    pub counterexample: Vec<DrawnOutcome>,
+}
+
+/// 最小反例で取った値1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawnOutcome {
+    pub label: Option<String>,
+    pub location: Option<Location>,
+    pub value: String,
 }
 
 /// 失敗の内容1つ。
@@ -519,6 +542,8 @@ impl State<'_> {
                 failures: Vec::new(),
                 output: None,
                 skip_reason: test.skip_reason.clone(),
+                seed: None,
+                property: None,
             };
             self.reporter.test(&outcome);
         }
@@ -787,7 +812,27 @@ pub(crate) fn outcome_of(
             .collect(),
         output: (failed && !result.output.is_empty()).then(|| bytes_text(&result.output)),
         skip_reason: None,
+        seed: result.seed,
+        property: failed.then(|| property_outcome(paths, result)).flatten(),
     }
+}
+
+fn property_outcome(paths: &Paths, result: &CaseResult) -> Option<PropertyOutcome> {
+    let counterexample = result.counterexample.as_deref()?;
+    Some(PropertyOutcome {
+        seed: result.seed?,
+        runs: counterexample.runs,
+        shrinks: counterexample.shrinks,
+        counterexample: counterexample
+            .values
+            .iter()
+            .map(|drawn| DrawnOutcome {
+                label: drawn.label.as_deref().map(bytes_text),
+                location: drawn.place.as_ref().map(|p| paths.location(p)),
+                value: bytes_text(&drawn.value),
+            })
+            .collect(),
+    })
 }
 
 fn failure_outcome(paths: &Paths, failure: &Failure) -> FailureOutcome {

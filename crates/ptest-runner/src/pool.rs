@@ -24,7 +24,7 @@ use progress::{AfterEnd, Lost, Progress};
 use crate::failure::{load_failure, simple_failure};
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
+    CaseResult, Command, Counterexample, Failure, FailureKind, Notice, Place, Reply, TestRequest,
 };
 use crate::watching::{Doing, Watching};
 use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
@@ -1131,6 +1131,8 @@ impl Driver<'_> {
                         operators: None,
                         executed: None,
                         outputs: None,
+                        seed: None,
+                        counterexample: None,
                     },
                     Duration::ZERO,
                 );
@@ -1483,7 +1485,14 @@ impl Driver<'_> {
                         Vec::new(),
                     ),
                 };
-                let result = lost_result(case, failure, duration, output);
+                let mut result = lost_result(case, failure, duration, output);
+                // PBT のテストの試行の途中で止まったら、何件目の試行かと seed を添える(最小反例は無い)
+                if let Some(property) = &request.property {
+                    result.seed = Some(property.seed);
+                    result.counterexample = Some(Box::new(Counterexample::without_values(
+                        progress.trial_run().unwrap_or(1),
+                    )));
+                }
                 if !told {
                     told = true;
                     self.replaced(|| Replacement::Test {
@@ -1660,7 +1669,7 @@ impl Driver<'_> {
             };
             match reply {
                 // 試行を始めた。上限はテスト1件で数えるので、数え直さない
-                Reply::Trial { .. } => continue,
+                Reply::Trial { run, .. } => progress.trial(run),
                 Reply::Cases { labels } => {
                     provider = mark.elapsed();
                     let first = progress
@@ -1819,6 +1828,8 @@ fn lost_result(
         operators: None,
         executed: None,
         outputs: None,
+        seed: None,
+        counterexample: None,
     }
 }
 

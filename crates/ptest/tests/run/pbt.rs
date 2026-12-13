@@ -551,3 +551,131 @@ fn a_test_that_draws_nothing_in_its_first_trial_runs_once() {
     assert_eq!(lines_of(&project, "discarded").len(), 1);
     assert_eq!(kinds(test_line(&lines, "T\\discarded")), vec!["data"]);
 }
+
+#[test]
+fn a_passing_pbt_test_has_no_property() {
+    let project = pbt_project(&logging("", "t"));
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    assert!(test_line(&lines, "T\\t").get("property").is_none());
+}
+
+/// `int(0, 10000)` が 500 未満であることを確かめ、名前の無い値、`list()` の値、ヘルパー関数の中の値も取るテスト。
+const BELOW_500: &str = "\
+    function helper(Draw $d): int { return $d->int(0, 3); }\n\
+    #[Test] function t(Draw $d): void {\n\
+      $d->bool();\n\
+      $d->list(fn () => $d->int(0, 2), 0, 2);\n\
+      helper($d);\n\
+      $x = $d->int(0, 10000, label: 'x');\n\
+      assert_true($x < 500);\n\
+    }\n";
+
+#[test]
+fn a_failed_trial_reports_seed_runs_shrinks_and_the_values_in_the_order_drawn() {
+    let project = pbt_project(BELOW_500);
+
+    let (lines, code) = project.jsonl(&[]);
+
+    assert_eq!(code, Some(1), "{lines:?}");
+    let property = &test_line(&lines, "T\\t")["property"];
+    let seed = property["seed"].as_str().unwrap();
+    assert_eq!(seed.len(), 16);
+    assert!(
+        seed.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{seed}"
+    );
+    assert!(property["runs"].as_u64().unwrap() >= 1, "{property}");
+    assert!(property["shrinks"].is_u64(), "{property}");
+    let values = property["counterexample"].as_array().unwrap();
+    assert_eq!(values.len(), 4, "{property}");
+    for (value, line) in values.iter().zip([7, 8, 5, 10]) {
+        assert_eq!(value["file"], "tests/p.php", "{value}");
+        assert_eq!(value["line"], line, "{value}");
+    }
+    assert!(
+        values[..3].iter().all(|v| v.get("label").is_none()),
+        "{property}"
+    );
+    assert!(
+        values[1]["value"].as_str().unwrap().starts_with('['),
+        "{property}"
+    );
+    assert_eq!(values[3]["label"], "x");
+    let x: i64 = values[3]["value"].as_str().unwrap().parse().unwrap();
+    assert!(x >= 500, "{x}");
+
+    let (again, _) = project.jsonl(&[]);
+    assert_eq!(test_line(&again, "T\\t")["property"]["seed"], seed);
+}
+
+#[test]
+fn the_failure_of_the_boundary_after_the_first_trial_is_reported_as_the_first_trial() {
+    let project = pbt_project(FIRST_TRIAL_LEAVES_A_LOOP);
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(test_line(&lines, "T\\t")["property"]["runs"], 1);
+}
+
+/// 静的な数で `n` 件目の試行だけが `stop` を行い、次に普通のテストが続くファイル。
+fn stopping_at(n: u32, stop: &str, attributes: &str) -> String {
+    format!(
+        "final class Count {{ public static int $n = 0; }}\n\
+         #[Test, Runs(5){attributes}] function t(Draw $d): void {{\n\
+           $d->bool();\n\
+           if (++Count::$n === {n}) {{ {stop} }}\n\
+           assert_true(true);\n\
+         }}\n\
+         #[Test] function next(): void {{ assert_true(true); }}\n"
+    )
+}
+
+/// `property` が、何件目の試行かと seed を持ち、最小反例を持たない。
+fn assert_no_counterexample(line: &Value, runs: u64) {
+    let property = &line["property"];
+    assert_eq!(property["runs"], runs, "{line}");
+    assert_eq!(property["counterexample"], serde_json::json!([]), "{line}");
+    assert_eq!(property["seed"].as_str().map(str::len), Some(16), "{line}");
+}
+
+#[test]
+fn a_trial_that_exits_is_a_crash_without_a_counterexample() {
+    for attributes in ["", ", Isolated"] {
+        let project = pbt_project(&stopping_at(3, "exit(3);", attributes));
+
+        let (lines, _) = project.jsonl(&["--verbose"]);
+
+        let line = test_line(&lines, "T\\t");
+        assert_eq!(kinds(line), vec!["crash"], "{attributes}");
+        assert_no_counterexample(line, 3);
+        assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
+    }
+}
+
+#[test]
+fn a_trial_that_does_not_end_is_a_timeout_without_a_counterexample() {
+    let project =
+        pbt_project(&stopping_at(2, "while (true) {}", "")).file("ptest.toml", "timeout = 1\n");
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["timeout"]);
+    assert_no_counterexample(line, 2);
+    assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
+}
+
+#[test]
+fn a_trial_that_needs_a_new_worker_is_a_harness_failure_without_a_counterexample() {
+    let project = pbt_project(&stopping_at(2, "ob_start(null, 0, 0);", ""));
+
+    let (lines, _) = project.jsonl(&["--verbose"]);
+
+    let line = test_line(&lines, "T\\t");
+    assert_eq!(kinds(line), vec!["harness"], "{line}");
+    assert_no_counterexample(line, 2);
+    assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
+}

@@ -17,6 +17,8 @@ pub(super) fn failed_result(failure: Failure, output: Vec<u8>, duration: Duratio
         operators: None,
         executed: None,
         outputs: None,
+        seed: None,
+        counterexample: None,
     }
 }
 
