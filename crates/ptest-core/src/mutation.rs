@@ -468,9 +468,11 @@ pub fn select(
         .filter_map(|path| std::fs::canonicalize(root.join(path)).ok())
         .collect();
     let mut chosen = Vec::new();
-    let mut known = std::collections::HashSet::new();
+    let mut requested: std::collections::HashMap<&str, bool> =
+        ids.iter().map(|id| (id.as_str(), false)).collect();
+    let excluded: std::collections::HashSet<_> = left_out.iter().copied().collect();
     for (index, target) in targets.iter().enumerate() {
-        if left_out.contains(&index) {
+        if excluded.contains(&index) {
             continue;
         }
         let Some((mutations, first)) = &target.mutations else {
@@ -478,8 +480,14 @@ pub fn select(
         };
         let in_paths = paths.is_empty() || paths.iter().any(|p| target.real.starts_with(p));
         for (position, mutant) in mutations.mutants.iter().enumerate() {
-            known.insert(mutant.id.as_str());
-            if in_paths && (ids.is_empty() || ids.contains(&mutant.id)) {
+            // パスの範囲外でも、存在する ID は絞り込みの誤りにしない。
+            if !ids.is_empty() {
+                let Some(found) = requested.get_mut(mutant.id.as_str()) else {
+                    continue;
+                };
+                *found = true;
+            }
+            if in_paths {
                 chosen.push(Chosen {
                     target: index,
                     mutant: position,
@@ -488,11 +496,7 @@ pub fn select(
             }
         }
     }
-    let missing: Vec<&String> = ids
-        .iter()
-        .filter(|id| !known.contains(id.as_str()))
-        .collect();
-    if let Some(id) = missing.first() {
+    if let Some(id) = ids.iter().find(|id| !requested[id.as_str()]) {
         return Err(Problem::new(
             ProblemKind::Filter,
             format!(
