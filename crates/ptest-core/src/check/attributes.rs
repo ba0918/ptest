@@ -25,8 +25,7 @@ pub fn attribute_problems(file: &DiscoveredFile, facts: &Facts) -> Vec<Problem> 
     for attribute in &facts.attributes {
         check_attribute(&mut found, attribute);
     }
-    for (index, function) in facts.functions.iter().enumerate() {
-        let attributes: Vec<&AttributeFact> = facts.attributes_of(index).collect();
+    for (function, attributes) in facts.functions.iter().zip(facts.function_attributes()) {
         if !attributes.is_empty() {
             check_function(&mut found, function, &attributes);
         }

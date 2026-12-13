@@ -328,14 +328,15 @@ fn has_uppercase_namespace(qualified_name: &str) -> bool {
 
 /// 集めた情報から、ファイルのテストを書いた順に並べる。
 pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
+    let attributes = facts.function_attributes();
     let before_each: Vec<String> = facts
         .functions
         .iter()
         .enumerate()
         .filter(|(index, function)| {
             function.placement == Placement::TopLevel
-                && facts
-                    .attributes_of(*index)
+                && attributes[*index]
+                    .iter()
                     .any(|a| a.kind == AttrKind::BeforeEach)
         })
         .map(|(_, function)| function.qualified_name.clone())
@@ -346,6 +347,10 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
         .enumerate()
         .filter(|(_, function)| function.placement == Placement::TopLevel)
         .filter_map(|(index, function)| {
+            let attrs = &attributes[index];
+            if !attrs.iter().any(|a| a.kind == AttrKind::Test) {
+                return None;
+            }
             let mut info = TestInfo {
                 id: function.qualified_name.clone(),
                 name: function.name.clone(),
@@ -357,11 +362,7 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                 cases: None,
                 cases_from: None,
             };
-            let mut is_test = false;
-            for attribute in facts.attributes_of(index) {
-                if attribute.kind == AttrKind::Test {
-                    is_test = true;
-                }
+            for attribute in attrs {
                 if attribute.kind == AttrKind::Isolated {
                     info.isolated = Some(attribute.line);
                 }
@@ -382,12 +383,25 @@ pub fn tests_in(facts: &Facts) -> Vec<TestInfo> {
                     AttrArgs::Empty => {}
                 }
             }
-            is_test.then_some(info)
+            Some(info)
         })
         .collect()
 }
 
 impl Facts {
+    /// 全関数を調べるときは、関数ごとに属性の一覧を走査せず、一度で振り分ける。
+    pub(crate) fn function_attributes(&self) -> Vec<Vec<&AttributeFact>> {
+        let mut by_function = vec![Vec::new(); self.functions.len()];
+        for attribute in &self.attributes {
+            if let Target::Function(index) = attribute.target
+                && let Some(group) = by_function.get_mut(index)
+            {
+                group.push(attribute);
+            }
+        }
+        by_function
+    }
+
     /// `functions` の `index` 番目の関数に付いた属性。
     pub fn attributes_of(&self, index: usize) -> impl Iterator<Item = &AttributeFact> {
         self.attributes
