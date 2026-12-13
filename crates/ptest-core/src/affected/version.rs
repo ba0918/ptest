@@ -32,7 +32,7 @@ pub struct Version {
     pub sources: BTreeMap<PathBuf, SourceEntry>,
     /// テストのディレクトリの `.php` ファイル(テストファイルとヘルパー)。
     pub tests: BTreeMap<PathBuf, TestEntry>,
-    /// 見張るファイルの内容の XXH64。読めなければ `None`。
+    /// 見張るファイルの内容の XXH64。読めないか、通常のファイルでなければ `None`。
     pub watched: BTreeMap<PathBuf, Option<u64>>,
 }
 
@@ -219,7 +219,7 @@ pub fn current(
     let mut test_files = HashSet::new();
     for file in &discovery.files {
         let path = stored_path(root, &file.file.path);
-        let Ok(bytes) = fs::read(&file.file.absolute) else {
+        let Some(bytes) = read_regular(&file.file.absolute) else {
             continue;
         };
         let test_file = file.is_test_file();
@@ -304,10 +304,19 @@ fn watched(
         .into_iter()
         .filter(|file| !file.starts_with(&excluded))
         .map(|file| {
-            let hash = fs::read(&file).ok().map(|bytes| xxh64(&bytes));
+            let hash = read_regular(&file).map(|bytes| xxh64(&bytes));
             (stored_path(root, &display_path(root, &file)), hash)
         })
         .collect()
+}
+
+/// 通常のファイル(リンクの先を含む)なら、その内容。FIFO などの特殊なファイルは開かない(開くと止まる
+/// ことがある)。
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    fs::metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|_| fs::read(path).ok())
 }
 
 /// `dir` の下の全てのファイル(下のディレクトリを含む)。ディレクトリへのリンクはたどらず、ファイルへのリンクは
