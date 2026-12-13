@@ -201,6 +201,12 @@ fn diff(old: &Version, current: &Current) -> Diff {
             found.changed_tests.insert(path.clone());
         }
     }
+    // 消したテストファイル(宣言していたクラスの名前は、版の中のものでたどる)
+    for (path, entry) in &old.tests {
+        if entry.test_file && !now.tests.contains_key(path) {
+            found.changed_tests.insert(path.clone());
+        }
+    }
     follow_names(old, current, &mut found);
     found
 }
