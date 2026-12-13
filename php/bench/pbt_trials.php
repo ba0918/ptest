@@ -30,13 +30,45 @@ $bodies = [
     )),
 ];
 
-$work = sys_get_temp_dir() . '/ptest-bench-' . getmypid();
+/** 失敗したら、作ったディレクトリを消して終わる。 */
+function fail(string $message): never
+{
+    global $work;
+    fwrite(STDERR, "{$message}\n");
+    cleanUp($work);
+    exit(1);
+}
+
+/** 自分で作った作業用のディレクトリだけを消す。 */
+function cleanUp(?string $work): void
+{
+    if ($work !== null) {
+        exec('rm -rf ' . escapeshellarg($work));
+    }
+}
+
+// 作業用のディレクトリは、推測できない名前で新しく作る(既にあれば作り直す)。既にあるものには書かず、消さない
+$work = null;
+for ($i = 0; $i < 16 && $work === null; $i++) {
+    $candidate = sys_get_temp_dir() . '/ptest-bench-' . bin2hex(random_bytes(8));
+    if (@mkdir($candidate, 0700)) {
+        $work = $candidate;
+    }
+}
+if ($work === null) {
+    fail('作業用のディレクトリを作れません');
+}
 $best = [];
 foreach ($bodies as $kind => $body) {
     $root = "{$work}/{$kind}";
-    mkdir("{$root}/tests", 0777, true);
-    file_put_contents("{$root}/ptest.toml", $php === null ? '' : 'php = "' . addcslashes($php, '"\\') . "\"\n");
-    file_put_contents("{$root}/tests/BenchTest.php", $header . $body);
+    if (!mkdir($root, 0700) || !mkdir("{$root}/tests", 0700)) {
+        fail("{$root} を作れません");
+    }
+    $config = $php === null ? '' : 'php = "' . addcslashes($php, '"\\') . "\"\n";
+    if (file_put_contents("{$root}/ptest.toml", $config) === false
+        || file_put_contents("{$root}/tests/BenchTest.php", $header . $body) === false) {
+        fail("{$root} にファイルを書けません");
+    }
     $times = [];
     for ($i = 0; $i < 5; $i++) {
         $start = hrtime(true);
@@ -44,13 +76,12 @@ foreach ($bodies as $kind => $body) {
         $code = proc_close($process);
         $times[] = (hrtime(true) - $start) / 1e6;
         if ($code !== 0) {
-            fwrite(STDERR, "{$kind} の実行が終了コード {$code} で終わりました\n");
-            exit(1);
+            fail("{$kind} の実行が終了コード {$code} で終わりました");
         }
     }
     $best[$kind] = min($times);
 }
-exec('rm -rf ' . escapeshellarg($work));
+cleanUp($work);
 
 printf(
     "pbt %.1f ms, plain %.1f ms (5 回の最小。php: %s)%s\n",
