@@ -76,6 +76,7 @@ impl Project {
             timeout: std::time::Duration::from_secs(60),
             fail_fast: false,
             files_done: false,
+            outside_hits: false,
             watch: None,
         }
     }

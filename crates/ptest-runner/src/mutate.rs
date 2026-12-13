@@ -276,6 +276,7 @@ impl Shared<'_> {
             timeout: self.timeout(),
             fail_fast: false,
             files_done: false,
+            outside_hits: false,
             watch,
         }
     }

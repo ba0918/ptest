@@ -186,7 +186,8 @@ final class TestFunction
             $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start);
             return true;
         }
-        $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
+        // 計装した実行なら、組の一覧を作る間(#[CasesFrom] の関数)に通った行を、送るときに取り出す
+        $channel->send(['type' => 'cases', 'labels' => $cases['labels'], 'hits' => Worker::$coverage ? true : '']);
         $this->labels = $cases['labels'];
         $rows = $cases['rows'];
         unset($cases);
@@ -226,7 +227,7 @@ final class TestFunction
             }
             return true;
         }
-        $channel->send(['type' => 'cases', 'labels' => $labels]);
+        $channel->send(['type' => 'cases', 'labels' => $labels, 'hits' => Worker::$coverage ? true : '']);
         $this->labels = $labels;
         $rows = $cases['rows'];
         unset($cases);

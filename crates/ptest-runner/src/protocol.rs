@@ -45,6 +45,9 @@ pub enum Command {
     Collect,
     /// `ptest mutate` の親が読み込みの間に通った行の、通過記録を返す。返事は `LoadHits`。
     LoadHits,
+    /// 計装した `ptest run` で、テストの外(準備ファイルかテストファイルの読み込み)で通った行の通過記録を
+    /// 返す。返事は `LoadHits`(ソケットの数は調べない。調べるとリソースの番号が進み、テストから見える)。
+    OutsideHits,
     /// `ptest mutate` の親が開いているソケットの数を返す。返事は `Sockets`。
     Sockets,
     /// `ptest mutate` の親に、テストを実行する子を fork させる。子は、合言葉 `token` で本体に自分の接続を
@@ -152,7 +155,11 @@ pub enum Reply {
         fatal: bool,
     },
     /// `#[CasesFrom]` の関数を呼んで分かった組の `[キー]` の中身。
-    Cases { labels: Vec<Vec<u8>> },
+    /// 計装した実行では、関数を呼ぶ間に通った行の通過記録のキーも付く。
+    Cases {
+        labels: Vec<Vec<u8>>,
+        hits: Vec<u32>,
+    },
     /// PBT のテストの試行を始める。`run` は何件目の試行か(1 から)、`outputs` は、前の返事の後にワーカーが
     /// 終わりの区切りまで書いたテストの出力の数(前の試行のもので、どれも結果に使わない)。
     Trial { run: u64, outputs: usize },

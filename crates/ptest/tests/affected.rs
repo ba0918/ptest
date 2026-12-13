@@ -7,6 +7,8 @@
 
 #[path = "affected_cases/options.rs"]
 mod options;
+#[path = "affected_cases/outside.rs"]
+mod outside;
 
 #[path = "support/execution.rs"]
 mod execution;

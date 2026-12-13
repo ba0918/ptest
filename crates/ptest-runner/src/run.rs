@@ -363,6 +363,7 @@ pub(crate) fn execute(
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
             files_done: options.coverage.is_some(),
+            outside_hits: options.coverage.is_some() && fuzz.is_none(),
             watch: options.watch.clone(),
         };
         state
@@ -721,6 +722,23 @@ impl State<'_> {
                     self.reporter.deprecation(&deprecation);
                 }
             },
+            Event::BootstrapHits { hits } => {
+                if let Some(saving) = self.saving.as_mut() {
+                    saving.bootstrap_hits(&hits);
+                }
+            }
+            Event::LoadHits { file, hits } => {
+                if let Some(saving) = self.saving.as_mut() {
+                    let (run_file, _) = &job_files[file];
+                    saving.load_hits(file, &run_file.path, &hits);
+                }
+            }
+            Event::CasesHits { file, test, hits } => {
+                if let Some(saving) = self.saving.as_mut() {
+                    let (run_file, run_test) = job_target(job_files, file, test);
+                    saving.cases_hits(file, &run_file.path, &run_test.id, &hits);
+                }
+            }
             Event::FileDone { file } => {
                 if let Some(saving) = self.saving.as_mut()
                     && let Err((test_file, error)) = saving.file_done(file)

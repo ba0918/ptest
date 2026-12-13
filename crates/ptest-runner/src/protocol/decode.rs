@@ -318,6 +318,7 @@ impl Reply {
                         Value::Null | Value::Bool(_) | Value::Array(_) => Err(invalid("labels")),
                     })
                     .collect::<Result<_, _>>()?,
+                hits: hits(value)?,
             }),
             b"next_input" => Ok(Reply::NextInput {
                 choices: choices(value)?,

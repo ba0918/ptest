@@ -211,7 +211,7 @@ fn builtin_values_with_different_contents_are_not_equal_and_equal_ones_are() {
     let equal = session.run(from("compare", "equal"));
 
     let summary = |replies: &[Reply]| -> Vec<(String, Vec<FailureKind>)> {
-        let Some(Reply::Cases { labels }) = replies.first() else {
+        let Some(Reply::Cases { labels, .. }) = replies.first() else {
             panic!("{replies:?}");
         };
         replies[1..]
@@ -257,7 +257,7 @@ fn expected_and_actual_of_values_that_are_not_equal_differ() {
 
     let replies = session.run(from("compare", "shown"));
 
-    let Some(Reply::Cases { labels }) = replies.first() else {
+    let Some(Reply::Cases { labels, .. }) = replies.first() else {
         panic!("{replies:?}");
     };
     let same_text: Vec<String> = replies[1..]

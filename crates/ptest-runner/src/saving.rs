@@ -31,6 +31,9 @@ pub struct Saving<'a> {
     pending: BTreeMap<usize, Changes>,
     /// その実行で、テストの実行中に通った行(通過記録を置いた行のキーのビット)。全てのテストを合わせたもの。
     covered: Vec<u64>,
+    /// 準備ファイルの読み込み中に通った行(ファイルの位置と行)。全てのプロセスを合わせたもの。ワーカーを
+    /// 1つも起動しなければ `None`。
+    bootstrap: Option<std::collections::BTreeSet<(usize, u32)>>,
 }
 
 /// テストファイル1つの、今回の分。
@@ -42,6 +45,10 @@ struct Changes {
     wiped: HashSet<String>,
     /// 組が分かった `#[CasesFrom]` のテスト関数の ID と、組の `[キー]` の中身。
     labels: HashMap<String, Vec<String>>,
+    /// テストファイルの読み込み中に通った行。読み込めたときだけ `Some`(全てのプロセスを合わせたもの)。
+    load: Option<std::collections::BTreeSet<(usize, u32)>>,
+    /// `#[CasesFrom]` のテスト関数の ID ごとの、関数を呼ぶ間に通った行。
+    provided: HashMap<String, std::collections::BTreeSet<(usize, u32)>>,
 }
 
 impl<'a> Saving<'a> {
@@ -62,6 +69,7 @@ impl<'a> Saving<'a> {
             known,
             pending: BTreeMap::new(),
             covered: Vec::new(),
+            bootstrap: None,
         })
     }
 
@@ -71,7 +79,42 @@ impl<'a> Saving<'a> {
             results: BTreeMap::new(),
             wiped: HashSet::new(),
             labels: HashMap::new(),
+            load: None,
+            provided: HashMap::new(),
         })
+    }
+
+    /// 通過記録のキーを、(ファイルの位置, 行) にする。通過記録を置いた行のキーでないものは除く。
+    fn positions(&self, hits: &[u32]) -> impl Iterator<Item = (usize, u32)> + '_ {
+        let mut places = self.keys.places();
+        let mut sorted = hits.to_vec();
+        sorted.sort_unstable();
+        sorted.into_iter().filter_map(move |key| places.place(key))
+    }
+
+    /// 準備ファイルの読み込み中に通った行が届いた(ワーカーを起動するたび)。
+    pub fn bootstrap_hits(&mut self, hits: &[u32]) {
+        let found: Vec<(usize, u32)> = self.positions(hits).collect();
+        self.bootstrap.get_or_insert_default().extend(found);
+    }
+
+    /// ワーカーに渡したファイルの位置 `file` の、テストファイル `test_file` の読み込み中に通った行が届いた。
+    pub fn load_hits(&mut self, file: usize, test_file: &Path, hits: &[u32]) {
+        let found: Vec<(usize, u32)> = self.positions(hits).collect();
+        self.changes(file, test_file)
+            .load
+            .get_or_insert_default()
+            .extend(found);
+    }
+
+    /// `#[CasesFrom]` のテスト関数 `function` の関数を呼ぶ間に通った行が届いた。
+    pub fn cases_hits(&mut self, file: usize, test_file: &Path, function: &str, hits: &[u32]) {
+        let found: Vec<(usize, u32)> = self.positions(hits).collect();
+        self.changes(file, test_file)
+            .provided
+            .entry(function.to_owned())
+            .or_default()
+            .extend(found);
     }
 
     /// ワーカーに渡したファイルの位置 `file` の、テストファイル `test_file` のテスト関数 `test` の結果
