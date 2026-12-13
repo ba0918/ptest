@@ -1104,6 +1104,24 @@ fn the_seed_of_a_test_that_is_no_longer_a_pbt_test_in_the_test_directory_is_drop
 }
 
 #[test]
+fn a_run_with_only_skipped_tests_drops_the_seeds_of_tests_gone_and_keeps_those_of_skipped_ones() {
+    let default = default_seed();
+    let skipped_plain = "#[Test, Skip('later')] function other(): void { assert_true(true); }\n";
+    let skipped_pbt = ALMOST_ALWAYS_FAILS.replace("#[Test]", "#[Test, Skip('later')]");
+    for (body, kept) in [(skipped_plain, false), (skipped_pbt.as_str(), true)] {
+        let project = pbt_project(ALMOST_ALWAYS_FAILS);
+        let saved = seed_of(&project, "T\\t", &["--random-seed"]);
+
+        rewrite(&project, body);
+        assert_eq!(project.jsonl(&[]).1, Some(0), "{body}");
+        rewrite(&project, ALMOST_ALWAYS_FAILS);
+
+        let expected = if kept { &saved } else { &default };
+        assert_eq!(&seed_of(&project, "T\\t", &[]), expected, "{body}");
+    }
+}
+
+#[test]
 fn the_seed_of_a_test_left_out_of_a_run_is_kept() {
     let fails_first = "#[Test] function a(): void { assert_true(false); }\n";
     let other = "#[Test] function other(): void { assert_true(true); }\n";

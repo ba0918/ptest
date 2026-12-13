@@ -303,6 +303,8 @@ pub fn run(
         None => None,
     };
     let workers = if jobs.is_empty() {
+        // 実行したテストが無くても、テストのディレクトリから無くなったテストの seed は捨てる
+        save_seeds(options, &[])?;
         0
     } else {
         let library = library::export(options.root).map_err(|e| e.problem())?;
