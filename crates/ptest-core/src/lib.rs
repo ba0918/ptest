@@ -3,6 +3,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod accepted;
+pub mod affected;
 pub mod check;
 pub mod config;
 pub mod coverage;
