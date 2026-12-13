@@ -831,7 +831,7 @@ fn shrinking_stops_before_the_timeout_and_reports_the_smallest_so_far() {
 
 #[test]
 fn a_candidate_that_exits_reports_the_smallest_counterexample_so_far() {
-    let project = pbt_project(&after_a_failure("if ($x < 400) { exit(3); }"));
+    let project = pbt_project(&after_a_failure("if ($x >= 300 && $x < 400) { exit(3); }"));
 
     let (lines, _) = project.jsonl(&["--verbose"]);
 
@@ -839,13 +839,17 @@ fn a_candidate_that_exits_reports_the_smallest_counterexample_so_far() {
     assert_eq!(kinds(line), vec!["assertion"], "{line}");
     let x: i64 = counterexample(line)[0].parse().unwrap();
     assert!(x >= 500, "{line}");
+    // 異常終了する前に、元の失敗より小さい反例を採っている
+    assert!(line["property"]["shrinks"].as_u64().unwrap() >= 1, "{line}");
     assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
 }
 
 #[test]
 fn a_candidate_that_does_not_end_reports_the_smallest_counterexample_so_far() {
-    let project = pbt_project(&after_a_failure("if ($x < 400) { while (true) {} }"))
-        .file("ptest.toml", "timeout = 1\n");
+    let project = pbt_project(&after_a_failure(
+        "if ($x >= 300 && $x < 400) { while (true) {} }",
+    ))
+    .file("ptest.toml", "timeout = 1\n");
 
     let (lines, _) = project.jsonl(&["--verbose"]);
 
@@ -855,6 +859,7 @@ fn a_candidate_that_does_not_end_reports_the_smallest_counterexample_so_far() {
         counterexample(line)[0].parse::<i64>().unwrap() >= 500,
         "{line}"
     );
+    assert!(line["property"]["shrinks"].as_u64().unwrap() >= 1, "{line}");
     assert_eq!(test_line(&lines, "T\\next")["status"], "passed");
 }
 
