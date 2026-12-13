@@ -1,0 +1,334 @@
+//! テストの版: カバレッジを取ったときの `sources`、テストのディレクトリの PHP ファイル、見張るファイルの内容と、
+//! ptest と PHP の版。`--coverage` と `--affected` の実行は、計画の時点で読んだ内容から版を1つ作る。
+//!
+//! パスは、プロジェクトのルートからの相対パス(ルートの外は `../` で始まる)で持つ。別の場所にチェックアウト
+//! したプロジェクトでも、同じ並びなら同じパスになる。
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use super::shape::{FunctionShape, Shape};
+use super::watch;
+use crate::config::{CONFIG_FILE, Config};
+use crate::discovery::collect::Facts;
+use crate::discovery::files::display_path;
+use crate::discovery::{Discovery, FileContent};
+use crate::xxh64::xxh64;
+
+/// ptest の版。
+pub const PTEST_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 見張る、決まったファイル(準備ファイルとテストのディレクトリの中のファイルを除く)。
+const WATCHED: [&str; 2] = [CONFIG_FILE, "composer.lock"];
+
+/// テストの版。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Version {
+    pub ptest: String,
+    /// php の `PHP_VERSION`。
+    pub php: String,
+    /// `sources` の `.php` ファイル(計装の対象から外したテストファイル、準備ファイル、`vendor/`、`.ptest/` を除く)。
+    pub sources: BTreeMap<PathBuf, SourceEntry>,
+    /// テストのディレクトリの `.php` ファイル(テストファイルとヘルパー)。
+    pub tests: BTreeMap<PathBuf, TestEntry>,
+    /// 見張るファイルの内容の XXH64。読めなければ `None`。
+    pub watched: BTreeMap<PathBuf, Option<u64>>,
+}
+
+/// `sources` のファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SourceEntry {
+    /// 関数の本体の外のハッシュ。関数の表を作れないファイル(計装しなかったもの)は、ファイル全体のハッシュ。
+    pub outside: u64,
+    /// 名前のある関数。
+    pub functions: Vec<FunctionShape>,
+    /// 宣言している名前(名前空間なし、小文字)。
+    pub names: Vec<String>,
+}
+
+/// テストのディレクトリの `.php` ファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TestEntry {
+    /// テストファイルは空白とコメントを除いたトークンのハッシュ、それ以外はバイトのままのハッシュ。
+    pub hash: u64,
+    pub test_file: bool,
+    /// 宣言している名前(名前空間なし、小文字)。
+    pub names: Vec<String>,
+}
+
+/// 名前でたどるための、ファイル1つの語(識別子に使える文字の並びを小文字にしたもの)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Words {
+    pub all: HashSet<Vec<u8>>,
+    /// 関数の本体の外に現れる語。
+    pub outside: HashSet<Vec<u8>>,
+}
+
+/// 今の内容: 版と、名前でたどるための語の索引(`sources` とテストのディレクトリの `.php` ファイル)。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Current {
+    pub version: Version,
+    pub words: BTreeMap<PathBuf, Words>,
+}
+
+/// 計装の計画で読んだ `sources` のファイル1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRecord {
+    /// 出力に使う形のパス。
+    pub path: PathBuf,
+    pub shape: Shape,
+    pub words: Words,
+}
+
+impl SourceRecord {
+    /// 関数の表を作ったファイル。
+    pub fn shaped(path: PathBuf, bytes: &[u8], shape: Shape) -> SourceRecord {
+        let words = words(bytes, &shape.bodies);
+        SourceRecord { path, shape, words }
+    }
+
+    /// 関数の表を作れないファイル(計装しなかったもの)。ファイル全体を本体の外として扱う。
+    pub fn whole(path: PathBuf, bytes: &[u8], lexable: bool) -> SourceRecord {
+        let outside = if lexable {
+            super::shape::whole(bytes)
+        } else {
+            xxh64(bytes)
+        };
+        SourceRecord {
+            path,
+            shape: Shape {
+                outside,
+                ..Shape::default()
+            },
+            words: words(bytes, &[]),
+        }
+    }
+}
+
+/// 識別子に使える文字(英数字、`_`、0x80 以上のバイト)か。
+fn word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80
+}
+
+/// `bytes` の語。`bodies`(関数の本体の範囲)の中で始まる語は、本体の外の語に入れない。
+pub fn words(bytes: &[u8], bodies: &[(u32, u32)]) -> Words {
+    let mut found = Words::default();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !word_byte(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < bytes.len() && word_byte(bytes[at]) {
+            at += 1;
+        }
+        let word = bytes[start..at].to_ascii_lowercase();
+        let inside = bodies
+            .iter()
+            .any(|&(s, e)| (s as usize) <= start && start < e as usize);
+        if !inside {
+            found.outside.insert(word.clone());
+        }
+        found.all.insert(word);
+    }
+    found
+}
+
+/// 出力に使う形のパス `path` を、保存する形(ルートからの相対パス)にする。ルートの外の絶対パスは、`root`
+/// からの字句の上の相対パス(`../` で始まる)にする。
+pub fn stored_path(root: &Path, path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    let root: Vec<Component<'_>> = root.components().collect();
+    let target: Vec<Component<'_>> = path.components().collect();
+    let common = root.iter().zip(&target).take_while(|(a, b)| a == b).count();
+    let mut relative = PathBuf::new();
+    for _ in common..root.len() {
+        relative.push("..");
+    }
+    for component in &target[common..] {
+        relative.push(component.as_os_str());
+    }
+    relative
+}
+
+/// `facts` が宣言している名前(クラス、インターフェース、トレイト、enum、関数、定数)。名前空間なし、小文字。
+fn declared_names(facts: &Facts) -> Vec<String> {
+    let short = |qualified: &str| {
+        qualified
+            .rsplit('\\')
+            .next()
+            .unwrap_or(qualified)
+            .to_ascii_lowercase()
+    };
+    let mut names: Vec<String> = facts
+        .class_likes
+        .iter()
+        .map(|c| short(&c.qualified_name))
+        .chain(facts.functions.iter().map(|f| f.name.to_ascii_lowercase()))
+        .chain(facts.constants.iter().map(|c| c.to_ascii_lowercase()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// 今の内容から、版と語の索引を作る。`sources` のファイルは、計装の計画で読んだもの(`records`)を使う。
+pub fn current(
+    root: &Path,
+    config: &Config,
+    discovery: &Discovery,
+    records: &[SourceRecord],
+    php_version: &str,
+) -> Current {
+    let mut current = Current {
+        version: Version {
+            ptest: PTEST_VERSION.to_owned(),
+            php: php_version.to_owned(),
+            ..Version::default()
+        },
+        words: BTreeMap::new(),
+    };
+    let source_facts: BTreeMap<&Path, &Facts> = discovery
+        .source_files
+        .iter()
+        .filter_map(|file| match &file.content {
+            FileContent::Parsed(facts) => Some((file.file.path.as_path(), facts)),
+            _ => None,
+        })
+        .collect();
+    for record in records {
+        let path = stored_path(root, &record.path);
+        let names = source_facts
+            .get(record.path.as_path())
+            .map(|facts| declared_names(facts))
+            .unwrap_or_default();
+        current.version.sources.insert(
+            path.clone(),
+            SourceEntry {
+                outside: record.shape.outside,
+                functions: record.shape.functions.clone(),
+                names,
+            },
+        );
+        current.words.insert(path, record.words.clone());
+    }
+    let mut test_files = HashSet::new();
+    for file in &discovery.files {
+        let path = stored_path(root, &file.file.path);
+        let Ok(bytes) = fs::read(&file.file.absolute) else {
+            continue;
+        };
+        let test_file = file.is_test_file();
+        if test_file {
+            test_files.insert(file.file.absolute.clone());
+        }
+        let names = match &file.content {
+            FileContent::Parsed(facts) => declared_names(facts),
+            _ => Vec::new(),
+        };
+        let hash = if test_file {
+            super::shape::whole(&bytes)
+        } else {
+            xxh64(&bytes)
+        };
+        current.version.tests.insert(
+            path.clone(),
+            TestEntry {
+                hash,
+                test_file,
+                names,
+            },
+        );
+        current.words.insert(path, words(&bytes, &[]));
+    }
+    current.version.watched = watched(root, config, &test_files);
+    current
+}
+
+/// 見張るファイルと、その内容のハッシュ。
+fn watched(
+    root: &Path,
+    config: &Config,
+    test_files: &HashSet<PathBuf>,
+) -> BTreeMap<PathBuf, Option<u64>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let excluded = root.join(".ptest");
+    for name in WATCHED {
+        let path = root.join(name);
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    if let Some(bootstrap) = &config.bootstrap {
+        files.push(root.join(bootstrap));
+    }
+    for dir in &config.tests {
+        all_files(&root.join(dir), &mut files);
+    }
+    files.retain(|file| !test_files.contains(file));
+    for pattern in &config.affected_watch {
+        let parts = watch::normalize(pattern);
+        if !watch::has_wildcard(pattern) {
+            let target = parts
+                .iter()
+                .fold(root.to_path_buf(), |p, part| p.join(part));
+            if target.is_file() {
+                files.push(target);
+            } else {
+                all_files(&target, &mut files);
+            }
+            continue;
+        }
+        let fixed: Vec<&str> = parts
+            .iter()
+            .take_while(|part| !watch::has_wildcard(part))
+            .copied()
+            .collect();
+        let top = fixed
+            .iter()
+            .fold(root.to_path_buf(), |p, part| p.join(part));
+        let mut below = Vec::new();
+        all_files(&top, &mut below);
+        files.extend(below.into_iter().filter(|file| {
+            let stored = stored_path(root, &display_path(root, file));
+            stored
+                .to_str()
+                .is_some_and(|text| watch::matches(pattern, text))
+        }));
+    }
+    files
+        .into_iter()
+        .filter(|file| !file.starts_with(&excluded))
+        .map(|file| {
+            let hash = fs::read(&file).ok().map(|bytes| xxh64(&bytes));
+            (stored_path(root, &display_path(root, &file)), hash)
+        })
+        .collect()
+}
+
+/// `dir` の下の全てのファイル(下のディレクトリを含む)。ディレクトリへのリンクはたどらず、ファイルへのリンクは
+/// 含める。
+fn all_files(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            all_files(&path, found);
+        } else if kind.is_symlink() {
+            if fs::metadata(&path).is_ok_and(|m| !m.is_dir()) {
+                found.push(path);
+            }
+        } else {
+            found.push(path);
+        }
+    }
+}

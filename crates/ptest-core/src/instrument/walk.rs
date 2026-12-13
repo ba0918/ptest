@@ -320,7 +320,8 @@ impl Walker<'_> {
             StmtKind::Function(function) => {
                 let name = self.qualified(function.name.as_str().unwrap_or_default());
                 let start = attributes_start(&function.attributes, stmt.span.start);
-                self.named_unit(name, start, stmt.span.end, |this| {
+                let body = Some((function.body.span.start, function.body.span.end));
+                self.named_unit(name, start, stmt.span.end, body, |this| {
                     this.function_body(|this| walk_stmt(this, stmt))
                 })
             }
@@ -412,9 +413,15 @@ impl Walker<'_> {
         name: String,
         start: u32,
         end: u32,
+        body: Option<(u32, u32)>,
         walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
     ) -> ControlFlow<TooDeep> {
-        self.plan.found.units.push(Unit { name, start, end });
+        self.plan.found.units.push(Unit {
+            name,
+            start,
+            end,
+            body,
+        });
         let outer = (self.unit, self.named);
         self.unit = Some(self.plan.found.units.len() - 1);
         self.named = true;
@@ -430,6 +437,7 @@ impl Walker<'_> {
         kind: usize,
         start: u32,
         end: u32,
+        body: Option<(u32, u32)>,
         walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
     ) -> ControlFlow<TooDeep> {
         if self.named {
@@ -445,7 +453,7 @@ impl Walker<'_> {
         if kind == 2 {
             self.in_class(Some(name), walk)
         } else {
-            self.named_unit(name, start, end, |this| {
+            self.named_unit(name, start, end, body, |this| {
                 // 名前のある関数ではないので、中の無名のものも、これに含める
                 this.named = true;
                 walk(this)
@@ -471,10 +479,11 @@ impl Walker<'_> {
         member: &str,
         start: u32,
         end: u32,
+        body: Option<(u32, u32)>,
         walk: impl FnOnce(&mut Self) -> ControlFlow<TooDeep>,
     ) -> ControlFlow<TooDeep> {
         match self.classes.last().cloned().flatten() {
-            Some(class) => self.named_unit(format!("{class}::{member}"), start, end, walk),
+            Some(class) => self.named_unit(format!("{class}::{member}"), start, end, body, walk),
             None => walk(self),
         }
     }
@@ -614,16 +623,17 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             }
             ExprKind::Closure(closure) => {
                 let start = attributes_start(&closure.attributes, expr.span.start);
-                self.anonymous_unit(0, start, expr.span.end, |this| {
+                let body = Some((closure.body.span.start, closure.body.span.end));
+                self.anonymous_unit(0, start, expr.span.end, body, |this| {
                     this.function_body(|this| walk_expr(this, expr))
                 })
             }
             ExprKind::ArrowFunction(arrow) => {
                 let start = attributes_start(&arrow.attributes, expr.span.start);
-                self.anonymous_unit(1, start, expr.span.end, |this| walk_expr(this, expr))
+                self.anonymous_unit(1, start, expr.span.end, None, |this| walk_expr(this, expr))
             }
             ExprKind::AnonymousClass(_) => {
-                self.anonymous_unit(2, expr.span.start, expr.span.end, |this| {
+                self.anonymous_unit(2, expr.span.start, expr.span.end, None, |this| {
                     this.class_body(|this| walk_expr(this, expr))
                 })
             }
@@ -664,7 +674,8 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             ClassMemberKind::Method(method) => {
                 let name = method.name.as_str().unwrap_or_default();
                 let start = attributes_start(&method.attributes, member.span.start);
-                self.method_unit(name, start, member.span.end, |this| {
+                let body = method.body.map(|b| (b.span.start, b.span.end));
+                self.method_unit(name, start, member.span.end, body, |this| {
                     this.function_body(|this| walk_class_member(this, member))
                 })
             }
@@ -685,7 +696,8 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             EnumMemberKind::Method(method) => {
                 let name = method.name.as_str().unwrap_or_default();
                 let start = attributes_start(&method.attributes, member.span.start);
-                self.method_unit(name, start, member.span.end, |this| {
+                let body = method.body.map(|b| (b.span.start, b.span.end));
+                self.method_unit(name, start, member.span.end, body, |this| {
                     this.function_body(|this| walk_enum_member(this, member))
                 })
             }
@@ -695,7 +707,8 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
 
     fn visit_property_hook(&mut self, hook: &PropertyHook<'arena, 'src>) -> ControlFlow<TooDeep> {
         match &hook.body {
-            PropertyHookBody::Block(_) => {
+            PropertyHookBody::Block(block) => {
+                let body = Some((block.span.start, block.span.end));
                 let kind = match hook.kind {
                     PropertyHookKind::Get => "get",
                     PropertyHookKind::Set => "set",
@@ -703,7 +716,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                 };
                 let name = format!("${}::{kind}", self.property.as_deref().unwrap_or_default());
                 let start = attributes_start(&hook.attributes, hook.span.start);
-                self.method_unit(&name, start, hook.span.end, |this| {
+                self.method_unit(&name, start, hook.span.end, body, |this| {
                     this.function_body(|this| walk_property_hook(this, hook))
                 })
             }

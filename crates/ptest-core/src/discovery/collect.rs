@@ -34,6 +34,9 @@ pub struct Facts {
     pub lookalikes: Vec<LookalikeFact>,
     /// `Ptest` の名前空間に解決されるのに、ptest の属性のどれでもない属性。書いた順。
     pub unknown_ptest: Vec<UnknownPtestFact>,
+    /// `const` で宣言した定数と、`define()` の最初の引数に文字列をそのまま書いた定数の名前(名前空間なし)。
+    /// 書いた順。
+    pub constants: Vec<String>,
 }
 
 /// 宣言がどこにあるか。
@@ -334,6 +337,31 @@ fn has_uppercase_namespace(qualified_name: &str) -> bool {
     qualified_name
         .rsplit_once('\\')
         .is_some_and(|(namespace, _)| namespace.bytes().any(|b| b.is_ascii_uppercase()))
+}
+
+/// `define('名前', ...)` の呼び出しなら、その名前(名前空間なしの最後の部分)。
+fn defined_constant(call: &php_ast::ast::FunctionCallExpr<'_, '_>) -> Option<String> {
+    let callee = match &call.name.kind {
+        ExprKind::Identifier(name) => name.as_str().to_owned(),
+        ExprKind::Name(name) => name
+            .parts_slice()
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .to_owned(),
+        _ => return None,
+    };
+    if !callee.eq_ignore_ascii_case("define") {
+        return None;
+    }
+    let php_ast::ast::ArgKind::Value(value) = &call.args.first()?.kind else {
+        return None;
+    };
+    let ExprKind::String(text) = &value.kind else {
+        return None;
+    };
+    let text = text.to_str()?;
+    Some(text.rsplit('\\').next().unwrap_or(text).to_owned())
 }
 
 /// 集めた情報から、ファイルのテストを書いた順に並べる。
@@ -806,6 +834,7 @@ impl Collector<'_> {
                 for item in items.iter() {
                     if let Some(name) = item.name.as_str() {
                         self.declare(NameKind::Const, "定数", name, stmt.span.start, line);
+                        self.facts.constants.push(name.to_owned());
                     }
                 }
                 self.within(Target::Other("定数"), false, |this| walk_stmt(this, stmt))
@@ -838,6 +867,12 @@ impl Collector<'_> {
                 self.within(Target::Other("無名クラス"), false, |this| {
                     walk_expr(this, expr)
                 })
+            }
+            ExprKind::FunctionCall(call) => {
+                if let Some(name) = defined_constant(call) {
+                    self.facts.constants.push(name);
+                }
+                walk_expr(self, expr)
             }
             _ => walk_expr(self, expr),
         }

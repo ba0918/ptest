@@ -103,6 +103,8 @@ pub struct Instrumented {
     pub source: Vec<u8>,
     /// 通過記録を置いた行。昇順で重複なし。
     pub lines: Vec<u32>,
+    /// 版に入れる、関数ごとの範囲とハッシュ([`crate::affected`])。
+    pub shape: crate::affected::shape::Shape,
 }
 
 /// 計装できなかった理由。
@@ -281,9 +283,11 @@ fn instrument_walking(
     } = walk::analyze(source, syntax, switching).map_err(InstrumentError::Syntax)?;
     recorded.sort_unstable();
     recorded.dedup();
+    let shape = crate::affected::shape::shape(source, &parsable(source), &found.units, &recorded);
     let instrumented = Instrumented {
         source: apply(source, &mut insertions, keys),
         lines: recorded,
+        shape,
     };
     Ok((instrumented, found))
 }

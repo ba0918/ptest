@@ -60,6 +60,8 @@ pub struct RunPlan {
     /// テストのディレクトリの全ての PBT のテストの ID(パスと `--filter` で絞る前)。保存した seed のうち、
     /// 捨てるものを決めるのに使う。
     pub pbt_tests: Vec<String>,
+    /// 計装する実行の、今の内容(版と名前の索引)。計装しない実行では `None`。
+    pub current: Option<affected::version::Current>,
 }
 
 /// テストのディレクトリの全ての PBT のテストの ID。
@@ -118,15 +120,21 @@ pub fn plan_run(
             coverage: None,
             extension: None,
             pbt_tests,
+            current: None,
         }),
-        (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => Ok(RunPlan {
-            config,
-            files,
-            php,
-            coverage: Some(plan),
-            extension: Some(extension),
-            pbt_tests,
-        }),
+        (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => {
+            let current =
+                affected::version::current(root, &config, &discovery, &plan.sources, &php.version);
+            Ok(RunPlan {
+                config,
+                files,
+                php,
+                coverage: Some(plan),
+                extension: Some(extension),
+                pbt_tests,
+                current: Some(current),
+            })
+        }
         (checked, planned, extension) => {
             let mut problems = checked.err().unwrap_or_default();
             problems.extend(planned.and_then(Result::err).unwrap_or_default());

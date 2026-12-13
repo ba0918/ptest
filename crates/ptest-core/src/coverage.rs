@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::affected::version::SourceRecord;
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::collect::SyntaxCause;
@@ -37,6 +38,8 @@ pub struct CoveragePlan {
     /// PHP のコードの外に短い開始タグ `<?` があるので、計装しなかったファイル(出力に使う形のパス)。
     /// パスのバイト列の昇順。
     pub short_tag_files: Vec<PathBuf>,
+    /// 読んだ `sources` のファイル(計装しなかったものを含む)の、版に入れる形。パスのバイト列の昇順。
+    pub sources: Vec<SourceRecord>,
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -153,7 +156,7 @@ pub fn plan(
         .map(|content| match content {
             Read::Failed(content) => Step::Failed(content),
             // 開始タグが無ければ、ファイル全体が PHP のコードの外の文字で、実行可能な行が無い
-            Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip,
+            Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip(bytes),
             Read::Source(bytes) => match space.reserve(line_count(&bytes)) {
                 Ok(keys) => {
                     let first = numbers;
@@ -166,7 +169,7 @@ pub fn plan(
         .collect();
     let outcomes = on_threads(threads, steps.len(), |instrumenter, index| {
         match &steps[index] {
-            Step::Skip => Outcome::Skip,
+            Step::Skip(_) => Outcome::Skip,
             Step::Failed(content) => Outcome::Failed(content.clone()),
             Step::TooManyLines => Outcome::TooManyLines,
             Step::Instrument(bytes, keys, first) if mutating => {
@@ -195,6 +198,20 @@ pub fn plan(
         }
     })
     .map_err(thread_problems)?;
+    let mut sources = Vec::new();
+    for ((file, step), outcome) in files.iter().zip(&steps).zip(&outcomes) {
+        let path = file.path.clone();
+        match (step, outcome) {
+            (Step::Skip(bytes), _) => sources.push(SourceRecord::whole(path, bytes, false)),
+            (Step::Instrument(bytes, ..), Outcome::Instrumented(Ok((result, ..)))) => {
+                sources.push(SourceRecord::shaped(path, bytes, result.shape.clone()));
+            }
+            (Step::Instrument(bytes, ..), Outcome::Instrumented(Err(_))) => {
+                sources.push(SourceRecord::whole(path, bytes, true));
+            }
+            _ => {}
+        }
+    }
     drop(steps);
     let mut targets = Vec::new();
     let mut short_tag_files = Vec::new();
@@ -242,6 +259,7 @@ pub fn plan(
             tests: known_tests(discovery),
             took: started.elapsed(),
             short_tag_files,
+            sources,
         })
     } else {
         Err(problems)
@@ -329,8 +347,8 @@ enum Read {
 
 /// 読んだファイル1つを、どう扱うか(キーの範囲を予約した後)。
 enum Step {
-    /// 開始タグが無い。
-    Skip,
+    /// 開始タグが無い。読んだ内容。
+    Skip(Vec<u8>),
     Failed(FileContent),
     /// キーの範囲が足りない。
     TooManyLines,

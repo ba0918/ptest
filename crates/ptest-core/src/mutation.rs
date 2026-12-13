@@ -245,6 +245,8 @@ pub(crate) struct Unit {
     pub name: String,
     pub start: u32,
     pub end: u32,
+    /// 本体の範囲(波括弧を含む)。本体の無い関数(interface や abstract のメソッド)とアロー関数では `None`。
+    pub body: Option<(u32, u32)>,
 }
 
 /// 歩いた結果。
