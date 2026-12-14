@@ -1504,15 +1504,17 @@ static void ptest_state_end(zend_execute_data *execute_data, zend_long key)
 	ptest_states_count--;
 }
 
-/* Records `key` for the test that started the state `state` in the caller's frame (the current test without one). */
+/*
+ * Records `key` for the test that started the state `state` in the caller's frame. Without the state (the table was
+ * emptied since, perhaps while a generator was suspended in a later test) it records nothing: the test running now
+ * may not be the one that started the decision.
+ */
 static void ptest_hit_in(zend_execute_data *execute_data, zend_long state, zend_long key)
 {
 	zend_long *value = ptest_state_find(execute_data, state);
 
 	if (value) {
 		ptest_hit_for(key, (zend_long) ((zend_ulong) *value >> 1));
-	} else {
-		ptest_hit(key);
 	}
 }
 
@@ -1589,8 +1591,8 @@ static ZEND_METHOD(Ptest_Internal_Coverage, r)
 		Z_PARAM_LONG(key)
 	ZEND_PARSE_PARAMETERS_END();
 	state = ptest_state_find(execute_data, key);
+	/* Without the state (the table was emptied), nothing is recorded, as in ptest_hit_in(). */
 	if (!state) {
-		ptest_hit(ptest_next_key(key));
 		RETURN_NULL();
 	}
 	if (!(*state & 1)) {
@@ -1789,8 +1791,8 @@ static ZEND_METHOD(Ptest_Internal_Coverage, fe)
 		Z_PARAM_LONG(key)
 	ZEND_PARSE_PARAMETERS_END();
 	value = ptest_state_find(execute_data, state);
+	/* Without the state (the table was emptied), nothing is recorded, as in ptest_hit_in(). */
 	if (!value) {
-		ptest_hit(key);
 		return;
 	}
 	if (!(*value & 1)) {
