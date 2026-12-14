@@ -892,8 +892,8 @@ impl Walker<'_> {
         self.probe_text(last.span.end, ProbeText::Miss { comma }, miss, miss);
     }
 
-    /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`try` の初めに状態を置き、`catch` の初めで入った
-    /// ことを、`finally`(無ければ足す)で、どの `catch` にも入らなかったことを記録する。
+    /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`catch` ごとに、`try` の初めに状態を置き、`catch` の
+    /// 初めで入ったことを、`finally`(無ければ足す)で入らなかったことを記録する。
     fn catch_probes(
         &mut self,
         attempt: &php_ast::ast::TryCatchStmt<'_, '_>,
@@ -905,25 +905,39 @@ impl Walker<'_> {
         let Some(last) = attempt.catches.last() else {
             return;
         };
-        let none = self.probe(found.iter().map(|branch| branch * 2 + 1).collect());
-        for (index, catch) in attempt.catches.iter().enumerate() {
-            let mut sides = vec![found[index] * 2];
-            sides.extend(
-                found
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, _)| *other != index)
-                    .map(|(_, branch)| branch * 2 + 1),
+        // 入った記録と入らなかった記録。入らなかった記録の番号を、状態の番号にする
+        let states: Vec<(u32, u32)> = found
+            .iter()
+            .map(|&branch| {
+                let entered = self.probe_pair(branch, 0);
+                (entered, entered + 1)
+            })
+            .collect();
+        for (catch, &(entered, state)) in attempt.catches.iter().zip(&states) {
+            self.probe_text(
+                catch.body.span.start + 1,
+                ProbeText::Entered,
+                entered,
+                state,
             );
-            let probe = self.probe(sides);
-            self.probe_text(catch.body.span.start + 1, ProbeText::Entered, probe, none);
         }
-        self.probe_text(attempt.body.span.start + 1, ProbeText::Begin, none, none);
-        match attempt.finally {
-            Some(finally) => {
-                self.probe_text(finally.span.start + 1, ProbeText::FinallyHead, none, none)
+        for &(_, state) in &states {
+            self.probe_text(attempt.body.span.start + 1, ProbeText::Begin, state, state);
+        }
+        let at = match attempt.finally {
+            Some(finally) => finally.span.start + 1,
+            None => {
+                self.probe_text(last.body.span.end, ProbeText::Finally, 0, 0);
+                last.body.span.end
             }
-            None => self.probe_text(last.body.span.end, ProbeText::Finally, none, none),
+        };
+        for &(_, state) in &states {
+            self.probe_text(at, ProbeText::FinallyHead, state, state);
+        }
+        if attempt.finally.is_none() {
+            self.plan
+                .insertions
+                .push((at, Insertion::Close { terminate: false }));
         }
     }
 

@@ -545,7 +545,7 @@ pub(crate) enum ProbeText {
     End { terminate: bool },
     /// `finally` の初め: 状態が「まだ入っていない」なら記録を書く。
     FinallyHead,
-    /// `finally` の無い `try` に足す `finally`。
+    /// `finally` の無い `try` に足す `finally` の始まり(`catch` ごとの [`ProbeText::FinallyHead`] と `}` が続く)。
     Finally,
     /// `match` の最後に足す、どの腕にも一致しなかったときだけ比べられる腕(記録は、状態 `state` のテストの記録に
     /// する)。`comma` なら前に `,` を付ける。
@@ -656,7 +656,7 @@ fn probe_text(text: ProbeText, key: u32, state: u32) -> String {
             )
         }
         ProbeText::FinallyHead => format!("\\{class}::fa({state},{key});"),
-        ProbeText::Finally => format!("finally{{\\{class}::fa({state},{key});}}"),
+        ProbeText::Finally => "finally{".to_owned(),
         ProbeText::Miss { comma } => {
             format!(
                 "{}\\{class}::z({state},{key})=>null",
