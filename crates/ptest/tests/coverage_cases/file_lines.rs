@@ -91,7 +91,13 @@ fn affected_run_shows_no_file_line() {
 
     let affected = project.run(&["--affected"], &[]);
 
-    assert_eq!(affected.code, Some(0), "{}{}", affected.stdout, affected.stderr);
+    assert_eq!(
+        affected.code,
+        Some(0),
+        "{}{}",
+        affected.stdout,
+        affected.stderr
+    );
     assert!(file_lines(&affected).is_empty(), "{}", affected.stdout);
 }
 
