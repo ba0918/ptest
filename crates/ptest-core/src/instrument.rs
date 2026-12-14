@@ -549,6 +549,13 @@ pub(crate) enum ProbeText {
     FinallyHead,
     /// `finally` の無い `try` に足す `finally` の始まり(`catch` ごとの [`ProbeText::FinallyHead`] と `}` が続く)。
     Finally,
+    /// `yield` を含む `if` の条件か `switch` の値の前: 状態(番号 `probe` の記録)を、今のテストのものとして始める。
+    Start,
+    /// `yield` を含む文の条件の側が決まった後(本体の初めか、文の後ろ): 状態があれば、真なら記録 `probe`、偽なら
+    /// その次を、状態を始めたテストの記録として書き、状態を消す。`terminate` なら、前の文が `;` で終わっていない。
+    Decided { truthy: bool, terminate: bool },
+    /// `yield` を含む `do`-`while` の前: 前に条件の途中で例外になって残ったかもしれない状態を、記録せずに消す。
+    Forget,
     /// `match` の最後に足す、どの腕にも一致しなかったときだけ比べられる腕(記録は、状態 `state` のテストの記録に
     /// する)。`comma` なら前に `,` を付ける。
     Miss { comma: bool },
@@ -572,10 +579,13 @@ pub(crate) enum WrapKind {
     Start,
     /// 次の `case` の値か腕の条件: 前のものが一致しなかった記録 K を、状態のテストの記録として書いてから評価する。
     Compared,
-    /// `yield` を含む条件(短い三項演算子の条件を除く): 評価する前のテストの番号を状態 K として拡張に持たせ、値の
-    /// 真偽で K か K+1 を状態のテストの記録として書き、真偽を返す(php が真偽にするのは1回)。
+    /// `yield` を含む文の条件(`if` を除く): 評価する前のテストの番号を状態として拡張に持たせてから評価する。側は
+    /// 文の中の [`ProbeText::Decided`] が記録する。
+    SuspendingCondition,
+    /// `yield` を含む `&&`、`||`、`and`、`or` の左側と、三項演算子の条件: 評価する前のテストの番号を状態 K として
+    /// 拡張に持たせ、値の真偽で K か K+1 を状態のテストの記録として書き、真偽を返す(php が真偽にするのは1回)。
     SuspendingTruth,
-    /// `yield` を含む `switch` か `match` の値: 評価する前のテストの番号を、状態として拡張に持たせてから評価する。
+    /// `yield` を含む `match` の値: 評価する前のテストの番号を、状態として拡張に持たせてから評価する。
     SuspendingStart,
     /// 左側か条件に `yield` を含む `??`、`?:`、`??=` の式全体: 評価する前のテストの番号を状態 K として拡張に持たせ、
     /// 値が決まった後で、右側を評価しなかったなら K を書く。右側は [`WrapKind::AssignInner`] で包む。
@@ -668,6 +678,13 @@ fn probe_text(text: ProbeText, key: u32, state: u32) -> String {
         }
         ProbeText::FinallyHead => format!("\\{class}::fa({state},{key});"),
         ProbeText::Finally => "finally{".to_owned(),
+        ProbeText::Start => format!("\\{class}::s({key});"),
+        ProbeText::Decided { truthy, terminate } => format!(
+            "{}\\{class}::v({key},{truthy});",
+            if terminate { ";" } else { "" }
+        ),
+        // 記録のキー -1 は何も記録しない
+        ProbeText::Forget => format!("\\{class}::h({key},-1,true);"),
         ProbeText::Miss { comma } => {
             format!(
                 "{}\\{class}::z({state},{key})=>null",
@@ -693,6 +710,7 @@ fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
         // フレームを写して持つ)。どの呼び出しも、値の評価の前か後で終わる
         // テストの番号は、s() が呼ばれたとき(値の評価の前)のもの。足す値はどれも generator のフレームの場所を取るので、
         // 少なくする
+        WrapKind::SuspendingCondition => format!("\\{class}::s({key})??("),
         WrapKind::SuspendingTruth => format!("((\\{class}::s({key})??("),
         WrapKind::SuspendingStart => format!("(\\{class}::s({state})??("),
         // 配列の初めの要素を評価してから配列を作るので、値の評価の間に途中のものは無い
@@ -710,7 +728,8 @@ fn wrap_close(kind: WrapKind, key: u32) -> Cow<'static, str> {
         | WrapKind::AssignInner
         | WrapKind::Arm
         | WrapKind::Start
-        | WrapKind::Compared => Cow::Borrowed(")"),
+        | WrapKind::Compared
+        | WrapKind::SuspendingCondition => Cow::Borrowed(")"),
         WrapKind::SuspendingTruth => Cow::Owned(format!(
             "))?\\{class}::v({key},true):\\{class}::v({key},false))"
         )),

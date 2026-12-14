@@ -1647,9 +1647,9 @@ ZEND_END_ARG_INFO()
  * The start of a decision that later records find by `state` (the subject of a switch or match, the left side of ??=):
  * the caller passes the test number it read before evaluating `value`. Returns `value`.
  *
- * Where the value may suspend the generator, it is called alone before the value, as `s(S) ?? VALUE`: php would keep a
- * call left pending in the suspended generator, and every value a form adds is a slot in the generator's frame. The
- * test number is then the current one (without `epoch`).
+ * Where the value may suspend the generator, it is called alone before the value, as a statement or as `s(S) ?? VALUE`:
+ * php would keep a call left pending in the suspended generator, and every value a form adds is a slot in the
+ * generator's frame. The test number is then the current one (without `epoch`).
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, s)
 {
@@ -1680,7 +1680,7 @@ ZEND_END_ARG_INFO()
 /*
  * A side of a switch or match that s() started as `state`: records `key` for the test that started it, and forgets the
  * state when `finish` (the case or arm was chosen). A case head calls it as a statement; in an expression, the value
- * follows `h(S, K) ?? `.
+ * follows `h(S, K) ?? `. A `key` of -1 records nothing: `h(S, -1, true)` only forgets the state.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, h)
 {
@@ -1707,8 +1707,10 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_v, 0, 2, _IS_BOOL, 0)
 ZEND_END_ARG_INFO()
 
 /*
- * A condition that may suspend the generator, written `(s(K) ?? COND) ? v(K, true) : v(K, false)`: records `state`
- * when `truthy`, `state + 1` otherwise, for the test that started it, forgets the state, and returns `truthy`. Without
+ * The side of a condition that may suspend the generator, once known: in an expression, written
+ * `(s(K) ?? COND) ? v(K, true) : v(K, false)`; for the condition of a statement, a statement at the start of the body
+ * that runs when it is true and one where execution goes when it is false. Records `state` when `truthy`, `state + 1`
+ * otherwise, for the test that started it, forgets the state, and returns `truthy`. Without
  * the state (the table was emptied while the generator was suspended) it records nothing, as q() does: the test that
  * resumed it must not get the side.
  */

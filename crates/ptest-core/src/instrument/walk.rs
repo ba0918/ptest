@@ -209,11 +209,23 @@ impl Walker<'_> {
 
     /// 式 `expr` を、状態の番号が `state` の分岐の記録 `probe` の呼び出しで包む。
     fn wrap_expr_in(&mut self, expr: &Expr<'_, '_>, kind: WrapKind, probe: u32, state: u32) {
-        let length = expr.span.end - expr.span.start;
+        self.wrap_range(expr.span.start, expr.span.end, kind, probe, state);
+    }
+
+    /// 文の条件 `condition` を包む。包みの終わりは、条件の後ろの空白とコメントの後ろに置く。php は、引数の無い
+    /// `yield` の行を次の字句の行にするので、それを変えない(条件を真偽にする警告の行が変わらない)。
+    fn wrap_condition(&mut self, condition: &Expr<'_, '_>, kind: WrapKind, probe: u32, state: u32) {
+        let end = self.next_token(condition.span.end);
+        self.wrap_range(condition.span.start, end, kind, probe, state);
+    }
+
+    /// 位置 `start` から `end` までを、状態の番号が `state` の分岐の記録 `probe` の呼び出しで包む。
+    fn wrap_range(&mut self, start: u32, end: u32, kind: WrapKind, probe: u32, state: u32) {
+        let length = end - start;
         let seq = self.wraps;
         self.wraps += 1;
         self.plan.insertions.push((
-            expr.span.start,
+            start,
             Insertion::WrapOpen {
                 kind,
                 probe,
@@ -223,7 +235,7 @@ impl Walker<'_> {
             },
         ));
         self.plan.insertions.push((
-            expr.span.end,
+            end,
             Insertion::WrapClose {
                 kind,
                 probe,
@@ -246,6 +258,43 @@ impl Walker<'_> {
         }
     }
 
+    /// 文の条件(`if`、`elseif`、`while`、`for` の最後の式、`do`-`while`)`condition` の分岐 `branch` を包む。値が真なら
+    /// 側 0 に進む。条件が `yield` を含むなら、条件を真偽にするのは php の文のまま(NAN の警告の行が変わらない)にし、
+    /// 状態を `start`(`None` なら条件の初めの [`WrapKind::SuspendingCondition`])で始め、側はその後の文で記録する。
+    /// そのときの記録の番号を返す。
+    fn condition(
+        &mut self,
+        branch: Option<u32>,
+        condition: &Expr<'_, '_>,
+        start: Option<u32>,
+    ) -> Option<u32> {
+        let branch = branch?;
+        let probe = self.probe_pair(branch, 0);
+        if !self.suspends(condition) {
+            self.wrap_expr(condition, WrapKind::Truth, probe);
+            return None;
+        }
+        match start {
+            Some(at) => self.probe_text(at, ProbeText::Start, probe, probe),
+            None => self.wrap_condition(condition, WrapKind::SuspendingCondition, probe, probe),
+        }
+        Some(probe)
+    }
+
+    /// [`Walker::condition`] が状態を始めた条件の記録 `probe` の、偽の側を、文 `stmt` の後ろに記録する。
+    fn decided_after(&mut self, stmt: &Stmt<'_, '_>, probe: u32) {
+        let terminate = self.unterminated(stmt);
+        self.probe_text(
+            stmt.span.end,
+            ProbeText::Decided {
+                truthy: false,
+                terminate,
+            },
+            probe,
+            probe,
+        );
+    }
+
     /// 左側か条件の値で記録を決め、その値を返す式 `expr`(`??`、`?:`、`??=`)の分岐 `branch` を、評価の途中で
     /// 中断しても ptest の呼び出しを途中のまま残さない形で包む。`right` は、左側が null か偽のときに評価する右側。
     fn suspending_value(&mut self, branch: u32, expr: &Expr<'_, '_>, right: &Expr<'_, '_>) {
@@ -263,7 +312,7 @@ impl Walker<'_> {
         yields.get(first).is_some_and(|&at| at < expr.span.end) && contains_yield(expr)
     }
 
-    /// `switch` か `match` の値 `subject` を包む呼び出しの種類。
+    /// `match` の値 `subject` を包む呼び出しの種類。
     fn start_kind(&mut self, subject: &Expr<'_, '_>) -> WrapKind {
         if self.suspends(subject) {
             WrapKind::SuspendingStart
@@ -315,17 +364,47 @@ impl Walker<'_> {
     }
 
     /// 文 `stmt` の前後に分岐の記録の文を埋め込むので、波括弧の無い本体なら波括弧で囲む必要があるか。
-    fn surrounds(&self, stmt: &Stmt<'_, '_>) -> bool {
-        self.embed && self.counts_branches() && matches!(stmt.kind, StmtKind::Foreach(_))
+    fn surrounds(&mut self, stmt: &Stmt<'_, '_>) -> bool {
+        if !(self.embed && self.counts_branches()) {
+            return false;
+        }
+        match &stmt.kind {
+            StmtKind::Foreach(_) => true,
+            StmtKind::If(branches) => {
+                self.suspends(&branches.condition)
+                    || branches
+                        .elseif_branches
+                        .iter()
+                        .any(|elseif| self.suspends(&elseif.condition))
+            }
+            StmtKind::While(looped) => self.suspends(&looped.condition),
+            StmtKind::Switch(switch) => {
+                !switch.body.cases.is_empty() && self.suspends(&switch.expr)
+            }
+            StmtKind::DoWhile(looped) => self.suspends(&looped.condition),
+            StmtKind::For(looped) => looped
+                .condition
+                .last()
+                .is_some_and(|last| self.suspends(last)),
+            _ => false,
+        }
     }
 
     /// 位置 `from` の後ろの、空白とコメントを飛ばした最初の `:` か `;` の次の位置(`case` の本体の始まり)。
     fn after_case_colon(&self, from: u32) -> Option<u32> {
+        let at = self.next_token(from) as usize;
+        match self.text.as_bytes().get(at) {
+            Some(b':' | b';') => u32::try_from(at + 1).ok(),
+            _ => None,
+        }
+    }
+
+    /// 位置 `from` の後ろの、空白とコメントを飛ばした位置。
+    fn next_token(&self, from: u32) -> u32 {
         let bytes = self.text.as_bytes();
         let mut at = from as usize;
         while at < bytes.len() {
             match bytes[at] {
-                b':' | b';' => return u32::try_from(at + 1).ok(),
                 b if b.is_ascii_whitespace() => at += 1,
                 b'#' => at = line_end(bytes, at),
                 b'/' if bytes.get(at + 1) == Some(&b'/') => at = line_end(bytes, at),
@@ -334,10 +413,10 @@ impl Walker<'_> {
                         .find("*/")
                         .map_or(bytes.len(), |end| at + 2 + end + 2);
                 }
-                _ => return None,
+                _ => break,
             }
         }
-        None
+        u32::try_from(at).unwrap_or(from)
     }
 
     /// 通過記録を置ける文か。宣言だけの文と、`<?=` で始まる echo(前がコードの外の文字なので置けない)は
@@ -425,34 +504,55 @@ impl Walker<'_> {
 
     fn children(&mut self, stmt: &Stmt<'_, '_>) -> ControlFlow<TooDeep> {
         match &stmt.kind {
+            // `yield` を含む条件は、状態を条件の前で始め、真の側は本体の初めで、偽の側は次の `elseif` の条件の前、
+            // `else` の本体の初め、それも無ければ文の後ろで記録する(真の側の記録が状態を消すので、本体から
+            // 続けて文の後ろに来ても、偽の側は記録されない)
             StmtKind::If(branches) => {
                 let branch = self.branch(BranchKind::If, branches.condition.span.start);
-                self.truth(branch, &branches.condition, 0);
+                let mut pending =
+                    self.condition(branch, &branches.condition, Some(stmt.span.start));
                 self.visit_expr(&branches.condition)?;
-                self.body(branches.then_branch)?;
+                self.body_with_head(branches.then_branch, pending.map(decided(true)))?;
                 for elseif in branches.elseif_branches.iter() {
                     let branch = self.branch(BranchKind::ElseIf, elseif.condition.span.start);
-                    self.truth(branch, &elseif.condition, 0);
+                    if let Some(previous) = pending {
+                        // 前の条件が偽だった記録を、この条件を評価する前に書く
+                        self.wrap_condition(
+                            &elseif.condition,
+                            WrapKind::Arm,
+                            previous + 1,
+                            previous,
+                        );
+                    }
+                    pending = self.condition(branch, &elseif.condition, None);
                     self.visit_expr(&elseif.condition)?;
-                    self.body(&elseif.body)?;
+                    self.body_with_head(&elseif.body, pending.map(decided(true)))?;
                 }
-                if let Some(otherwise) = branches.else_branch {
-                    self.body(otherwise)?;
+                match (branches.else_branch, pending) {
+                    (Some(otherwise), _) => {
+                        self.body_with_head(otherwise, pending.map(decided(false)))?
+                    }
+                    (None, Some(probe)) => self.decided_after(stmt, probe),
+                    (None, None) => {}
                 }
                 ControlFlow::Continue(())
             }
             StmtKind::While(looped) => {
                 let branch = self.branch(BranchKind::While, looped.condition.span.start);
-                self.truth(branch, &looped.condition, 0);
+                let decision = self.condition(branch, &looped.condition, None);
                 self.visit_expr(&looped.condition)?;
-                self.body(looped.body)
+                self.body_with_head(looped.body, decision.map(decided(true)))?;
+                if let Some(probe) = decision {
+                    self.decided_after(stmt, probe);
+                }
+                ControlFlow::Continue(())
             }
             StmtKind::For(looped) => {
                 // 条件が複数あれば、php は最後の式でループを続けるか決める
-                if let Some(last) = looped.condition.last() {
+                let decision = looped.condition.last().and_then(|last| {
                     let branch = self.branch(BranchKind::For, last.span.start);
-                    self.truth(branch, last, 0);
-                }
+                    self.condition(branch, last, None)
+                });
                 for expr in looped
                     .init
                     .iter()
@@ -461,7 +561,11 @@ impl Walker<'_> {
                 {
                     self.visit_expr(expr)?;
                 }
-                self.body(looped.body)
+                self.body_with_head(looped.body, decision.map(decided(true)))?;
+                if let Some(probe) = decision {
+                    self.decided_after(stmt, probe);
+                }
+                ControlFlow::Continue(())
             }
             StmtKind::Foreach(looped) => {
                 let branch = self.branch(BranchKind::Foreach, looped.expr.span.start);
@@ -485,11 +589,19 @@ impl Walker<'_> {
                 }
                 ControlFlow::Continue(())
             }
+            // 真の側は、次の回の本体の初めで記録する。初めの回の前に、前に条件の途中で例外になって残った状態を消す
             StmtKind::DoWhile(looped) => {
                 let branch = self.branch(BranchKind::Do, looped.condition.span.start);
-                self.truth(branch, &looped.condition, 0);
-                self.body(looped.body)?;
-                self.visit_expr(&looped.condition)
+                let decision = self.condition(branch, &looped.condition, None);
+                if let Some(probe) = decision {
+                    self.probe_text(stmt.span.start, ProbeText::Forget, probe, probe);
+                }
+                self.body_with_head(looped.body, decision.map(decided(true)))?;
+                self.visit_expr(&looped.condition)?;
+                if let Some(probe) = decision {
+                    self.decided_after(stmt, probe);
+                }
+                ControlFlow::Continue(())
             }
             StmtKind::Declare(declare) => {
                 for (name, expr) in declare.directives.iter() {
@@ -512,7 +624,7 @@ impl Walker<'_> {
                     };
                     found.push(self.branch(kind, case.span.start));
                 }
-                self.switch_probes(&switch.expr, cases, &found);
+                self.switch_probes(stmt.span.start, &switch.expr, cases, &found);
                 for case in cases.iter() {
                     if let Some(value) = &case.value {
                         self.visit_expr(value)?;
@@ -827,9 +939,11 @@ impl Walker<'_> {
 
     /// `switch` の分岐の記録。`found` は `case` と `default` ごとの分岐の番号。`case` の本体の初めに一致した記録を
     /// 置き、前の本体から続けて入ったときは `goto` で飛ばす。次の `case` の値の前に、一致しなかった記録を置く。
-    /// `default` が無ければ、どれにも一致しなかったことを記録する `default` を初めに足す。
+    /// `default` が無ければ、どれにも一致しなかったことを記録する `default` を初めに足す。`at` は `switch` の文の
+    /// 初め。
     fn switch_probes(
         &mut self,
+        at: u32,
         subject: &Expr<'_, '_>,
         cases: &[php_ast::ast::SwitchCase<'_, '_>],
         found: &[Option<u32>],
@@ -870,10 +984,14 @@ impl Walker<'_> {
                 self.wrap_expr_in(value, WrapKind::Compared, probe, none);
             }
         }
-        // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
+        // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)。値が中断
+        // することがあれば、状態は `switch` の前の文で始める
         let state = none;
-        let start = self.start_kind(subject);
-        self.wrap_expr_in(subject, start, state, state);
+        if self.suspends(subject) {
+            self.probe_text(at, ProbeText::Start, state, state);
+        } else {
+            self.wrap_expr_in(subject, WrapKind::Start, state, state);
+        }
         for (index, case) in cases.iter().enumerate() {
             let Some(probe) = heads[index] else {
                 continue;
@@ -1234,6 +1352,17 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
 /// 式 `expr` が定数式になれず、php が実行のときに評価するか。定数式に書けない式(変数、呼び出し、代入など)を
 /// 含めば真。分からない式は定数式として扱う(分岐を数えないだけで、実行は変えない)。クロージャとアロー関数の
 /// 中は見ない。
+/// 状態を始めた条件の記録 `probe` の、側 `truthy` を記録する、本体の初めの文。
+fn decided(truthy: bool) -> impl Fn(u32) -> (ProbeText, u32, u32) {
+    move |probe| {
+        let text = ProbeText::Decided {
+            truthy,
+            terminate: false,
+        };
+        (text, probe, probe)
+    }
+}
+
 fn evaluated_at_run_time(expr: &Expr<'_, '_>) -> bool {
     struct Finder(bool);
     impl<'arena, 'src> Visitor<'arena, 'src> for Finder {

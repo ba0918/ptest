@@ -311,6 +311,34 @@ fn nan_condition_warns_once_with_and_without_coverage() {
 }
 
 #[test]
+fn nan_sent_into_a_condition_split_over_lines_warns_on_the_same_line_with_and_without_coverage() {
+    // 条件の yield に NAN を送り、警告の行を失敗の説明に出す
+    let project = Project::new()
+        .file(
+            "src/nan.php",
+            "<?php\n\
+             function in_if() {\n    if (\n        yield\n    ) {\n        return 1;\n    }\n}\n\
+             function in_elseif() {\n    if (false) {\n    } elseif (\n        yield\n    ) {\n        return 1;\n    }\n}\n\
+             function in_while() {\n    while (\n        yield\n    ) {\n        return 1;\n    }\n}\n\
+             function in_for() {\n    for (;\n        yield\n    ;) {\n        return 1;\n    }\n}\n\
+             function in_do() {\n    do {\n    } while (\n        yield\n    );\n}\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/nan.php';\n\
+             #[Test] function shows(): void {\n\
+                 $lines = [];\n\
+                 set_error_handler(function (int $no, string $message, string $file, int $line) use (&$lines): bool { $lines[] = $line; return true; });\n\
+                 foreach (['in_if', 'in_elseif', 'in_while', 'in_for', 'in_do'] as $f) { $g = $f(); $g->current(); $g->send(NAN); }\n\
+                 restore_error_handler();\n\
+                 assert_eq([], $lines);\n\
+             }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn defined_variables_are_the_same_with_and_without_coverage() {
     let project = Project::new()
         .file(
