@@ -1298,8 +1298,8 @@ static zval *ptest_epoch_slot;
 #define PTEST_LATE_MAX 16384
 #define PTEST_LATE_BITS 15
 #define PTEST_LATE_SLOTS ((size_t) 1 << PTEST_LATE_BITS)
-/* The sides late() returns at most at once: its string stays within 16 KiB. */
-#define PTEST_LATE_PIECE 1365
+/* The sides late() returns at most at once: its string stays within 4 KiB. */
+#define PTEST_LATE_PIECE 341
 
 typedef struct {
 	/* The test number; 0 for an empty slot (a decision started outside the tests belongs to no test). */

@@ -339,8 +339,8 @@ const MAX_HITS_PIECE: usize = 65536;
 /// 後で決まった分岐の側1つの大きさ: テストの番号(8バイト)とキー(4バイト)。リトルエンディアン。
 pub const LATE_SIZE: usize = 12;
 
-/// 後で決まった分岐の側のかたまりの長さの上限(拡張は 16 KiB までずつ渡す)。
-const MAX_LATE_PIECE: usize = 16384;
+/// 後で決まった分岐の側のかたまりの長さの上限(拡張は 4 KiB までずつ渡す)。
+const MAX_LATE_PIECE: usize = 4096;
 
 /// 内容の長さの上限。これより長いものは、やり取りが崩れたものとして扱う(読み込みを待ち続けないように)。
 const MAX_BODY: usize = 256 * 1024 * 1024;
