@@ -10,7 +10,7 @@ ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <
 
 [テストの発見と絞り込み](test-run.md)の規則を使い、`Draw` を受け取るテストだけを選ぶ。`#[Skip]` は実行しない。`#[Isolated]`、前準備、検証、片付けは PBT と同じ。`#[Runs]` と `pbt_runs` の代わりに時間で区切る。
 `--workers` は同時に使う php ワーカーの上限で、指定がなければ[設定](config.md#設定の項目)に従う。
-`sources` を[通過記録だけの計装](coverage.md)の対象とし、[ptest の拡張](extension.md)を必要とする。使えない場合は実行前のエラーにする。
+`sources` を通過記録だけの計装([カバレッジ](coverage.md)の計装と違い、分岐の記録を埋め込まない)の対象とし、[ptest の拡張](extension.md)を必要とする。使えない場合は実行前のエラーにする。
 
 ## 時間の配分
 
