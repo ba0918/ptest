@@ -25,7 +25,11 @@ final class TestFunction
      */
     public static bool $executed = false;
 
-    /** `--coverage` の実行で、最後にテストに付けた番号(分岐の判定を始めたテストを、拡張が見分けるため)。 */
+    /**
+     * `--coverage` の実行で、最後にテストに付けた番号(分岐の判定を始めたテストを、拡張と本体が見分けるため)。
+     * 上位の32ビットをプロセスの ID にして、同じワーカーの番号で動く別のプロセス(`#[Isolated]` のテストの
+     * プロセス、作り直したワーカー)の番号と重ならないようにする。
+     */
     private static int $epoch = 0;
 
     /** 送った結果が全て成功なら true、失敗があれば false、まだ送っていなければ null。 */
@@ -596,6 +600,9 @@ final class TestFunction
     {
         if (Worker::$coverage) {
             Hits::clear();
+            if (self::$epoch === 0) {
+                self::$epoch = (int) getmypid() << 32;
+            }
             Coverage::$t = ++self::$epoch;
         }
         if (self::$operators) {

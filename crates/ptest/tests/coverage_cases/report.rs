@@ -304,6 +304,37 @@ fn side_decided_after_a_later_test_resumed_the_generator_belongs_to_the_starting
 }
 
 #[test]
+fn side_decided_after_an_isolated_test_ran_between_belongs_to_the_starting_test_of_the_worker() {
+    let project = Project::new()
+        .file(
+            "src/paused.php",
+            "<?php\nfunction paused()\n{\n    if (yield) {\n        yield 'T';\n    }\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/paused.php';\n\
+             final class Holder { public static ?\\Generator $g = null; }\n\
+             #[Test] function a_starts(): void { Holder::$g = \\paused(); Holder::$g->current(); assert_true(true); }\n\
+             #[Test, Isolated] function b_alone(): void { assert_true(true); }\n\
+             #[Test] function c_resumes(): void { Holder::$g?->send(true); assert_true(true); }\n",
+        );
+    project
+        .run(&["--coverage", "--workers", "1"], &[])
+        .assert_passed(3);
+
+    let run = report(&project, &["src/paused.php"]);
+
+    let branches = of_type(&run, "branch");
+    assert_eq!(branches.len(), 1, "{}", run.stdout);
+    assert_eq!(
+        branches[0]["tests"],
+        serde_json::json!(["T\\A\\a_starts"]),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn memory_that_ptest_uses_to_send_many_sides_decided_after_a_later_test_does_not_grow_with_their_number()
  {
     // 2000 個の関数が、それぞれの `if (yield)` で止まり、次のテストで再開される
