@@ -1294,9 +1294,6 @@ static bool ptest_late_ready;
 /* The state of the loops and try statements in progress, by the frame and the key of the state. */
 static HashTable ptest_states;
 static bool ptest_states_ready;
-/* The ??= whose right side ran, by key: how many are waiting for q(). */
-static HashTable ptest_assigned;
-static bool ptest_assigned_ready;
 /*
  * Above these, the tables are emptied: entries left by statements that never finished (an exception thrown out of a
  * loop) must not grow memory with the number of decisions. Emptying can only lose sides, never invent them.
@@ -1480,59 +1477,64 @@ static ZEND_METHOD(Ptest_Internal_Coverage, c)
 	RETURN_COPY(value);
 }
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_r, 0, 2, IS_MIXED, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_r, 0, 1, IS_NULL, 0)
 	ZEND_ARG_TYPE_INFO(0, key, IS_LONG, 0)
-	ZEND_ARG_TYPE_INFO(0, value, IS_MIXED, 0)
 ZEND_END_ARG_INFO()
 
-/* The right side of ??=, which php evaluates only when the left side is null: tells q() so. */
+/*
+ * The start of the right side of ??=, which php evaluates only when the left side is null: records `key + 1` for the
+ * test that started the ??= (s() in the arguments of q()) before the right side runs, so that the side stays when the
+ * right side throws, and tells q() so. The right side follows `r(K) ?? `.
+ */
 static ZEND_METHOD(Ptest_Internal_Coverage, r)
 {
 	zend_long key;
-	zval *value;
-	zval *count;
-	HashTable *assigned;
+	zval *state;
 
-	ZEND_PARSE_PARAMETERS_START(2, 2)
+	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_LONG(key)
-		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	assigned = ptest_table(&ptest_assigned, &ptest_assigned_ready);
-	count = zend_hash_index_find(assigned, (zend_ulong) key);
-	if (count) {
-		Z_LVAL_P(count)++;
-	} else if (zend_hash_num_elements(assigned) < PTEST_STATES_MAX) {
-		zval one;
-
-		ZVAL_LONG(&one, 1);
-		zend_hash_index_add_new(assigned, (zend_ulong) key, &one);
+	state = ptest_state_find(execute_data, key);
+	if (!state) {
+		ptest_hit(key + 1);
+		RETURN_NULL();
 	}
-	RETURN_COPY_DEREF(value);
+	if (!(Z_LVAL_P(state) & 1)) {
+		ptest_hit_for(key + 1, (zend_long) ((zend_ulong) Z_LVAL_P(state) >> 1));
+		Z_LVAL_P(state) |= 1;
+	}
+	RETURN_NULL();
 }
 
-/* The whole ??=: records `key + 1` when its right side ran (r()), `key` when it did not, and returns the value. */
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_q, 0, 3, IS_MIXED, 0)
+	ZEND_ARG_TYPE_INFO(0, key, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, started, IS_NULL, 0)
+	ZEND_ARG_TYPE_INFO(0, value, IS_MIXED, 0)
+ZEND_END_ARG_INFO()
+
+/*
+ * The whole ??=, called as q(K, s(K, $t), ...): records `key` for the test that started it when its right side did not
+ * run (no r()), forgets the state, and returns the value. Without the state (the table was emptied) it records nothing.
+ */
 static ZEND_METHOD(Ptest_Internal_Coverage, q)
 {
 	zend_long key;
-	zend_long epoch;
+	zval *started;
 	zval *value;
-	zval *count = NULL;
+	zval *state;
 
 	ZEND_PARSE_PARAMETERS_START(3, 3)
 		Z_PARAM_LONG(key)
-		Z_PARAM_LONG(epoch)
+		Z_PARAM_ZVAL(started)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	if (ptest_assigned_ready) {
-		count = zend_hash_index_find(&ptest_assigned, (zend_ulong) key);
-	}
-	if (count) {
-		if (--Z_LVAL_P(count) == 0) {
-			zend_hash_index_del(&ptest_assigned, (zend_ulong) key);
+	(void) started;
+	state = ptest_state_find(execute_data, key);
+	if (state) {
+		if (!(Z_LVAL_P(state) & 1)) {
+			ptest_hit_for(key, (zend_long) ((zend_ulong) Z_LVAL_P(state) >> 1));
 		}
-		ptest_hit_for(key + 1, epoch);
-	} else {
-		ptest_hit_for(key, epoch);
+		ptest_state_end(execute_data, key);
 	}
 	RETURN_COPY_DEREF(value);
 }
@@ -1734,10 +1736,6 @@ static void ptest_branches_shutdown(void)
 		zend_hash_destroy(&ptest_states);
 		ptest_states_ready = false;
 	}
-	if (ptest_assigned_ready) {
-		zend_hash_destroy(&ptest_assigned);
-		ptest_assigned_ready = false;
-	}
 	ptest_hits_slot = NULL;
 	ptest_epoch_slot = NULL;
 }
@@ -1754,7 +1752,7 @@ static const zend_function_entry ptest_coverage_methods[] = {
 	ZEND_ME(Ptest_Internal_Coverage, m, arginfo_ptest_m, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, mutant, arginfo_ptest_mutant, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, operators, arginfo_ptest_operators, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
-	ZEND_ME(Ptest_Internal_Coverage, q, arginfo_ptest_b, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, q, arginfo_ptest_q, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, r, arginfo_ptest_r, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, s, arginfo_ptest_s, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, record, arginfo_ptest_record, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

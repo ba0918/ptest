@@ -559,9 +559,10 @@ pub(crate) enum WrapKind {
     Truth,
     /// `??` の左側: null でなければ K、null なら K+1。左側は isset の文脈のまま評価させる。
     Coalesce,
-    /// `??=` の式全体: 右側を評価したなら K+1、しなかったなら K。
+    /// `??=` の式全体: 評価する前のテストの番号を状態として拡張に持たせ、右側を評価しなかったなら K を書く。
     AssignOuter,
-    /// `??=` の右側: 評価したことを `AssignOuter` に伝える。
+    /// `??=` の右側: 評価する前に K+1 を書き、評価したことを `AssignOuter` に伝える(右側が例外で終わっても、左側が
+    /// null だったことは残る)。
     AssignInner,
     /// `match` の腕の結果: 記録 K を、`match` の値を評価したときの状態のテストの記録として書いてから評価する。
     Arm,
@@ -672,8 +673,8 @@ fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
     match kind {
         WrapKind::Truth => format!("\\{class}::b({key},{epoch},"),
         WrapKind::Coalesce => format!("\\{class}::c({key},{epoch},("),
-        WrapKind::AssignOuter => format!("\\{class}::q({key},{epoch},"),
-        WrapKind::AssignInner => format!("\\{class}::r({key},"),
+        WrapKind::AssignOuter => format!("\\{class}::q({key},\\{class}::s({key},{epoch}),"),
+        WrapKind::AssignInner => format!("\\{class}::r({key})??("),
         WrapKind::Arm => format!("\\{class}::h({state},{key},true)??("),
         WrapKind::Start => format!("\\{class}::s({state},{epoch},"),
         WrapKind::Compared => format!("\\{class}::h({state},{key})??("),
