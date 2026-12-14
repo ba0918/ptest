@@ -1291,14 +1291,10 @@ static zval *ptest_epoch_slot;
 /* Late sides: (test number, key) pairs, each once. */
 static HashTable ptest_late;
 static bool ptest_late_ready;
-/* The state of the loops and try statements in progress, by the frame and the key of the state. */
-static HashTable ptest_states;
-static bool ptest_states_ready;
 /*
- * Above these, the tables are emptied: entries left by statements that never finished (an exception thrown out of a
- * loop) must not grow memory with the number of decisions. Emptying can only lose sides, never invent them.
+ * Above this, the late sides are not kept: they must not grow memory with the number of decisions. Dropping can only
+ * lose sides, never invent them.
  */
-#define PTEST_STATES_MAX 4096
 #define PTEST_LATE_MAX 65536
 
 static HashTable *ptest_table(HashTable *table, bool *ready)
@@ -1368,61 +1364,128 @@ static void ptest_hit_for(zend_long key, zend_long epoch)
 	zend_hash_str_add_empty_element(late, (const char *) pair, sizeof(pair));
 }
 
-/* The key of the state `key` in the caller's frame. */
-static void ptest_state_name(zend_execute_data *execute_data, zend_long key, uintptr_t name[2])
+/*
+ * The state of the decisions in progress (loops, try statements, switch, match, ??=), by the caller's frame and the
+ * key of the state. The table is static memory, not php's: every decision starts and ends a state, and php's memory
+ * use must not change with them (docs/spec/coverage.md, 通過記録). It is an open-addressing table with linear probing
+ * and backward-shift deletion (no tombstones, as every switch, match and ??= inserts and deletes an entry). A state's
+ * value is twice the test number that started it, and 1 once entered.
+ *
+ * At PTEST_STATES_MAX states, the table is emptied: states left by statements that never finished (an exception thrown
+ * out of a loop, a return from inside one) must not fill it. Emptying can only lose sides, never invent them.
+ */
+#define PTEST_STATES_MAX 4096
+#define PTEST_STATE_BITS 13
+#define PTEST_STATE_SLOTS ((size_t) 1 << PTEST_STATE_BITS)
+
+typedef struct {
+	/* The caller's frame; NULL for an empty slot. */
+	const zend_execute_data *frame;
+	zend_long key;
+	zend_long value;
+} ptest_state;
+
+static ptest_state ptest_states[PTEST_STATE_SLOTS];
+static size_t ptest_states_count;
+
+/* The slot where the state (`frame`, `key`) is looked for first. */
+static size_t ptest_state_home(const zend_execute_data *frame, zend_long key)
 {
-	name[0] = (uintptr_t) EX(prev_execute_data);
-	name[1] = (uintptr_t) key;
+	uint64_t mixed = ((uint64_t) (uintptr_t) frame >> 4) ^ ((uint64_t) key * UINT64_C(0x9E3779B97F4A7C15));
+
+	return (size_t) ((mixed * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - PTEST_STATE_BITS));
+}
+
+/* The slot of the state (`frame`, `key`), or the empty slot where it would go. */
+static ptest_state *ptest_state_slot(const zend_execute_data *frame, zend_long key)
+{
+	size_t at = ptest_state_home(frame, key);
+
+	while (ptest_states[at].frame && (ptest_states[at].frame != frame || ptest_states[at].key != key)) {
+		at = (at + 1) & (PTEST_STATE_SLOTS - 1);
+	}
+	return &ptest_states[at];
+}
+
+static void ptest_states_clear(void)
+{
+	if (ptest_states_count) {
+		memset(ptest_states, 0, sizeof(ptest_states));
+		ptest_states_count = 0;
+	}
 }
 
 /* Starts the state `key` in the caller's frame: "not entered" for test `epoch`. */
 static void ptest_state_begin(zend_execute_data *execute_data, zend_long key, zend_long epoch)
 {
-	uintptr_t name[2];
-	HashTable *states;
-	zval value;
+	const zend_execute_data *frame = EX(prev_execute_data);
+	ptest_state *slot = ptest_state_slot(frame, key);
 
-	states = ptest_table(&ptest_states, &ptest_states_ready);
-	if (zend_hash_num_elements(states) >= PTEST_STATES_MAX) {
-		zend_hash_clean(states);
+	if (!slot->frame) {
+		if (ptest_states_count >= PTEST_STATES_MAX) {
+			ptest_states_clear();
+			slot = ptest_state_slot(frame, key);
+		}
+		slot->frame = frame;
+		slot->key = key;
+		ptest_states_count++;
 	}
-	ptest_state_name(execute_data, key, name);
-	/* Twice the test number, and 1 once entered. */
-	ZVAL_LONG(&value, (zend_long) ((zend_ulong) epoch << 1));
-	zend_hash_str_update(states, (const char *) name, sizeof(name), &value);
+	slot->value = (zend_long) ((zend_ulong) epoch << 1);
 }
 
-/* The state `key` in the caller's frame, or NULL. */
-static zval *ptest_state_find(zend_execute_data *execute_data, zend_long key)
+/* The value of the state `key` in the caller's frame, or NULL; valid until a state is started or forgotten. */
+static zend_long *ptest_state_find(zend_execute_data *execute_data, zend_long key)
 {
-	uintptr_t name[2];
+	ptest_state *slot;
 
-	if (!ptest_states_ready) {
+	if (!ptest_states_count) {
 		return NULL;
 	}
-	ptest_state_name(execute_data, key, name);
-	return zend_hash_str_find(&ptest_states, (const char *) name, sizeof(name));
+	slot = ptest_state_slot(EX(prev_execute_data), key);
+	return slot->frame ? &slot->value : NULL;
 }
 
-/* Forgets the state `key` in the caller's frame. */
+/* Forgets the state `key` in the caller's frame, moving back the states after it that probed past its slot. */
 static void ptest_state_end(zend_execute_data *execute_data, zend_long key)
 {
-	uintptr_t name[2];
+	ptest_state *slot;
+	size_t hole;
+	size_t at;
 
-	if (!ptest_states_ready) {
+	if (!ptest_states_count) {
 		return;
 	}
-	ptest_state_name(execute_data, key, name);
-	zend_hash_str_del(&ptest_states, (const char *) name, sizeof(name));
+	slot = ptest_state_slot(EX(prev_execute_data), key);
+	if (!slot->frame) {
+		return;
+	}
+	hole = (size_t) (slot - ptest_states);
+	at = hole;
+	for (;;) {
+		size_t home;
+
+		at = (at + 1) & (PTEST_STATE_SLOTS - 1);
+		if (!ptest_states[at].frame) {
+			break;
+		}
+		home = ptest_state_home(ptest_states[at].frame, ptest_states[at].key);
+		/* The state at `at` may move to the hole when its home is not in the cyclic range (hole, at]. */
+		if (((at - home) & (PTEST_STATE_SLOTS - 1)) >= ((at - hole) & (PTEST_STATE_SLOTS - 1))) {
+			ptest_states[hole] = ptest_states[at];
+			hole = at;
+		}
+	}
+	ptest_states[hole].frame = NULL;
+	ptest_states_count--;
 }
 
 /* Records `key` for the test that started the state `state` in the caller's frame (the current test without one). */
 static void ptest_hit_in(zend_execute_data *execute_data, zend_long state, zend_long key)
 {
-	zval *value = ptest_state_find(execute_data, state);
+	zend_long *value = ptest_state_find(execute_data, state);
 
 	if (value) {
-		ptest_hit_for(key, (zend_long) ((zend_ulong) Z_LVAL_P(value) >> 1));
+		ptest_hit_for(key, (zend_long) ((zend_ulong) *value >> 1));
 	} else {
 		ptest_hit(key);
 	}
@@ -1489,7 +1552,7 @@ ZEND_END_ARG_INFO()
 static ZEND_METHOD(Ptest_Internal_Coverage, r)
 {
 	zend_long key;
-	zval *state;
+	zend_long *state;
 
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_LONG(key)
@@ -1499,9 +1562,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, r)
 		ptest_hit(key + 1);
 		RETURN_NULL();
 	}
-	if (!(Z_LVAL_P(state) & 1)) {
-		ptest_hit_for(key + 1, (zend_long) ((zend_ulong) Z_LVAL_P(state) >> 1));
-		Z_LVAL_P(state) |= 1;
+	if (!(*state & 1)) {
+		ptest_hit_for(key + 1, (zend_long) ((zend_ulong) *state >> 1));
+		*state |= 1;
 	}
 	RETURN_NULL();
 }
@@ -1521,7 +1584,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, q)
 	zend_long key;
 	zval *started;
 	zval *value;
-	zval *state;
+	zend_long *state;
 
 	ZEND_PARSE_PARAMETERS_START(3, 3)
 		Z_PARAM_LONG(key)
@@ -1531,8 +1594,8 @@ static ZEND_METHOD(Ptest_Internal_Coverage, q)
 	(void) started;
 	state = ptest_state_find(execute_data, key);
 	if (state) {
-		if (!(Z_LVAL_P(state) & 1)) {
-			ptest_hit_for(key, (zend_long) ((zend_ulong) Z_LVAL_P(state) >> 1));
+		if (!(*state & 1)) {
+			ptest_hit_for(key, (zend_long) ((zend_ulong) *state >> 1));
 		}
 		ptest_state_end(execute_data, key);
 	}
@@ -1651,25 +1714,21 @@ static ZEND_METHOD(Ptest_Internal_Coverage, fe)
 {
 	zend_long state;
 	zend_long key;
-	uintptr_t name[2];
-	zval *value = NULL;
+	zend_long *value;
 
 	(void) return_value;
 	ZEND_PARSE_PARAMETERS_START(2, 2)
 		Z_PARAM_LONG(state)
 		Z_PARAM_LONG(key)
 	ZEND_PARSE_PARAMETERS_END();
-	if (ptest_states_ready) {
-		ptest_state_name(execute_data, state, name);
-		value = zend_hash_str_find(&ptest_states, (const char *) name, sizeof(name));
-	}
+	value = ptest_state_find(execute_data, state);
 	if (!value) {
 		ptest_hit(key);
 		return;
 	}
-	if (!(Z_LVAL_P(value) & 1)) {
-		ptest_hit_for(key, (zend_long) ((zend_ulong) Z_LVAL_P(value) >> 1));
-		Z_LVAL_P(value) |= 1;
+	if (!(*value & 1)) {
+		ptest_hit_for(key, (zend_long) ((zend_ulong) *value >> 1));
+		*value |= 1;
 	}
 }
 
@@ -1678,26 +1737,21 @@ static ZEND_METHOD(Ptest_Internal_Coverage, fa)
 {
 	zend_long state;
 	zend_long key;
-	uintptr_t name[2];
-	zval *value;
+	zend_long *value;
 
 	(void) return_value;
 	ZEND_PARSE_PARAMETERS_START(2, 2)
 		Z_PARAM_LONG(state)
 		Z_PARAM_LONG(key)
 	ZEND_PARSE_PARAMETERS_END();
-	if (!ptest_states_ready) {
-		return;
-	}
-	ptest_state_name(execute_data, state, name);
-	value = zend_hash_str_find(&ptest_states, (const char *) name, sizeof(name));
+	value = ptest_state_find(execute_data, state);
 	if (!value) {
 		return;
 	}
-	if (!(Z_LVAL_P(value) & 1)) {
-		ptest_hit_for(key, (zend_long) ((zend_ulong) Z_LVAL_P(value) >> 1));
+	if (!(*value & 1)) {
+		ptest_hit_for(key, (zend_long) ((zend_ulong) *value >> 1));
 	}
-	zend_hash_str_del(&ptest_states, (const char *) name, sizeof(name));
+	ptest_state_end(execute_data, state);
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_late, 0, 0, IS_ARRAY, 0)
@@ -1732,10 +1786,7 @@ static void ptest_branches_shutdown(void)
 		zend_hash_destroy(&ptest_late);
 		ptest_late_ready = false;
 	}
-	if (ptest_states_ready) {
-		zend_hash_destroy(&ptest_states);
-		ptest_states_ready = false;
-	}
+	ptest_states_clear();
 	ptest_hits_slot = NULL;
 	ptest_epoch_slot = NULL;
 }
