@@ -98,6 +98,7 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
         current,
         &saved,
         &candidates,
+        &plan.test_ids,
         always,
         plan.config.bootstrap.is_some(),
     );

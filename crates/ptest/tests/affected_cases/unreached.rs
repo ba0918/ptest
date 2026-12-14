@@ -173,3 +173,36 @@ fn removing_the_last_statement_of_a_function_no_test_passes_names_none() {
     assert_eq!(code, Some(0), "{text}");
     assert!(!text.contains("Shop\\"), "{text}");
 }
+
+#[test]
+fn a_function_passed_only_by_a_removed_test_is_named() {
+    let project = shop_project();
+    project.tests(
+        "C",
+        "#[Test] function totals_too(): void { require_once __DIR__ . '/../src/Invoice.php'; assert_eq(6, \\Shop\\total(3)); }\n\
+         #[Test] function stays(): void { assert_true(true); }\n",
+    );
+    project.tests(
+        "B",
+        "#[Test] function stays_too(): void { assert_true(true); }\n",
+    );
+    project.coverage();
+    project.edit(
+        "tests/C.php",
+        "#[Test] function totals_too(): void { require_once __DIR__ . '/../src/Invoice.php'; assert_eq(6, \\Shop\\total(3)); }\n",
+        "",
+    );
+    project.edit("src/Invoice.php", "return $n * 2;", "return 2 * $n;");
+
+    for args in [&["--affected"][..], &["--affected", "tests/A.php"]] {
+        let run = project.run(args);
+
+        assert_eq!(run.code, Some(0), "{args:?}: {}{}", run.stdout, run.stderr);
+        assert_eq!(
+            unreached(&run),
+            serde_json::json!(["Shop\\total"]),
+            "{args:?}: {}",
+            run.stdout
+        );
+    }
+}
