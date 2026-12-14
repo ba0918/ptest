@@ -115,9 +115,7 @@ fn every_construct_has_two_sides_and_variants_count_as_their_construct() {
                      1 => 'one',\n\
                      default => 'other',\n\
                  };\n\
-                 $n = match ($r) {\n\
-                     9 => 'nine',\n\
-                 };\n\
+                 $n = match ($r + 0) { 9 => 'nine' };\n\
                  try {\n\
                      $r = 10;\n\
                  } catch (\\RuntimeException $e) {\n\
@@ -273,6 +271,77 @@ fn case_right_after_a_body_ending_in_a_nested_statement_falls_through_unchanged(
     let run = project.coverage();
     run.assert_passed(1);
     assert_eq!(coverage_of(&run)["branches_covered"], 2, "{}", run.stdout);
+}
+
+#[test]
+fn switch_and_match_on_a_variable_read_it_the_same_with_and_without_coverage() {
+    // php は、値が変数1つの switch と match では、比べるたびにその変数を読む(case や腕の条件で代わった値と
+    // 比べ、未定義なら switch は比べた回数だけ警告する。match は、書いたままの値の条件では全体で1回だけ
+    // 警告する)。比べない default だけなら読まない
+    let project = Project::new()
+        .file(
+            "src/subjects.php",
+            "<?php\n\
+             function sw_assigned($x) { switch ($x) { case $x = 2: return 'a'; case 2: return 'b'; default: return 'd'; } }\n\
+             function m_assigned($x) { return match ($x) { $x = 2 => 'a', 2 => 'b', default => 'd' }; }\n\
+             function sw_undefined() { switch ($u) { case 1: return 'a'; case 2: return 'b'; } return 'n'; }\n\
+             function m_undefined() { return match ($u) { 1 => 'a', 2 => 'b', default => 'd' }; }\n\
+             function sw_default() { switch ($u) { default: return 'd'; } }\n\
+             function m_default() { return match ($u) { default => 'd' }; }\n\
+             function m_parenthesized($x) { return match (($x)) { $x = 2 => 'a', default => 'd' }; }\n\
+             function m_folded() { return match ($u) { 1 => 'a', (1 ?: 2) => 'b', default => 'd' }; }\n\
+             function subjects(): array\n\
+             {\n\
+                 $warnings = [];\n\
+                 set_error_handler(function (int $no, string $message, string $file, int $line) use (&$warnings): bool { $warnings[] = \"$line: $message\"; return true; });\n\
+                 $r = [sw_assigned(1), m_assigned(1), sw_undefined(), m_undefined(), sw_default(), m_default(), m_parenthesized(1), m_folded()];\n\
+                 restore_error_handler();\n\
+                 return [$r, $warnings];\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/subjects.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\subjects()); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
+fn unhandled_match_errors_report_the_same_line_with_and_without_coverage() {
+    // php は、default の無い match でどの腕にも一致しないと UnhandledMatchError を投げる。その行は、値と
+    // 腕の条件の書き方で決まる
+    let project = Project::new()
+        .file(
+            "src/unhandled.php",
+            "<?php\n\
+             function strings($x) {\n    return match ($x) {\n        'a' => 1,\n        'b' => 2,\n    };\n}\n\
+             function ints($x) {\n    return match ($x) {\n        1 => 1,\n        2 => 2,\n    };\n}\n\
+             function many($x) {\n    return match ($x) {\n        1 => 1,\n        2 => 2,\n        3, 4 => 3,\n        5 => 5,\n    };\n}\n\
+             function computed($x, $y) {\n    return match ($x) {\n        $y => 1,\n        $y + 1 => 2,\n    };\n}\n\
+             function subject($x) {\n    return match (\n        $x + 0\n    ) {\n        1 => strlen(\n            'a'),\n        2 => 2,\n    };\n}\n\
+             function one_line($x) { return match ($x) { 1 => 1, 2 => 2 }; }\n\
+             function unhandled(): array\n\
+             {\n\
+                 $r = [];\n\
+                 foreach ([['strings', ['z']], ['ints', [9]], ['many', [9]], ['computed', [9, 1]], ['subject', [9]], ['one_line', [9]], ['ints', [2]]] as [$f, $args]) {\n\
+                     try {\n\
+                         $r[] = $f(...$args);\n\
+                     } catch (UnhandledMatchError $e) {\n\
+                         $r[] = [$f, $e->getMessage(), $e->getLine()];\n\
+                     }\n\
+                 }\n\
+                 return $r;\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/unhandled.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\unhandled()); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
 }
 
 #[test]
@@ -666,7 +735,7 @@ function c_switch($x) { $r = 0; switch ($x) { case 1: $r = 1; case 2: $r += 2; }
 function c_default($x) { switch ($x) { case 1: return 1; default: return 2; } }\n\
 function c_match($x) { return match ($x) { 1 => 'one', default => 'other' }; }\n\
 function c_match_true($x) { return match (true) { 1 => 'one', $x > 0 => 'pos', default => 'other' }; }\n\
-function c_match_bare($x) { return match ($x) { 1 => 'one' }; }\n\
+function c_match_bare($x) { return match ($x + 0) { 1 => 'one' }; }\n\
 function c_catch($f) { try { $f(); return 0; } catch (\\RuntimeException $e) { return 1; } }\n\
 function c_ternary($a) { return $a ? 1 : 2; }\n\
 function c_short($a) { return $a ?: 2; }\n\

@@ -97,6 +97,8 @@ struct Walker<'a> {
     statement_line: Option<u32>,
     /// 引数の既定値か属性の引数(定数式)の中にいる深さ。
     constant: usize,
+    /// 書き換えない `match` の条件([`Walker::match_bodies`])の中にいる深さ。
+    untouched: usize,
     /// 今の名前空間の名前(グローバルなら空)。
     namespace: String,
     /// 今いるクラスの名前。名前のある関数の中の無名クラスは `None`(そのメソッドは、外の関数に含める)。
@@ -139,6 +141,7 @@ impl<'a> Walker<'a> {
             plan: Plan::default(),
             statement_line: None,
             constant: 0,
+            untouched: 0,
             namespace: String::new(),
             classes: Vec::new(),
             property: None,
@@ -168,9 +171,14 @@ impl Walker<'_> {
         }
     }
 
-    /// 分岐を数える所か: 通過記録を置く本体の中で、`assert()` の引数、定数式、アロー関数の中でない。
+    /// 分岐を数える所か: 通過記録を置く本体の中で、`assert()` の引数、定数式、アロー関数、書き換えない `match` の
+    /// 条件の中でない。
     fn counts_branches(&self) -> bool {
-        self.in_body && self.in_assert == 0 && self.constant == 0 && self.arrow == 0
+        self.in_body
+            && self.in_assert == 0
+            && self.constant == 0
+            && self.arrow == 0
+            && self.untouched == 0
     }
 
     /// 位置 `at` の分岐を数える所なら、分岐を足して、分岐の記録を埋め込むならその番号を返す。
@@ -393,7 +401,8 @@ impl Walker<'_> {
             }
             StmtKind::While(looped) => self.suspends(&looped.condition),
             StmtKind::Switch(switch) => {
-                !switch.body.cases.is_empty() && self.suspends(&switch.expr)
+                !switch.body.cases.is_empty()
+                    && (is_variable(&switch.expr) || self.suspends(&switch.expr))
             }
             StmtKind::DoWhile(looped) => self.suspends(&looped.condition),
             StmtKind::For(looped) => looped
@@ -1020,9 +1029,10 @@ impl Walker<'_> {
             }
         }
         // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)。値が中断
-        // することがあれば、状態は `switch` の前の文で始める
+        // することがあれば、状態は `switch` の前の文で始める。値が変数1つなら、php は比べるたびにその変数を読むので、
+        // 包まずに(包むと値を写す)同じく前の文で始める
         let state = none;
-        if self.suspends(subject) {
+        if self.suspends(subject) || is_variable(subject) {
             self.probe_text(at, ProbeText::Start, state, state);
         } else {
             self.wrap_expr_in(subject, WrapKind::Start, state, state);
@@ -1048,21 +1058,37 @@ impl Walker<'_> {
         }
     }
 
-    /// `match` の分岐の記録。`found` は腕ごとの分岐の番号。腕の結果の前に一致した記録を、次の腕の初めの条件の前に
-    /// 一致しなかった記録を置き、どの腕にも一致しなかったときだけ比べられる腕を最後に足す。
-    fn match_probes(
+    /// 位置 `at` で始まる `match` の腕 `arms` を分岐にして、分岐の記録を埋め込む。
+    ///
+    /// 腕の結果の前に一致した記録を、次の腕の初めの条件の前に一致しなかった記録を置き、どの腕にも一致しなかった
+    /// ときだけ比べられる腕を最後に足す。条件を包むことと腕を足すことが php の動きを変える `match` は、条件に触れず
+    /// 腕も足さない([`Walker::match_bodies`])。そうしたなら真。
+    fn match_branches(
         &mut self,
+        at: u32,
         subject: &Expr<'_, '_>,
         arms: &[php_ast::ast::MatchArm<'_, '_>],
-        found: &[Option<u32>],
-    ) {
-        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
-            return;
-        };
+    ) -> bool {
         let Some(last) = arms.last() else {
-            return;
+            return false;
         };
         let default = arms.iter().position(|arm| arm.conditions.is_none());
+        let miss_at = self.after_bare_yield(last.span.end);
+        // 値が変数1つなら、php は比べるたびにその変数を読む。未定義なら、書いたままの値(リテラル)の条件では全体で
+        // 1回、それ以外の条件では比べるたびに警告するので、条件を包むか腕を足すと警告の数が変わる。default の無い
+        // match がどの腕にも一致しないときの UnhandledMatchError の行は、値と条件をコンパイルした行で決まるので、
+        // match が1行に収まらなければ、条件を包むか腕を足すと変わる
+        if is_variable(subject) || (default.is_none() && self.line(at) != self.line(miss_at)) {
+            self.match_bodies(subject, arms);
+            return true;
+        }
+        let found: Vec<Option<u32>> = arms
+            .iter()
+            .map(|arm| self.branch(arm_kind(arm), arm.span.start))
+            .collect();
+        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+            return false;
+        };
         let compared: Vec<usize> = (0..arms.len())
             .filter(|&index| arms[index].conditions.is_some())
             .collect();
@@ -1092,8 +1118,98 @@ impl Walker<'_> {
             }
         }
         let comma = self.text.as_bytes()[..last.span.end as usize].last() != Some(&b',');
-        let at = self.after_bare_yield(last.span.end);
-        self.probe_text(at, ProbeText::Miss { comma }, miss, miss);
+        self.probe_text(miss_at, ProbeText::Miss { comma }, miss, miss);
+        false
+    }
+
+    /// [`Walker::match_bodies`] の `match`(値 `subject`、腕 `arms`)の中を歩く。条件の中の分岐は数えない: php は
+    /// コンパイルのときに値の決まる条件(`(1 ?: 2)` など)を書いたままの値として扱うので、中を包むと、未定義の値の
+    /// 警告の数や UnhandledMatchError の行が変わる。
+    fn untouched_conditions(
+        &mut self,
+        subject: &Expr<'_, '_>,
+        arms: &[php_ast::ast::MatchArm<'_, '_>],
+    ) -> ControlFlow<TooDeep> {
+        self.visit_expr(subject)?;
+        for arm in arms {
+            if let Some(conditions) = &arm.conditions {
+                self.untouched += 1;
+                let result = conditions
+                    .iter()
+                    .try_for_each(|condition| self.visit_expr(condition));
+                self.untouched -= 1;
+                result?;
+            }
+            self.visit_expr(&arm.body)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// 条件に触れず、腕も足さない `match`(腕 `arms`)の分岐の記録。記録は腕の結果の前にだけ置く: その腕が一致した
+    /// ことと、前の腕が一致しなかったこと(default なら、全ての腕が一致しなかったこと)。default が無ければ、どの腕にも
+    /// 一致しなかったことは記録できないので、最後の腕は分岐にしない。値が変数1つなら、値を包まず、状態を腕の結果の
+    /// 前で始めるので、条件の評価が中断することがあれば(判定を始めたテストが分からない)、どの腕も分岐にしない。
+    fn match_bodies(&mut self, subject: &Expr<'_, '_>, arms: &[php_ast::ast::MatchArm<'_, '_>]) {
+        let variable = is_variable(subject);
+        if variable
+            && arms
+                .iter()
+                .flat_map(|arm| {
+                    arm.conditions
+                        .iter()
+                        .flat_map(|conditions| conditions.iter())
+                })
+                .any(|condition| self.suspends(condition))
+        {
+            return;
+        }
+        let default = arms.iter().position(|arm| arm.conditions.is_none());
+        let counted = if default.is_some() {
+            arms.len()
+        } else {
+            arms.len() - 1
+        };
+        let found: Vec<Option<u32>> = arms[..counted]
+            .iter()
+            .map(|arm| self.branch(arm_kind(arm), arm.span.start))
+            .collect();
+        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+            return;
+        };
+        if found.is_empty() {
+            return;
+        }
+        // 比べる順(書いた順。default はどこに書いても最後)の、数える腕
+        let compared: Vec<usize> = (0..counted)
+            .filter(|&index| arms[index].conditions.is_some())
+            .collect();
+        // 状態の番号にだけ使う記録
+        let state = self.probe(Vec::new());
+        if !variable {
+            let start = self.start_kind(subject);
+            self.wrap_expr_in(subject, start, state, state);
+        }
+        for (index, arm) in arms.iter().enumerate() {
+            let before = match arm.conditions {
+                Some(_) => compared.partition_point(|&other| other < index),
+                None => compared.len(),
+            };
+            let mut sides: Vec<u32> = compared[..before]
+                .iter()
+                .map(|&other| found[other] * 2 + 1)
+                .collect();
+            if let Some(&branch) = found.get(index) {
+                sides.push(branch * 2);
+            }
+            if arm.conditions.is_some() {
+                sides.extend(default.map(|default| found[default] * 2 + 1));
+            }
+            let probe = self.probe(sides);
+            if variable {
+                self.wrap_expr_in(&arm.body, WrapKind::SuspendingStart, state, state);
+            }
+            self.wrap_expr_in(&arm.body, WrapKind::Arm, probe, state);
+        }
     }
 
     /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`catch` ごとに、`try` の初めに状態を置き、`catch` の
@@ -1183,6 +1299,7 @@ impl Walker<'_> {
             self.statement_line,
             self.constant,
             self.arrow,
+            self.untouched,
         );
         // php は、失敗した assert() の説明に引数のコードを入れるので、そこにある本体には記録を置かない。
         // アロー関数の中のクロージャやメソッドの本体には記録を置くので、分岐も数える
@@ -1191,6 +1308,7 @@ impl Walker<'_> {
         self.statement_line = None;
         self.constant = 0;
         self.arrow = 0;
+        self.untouched = 0;
         let result = walk(self);
         (
             self.in_body,
@@ -1198,6 +1316,7 @@ impl Walker<'_> {
             self.statement_line,
             self.constant,
             self.arrow,
+            self.untouched,
         ) = outer;
         result
     }
@@ -1259,19 +1378,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                 walk_expr(self, expr)
             }
             ExprKind::Match(matched) => {
-                let found: Vec<Option<u32>> = matched
-                    .arms
-                    .iter()
-                    .map(|arm| {
-                        let kind = match arm.conditions {
-                            Some(_) => BranchKind::MatchArm,
-                            None => BranchKind::MatchDefault,
-                        };
-                        self.branch(kind, arm.span.start)
-                    })
-                    .collect();
-                self.match_probes(matched.subject, &matched.arms, &found);
-                walk_expr(self, expr)
+                if self.match_branches(expr.span.start, matched.subject, &matched.arms) {
+                    self.untouched_conditions(matched.subject, &matched.arms)
+                } else {
+                    walk_expr(self, expr)
+                }
             }
             ExprKind::Closure(closure) => {
                 let start = attributes_start(&closure.attributes, expr.span.start);
@@ -1538,6 +1649,24 @@ fn line_end(bytes: &[u8], at: usize) -> usize {
 /// PHP の名前に使われるバイトか。
 fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// `match` の腕 `arm` の分岐の種類。
+fn arm_kind(arm: &php_ast::ast::MatchArm<'_, '_>) -> BranchKind {
+    match arm.conditions {
+        Some(_) => BranchKind::MatchArm,
+        None => BranchKind::MatchDefault,
+    }
+}
+
+/// 式 `expr` が変数1つ(括弧で囲んだものを含む)か。php は、`switch` と `match` の値がそうなら、比べるたびにその
+/// 変数を読む。
+fn is_variable(expr: &Expr<'_, '_>) -> bool {
+    match &expr.kind {
+        ExprKind::Variable(_) => true,
+        ExprKind::Parenthesized(inner) => is_variable(inner),
+        _ => false,
+    }
 }
 
 /// 属性があれば、その先頭。無ければ `start`。

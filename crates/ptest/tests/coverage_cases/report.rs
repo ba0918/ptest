@@ -198,7 +198,7 @@ fn positions_are_the_line_and_character_column_of_each_construct() {
 function p1($a, $b) { $s = 'あい'; if ($a) { return 1; } if ($b) { return 2; } return 0; }\n\
 function p2($a, $b) { return [$a ? 1 : 2, $b ? 3 : 4, $a ?? 5, $b ?? 6, $a && $b, $b && $a, $a || $b, $b || $a]; }\n\
 function p3($x) { switch ($x) { case 1: return 1; case 2: return 2; } }\n\
-function p4($x) { return match ($x) { 1 => 'a', 2 => 'b' }; }\n\
+function p4($x) { return match ($x + 0) { 1 => 'a', 2 => 'b' }; }\n\
 function p5($f) { try { $f(); } catch (\\LogicException $e) { return 1; } catch (\\RuntimeException $e) { return 2; } return 0; }\n\
 function p6($n) { for ($i = 0, $j = 0; $i < $n, $j < $n; $i++) { } while ($n > 0) { $n--; } while ($n < 0) { $n++; } }\n";
     let project = Project::new().file("src/places.php", source).tests(
