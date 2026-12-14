@@ -411,7 +411,7 @@ fn reports(
         }
         for (file, (lines, sides)) in &by_file {
             let target = selected[*file].0;
-            let Some(before) = version.sources.get(&target.path) else {
+            let Some(before) = version.sources.get(&stored_path(root, &target.path)) else {
                 continue;
             };
             let now = shapes.get(target.path.as_path()).copied().unwrap_or(&empty);
