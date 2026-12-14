@@ -1610,7 +1610,7 @@ ZEND_END_ARG_INFO()
  * The whole ??=, called as q(K, s(K, $t), ...): records `key` for the test that started it when its right side did not
  * run (no r()), forgets the state, and returns the value. Without the state (the table was emptied) it records nothing.
  * Where the expression may suspend the generator, it is called after the value is known, as q(K, null, null) in
- * `s(K, $t) ?? [EXPR, q(K, null, null)][0]`, so that no call is left pending while the generator is suspended.
+ * `s(K) ?? [EXPR, q(K, null, null)][0]`, so that no call is left pending while the generator is suspended.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, q)
 {
@@ -1635,30 +1635,34 @@ static ZEND_METHOD(Ptest_Internal_Coverage, q)
 	RETURN_COPY_DEREF(value);
 }
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_s, 0, 2, IS_MIXED, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_s, 0, 1, IS_MIXED, 0)
 	ZEND_ARG_TYPE_INFO(0, state, IS_LONG, 0)
-	ZEND_ARG_TYPE_INFO(0, epoch, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, epoch, IS_LONG, 1, "null")
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, value, IS_MIXED, 0, "null")
 ZEND_END_ARG_INFO()
 
 /*
  * The start of a decision that later records find by `state` (the subject of a switch or match, the left side of ??=):
- * the caller passes the test number it read before evaluating `value`. Returns `value`. Where the value may suspend the
- * generator, it is called without `value`, as `s(S, $t) ?? VALUE` (php keeps no pending call while suspended).
+ * the caller passes the test number it read before evaluating `value`. Returns `value`.
+ *
+ * Where the value may suspend the generator, it is called alone before the value, as `s(S) ?? VALUE`: php would keep a
+ * call left pending in the suspended generator, and every value a form adds is a slot in the generator's frame. The
+ * test number is then the current one (without `epoch`).
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, s)
 {
 	zend_long state;
-	zend_long epoch;
+	zend_long epoch = 0;
+	bool current = true;
 	zval *value = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(2, 3)
+	ZEND_PARSE_PARAMETERS_START(1, 3)
 		Z_PARAM_LONG(state)
-		Z_PARAM_LONG(epoch)
 		Z_PARAM_OPTIONAL
+		Z_PARAM_LONG_OR_NULL(epoch, current)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	ptest_state_begin(execute_data, state, epoch);
+	ptest_state_begin(execute_data, state, current ? ptest_epoch() : epoch);
 	if (value) {
 		RETURN_COPY_DEREF(value);
 	}
@@ -1693,6 +1697,35 @@ static ZEND_METHOD(Ptest_Internal_Coverage, h)
 		ptest_state_end(execute_data, state);
 	}
 	RETURN_NULL();
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_v, 0, 2, _IS_BOOL, 0)
+	ZEND_ARG_TYPE_INFO(0, state, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, truthy, _IS_BOOL, 0)
+ZEND_END_ARG_INFO()
+
+/*
+ * A condition that may suspend the generator, written `(s(K) ?? COND) ? v(K, true) : v(K, false)`: records `state`
+ * when `truthy`, `state + 1` otherwise, for the test that started it, forgets the state, and returns `truthy`. Without
+ * the state (the table was emptied while the generator was suspended) it records nothing, as q() does: the test that
+ * resumed it must not get the side.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, v)
+{
+	zend_long state;
+	bool truthy;
+	zend_long *value;
+
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_LONG(state)
+		Z_PARAM_BOOL(truthy)
+	ZEND_PARSE_PARAMETERS_END();
+	value = ptest_state_find(execute_data, state);
+	if (value) {
+		ptest_hit_for(truthy ? state : ptest_next_key(state), (zend_long) ((zend_ulong) *value >> 1));
+		ptest_state_end(execute_data, state);
+	}
+	RETURN_BOOL(truthy);
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_z, 0, 2, IS_DOUBLE, 0)
@@ -1862,6 +1895,7 @@ static const zend_function_entry ptest_coverage_methods[] = {
 	ZEND_ME(Ptest_Internal_Coverage, s, arginfo_ptest_s, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, record, arginfo_ptest_record, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, v, arginfo_ptest_v, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, z, arginfo_ptest_z, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_FE_END
 };

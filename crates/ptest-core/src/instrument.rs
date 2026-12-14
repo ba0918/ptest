@@ -573,7 +573,7 @@ pub(crate) enum WrapKind {
     /// 次の `case` の値か腕の条件: 前のものが一致しなかった記録 K を、状態のテストの記録として書いてから評価する。
     Compared,
     /// `yield` を含む条件(短い三項演算子の条件を除く): 評価する前のテストの番号を状態 K として拡張に持たせ、値の
-    /// 真偽で K か K+1 を状態のテストの記録として書き、真偽を返す。
+    /// 真偽で K か K+1 を状態のテストの記録として書き、真偽を返す(php が真偽にするのは1回)。
     SuspendingTruth,
     /// `yield` を含む `switch` か `match` の値: 評価する前のテストの番号を、状態として拡張に持たせてから評価する。
     SuspendingStart,
@@ -691,10 +691,12 @@ fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
         WrapKind::Compared => format!("\\{class}::h({state},{key})??("),
         // 中断した値の評価の間、ptest の呼び出しを途中のまま残さない(php は、中断した generator に途中の呼び出しの
         // フレームを写して持つ)。どの呼び出しも、値の評価の前か後で終わる
-        WrapKind::SuspendingTruth => format!("((\\{class}::s({key},{epoch})??("),
-        WrapKind::SuspendingStart => format!("(\\{class}::s({state},{epoch})??("),
+        // テストの番号は、s() が呼ばれたとき(値の評価の前)のもの。足す値はどれも generator のフレームの場所を取るので、
+        // 少なくする
+        WrapKind::SuspendingTruth => format!("((\\{class}::s({key})??("),
+        WrapKind::SuspendingStart => format!("(\\{class}::s({state})??("),
         // 配列の初めの要素を評価してから配列を作るので、値の評価の間に途中のものは無い
-        WrapKind::SuspendingValue => format!("(\\{class}::s({key},{epoch})??["),
+        WrapKind::SuspendingValue => format!("(\\{class}::s({key})??["),
     }
 }
 
@@ -710,8 +712,7 @@ fn wrap_close(kind: WrapKind, key: u32) -> Cow<'static, str> {
         | WrapKind::Start
         | WrapKind::Compared => Cow::Borrowed(")"),
         WrapKind::SuspendingTruth => Cow::Owned(format!(
-            "))?(\\{class}::h({key},{key},true)??true):(\\{class}::h({key},{},true)??false))",
-            u64::from(key) + 1
+            "))?\\{class}::v({key},true):\\{class}::v({key},false))"
         )),
         WrapKind::SuspendingStart => Cow::Borrowed("))"),
         WrapKind::SuspendingValue => Cow::Owned(format!(",\\{class}::q({key},null,null)][0])")),
