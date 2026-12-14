@@ -492,6 +492,7 @@ mod tests {
             probes: Vec::new(),
             branches: 0,
             side_base: 0,
+            excluded: false,
         };
         let keys = KeyMap {
             files: vec![
