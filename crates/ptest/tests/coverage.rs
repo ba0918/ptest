@@ -6,6 +6,8 @@
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる。設定の `php` を、`-d extension=<ビルドした
 //! もの>` を足して php を起動するスクリプトにする(利用者の設定で拡張を読み込んでいる場合に当たる)。
 
+#[path = "coverage_cases/branches.rs"]
+mod branches;
 #[path = "coverage_cases/compilation.rs"]
 mod compilation;
 #[path = "coverage_cases/configuration.rs"]

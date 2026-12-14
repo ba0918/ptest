@@ -281,7 +281,7 @@ fn covered_lines_of_a_run_without_destructors_are_the_same_for_one_worker_and_se
     assert_eq!(coverage_of(&several), coverage_of(&one));
     assert_eq!(
         coverage_of(&one),
-        &serde_json::json!({"lines_total": 18, "lines_covered": 16, "percent": 88.9})
+        &serde_json::json!({"lines_total": 18, "lines_covered": 16, "percent": 88.9, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
     assert_eq!(several.covered, one_saved);
 }

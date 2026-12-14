@@ -22,7 +22,7 @@ fn coverage_in_the_summary_is_the_lines_tests_passed_out_of_the_recorded_lines_o
     run.assert_passed(1);
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 100, "lines_covered": 40, "percent": 40.0})
+        &serde_json::json!({"lines_total": 100, "lines_covered": 40, "percent": 40.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -52,7 +52,7 @@ fn percent_is_null_when_the_sources_have_no_recorded_line() {
 
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 0, "lines_covered": 0, "percent": null})
+        &serde_json::json!({"lines_total": 0, "lines_covered": 0, "percent": null, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -146,7 +146,7 @@ fn source_file_reached_by_two_paths_is_counted_once() {
     run.assert_passed(1);
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 2, "lines_covered": 2, "percent": 100.0})
+        &serde_json::json!({"lines_total": 2, "lines_covered": 2, "percent": 100.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -175,7 +175,7 @@ fn lines_of_files_with_a_ticks_declaration_or_halt_compiler_are_not_in_the_total
     run.assert_passed(1);
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 1, "lines_covered": 1, "percent": 100.0})
+        &serde_json::json!({"lines_total": 1, "lines_covered": 1, "percent": 100.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -192,7 +192,7 @@ fn coverage_is_in_the_summary_even_when_every_test_is_skipped() {
 
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 2, "lines_covered": 0, "percent": 0.0})
+        &serde_json::json!({"lines_total": 2, "lines_covered": 0, "percent": 0.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -218,8 +218,8 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
     };
 
     for (project, line) in [
-        (&counted, "カバレッジ: 33.3% (1/3 行)"),
-        (&nothing, "カバレッジ: 対象の行なし"),
+        (&counted, "カバレッジ: 行 33.3% (1/3)  分岐 対象なし"),
+        (&nothing, "カバレッジ: 行 対象なし  分岐 対象なし"),
     ] {
         let stdout = text(project, &["--coverage"]);
         let lines: Vec<&str> = stdout.lines().collect();

@@ -96,6 +96,116 @@ pub fn line_count(source: &[u8]) -> u64 {
     source.iter().filter(|&&b| b == b'\n').count() as u64 + 1
 }
 
+/// 分岐の種類([分岐](../../../docs/spec/coverage-report.md#分岐)の表の構文)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BranchKind {
+    If,
+    ElseIf,
+    While,
+    For,
+    Do,
+    Foreach,
+    Case,
+    Default,
+    MatchArm,
+    MatchDefault,
+    Catch,
+    Ternary,
+    ShortTernary,
+    Coalesce,
+    And,
+    Or,
+}
+
+impl BranchKind {
+    /// 全ての種類。[`BranchKind::code`] の順。
+    pub const ALL: [BranchKind; 16] = [
+        BranchKind::If,
+        BranchKind::ElseIf,
+        BranchKind::While,
+        BranchKind::For,
+        BranchKind::Do,
+        BranchKind::Foreach,
+        BranchKind::Case,
+        BranchKind::Default,
+        BranchKind::MatchArm,
+        BranchKind::MatchDefault,
+        BranchKind::Catch,
+        BranchKind::Ternary,
+        BranchKind::ShortTernary,
+        BranchKind::Coalesce,
+        BranchKind::And,
+        BranchKind::Or,
+    ];
+
+    /// JSONL の `kind` の値。
+    pub fn name(self) -> &'static str {
+        match self {
+            BranchKind::If => "if",
+            BranchKind::ElseIf => "elseif",
+            BranchKind::While => "while",
+            BranchKind::For => "for",
+            BranchKind::Do => "do",
+            BranchKind::Foreach => "foreach",
+            BranchKind::Case => "case",
+            BranchKind::Default => "default",
+            BranchKind::MatchArm => "match_arm",
+            BranchKind::MatchDefault => "match_default",
+            BranchKind::Catch => "catch",
+            BranchKind::Ternary => "ternary",
+            BranchKind::ShortTernary => "short_ternary",
+            BranchKind::Coalesce => "coalesce",
+            BranchKind::And => "&&",
+            BranchKind::Or => "||",
+        }
+    }
+
+    /// 2つの側の、JSONL の `side` の値。分岐の側の番号 0 と 1 の順。
+    pub fn sides(self) -> [&'static str; 2] {
+        match self {
+            BranchKind::If
+            | BranchKind::ElseIf
+            | BranchKind::While
+            | BranchKind::For
+            | BranchKind::Do
+            | BranchKind::Ternary
+            | BranchKind::ShortTernary => ["true", "false"],
+            BranchKind::Foreach | BranchKind::Catch => ["entered", "not_entered"],
+            BranchKind::Case
+            | BranchKind::Default
+            | BranchKind::MatchArm
+            | BranchKind::MatchDefault => ["matched", "not_matched"],
+            BranchKind::Coalesce => ["not_null", "null"],
+            BranchKind::And | BranchKind::Or => ["evaluated", "short_circuit"],
+        }
+    }
+
+    /// 保存に使う番号。
+    pub fn code(self) -> u8 {
+        BranchKind::ALL
+            .iter()
+            .position(|&kind| kind == self)
+            .unwrap_or(0) as u8
+    }
+
+    /// [`BranchKind::code`] の番号の種類。
+    pub fn from_code(code: u8) -> Option<BranchKind> {
+        BranchKind::ALL.get(usize::from(code)).copied()
+    }
+}
+
+/// 分岐1つ。側は2つで、ファイルの中の分岐の番号 `i` の側の番号は `2 * i` と `2 * i + 1`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Branch {
+    pub kind: BranchKind,
+    /// 位置の行(1 から)。
+    pub line: u32,
+    /// 位置の、行の中の文字の位置(1 から)。
+    pub column: u32,
+    /// 位置(バイト)。
+    pub at: u32,
+}
+
 /// 計装の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instrumented {
@@ -103,6 +213,8 @@ pub struct Instrumented {
     pub source: Vec<u8>,
     /// 通過記録を置いた行。昇順で重複なし。
     pub lines: Vec<u32>,
+    /// 分岐。ファイルの中の分岐の番号の順(構文木を歩いた順)。
+    pub branches: Vec<Branch>,
     /// 版に入れる、関数ごとの範囲とハッシュ([`crate::affected`])。
     pub shape: crate::affected::shape::Shape,
 }
@@ -280,6 +392,7 @@ fn instrument_walking(
         mut insertions,
         mut recorded,
         found,
+        branches,
     } = walk::analyze(source, syntax, switching).map_err(InstrumentError::Syntax)?;
     recorded.sort_unstable();
     recorded.dedup();
@@ -293,6 +406,7 @@ fn instrument_walking(
     let instrumented = Instrumented {
         source: apply(source, &mut insertions, keys),
         lines: recorded,
+        branches,
         shape,
     };
     Ok((instrumented, found))

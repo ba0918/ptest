@@ -143,31 +143,45 @@ pub struct Summary {
     pub coverage: Option<CoverageSummary>,
 }
 
-/// 行カバレッジ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 行と分岐のカバレッジ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CoverageSummary {
     /// `sources` の計装の対象のファイルの、通過記録を置いた行の数。
     pub lines_total: u64,
     /// そのうち、テストの実行中に通った行の数。
     pub lines_covered: u64,
+    /// 同じファイルの、分岐の側の数。
+    pub branches_total: u64,
+    /// そのうち、テストの実行中に進んだ側の数。
+    pub branches_covered: u64,
 }
 
 impl CoverageSummary {
-    /// 割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、小数第1位
-    /// までを整数で表したもの)。全ての行か、1行も通っていないときだけ 100.0 と 0.0 にし、そうでなければ
-    /// 99.9 と 0.1 に留める。分母が 0 なら `None`。
+    /// 行の割合([`percent_tenths`])。
     pub fn percent_tenths(&self) -> Option<u64> {
-        let total = u128::from(self.lines_total);
-        if total == 0 {
-            return None;
-        }
-        let covered = u128::from(self.lines_covered);
-        let tenths = ((covered * 2000 + total) / (2 * total)).clamp(
-            u128::from(covered > 0),
-            if covered < total { 999 } else { 1000 },
-        );
-        u64::try_from(tenths).ok()
+        percent_tenths(self.lines_covered, self.lines_total)
     }
+
+    /// 分岐の割合([`percent_tenths`])。
+    pub fn branches_percent_tenths(&self) -> Option<u64> {
+        percent_tenths(self.branches_covered, self.branches_total)
+    }
+}
+
+/// `covered / total` の割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、
+/// 小数第1位までを整数で表したもの)。全てか、1つも通っていないときだけ 100.0 と 0.0 にし、そうでなければ
+/// 99.9 と 0.1 に留める。分母が 0 なら `None`。
+pub fn percent_tenths(covered: u64, total: u64) -> Option<u64> {
+    let total = u128::from(total);
+    if total == 0 {
+        return None;
+    }
+    let covered = u128::from(covered);
+    let tenths = ((covered * 2000 + total) / (2 * total)).clamp(
+        u128::from(covered > 0),
+        if covered < total { 999 } else { 1000 },
+    );
+    u64::try_from(tenths).ok()
 }
 
 /// 結果の受け取り手。起きた順に呼ばれる。
@@ -992,11 +1006,7 @@ mod tests {
     use super::*;
 
     fn tenths(lines_covered: u64, lines_total: u64) -> Option<u64> {
-        CoverageSummary {
-            lines_total,
-            lines_covered,
-        }
-        .percent_tenths()
+        percent_tenths(lines_covered, lines_total)
     }
 
     #[test]

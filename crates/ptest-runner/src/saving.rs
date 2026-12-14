@@ -271,6 +271,8 @@ impl<'a> Saving<'a> {
         CoverageSummary {
             lines_total: self.keys.lines_total(),
             lines_covered: self.covered.iter().map(|w| u64::from(w.count_ones())).sum(),
+            branches_total: self.keys.branches_total(),
+            branches_covered: 0,
         }
     }
 

@@ -98,6 +98,8 @@ pub struct Target {
     pub code: Vec<u8>,
     /// 通過記録を置いた行。昇順。
     pub lines: Vec<u32>,
+    /// 分岐。ファイルの中の分岐の番号の順。
+    pub branches: Vec<crate::instrument::Branch>,
     /// このファイルの通過記録のキーの範囲。
     pub keys: FileKeys,
     /// `ptest mutate` の計装なら、mutant と関数の一覧と、最初の mutant の番号。
@@ -258,6 +260,7 @@ pub fn plan(
                     original,
                     code: result.source,
                     lines: result.lines,
+                    branches: result.branches,
                     keys,
                     mutations,
                 })

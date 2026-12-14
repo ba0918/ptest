@@ -1,11 +1,11 @@
 //! 計装と mutant の一覧作成に共通の構文木の走査。
-use super::{Insertion, parsable};
+use super::{Branch, BranchKind, Insertion, parsable};
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
-    Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr, ExprKind,
-    Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind,
-    UseKind,
+    AssignOp, Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr,
+    ExprKind, Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt,
+    StmtKind, UseKind,
 };
 use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
@@ -25,6 +25,7 @@ pub(super) struct Plan {
     pub(super) insertions: Vec<(u32, Insertion)>,
     pub(super) recorded: Vec<u32>,
     pub(super) found: Found,
+    pub(super) branches: Vec<Branch>,
 }
 
 pub(super) fn analyze(
@@ -100,6 +101,10 @@ struct Walker<'a> {
     anonymous: [u32; 3],
     /// mutant の切り替えを埋め込むなら、次の mutant の番号。
     switching: Option<u64>,
+    /// アロー関数の中にいる深さ。
+    arrow: usize,
+    /// `static` の変数の初期値(PHP 8.3 より前は定数式)の中にいる深さ。
+    static_init: usize,
 }
 
 /// 歩く前の [`Walker`]。
@@ -127,6 +132,8 @@ impl<'a> Walker<'a> {
             named: false,
             anonymous: [0; 3],
             switching: None,
+            arrow: 0,
+            static_init: 0,
         }
     }
 }
@@ -143,6 +150,31 @@ impl Walker<'_> {
         } else {
             ControlFlow::Continue(())
         }
+    }
+
+    /// 分岐を数える所か: 通過記録を置く本体の中で、`assert()` の引数、定数式、アロー関数、`static` の変数の
+    /// 初期値の中でない。
+    fn counts_branches(&self) -> bool {
+        self.in_body
+            && self.in_assert == 0
+            && self.constant == 0
+            && self.arrow == 0
+            && self.static_init == 0
+    }
+
+    /// 位置 `at` の分岐を数える所なら、分岐を足す。
+    fn branch(&mut self, kind: BranchKind, at: u32) {
+        if !self.counts_branches() {
+            return;
+        }
+        let line_start = self.text[..at as usize].rfind('\n').map_or(0, |n| n + 1);
+        let column = self.text[line_start..at as usize].chars().count() as u32 + 1;
+        self.plan.branches.push(Branch {
+            kind,
+            line: self.line(at),
+            column,
+            at,
+        });
     }
 
     /// 通過記録を置ける文か。宣言だけの文と、`<?=` で始まる echo(前がコードの外の文字なので置けない)は
@@ -231,9 +263,11 @@ impl Walker<'_> {
     fn children(&mut self, stmt: &Stmt<'_, '_>) -> ControlFlow<TooDeep> {
         match &stmt.kind {
             StmtKind::If(branches) => {
+                self.branch(BranchKind::If, branches.condition.span.start);
                 self.visit_expr(&branches.condition)?;
                 self.body(branches.then_branch)?;
                 for elseif in branches.elseif_branches.iter() {
+                    self.branch(BranchKind::ElseIf, elseif.condition.span.start);
                     self.visit_expr(&elseif.condition)?;
                     self.body(&elseif.body)?;
                 }
@@ -243,10 +277,15 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             StmtKind::While(looped) => {
+                self.branch(BranchKind::While, looped.condition.span.start);
                 self.visit_expr(&looped.condition)?;
                 self.body(looped.body)
             }
             StmtKind::For(looped) => {
+                // 条件が複数あれば、php は最後の式でループを続けるか決める
+                if let Some(last) = looped.condition.last() {
+                    self.branch(BranchKind::For, last.span.start);
+                }
                 for expr in looped
                     .init
                     .iter()
@@ -258,6 +297,7 @@ impl Walker<'_> {
                 self.body(looped.body)
             }
             StmtKind::Foreach(looped) => {
+                self.branch(BranchKind::Foreach, looped.expr.span.start);
                 self.visit_expr(&looped.expr)?;
                 if let Some(key) = &looped.key {
                     self.visit_expr(key)?;
@@ -266,6 +306,7 @@ impl Walker<'_> {
                 self.body(looped.body)
             }
             StmtKind::DoWhile(looped) => {
+                self.branch(BranchKind::Do, looped.condition.span.start);
                 self.body(looped.body)?;
                 self.visit_expr(&looped.condition)
             }
@@ -282,6 +323,11 @@ impl Walker<'_> {
             StmtKind::Switch(switch) => {
                 self.visit_expr(&switch.expr)?;
                 for case in switch.body.cases.iter() {
+                    let kind = match case.value {
+                        Some(_) => BranchKind::Case,
+                        None => BranchKind::Default,
+                    };
+                    self.branch(kind, case.span.start);
                     if let Some(value) = &case.value {
                         self.visit_expr(value)?;
                     }
@@ -348,6 +394,18 @@ impl Walker<'_> {
                 self.in_class(Some(name), |this| {
                     this.class_body(|this| walk_stmt(this, stmt))
                 })
+            }
+            StmtKind::TryCatch(attempt) => {
+                for catch in attempt.catches.iter() {
+                    self.branch(BranchKind::Catch, catch.span.start);
+                }
+                walk_stmt(self, stmt)
+            }
+            StmtKind::StaticVar(_) => {
+                self.static_init += 1;
+                let result = walk_stmt(self, stmt);
+                self.static_init -= 1;
+                result
             }
             StmtKind::Label(_) => {
                 self.labels += 1;
@@ -549,6 +607,24 @@ impl Walker<'_> {
         }
     }
 
+    /// 二項演算子のつながり `expr` の中の `&&`、`||`、`and`、`or` を、演算子の位置の順に分岐にする。
+    fn logical_branches(&mut self, expr: &Expr<'_, '_>) {
+        let mut chain = Vec::new();
+        let mut node = expr;
+        while let ExprKind::Binary(binary) = &node.kind {
+            chain.push(binary);
+            node = binary.left;
+        }
+        for binary in chain.into_iter().rev() {
+            let kind = match binary.op {
+                BinaryOp::BooleanAnd | BinaryOp::LogicalAnd => BranchKind::And,
+                BinaryOp::BooleanOr | BinaryOp::LogicalOr => BranchKind::Or,
+                _ => continue,
+            };
+            self.branch(kind, binary.right.span.start);
+        }
+    }
+
     /// 被演算子 `operand` を、番号 `number` の切り替えの呼び出しで包む。
     fn wrap(&mut self, operand: &Expr<'_, '_>, number: u64) {
         let length = operand.span.end - operand.span.start;
@@ -619,7 +695,34 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
         let result = match &expr.kind {
             ExprKind::Binary(_) => {
                 self.binary_sites(expr);
+                self.logical_branches(expr);
                 walk_binary_chain(self, expr)
+            }
+            ExprKind::Ternary(ternary) => {
+                let kind = match ternary.then_expr {
+                    Some(_) => BranchKind::Ternary,
+                    None => BranchKind::ShortTernary,
+                };
+                self.branch(kind, ternary.condition.span.start);
+                walk_expr(self, expr)
+            }
+            ExprKind::NullCoalesce(coalesce) => {
+                self.branch(BranchKind::Coalesce, coalesce.left.span.start);
+                walk_expr(self, expr)
+            }
+            ExprKind::Assign(assign) if assign.op == AssignOp::Coalesce => {
+                self.branch(BranchKind::Coalesce, assign.target.span.start);
+                walk_expr(self, expr)
+            }
+            ExprKind::Match(matched) => {
+                for arm in matched.arms.iter() {
+                    let kind = match arm.conditions {
+                        Some(_) => BranchKind::MatchArm,
+                        None => BranchKind::MatchDefault,
+                    };
+                    self.branch(kind, arm.span.start);
+                }
+                walk_expr(self, expr)
             }
             ExprKind::Closure(closure) => {
                 let start = attributes_start(&closure.attributes, expr.span.start);
@@ -630,7 +733,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             }
             ExprKind::ArrowFunction(arrow) => {
                 let start = attributes_start(&arrow.attributes, expr.span.start);
-                self.anonymous_unit(1, start, expr.span.end, None, |this| walk_expr(this, expr))
+                self.arrow += 1;
+                let result = self
+                    .anonymous_unit(1, start, expr.span.end, None, |this| walk_expr(this, expr));
+                self.arrow -= 1;
+                result
             }
             ExprKind::AnonymousClass(_) => {
                 self.anonymous_unit(2, expr.span.start, expr.span.end, None, |this| {

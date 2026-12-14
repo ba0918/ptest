@@ -295,6 +295,9 @@ struct CoverageLine {
     lines_covered: u64,
     /// 小数第1位までの割合。分母が 0 なら null。
     percent: Option<f64>,
+    branches_total: u64,
+    branches_covered: u64,
+    branches_percent: Option<f64>,
 }
 
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
@@ -321,6 +324,9 @@ fn counts<'a>(summary: &Summary, affected: Option<&'a Affected>) -> SummaryLine<
             lines_covered: coverage.lines_covered,
             // 10 倍の整数から作るので、JSON の数は小数第1位までの短い形になる
             percent: coverage.percent_tenths().map(|t| t as f64 / 10.0),
+            branches_total: coverage.branches_total,
+            branches_covered: coverage.branches_covered,
+            branches_percent: coverage.branches_percent_tenths().map(|t| t as f64 / 10.0),
         }),
         affected: affected.map(|affected| AffectedLine {
             candidates: affected.candidates,

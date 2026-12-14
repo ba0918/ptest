@@ -256,6 +256,8 @@ struct KeyedFile {
     path: PathBuf,
     /// 通過記録を置いた行。昇順。
     lines: Vec<u32>,
+    /// 分岐の数。
+    branches: u64,
 }
 
 /// 拡張に渡す表と本体の逆引き表から同じファイルを除く。
@@ -285,6 +287,7 @@ impl KeyMap {
                 base: t.keys.base(),
                 path: t.path.clone(),
                 lines: t.lines.clone(),
+                branches: t.branches.len() as u64,
             })
             .collect();
         files.sort_by_key(|file| file.base);
@@ -318,6 +321,11 @@ impl KeyMap {
         self.files.iter().map(|file| file.lines.len() as u64).sum()
     }
 
+    /// 表の全てのファイルの、分岐の側の数。
+    pub fn branches_total(&self) -> u64 {
+        self.files.iter().map(|file| file.branches * 2).sum()
+    }
+
     /// 表の位置 `index` のファイルの、出力に使う形のパス。
     pub fn path(&self, index: usize) -> &Path {
         &self.files[index].path
@@ -341,6 +349,7 @@ mod tests {
                     original: Fingerprint::of(b""),
                     code: Vec::new(),
                     lines: (1..=u32::try_from(*lines).unwrap()).collect(),
+                    branches: Vec::new(),
                     keys: space.reserve(*lines).unwrap(),
                     mutations: None,
                 })
@@ -387,6 +396,7 @@ mod tests {
             base,
             path: PathBuf::from(path),
             lines: lines.to_vec(),
+            branches: 0,
         };
         let keys = KeyMap {
             files: vec![
