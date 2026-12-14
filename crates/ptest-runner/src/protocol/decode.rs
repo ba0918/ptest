@@ -240,7 +240,26 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             .map(Box::new),
         unrecorded: false,
         executions: optional_counter(value, "executions")?,
+        epoch: optional_counter(value, "epoch")?.unwrap_or(0),
+        late: match value.get("late") {
+            None => Vec::new(),
+            Some(late) => late_sides(late)?,
+        },
     })
+}
+
+/// 後で決まった分岐の側の並び(`[[テストの番号, キー], ...]`)。
+fn late_sides(list: &Value) -> Result<Vec<(u64, u32)>, ProtocolError> {
+    list.items()
+        .ok_or_else(|| invalid("late"))?
+        .map(|pair| {
+            let mut items = pair.items().ok_or_else(|| invalid("late"))?;
+            let epoch = items.next().ok_or_else(|| invalid("late"))?;
+            let key = items.next().ok_or_else(|| invalid("late"))?;
+            let key = u32::try_from(unsigned(key, "late")?).map_err(|_| invalid("late"))?;
+            Ok((unsigned(epoch, "late")?, key))
+        })
+        .collect()
 }
 
 fn choices(value: &Value) -> Result<Option<Vec<i64>>, ProtocolError> {

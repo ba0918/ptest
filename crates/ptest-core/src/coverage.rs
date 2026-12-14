@@ -15,12 +15,23 @@ use crate::discovery::collect::SyntaxCause;
 use crate::discovery::files::{SourceFile, php_files, resolve};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
-    FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count,
+    Analyzed, FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count,
     with_instrumenters_spawning,
 };
 use crate::mutation::Mutations;
 use crate::php_version::SyntaxVersion;
 use crate::problem::{Problem, ProblemKind};
+
+/// 計装で埋め込むもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Instrumentation {
+    /// 通過記録だけ(`ptest fuzz`)。
+    Lines,
+    /// 通過記録と分岐の記録(`ptest run --coverage` と `--affected`)。
+    Branches,
+    /// 通過記録と mutant の切り替え(`ptest mutate`)。
+    Mutants,
+}
 
 /// 計装しない、プロジェクトのルートの下のディレクトリ。
 const EXCLUDED_DIRS: [&str; 2] = ["vendor", ".ptest"];
@@ -100,6 +111,8 @@ pub struct Target {
     pub lines: Vec<u32>,
     /// 分岐。ファイルの中の分岐の番号の順。
     pub branches: Vec<crate::instrument::Branch>,
+    /// 分岐の記録ごとの、進んだと分かる分岐の側。分岐の記録を埋め込まない計装では空。
+    pub probes: Vec<Vec<u32>>,
     /// このファイルの通過記録のキーの範囲。
     pub keys: FileKeys,
     /// `ptest mutate` の計装なら、mutant と関数の一覧と、最初の mutant の番号。
@@ -134,8 +147,9 @@ pub fn plan(
     discovery: &Discovery,
     syntax: SyntaxVersion,
     threads: NonZeroUsize,
-    mutating: bool,
+    instrumentation: Instrumentation,
 ) -> Result<CoveragePlan, Vec<Problem>> {
+    let mutating = instrumentation == Instrumentation::Mutants;
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
     let (files, walk_errors) = php_files(root, &config.sources);
@@ -170,22 +184,25 @@ pub fn plan(
             Read::Failed(content) => Step::Failed(content),
             // 開始タグが無ければ、ファイル全体が PHP のコードの外の文字で、実行可能な行が無い
             Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip(bytes),
-            Read::Source(bytes) => match space.reserve(line_count(&bytes)) {
+            // mutant の計装はキーの範囲を先に予約する。それ以外は、分岐の記録の数が分かってから予約する
+            Read::Source(bytes) if mutating => match space.reserve(line_count(&bytes)) {
                 Ok(keys) => {
                     let first = numbers;
                     numbers += bytes.len() as u64;
-                    Step::Instrument(bytes, keys, first)
+                    Step::Instrument(bytes, Some(keys), first)
                 }
                 Err(_) => Step::TooManyLines,
             },
+            Read::Source(bytes) => Step::Instrument(bytes, None, 0),
         })
         .collect();
+    let branches = instrumentation == Instrumentation::Branches;
     let outcomes = on_threads(threads, steps.len(), |instrumenter, index| {
         match &steps[index] {
             Step::Skip(_) => Outcome::Skip,
             Step::Failed(content) => Outcome::Failed(content.clone()),
             Step::TooManyLines => Outcome::TooManyLines,
-            Step::Instrument(bytes, keys, first) if mutating => {
+            Step::Instrument(bytes, Some(keys), first) => {
                 let path = files[index].path.to_string_lossy();
                 Outcome::Instrumented(
                     instrumenter
@@ -202,15 +219,33 @@ pub fn plan(
                         .map_err(|error| short_tag_as_cause(error, bytes)),
                 )
             }
-            Step::Instrument(bytes, keys, _) => Outcome::Instrumented(
+            Step::Instrument(bytes, None, _) => Outcome::Analyzed(
                 instrumenter
-                    .instrument(bytes, syntax, keys)
-                    .map(|result| (result, Fingerprint::of(bytes), *keys, None))
+                    .analyze(bytes, syntax, branches)
                     .map_err(|error| short_tag_as_cause(error, bytes)),
             ),
         }
     })
     .map_err(thread_problems)?;
+    // キーの範囲は、ファイルの順に予約する(スレッドの数によらず同じ計画になる)
+    let outcomes: Vec<Outcome> = outcomes
+        .into_iter()
+        .zip(&steps)
+        .map(|(outcome, step)| match (outcome, step) {
+            (Outcome::Analyzed(Ok(analyzed)), Step::Instrument(bytes, ..)) => {
+                match space.reserve_with(analyzed.lines(), analyzed.probes()) {
+                    Ok(keys) => Outcome::Instrumented(
+                        analyzed
+                            .apply(bytes, &keys)
+                            .map(|result| (result, Fingerprint::of(bytes), keys, None)),
+                    ),
+                    Err(_) => Outcome::TooManyLines,
+                }
+            }
+            (Outcome::Analyzed(Err(error)), _) => Outcome::Instrumented(Err(error)),
+            (outcome, _) => outcome,
+        })
+        .collect();
     let mut sources = Vec::new();
     for ((file, step), outcome) in files.iter().zip(&steps).zip(&outcomes) {
         let path = file.path.clone();
@@ -245,7 +280,8 @@ pub fn plan(
     let mut short_tag_files = Vec::new();
     for (file, outcome) in files.into_iter().zip(outcomes) {
         match outcome {
-            Outcome::Skip => {}
+            // 解析の結果は、上でキーの範囲を予約して計装の結果にしてある
+            Outcome::Skip | Outcome::Analyzed(_) => {}
             Outcome::Failed(content) => {
                 problems.extend(content_problem(&DiscoveredFile { file, content }));
             }
@@ -261,6 +297,7 @@ pub fn plan(
                     code: result.source,
                     lines: result.lines,
                     branches: result.branches,
+                    probes: result.probes,
                     keys,
                     mutations,
                 })
@@ -397,8 +434,8 @@ enum Step {
     Failed(FileContent),
     /// キーの範囲が足りない。
     TooManyLines,
-    /// 元の内容と、予約したキーの範囲と、最初の mutant の番号。
-    Instrument(Vec<u8>, FileKeys, u64),
+    /// 元の内容と、予約したキーの範囲(mutant の計装だけ。それ以外は解析の後に予約する)と、最初の mutant の番号。
+    Instrument(Vec<u8>, Option<FileKeys>, u64),
 }
 
 /// 計装の結果と、元の内容の指紋と、キーの範囲と、mutant の一覧と最初の番号。
@@ -414,6 +451,8 @@ enum Outcome {
     Skip,
     Failed(FileContent),
     TooManyLines,
+    /// 解析の結果(キーの範囲を予約する前)。
+    Analyzed(Result<Analyzed, InstrumentError>),
     /// 計装の結果と、元の内容の指紋と、キーの範囲。
     Instrumented(Result<Done, InstrumentError>),
 }

@@ -1207,6 +1207,8 @@ impl Driver<'_> {
                         seed: None,
                         counterexample: None,
                         unrecorded: false,
+                        epoch: 0,
+                        late: Vec::new(),
                         executions: None,
                     },
                     Duration::ZERO,

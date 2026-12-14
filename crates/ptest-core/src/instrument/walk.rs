@@ -1,5 +1,5 @@
 //! 計装と mutant の一覧作成に共通の構文木の走査。
-use super::{Branch, BranchKind, Insertion, parsable};
+use super::{Branch, BranchKind, Insertion, ProbeText, WrapKind, parsable};
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
@@ -26,18 +26,21 @@ pub(super) struct Plan {
     pub(super) recorded: Vec<u32>,
     pub(super) found: Found,
     pub(super) branches: Vec<Branch>,
+    pub(super) probes: Vec<Vec<u32>>,
 }
 
 pub(super) fn analyze(
     source: &[u8],
     syntax: SyntaxVersion,
     switching: Option<u64>,
+    branches: bool,
 ) -> Result<Plan, SyntaxError> {
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
     let result = parse(&arena, &text, syntax)?;
     let mut walker = Walker::new(&text, &result.source_map);
     walker.switching = switching;
+    walker.embed = branches && switching.is_none();
     if let ControlFlow::Break(TooDeep { offset }) = walker.statements(&result.program.stmts) {
         return Err(too_deep(line_of(&result.source_map, offset)));
     }
@@ -105,6 +108,10 @@ struct Walker<'a> {
     arrow: usize,
     /// `static` の変数の初期値(PHP 8.3 より前は定数式)の中にいる深さ。
     static_init: usize,
+    /// 分岐の記録を埋め込むか。
+    embed: bool,
+    /// これまでに包んだ式の数。
+    wraps: u32,
 }
 
 /// 歩く前の [`Walker`]。
@@ -134,6 +141,8 @@ impl<'a> Walker<'a> {
             switching: None,
             arrow: 0,
             static_init: 0,
+            embed: false,
+            wraps: 0,
         }
     }
 }
@@ -162,10 +171,10 @@ impl Walker<'_> {
             && self.static_init == 0
     }
 
-    /// 位置 `at` の分岐を数える所なら、分岐を足す。
-    fn branch(&mut self, kind: BranchKind, at: u32) {
+    /// 位置 `at` の分岐を数える所なら、分岐を足して、分岐の記録を埋め込むならその番号を返す。
+    fn branch(&mut self, kind: BranchKind, at: u32) -> Option<u32> {
         if !self.counts_branches() {
-            return;
+            return None;
         }
         let line_start = self.text[..at as usize].rfind('\n').map_or(0, |n| n + 1);
         let column = self.text[line_start..at as usize].chars().count() as u32 + 1;
@@ -175,6 +184,115 @@ impl Walker<'_> {
             column,
             at,
         });
+        self.embed.then(|| self.plan.branches.len() as u32 - 1)
+    }
+
+    /// 分岐の記録を足し、その番号を返す。`sides` は、記録が書かれたときに進んだと分かる側。
+    fn probe(&mut self, sides: Vec<u32>) -> u32 {
+        self.plan.probes.push(sides);
+        self.plan.probes.len() as u32 - 1
+    }
+
+    /// 分岐 `branch` の側 0 と側 1 の記録を、続く2つの番号で足し、側 0 の記録の番号を返す。
+    fn probe_pair(&mut self, branch: u32, first: u32) -> u32 {
+        let probe = self.probe(vec![branch * 2 + first]);
+        self.probe(vec![branch * 2 + 1 - first]);
+        probe
+    }
+
+    /// 式 `expr` を、分岐の記録 `probe` の呼び出しで包む。
+    fn wrap_expr(&mut self, expr: &Expr<'_, '_>, kind: WrapKind, probe: u32) {
+        let length = expr.span.end - expr.span.start;
+        let seq = self.wraps;
+        self.wraps += 1;
+        self.plan.insertions.push((
+            expr.span.start,
+            Insertion::WrapOpen {
+                kind,
+                probe,
+                length,
+                seq,
+            },
+        ));
+        self.plan
+            .insertions
+            .push((expr.span.end, Insertion::WrapClose { kind, length, seq }));
+    }
+
+    /// 真偽で進む先の決まる分岐 `branch` の条件 `condition` を包む。値が真なら側 `truthy` に進む。
+    fn truth(&mut self, branch: Option<u32>, condition: &Expr<'_, '_>, truthy: u32) {
+        if let Some(branch) = branch {
+            let probe = self.probe_pair(branch, truthy);
+            self.wrap_expr(condition, WrapKind::Truth, probe);
+        }
+    }
+
+    /// 位置 `at` に、分岐の記録の文を埋め込む。
+    fn probe_text(&mut self, at: u32, text: ProbeText, probe: u32, state: u32) {
+        self.plan
+            .insertions
+            .push((at, Insertion::Probe { text, probe, state }));
+    }
+
+    /// 文 `stmt` の終わりの前が `;` か `}` でないか(`?>` で終わっている)。
+    fn unterminated(&self, stmt: &Stmt<'_, '_>) -> bool {
+        let last = self.text.as_bytes()[..stmt.span.end as usize]
+            .last()
+            .copied();
+        !matches!(last, Some(b';' | b'}'))
+    }
+
+    /// 制御構文の本体 `body` の初めに、分岐の記録の文を埋め込んでから、本体を歩く。波括弧の無い本体は、波括弧で
+    /// 囲む。
+    fn body_with_head(
+        &mut self,
+        body: &Stmt<'_, '_>,
+        head: Option<(ProbeText, u32, u32)>,
+    ) -> ControlFlow<TooDeep> {
+        let Some((text, probe, state)) = head else {
+            return self.body(body);
+        };
+        if matches!(body.kind, StmtKind::Block(_)) {
+            // `{` か、別の書き方の `:` の後ろ
+            self.probe_text(body.span.start + 1, text, probe, state);
+            return self.body(body);
+        }
+        self.plan
+            .insertions
+            .push((body.span.start, Insertion::Open));
+        self.probe_text(body.span.start, text, probe, state);
+        self.statement(body, false)?;
+        let terminate = self.unterminated(body);
+        self.plan
+            .insertions
+            .push((body.span.end, Insertion::Close { terminate }));
+        ControlFlow::Continue(())
+    }
+
+    /// 文 `stmt` の前後に分岐の記録の文を埋め込むので、波括弧の無い本体なら波括弧で囲む必要があるか。
+    fn surrounds(&self, stmt: &Stmt<'_, '_>) -> bool {
+        self.embed && self.counts_branches() && matches!(stmt.kind, StmtKind::Foreach(_))
+    }
+
+    /// 位置 `from` の後ろの、空白とコメントを飛ばした最初の `:` か `;` の次の位置(`case` の本体の始まり)。
+    fn after_case_colon(&self, from: u32) -> Option<u32> {
+        let bytes = self.text.as_bytes();
+        let mut at = from as usize;
+        while at < bytes.len() {
+            match bytes[at] {
+                b':' | b';' => return u32::try_from(at + 1).ok(),
+                b if b.is_ascii_whitespace() => at += 1,
+                b'#' => at = line_end(bytes, at),
+                b'/' if bytes.get(at + 1) == Some(&b'/') => at = line_end(bytes, at),
+                b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                    at = self.text[at + 2..]
+                        .find("*/")
+                        .map_or(bytes.len(), |end| at + 2 + end + 2);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// 通過記録を置ける文か。宣言だけの文と、`<?=` で始まる echo(前がコードの外の文字なので置けない)は
@@ -222,12 +340,13 @@ impl Walker<'_> {
         let line = self.line(stmt.span.start);
         let counts = self.in_body && self.recordable(stmt);
         let record = counts && self.covered != Some(line);
+        let braced = brace_less && (record || self.surrounds(stmt));
+        if braced {
+            self.plan
+                .insertions
+                .push((stmt.span.start, Insertion::Open));
+        }
         if record {
-            if brace_less {
-                self.plan
-                    .insertions
-                    .push((stmt.span.start, Insertion::Open));
-            }
             self.plan
                 .insertions
                 .push((stmt.span.start, Insertion::Record(line)));
@@ -242,13 +361,11 @@ impl Walker<'_> {
         }
         self.children(stmt)?;
         (self.covered, self.statement_line) = outer;
-        if record && brace_less {
-            let end = stmt.span.end;
-            let last = self.text.as_bytes()[..end as usize].last().copied();
-            let terminate = !matches!(last, Some(b';' | b'}'));
+        if braced {
+            let terminate = self.unterminated(stmt);
             self.plan
                 .insertions
-                .push((end, Insertion::Close { terminate }));
+                .push((stmt.span.end, Insertion::Close { terminate }));
         }
         self.depth -= 1;
         ControlFlow::Continue(())
@@ -263,11 +380,13 @@ impl Walker<'_> {
     fn children(&mut self, stmt: &Stmt<'_, '_>) -> ControlFlow<TooDeep> {
         match &stmt.kind {
             StmtKind::If(branches) => {
-                self.branch(BranchKind::If, branches.condition.span.start);
+                let branch = self.branch(BranchKind::If, branches.condition.span.start);
+                self.truth(branch, &branches.condition, 0);
                 self.visit_expr(&branches.condition)?;
                 self.body(branches.then_branch)?;
                 for elseif in branches.elseif_branches.iter() {
-                    self.branch(BranchKind::ElseIf, elseif.condition.span.start);
+                    let branch = self.branch(BranchKind::ElseIf, elseif.condition.span.start);
+                    self.truth(branch, &elseif.condition, 0);
                     self.visit_expr(&elseif.condition)?;
                     self.body(&elseif.body)?;
                 }
@@ -277,14 +396,16 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             StmtKind::While(looped) => {
-                self.branch(BranchKind::While, looped.condition.span.start);
+                let branch = self.branch(BranchKind::While, looped.condition.span.start);
+                self.truth(branch, &looped.condition, 0);
                 self.visit_expr(&looped.condition)?;
                 self.body(looped.body)
             }
             StmtKind::For(looped) => {
                 // 条件が複数あれば、php は最後の式でループを続けるか決める
                 if let Some(last) = looped.condition.last() {
-                    self.branch(BranchKind::For, last.span.start);
+                    let branch = self.branch(BranchKind::For, last.span.start);
+                    self.truth(branch, last, 0);
                 }
                 for expr in looped
                     .init
@@ -297,16 +418,30 @@ impl Walker<'_> {
                 self.body(looped.body)
             }
             StmtKind::Foreach(looped) => {
-                self.branch(BranchKind::Foreach, looped.expr.span.start);
+                let branch = self.branch(BranchKind::Foreach, looped.expr.span.start);
+                // 1回以上回ったことは本体の初めで、1回も回らなかったことはループの後で記録する。どちらも、ループの
+                // 始めに拡張に持たせた、その呼び出しの中の状態で決める
+                let head = branch.map(|branch| {
+                    let entered = self.probe_pair(branch, 0);
+                    let state = entered + 1;
+                    self.probe_text(stmt.span.start, ProbeText::Begin, state, state);
+                    (ProbeText::Entered, entered, state)
+                });
                 self.visit_expr(&looped.expr)?;
                 if let Some(key) = &looped.key {
                     self.visit_expr(key)?;
                 }
                 self.visit_expr(&looped.value)?;
-                self.body(looped.body)
+                self.body_with_head(looped.body, head)?;
+                if let Some((_, _, state)) = head {
+                    let terminate = self.unterminated(stmt);
+                    self.probe_text(stmt.span.end, ProbeText::End { terminate }, state, state);
+                }
+                ControlFlow::Continue(())
             }
             StmtKind::DoWhile(looped) => {
-                self.branch(BranchKind::Do, looped.condition.span.start);
+                let branch = self.branch(BranchKind::Do, looped.condition.span.start);
+                self.truth(branch, &looped.condition, 0);
                 self.body(looped.body)?;
                 self.visit_expr(&looped.condition)
             }
@@ -322,12 +457,17 @@ impl Walker<'_> {
             }
             StmtKind::Switch(switch) => {
                 self.visit_expr(&switch.expr)?;
-                for case in switch.body.cases.iter() {
+                let cases = &switch.body.cases;
+                let mut found = Vec::with_capacity(cases.len());
+                for case in cases.iter() {
                     let kind = match case.value {
                         Some(_) => BranchKind::Case,
                         None => BranchKind::Default,
                     };
-                    self.branch(kind, case.span.start);
+                    found.push(self.branch(kind, case.span.start));
+                }
+                self.switch_probes(cases, &found);
+                for case in cases.iter() {
                     if let Some(value) = &case.value {
                         self.visit_expr(value)?;
                     }
@@ -396,9 +536,12 @@ impl Walker<'_> {
                 })
             }
             StmtKind::TryCatch(attempt) => {
-                for catch in attempt.catches.iter() {
-                    self.branch(BranchKind::Catch, catch.span.start);
-                }
+                let found: Vec<Option<u32>> = attempt
+                    .catches
+                    .iter()
+                    .map(|catch| self.branch(BranchKind::Catch, catch.span.start))
+                    .collect();
+                self.catch_probes(attempt, &found);
                 walk_stmt(self, stmt)
             }
             StmtKind::StaticVar(_) => {
@@ -607,7 +750,8 @@ impl Walker<'_> {
         }
     }
 
-    /// 二項演算子のつながり `expr` の中の `&&`、`||`、`and`、`or` を、演算子の位置の順に分岐にする。
+    /// 二項演算子のつながり `expr` の中の `&&`、`||`、`and`、`or` を、演算子の位置の順に分岐にする。左側の値が
+    /// 真なら、`&&` は右側を評価し、`||` は短絡する。
     fn logical_branches(&mut self, expr: &Expr<'_, '_>) {
         let mut chain = Vec::new();
         let mut node = expr;
@@ -616,12 +760,138 @@ impl Walker<'_> {
             node = binary.left;
         }
         for binary in chain.into_iter().rev() {
-            let kind = match binary.op {
-                BinaryOp::BooleanAnd | BinaryOp::LogicalAnd => BranchKind::And,
-                BinaryOp::BooleanOr | BinaryOp::LogicalOr => BranchKind::Or,
+            let (kind, truthy) = match binary.op {
+                BinaryOp::BooleanAnd | BinaryOp::LogicalAnd => (BranchKind::And, 0),
+                BinaryOp::BooleanOr | BinaryOp::LogicalOr => (BranchKind::Or, 1),
                 _ => continue,
             };
-            self.branch(kind, binary.right.span.start);
+            let branch = self.branch(kind, binary.right.span.start);
+            self.truth(branch, binary.left, truthy);
+        }
+    }
+
+    /// `switch` の分岐の記録。`found` は `case` と `default` ごとの分岐の番号。`case` の本体の初めに記録を置き、
+    /// 前の本体から続けて入ったときは `goto` で飛ばす。`default` が無ければ、どれにも一致しなかったことを記録する
+    /// `default` を初めに足す。
+    fn switch_probes(&mut self, cases: &[php_ast::ast::SwitchCase<'_, '_>], found: &[Option<u32>]) {
+        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+            return;
+        };
+        if found.is_empty() {
+            return;
+        }
+        let default = cases.iter().position(|case| case.value.is_none());
+        // 一致したとき、前の case(default を除く)は比べて一致しなかった。default は選ばれなかった
+        let mut earlier = Vec::new();
+        let mut heads = Vec::with_capacity(cases.len());
+        for (index, case) in cases.iter().enumerate() {
+            if case.value.is_none() {
+                heads.push(None);
+                continue;
+            }
+            let mut sides = vec![found[index] * 2];
+            sides.extend(earlier.iter().copied());
+            if let Some(default) = default {
+                sides.push(found[default] * 2 + 1);
+            }
+            heads.push(Some(self.probe(sides)));
+            earlier.push(found[index] * 2 + 1);
+        }
+        let none = match default {
+            Some(default) => {
+                let mut sides = earlier.clone();
+                sides.push(found[default] * 2);
+                let probe = self.probe(sides);
+                heads[default] = Some(probe);
+                None
+            }
+            None => Some(self.probe(earlier)),
+        };
+        for (index, case) in cases.iter().enumerate() {
+            let Some(probe) = heads[index] else {
+                continue;
+            };
+            let from = match &case.value {
+                Some(value) => value.span.end,
+                None => case.span.start + "default".len() as u32,
+            };
+            let Some(head) = self.after_case_colon(from) else {
+                continue;
+            };
+            self.probe_text(head, ProbeText::CaseHead, probe, probe);
+            if index > 0 {
+                self.probe_text(case.span.start, ProbeText::Goto, probe, probe);
+            }
+        }
+        if let Some(probe) = none {
+            self.probe_text(cases[0].span.start, ProbeText::Default, probe, probe);
+        }
+    }
+
+    /// `match` の分岐の記録。`found` は腕ごとの分岐の番号。腕の結果の前に記録を置き、どの腕にも一致しなかった
+    /// ときだけ比べられる腕を最後に足す。
+    fn match_probes(&mut self, arms: &[php_ast::ast::MatchArm<'_, '_>], found: &[Option<u32>]) {
+        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+            return;
+        };
+        let Some(last) = arms.last() else {
+            return;
+        };
+        let default = arms.iter().position(|arm| arm.conditions.is_none());
+        let mut earlier = Vec::new();
+        for (index, arm) in arms.iter().enumerate() {
+            if arm.conditions.is_none() {
+                continue;
+            }
+            let mut sides = vec![found[index] * 2];
+            sides.extend(earlier.iter().copied());
+            if let Some(default) = default {
+                sides.push(found[default] * 2 + 1);
+            }
+            let probe = self.probe(sides);
+            self.wrap_expr(&arm.body, WrapKind::Arm, probe);
+            earlier.push(found[index] * 2 + 1);
+        }
+        if let Some(default) = default {
+            earlier.push(found[default] * 2);
+        }
+        let probe = self.probe(earlier);
+        let comma = self.text.as_bytes()[..last.span.end as usize].last() != Some(&b',');
+        self.probe_text(last.span.end, ProbeText::Miss { comma }, probe, probe);
+    }
+
+    /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`try` の初めに状態を置き、`catch` の初めで入った
+    /// ことを、`finally`(無ければ足す)で、どの `catch` にも入らなかったことを記録する。
+    fn catch_probes(
+        &mut self,
+        attempt: &php_ast::ast::TryCatchStmt<'_, '_>,
+        found: &[Option<u32>],
+    ) {
+        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+            return;
+        };
+        let Some(last) = attempt.catches.last() else {
+            return;
+        };
+        let none = self.probe(found.iter().map(|branch| branch * 2 + 1).collect());
+        for (index, catch) in attempt.catches.iter().enumerate() {
+            let mut sides = vec![found[index] * 2];
+            sides.extend(
+                found
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, branch)| branch * 2 + 1),
+            );
+            let probe = self.probe(sides);
+            self.probe_text(catch.body.span.start + 1, ProbeText::Entered, probe, none);
+        }
+        self.probe_text(attempt.body.span.start + 1, ProbeText::Begin, none, none);
+        match attempt.finally {
+            Some(finally) => {
+                self.probe_text(finally.span.start + 1, ProbeText::FinallyHead, none, none)
+            }
+            None => self.probe_text(last.body.span.end, ProbeText::Finally, none, none),
         }
     }
 
@@ -703,25 +973,38 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                     Some(_) => BranchKind::Ternary,
                     None => BranchKind::ShortTernary,
                 };
-                self.branch(kind, ternary.condition.span.start);
+                let branch = self.branch(kind, ternary.condition.span.start);
+                self.truth(branch, ternary.condition, 0);
                 walk_expr(self, expr)
             }
             ExprKind::NullCoalesce(coalesce) => {
-                self.branch(BranchKind::Coalesce, coalesce.left.span.start);
+                if let Some(branch) = self.branch(BranchKind::Coalesce, coalesce.left.span.start) {
+                    let probe = self.probe_pair(branch, 0);
+                    self.wrap_expr(coalesce.left, WrapKind::Coalesce, probe);
+                }
                 walk_expr(self, expr)
             }
             ExprKind::Assign(assign) if assign.op == AssignOp::Coalesce => {
-                self.branch(BranchKind::Coalesce, assign.target.span.start);
+                if let Some(branch) = self.branch(BranchKind::Coalesce, assign.target.span.start) {
+                    let probe = self.probe_pair(branch, 0);
+                    self.wrap_expr(expr, WrapKind::AssignOuter, probe);
+                    self.wrap_expr(assign.value, WrapKind::AssignInner, probe);
+                }
                 walk_expr(self, expr)
             }
             ExprKind::Match(matched) => {
-                for arm in matched.arms.iter() {
-                    let kind = match arm.conditions {
-                        Some(_) => BranchKind::MatchArm,
-                        None => BranchKind::MatchDefault,
-                    };
-                    self.branch(kind, arm.span.start);
-                }
+                let found: Vec<Option<u32>> = matched
+                    .arms
+                    .iter()
+                    .map(|arm| {
+                        let kind = match arm.conditions {
+                            Some(_) => BranchKind::MatchArm,
+                            None => BranchKind::MatchDefault,
+                        };
+                        self.branch(kind, arm.span.start)
+                    })
+                    .collect();
+                self.match_probes(&matched.arms, &found);
                 walk_expr(self, expr)
             }
             ExprKind::Closure(closure) => {
@@ -830,6 +1113,14 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             _ => walk_property_hook(self, hook),
         }
     }
+}
+
+/// 位置 `at` の行の終わり(改行の位置か、テキストの終わり)。
+fn line_end(bytes: &[u8], at: usize) -> usize {
+    bytes[at..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(bytes.len(), |n| at + n)
 }
 
 /// 属性があれば、その先頭。無ければ `start`。

@@ -24,12 +24,13 @@ pub fn record_statement(key: u32) -> String {
 
 /// 通過記録のキーの割り当て。
 ///
-/// キーは、ファイルの基準の番号に行を足した整数である。ファイルごとに、そのファイルの行数ぶんの範囲
-/// (基準の番号 + 1 から、基準の番号 + 行数まで)を、前のファイルの範囲のすぐ後ろに予約する。そのため、
-/// 1つの `KeySpace` から予約したファイルどうしのキーは重ならず、キーから基準の番号を引くと行になる。
+/// 行のキーは、ファイルの基準の番号に行を足した整数である。ファイルごとに、そのファイルの行数ぶんの範囲
+/// (基準の番号 + 1 から、基準の番号 + 行数まで)と、その後ろに分岐の記録の数ぶんの範囲を、前のファイルの範囲の
+/// すぐ後ろに予約する。そのため、1つの `KeySpace` から予約したファイルどうしのキーは重ならず、行のキーから
+/// 基準の番号を引くと行になる。分岐の記録 `j`(0 から)のキーは、基準の番号 + 行数 + 1 + `j` である。
 /// キーは 32 ビットの符号なし整数に収める(ワーカーが本体に、1つ 4 バイトで送れるように)。予約できるのは、
-/// 全てのファイルの行数の合計が `u32::MAX`(4,294,967,295)行までで、超える予約はエラーになる。ファイルの
-/// 数には、これとは別の上限は無い。キー 0 は使わない。
+/// 全てのファイルの行数と分岐の記録の数の合計が `u32::MAX`(4,294,967,295)までで、超える予約はエラーになる。
+/// ファイルの数には、これとは別の上限は無い。キー 0 は使わない。
 #[derive(Debug, Clone, Default)]
 pub struct KeySpace {
     /// 次に予約するファイルの基準の番号(これまでに予約した行数の合計)。
@@ -41,6 +42,7 @@ pub struct KeySpace {
 pub struct FileKeys {
     base: u32,
     lines: u32,
+    probes: u32,
 }
 
 impl FileKeys {
@@ -58,6 +60,21 @@ impl FileKeys {
     pub fn key(&self, line: u32) -> Option<u32> {
         (1..=self.lines).contains(&line).then(|| self.base + line)
     }
+
+    /// 予約した分岐の記録の数。
+    pub fn probes(&self) -> u32 {
+        self.probes
+    }
+
+    /// 分岐の記録 `probe` のキー。予約した範囲の外なら `None`。
+    pub fn probe_key(&self, probe: u32) -> Option<u32> {
+        (probe < self.probes).then(|| self.base + self.lines + 1 + probe)
+    }
+
+    /// このファイルのキーの最大値(何も予約していなければ基準の番号)。
+    pub fn last(&self) -> u32 {
+        self.base + self.lines + self.probes
+    }
 }
 
 /// キーの範囲が 32 ビットに収まらない。
@@ -74,17 +91,28 @@ impl KeySpace {
         KeySpace::default()
     }
 
-    /// 行数が `lines` のファイルに、キーの範囲を予約する([`line_count`] で数える)。
+    /// 行数が `lines` のファイルに、キーの範囲を予約する([`line_count`] で数える)。分岐の記録は置かない。
     pub fn reserve(&mut self, lines: u64) -> Result<FileKeys, KeySpaceExhausted> {
+        self.reserve_with(lines, 0)
+    }
+
+    /// 行数が `lines` で、分岐の記録が `probes` 個のファイルに、キーの範囲を予約する。
+    pub fn reserve_with(&mut self, lines: u64, probes: u64) -> Result<FileKeys, KeySpaceExhausted> {
         let exhausted = || KeySpaceExhausted {
-            lines,
+            lines: lines.saturating_add(probes),
             reserved: self.next,
         };
         let count = u32::try_from(lines).map_err(|_| exhausted())?;
-        let next = self.next.checked_add(count).ok_or_else(exhausted)?;
+        let probe_count = u32::try_from(probes).map_err(|_| exhausted())?;
+        let next = self
+            .next
+            .checked_add(count)
+            .and_then(|n| n.checked_add(probe_count))
+            .ok_or_else(exhausted)?;
         let keys = FileKeys {
             base: self.next,
             lines: count,
+            probes: probe_count,
         };
         self.next = next;
         Ok(keys)
@@ -215,6 +243,9 @@ pub struct Instrumented {
     pub lines: Vec<u32>,
     /// 分岐。ファイルの中の分岐の番号の順(構文木を歩いた順)。
     pub branches: Vec<Branch>,
+    /// 分岐の記録。記録の番号ごとに、その記録が書かれたときに進んだと分かる分岐の側(ファイルの中の側の番号)。
+    /// 分岐の記録を埋め込まない計装では空。
+    pub probes: Vec<Vec<u32>>,
     /// 版に入れる、関数ごとの範囲とハッシュ([`crate::affected`])。
     pub shape: crate::affected::shape::Shape,
 }
@@ -344,6 +375,17 @@ impl Instrumenter {
         instrument_walking(source, syntax, keys, None).map(|(instrumented, _)| instrumented)
     }
 
+    /// `source` を解析して、埋め込むものを決める(キーはまだ決めない)。`branches` なら、分岐の記録も埋め込む。
+    /// 埋め込むには、分岐の記録の数([`Analyzed::probes`])を含めてキーの範囲を予約し、[`Analyzed::apply`] する。
+    pub fn analyze(
+        &self,
+        source: &[u8],
+        syntax: SyntaxVersion,
+        branches: bool,
+    ) -> Result<Analyzed, InstrumentError> {
+        analyze_walking(source, syntax, None, branches).map(|(analyzed, _)| analyzed)
+    }
+
     /// [`instrument_mutating`] と同じ計装を、このスレッドの上で行う。
     pub fn instrument_mutating(
         &self,
@@ -367,13 +409,90 @@ impl Instrumenter {
         syntax: SyntaxVersion,
         path: &str,
     ) -> Result<crate::mutation::Mutations, SyntaxError> {
-        let found = walk::analyze(source, syntax, None)?.found;
+        let found = walk::analyze(source, syntax, None, false)?.found;
         Ok(crate::mutation::build(source, path, &found))
     }
 }
 
+/// 解析を済ませ、キーを決める前の計装。
+#[derive(Debug)]
+pub struct Analyzed {
+    /// 元のソースの行数。
+    lines: u64,
+    insertions: Vec<(u32, Insertion)>,
+    recorded: Vec<u32>,
+    branches: Vec<Branch>,
+    probes: Vec<Vec<u32>>,
+    shape: crate::affected::shape::Shape,
+}
+
+impl Analyzed {
+    /// 元のソースの行数([`line_count`])。
+    pub fn lines(&self) -> u64 {
+        self.lines
+    }
+
+    /// 埋め込む分岐の記録の数。
+    pub fn probes(&self) -> u64 {
+        self.probes.len() as u64
+    }
+
+    /// キーの範囲 `keys`(行数と分岐の記録の数を予約したもの)で、元のソース `source` に埋め込む。
+    pub fn apply(self, source: &[u8], keys: &FileKeys) -> Result<Instrumented, InstrumentError> {
+        if self.lines > u64::from(keys.lines) || self.probes() > u64::from(keys.probes) {
+            return Err(InstrumentError::KeyRange {
+                lines: self.lines,
+                reserved: keys.lines,
+            });
+        }
+        let mut insertions = self.insertions;
+        Ok(Instrumented {
+            source: apply(source, &mut insertions, keys),
+            lines: self.recorded,
+            branches: self.branches,
+            probes: self.probes,
+            shape: self.shape,
+        })
+    }
+}
+
+/// 解析する。`switching` が `Some(最初の番号)` なら、mutant の切り替えも埋め込む。`branches` なら、分岐の記録も
+/// 埋め込む。歩いて見つけた mutant の場所と関数も返す。
+fn analyze_walking(
+    source: &[u8],
+    syntax: SyntaxVersion,
+    switching: Option<u64>,
+    branches: bool,
+) -> Result<(Analyzed, Found), InstrumentError> {
+    let walk::Plan {
+        insertions,
+        mut recorded,
+        found,
+        branches: found_branches,
+        probes,
+    } = walk::analyze(source, syntax, switching, branches).map_err(InstrumentError::Syntax)?;
+    recorded.sort_unstable();
+    recorded.dedup();
+    let mut records: Vec<u32> = insertions
+        .iter()
+        .filter(|(_, insertion)| matches!(insertion, Insertion::Record(_)))
+        .map(|(at, _)| *at)
+        .collect();
+    records.sort_unstable();
+    let shape = crate::affected::shape::shape(source, &parsable(source), &found.units, &records);
+    let analyzed = Analyzed {
+        lines: line_count(source),
+        insertions,
+        recorded,
+        branches: found_branches,
+        probes,
+        shape,
+    };
+    Ok((analyzed, found))
+}
+
 /// 計装する。`switching` が `Some(最初の番号)` なら、mutant の切り替えも埋め込む。歩いて見つけた mutant の
-/// 場所と関数も返す。
+/// 場所と関数も返す。分岐の記録は埋め込まない。
 fn instrument_walking(
     source: &[u8],
     syntax: SyntaxVersion,
@@ -388,28 +507,8 @@ fn instrument_walking(
             reserved: keys.lines,
         });
     }
-    let walk::Plan {
-        mut insertions,
-        mut recorded,
-        found,
-        branches,
-    } = walk::analyze(source, syntax, switching).map_err(InstrumentError::Syntax)?;
-    recorded.sort_unstable();
-    recorded.dedup();
-    let mut records: Vec<u32> = insertions
-        .iter()
-        .filter(|(_, insertion)| matches!(insertion, Insertion::Record(_)))
-        .map(|(at, _)| *at)
-        .collect();
-    records.sort_unstable();
-    let shape = crate::affected::shape::shape(source, &parsable(source), &found.units, &records);
-    let instrumented = Instrumented {
-        source: apply(source, &mut insertions, keys),
-        lines: recorded,
-        branches,
-        shape,
-    };
-    Ok((instrumented, found))
+    let (analyzed, found) = analyze_walking(source, syntax, switching, false)?;
+    Ok((analyzed.apply(source, keys)?, found))
 }
 
 /// 解析器に渡すテキスト。UTF-8 として正しくないバイトは、同じ長さの [`STAND_IN`] にする(位置と行を
@@ -426,9 +525,47 @@ pub(crate) fn parsable(source: &[u8]) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
+/// 分岐の記録のために、文の位置に埋め込むもの。キーは、分岐の記録の番号から決める。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProbeText {
+    /// `$hits[K]=1;` と、前の `case` の本体の終わりから飛ぶ先のラベル。
+    CaseHead,
+    /// 前の `case` の本体から続けて入るときに、次の `case` の記録を飛ばす `goto`。
+    Goto,
+    /// `default` の無い `switch` に足す、どの `case` にも一致しなかったときの `default`。
+    Default,
+    /// ループか `try` の始まり: 状態(番号 `state` の記録)を「まだ入っていない」にする。
+    Begin,
+    /// ループの本体か `catch` に入った: 記録を書き、状態を「入った」にする。
+    Entered,
+    /// ループの後: 状態が「まだ入っていない」なら記録を書く。`terminate` なら、前の文が `;` で終わっていない。
+    End { terminate: bool },
+    /// `finally` の初め: 状態が「まだ入っていない」なら記録を書く。
+    FinallyHead,
+    /// `finally` の無い `try` に足す `finally`。
+    Finally,
+    /// `match` の最後に足す、どの腕にも一致しなかったときだけ比べられる腕。`comma` なら前に `,` を付ける。
+    Miss { comma: bool },
+}
+
+/// 分岐の記録のために、式を包む呼び出しの種類。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WrapKind {
+    /// 値の真偽で、記録 K か K+1 を書いて、値を返す。
+    Truth,
+    /// `??` の左側: null でなければ K、null なら K+1。左側は isset の文脈のまま評価させる。
+    Coalesce,
+    /// `??=` の式全体: 右側を評価したなら K+1、しなかったなら K。
+    AssignOuter,
+    /// `??=` の右側: 評価したことを `AssignOuter` に伝える。
+    AssignInner,
+    /// `match` の腕の結果: 記録 K を書いてから評価する。
+    Arm,
+}
+
 /// 元のソースに埋め込むもの。
 #[derive(Debug, Clone, Copy)]
-enum Insertion {
+pub(crate) enum Insertion {
     /// 波括弧の無い本体の始まり。
     Open,
     /// 通過記録。
@@ -439,16 +576,41 @@ enum Insertion {
     SwitchOpen { number: u64, length: u32 },
     /// mutant の切り替えで包む被演算子(長さ `length`)の終わり。
     SwitchClose { length: u32 },
+    /// 分岐の記録 `probe`(状態の番号は記録 `state`)の文。
+    Probe {
+        text: ProbeText,
+        probe: u32,
+        state: u32,
+    },
+    /// 分岐の記録 `probe` の呼び出しで包む式(長さ `length`、`seq` 番目に包んだもの)の始まり。
+    WrapOpen {
+        kind: WrapKind,
+        probe: u32,
+        length: u32,
+        seq: u32,
+    },
+    /// 包む式の終わり。
+    WrapClose {
+        kind: WrapKind,
+        length: u32,
+        seq: u32,
+    },
 }
 
 impl Insertion {
-    /// 同じ位置に埋め込むものの順番。包む被演算子の終わりは、文の埋め込みより前で、内側のものから。包む
-    /// 被演算子の始まりは、文の埋め込みより後ろで、外側のものから。文の埋め込みどうしは、足した順。
-    fn order(&self) -> (u8, u32) {
+    /// 同じ位置に埋め込むものの順番。包む式の終わりは、文の埋め込みより前で、内側のものから(長さが同じなら
+    /// 後から包んだものから)。包む式の始まりは、文の埋め込みより後ろで、外側のものから(長さが同じなら先に
+    /// 包んだものから)。文の埋め込みどうしは、足した順。
+    fn order(&self) -> (u8, u32, u32) {
         match *self {
-            Insertion::SwitchClose { length } => (0, length),
-            Insertion::Open | Insertion::Record(_) | Insertion::Close { .. } => (1, 0),
-            Insertion::SwitchOpen { length, .. } => (2, u32::MAX - length),
+            Insertion::SwitchClose { length } => (0, length, 0),
+            Insertion::WrapClose { length, seq, .. } => (0, length, u32::MAX - seq),
+            Insertion::Open
+            | Insertion::Record(_)
+            | Insertion::Close { .. }
+            | Insertion::Probe { .. } => (1, 0, 0),
+            Insertion::SwitchOpen { length, .. } => (2, u32::MAX - length, 0),
+            Insertion::WrapOpen { length, seq, .. } => (2, u32::MAX - length, seq),
         }
     }
 }
@@ -458,12 +620,61 @@ pub fn switch_call(number: u64) -> String {
     format!("\\{RECORD_CLASS}::m({number}, ")
 }
 
+/// テストの番号(後のテストで再開された判定を、判定を始めたテストの記録にするため)を持つ、[`RECORD_CLASS`] の
+/// 静的プロパティ。
+pub const EPOCH_PROPERTY: &str = "t";
+
+/// 分岐の記録の文。改行を含まない。
+fn probe_text(text: ProbeText, key: u32, state: u32) -> String {
+    let class = RECORD_CLASS;
+    match text {
+        ProbeText::CaseHead => format!("{}ptest_branch_{key}:", record_statement(key)),
+        ProbeText::Goto => format!("goto ptest_branch_{key};"),
+        ProbeText::Default => format!("default:{}break;", record_statement(key)),
+        ProbeText::Begin => format!("\\{class}::fb({state},\\{class}::${EPOCH_PROPERTY});"),
+        ProbeText::Entered => format!("\\{class}::fe({state},{key});"),
+        ProbeText::End { terminate } => {
+            format!(
+                "{}\\{class}::fa({state},{key});",
+                if terminate { ";" } else { "" }
+            )
+        }
+        ProbeText::FinallyHead => format!("\\{class}::fa({state},{key});"),
+        ProbeText::Finally => format!("finally{{\\{class}::fa({state},{key});}}"),
+        ProbeText::Miss { comma } => {
+            format!("{}\\{class}::z({key})=>null", if comma { "," } else { "" })
+        }
+    }
+}
+
+/// 式を包む呼び出しの始まり。改行を含まない。
+fn wrap_open(kind: WrapKind, key: u32) -> String {
+    let class = RECORD_CLASS;
+    let epoch = format!("\\{class}::${EPOCH_PROPERTY}");
+    match kind {
+        WrapKind::Truth => format!("\\{class}::b({key},{epoch},"),
+        WrapKind::Coalesce => format!("\\{class}::c({key},{epoch},("),
+        WrapKind::AssignOuter => format!("\\{class}::q({key},{epoch},"),
+        WrapKind::AssignInner => format!("\\{class}::r({key},"),
+        WrapKind::Arm => format!("\\{class}::h({key})??("),
+    }
+}
+
+/// 式を包む呼び出しの終わり。
+fn wrap_close(kind: WrapKind) -> &'static str {
+    match kind {
+        WrapKind::Coalesce => ")??null)",
+        WrapKind::Truth | WrapKind::AssignOuter | WrapKind::AssignInner | WrapKind::Arm => ")",
+    }
+}
+
 /// `insertions` を位置の順(同じ位置なら足した順)に `source` に埋め込む。
-/// 記録のキーは `keys` から取る(行が範囲の中にあることは、呼び出し側が確かめてある)。
+/// 記録のキーは `keys` から取る(行と分岐の記録が範囲の中にあることは、呼び出し側が確かめてある)。
 fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) -> Vec<u8> {
     insertions.sort_by_key(|&(offset, insertion)| (offset, insertion.order()));
     let mut out = Vec::with_capacity(source.len() + insertions.len() * 48);
     let mut copied = 0;
+    let probe_key = |probe: u32| keys.base + keys.lines + 1 + probe;
     for &(offset, insertion) in insertions.iter() {
         let offset = offset as usize;
         out.extend_from_slice(&source[copied..offset]);
@@ -484,6 +695,14 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) ->
                 out.extend_from_slice(switch_call(number).as_bytes());
             }
             Insertion::SwitchClose { .. } => out.push(b')'),
+            Insertion::Probe { text, probe, state } => {
+                let text = probe_text(text, probe_key(probe), probe_key(state));
+                out.extend_from_slice(text.as_bytes());
+            }
+            Insertion::WrapOpen { kind, probe, .. } => {
+                out.extend_from_slice(wrap_open(kind, probe_key(probe)).as_bytes());
+            }
+            Insertion::WrapClose { kind, .. } => out.extend_from_slice(wrap_close(kind).as_bytes()),
         }
     }
     out.extend_from_slice(&source[copied..]);

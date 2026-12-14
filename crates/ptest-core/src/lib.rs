@@ -88,6 +88,20 @@ pub fn plan_run(
     filter: Option<&str>,
     coverage: bool,
 ) -> Result<RunPlan, Vec<Problem>> {
+    let instrumentation = coverage.then_some(coverage::Instrumentation::Branches);
+    plan_run_with(root, cpu_count, paths, filter, instrumentation)
+}
+
+/// [`plan_run`]。`instrumentation` が `Some` なら、それを埋め込む計装の実行(`--coverage` と同じ実行前のエラー)
+/// にする。`ptest fuzz` は、分岐の記録を埋め込まない([`coverage::Instrumentation::Lines`])。
+pub fn plan_run_with(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    paths: &[PathBuf],
+    filter: Option<&str>,
+    instrumentation: Option<coverage::Instrumentation>,
+) -> Result<RunPlan, Vec<Problem>> {
+    let coverage = instrumentation.is_some();
     let purpose = if coverage {
         Purpose::InstrumentedRun
     } else {
@@ -109,8 +123,8 @@ pub fn plan_run(
         &discovery,
         &Selection { paths, filter },
     );
-    let planned =
-        coverage.then(|| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, false));
+    let planned = instrumentation
+        .map(|mode| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, mode));
     let extension = coverage
         .then(|| extension::check_with(&config.php, root, config.extension.as_deref(), first));
     let pbt_tests = pbt_test_ids(&discovery);
@@ -194,7 +208,14 @@ pub fn plan_mutate(
             filter: None,
         },
     );
-    let planned = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true);
+    let planned = coverage::plan(
+        root,
+        &config,
+        &discovery,
+        php.syntax,
+        cpu_count,
+        coverage::Instrumentation::Mutants,
+    );
     let extension = extension::check_with(&config.php, root, config.extension.as_deref(), first);
     let outside = mutation::check_paths(root, &config, paths);
     match (checked, planned, extension, outside) {
@@ -230,6 +251,13 @@ pub fn plan_accept(root: &Path, cpu_count: NonZeroUsize) -> Result<AcceptPlan, V
     let config = config::load_for(root, cpu_count, Purpose::Instrument)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover(root, &config.tests, php.syntax).map_err(|p| vec![p])?;
-    let coverage = coverage::plan(root, &config, &discovery, php.syntax, cpu_count, true)?;
+    let coverage = coverage::plan(
+        root,
+        &config,
+        &discovery,
+        php.syntax,
+        cpu_count,
+        coverage::Instrumentation::Mutants,
+    )?;
     Ok(AcceptPlan { config, coverage })
 }

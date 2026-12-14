@@ -25,6 +25,9 @@ final class TestFunction
      */
     public static bool $executed = false;
 
+    /** `--coverage` の実行で、最後にテストに付けた番号(分岐の判定を始めたテストを、拡張が見分けるため)。 */
+    private static int $epoch = 0;
+
     /** 送った結果が全て成功なら true、失敗があれば false、まだ送っていなければ null。 */
     private ?bool $passed = null;
 
@@ -376,7 +379,7 @@ final class TestFunction
     }
 
     /**
-     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, operators?: list<int>, executed?: int} $outcome
+     * @param array{failures: list<array<string, mixed>>, duration_ns: int, restart: bool, handler: ?string, hits?: true, epoch?: int, operators?: list<int>, executed?: int} $outcome
      */
     private function sendResult(Channel $channel, ?int $case, array $outcome): void
     {
@@ -392,11 +395,12 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
-        foreach (['operators', 'executed', 'hits', 'outputs', 'seed', 'property', 'executions'] as $key) {
+        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
         }
+        self::addLate($result);
         $this->passed = $this->passed !== false && $result['failures'] === [];
         $channel->send($result);
     }
@@ -463,7 +467,25 @@ final class TestFunction
         if (self::$operators) {
             $result['operators'] = Coverage::operators();
         }
+        self::addLate($result);
         $channel->send($result);
+    }
+
+    /**
+     * `--coverage` の実行なら、前に結果を送ったテストの中で始まり、後で決まった分岐の側を、結果 `$result` に
+     * 添える。
+     *
+     * @param array<string, mixed> $result
+     */
+    private static function addLate(array &$result): void
+    {
+        if (!Worker::$coverage) {
+            return;
+        }
+        $late = Coverage::late();
+        if ($late !== []) {
+            $result['late'] = $late;
+        }
     }
 
     /** 回収が決まった回数の中で終わらなかったことの説明。 */
@@ -577,6 +599,7 @@ final class TestFunction
     {
         if (Worker::$coverage) {
             Hits::clear();
+            Coverage::$t = ++self::$epoch;
         }
         if (self::$operators) {
             Coverage::operators();
@@ -596,6 +619,9 @@ final class TestFunction
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;
+            $outcome['epoch'] = Coverage::$t;
+            // テストの外で始まった分岐の判定は、どのテストにも入れない
+            Coverage::$t = 0;
         }
         if (self::$operators) {
             $outcome['operators'] = Coverage::operators();

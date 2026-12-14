@@ -252,6 +252,11 @@ pub struct CaseResult {
     pub unrecorded: bool,
     /// PBT のテストが行った試行の並びの長さ(`assume` で捨てた試行を含む実行の数)。
     pub executions: Option<u64>,
+    /// `--coverage` の実行で、ワーカーがこのテストに付けた番号(0 はテストの外)。
+    pub epoch: u64,
+    /// `--coverage` の実行で、前に結果を送ったテストの実行中に始まり、後で決まった分岐の側:
+    /// (そのテストの番号, 分岐の記録のキー)。
+    pub late: Vec<(u64, u32)>,
 }
 
 /// PBT のテストの、失敗した試行と最小反例。

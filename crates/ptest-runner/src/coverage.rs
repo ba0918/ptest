@@ -165,12 +165,12 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     })
 }
 
-/// 通過記録の置き場の長さ(キーの最大値に 1 を足したもの)。
+/// 通過記録の置き場の長さ(行と分岐の記録のキーの最大値に 1 を足したもの)。
 fn records(plan: &CoveragePlan) -> Result<u32, Problem> {
     let largest = plan
         .targets
         .iter()
-        .map(|t| u64::from(t.keys.base()) + u64::from(t.keys.lines()))
+        .map(|t| u64::from(t.keys.last()))
         .max()
         .unwrap_or(0);
     let records = largest + 1;
@@ -178,7 +178,7 @@ fn records(plan: &CoveragePlan) -> Result<u32, Problem> {
         return Err(Problem::new(
             ProblemKind::Internal,
             format!(
-                "計装の対象のファイルの行数の合計({largest} 行)が、ptest の拡張の扱える数({} 行)を超えました。sources を絞ってください。",
+                "計装の対象のファイルの行数と分岐の記録の数の合計({largest})が、ptest の拡張の扱える数({})を超えました。sources を絞ってください。",
                 MAX_RECORDS - 1
             ),
             Vec::new(),
@@ -198,11 +198,20 @@ fn display(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
 }
 
-/// 通過記録のキーから、ファイルと行を引く表。
+/// 通過記録のキーから、ファイルと行か分岐の記録を引く表。
 #[derive(Debug, Clone)]
 pub struct KeyMap {
     /// 基準の番号の昇順。
     files: Vec<KeyedFile>,
+}
+
+/// キーが表すもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// 通過記録を置いた行。
+    Line(u32),
+    /// 分岐の記録の番号。
+    Probe(u32),
 }
 
 /// [`KeyMap::places`]。前に引いたキーのファイルと、その行の一覧の位置を覚えておく。
@@ -214,7 +223,7 @@ pub struct Places<'a> {
 
 impl Places<'_> {
     /// [`KeyMap::place`] と同じ結果を返す。キーが前のキーより小さくても正しく引ける(そのときは探し直す)。
-    pub fn place(&mut self, key: u32) -> Option<(usize, u32)> {
+    pub fn place(&mut self, key: u32) -> Option<(usize, Place)> {
         let files = self.files;
         let here = |index: usize| {
             files.get(index).is_some_and(|file| file.base < key)
@@ -232,6 +241,11 @@ impl Places<'_> {
         }
         let file = &files[self.file];
         let line = key - file.base;
+        if line > file.reserved {
+            return file
+                .probe(line)
+                .map(|probe| (self.file, Place::Probe(probe)));
+        }
         let lines = &file.lines;
         // 多くは、前の行の次の行。そうでなければ、前の行より後ろ(前のキーより小さければ初め)から探す
         if lines.get(self.line + 1) == Some(&line) {
@@ -244,7 +258,7 @@ impl Places<'_> {
             };
             self.line = from + lines[from..].partition_point(|&l| l < line);
         }
-        (lines.get(self.line) == Some(&line)).then_some((self.file, line))
+        (lines.get(self.line) == Some(&line)).then_some((self.file, Place::Line(line)))
     }
 }
 
@@ -256,8 +270,22 @@ struct KeyedFile {
     path: PathBuf,
     /// 通過記録を置いた行。昇順。
     lines: Vec<u32>,
+    /// 予約した行数(これより後ろのキーは分岐の記録)。
+    reserved: u32,
+    /// 分岐の記録ごとの、進んだと分かる分岐の側。
+    probes: Vec<Vec<u32>>,
     /// 分岐の数。
     branches: u64,
+    /// 表の全てのファイルの側を通した番号での、このファイルの側の番号の始まり。
+    side_base: u64,
+}
+
+impl KeyedFile {
+    /// 基準の番号からの差が `offset`(予約した行数より大きい)のキーの、分岐の記録の番号。
+    fn probe(&self, offset: u32) -> Option<u32> {
+        let probe = offset - self.reserved - 1;
+        ((probe as usize) < self.probes.len()).then_some(probe)
+    }
 }
 
 /// 拡張に渡す表と本体の逆引き表から同じファイルを除く。
@@ -287,23 +315,45 @@ impl KeyMap {
                 base: t.keys.base(),
                 path: t.path.clone(),
                 lines: t.lines.clone(),
+                reserved: t.keys.lines(),
+                probes: t.probes.clone(),
                 branches: t.branches.len() as u64,
+                side_base: 0,
             })
             .collect();
         files.sort_by_key(|file| file.base);
+        let mut side_base = 0;
+        for file in &mut files {
+            file.side_base = side_base;
+            side_base += file.branches * 2;
+        }
         KeyMap { files }
     }
 
-    /// キー `key` のファイル(表の位置)と行。通過記録を置いた行のキーでなければ `None`。
-    pub fn place(&self, key: u32) -> Option<(usize, u32)> {
+    /// キー `key` のファイル(表の位置)と、行か分岐の記録。通過記録を置いた行のキーでも分岐の記録のキーでも
+    /// なければ `None`。
+    pub fn place(&self, key: u32) -> Option<(usize, Place)> {
         let index = self.files.partition_point(|file| file.base < key);
         let index = index.checked_sub(1)?;
         let file = &self.files[index];
         let line = key - file.base;
+        if line > file.reserved {
+            return file.probe(line).map(|probe| (index, Place::Probe(probe)));
+        }
         file.lines
             .binary_search(&line)
             .is_ok()
-            .then_some((index, line))
+            .then_some((index, Place::Line(line)))
+    }
+
+    /// 表の位置 `index` のファイルの分岐の記録 `probe` が書かれたときに、進んだと分かる側(ファイルの中の番号)。
+    pub fn sides(&self, index: usize, probe: u32) -> &[u32] {
+        &self.files[index].probes[probe as usize]
+    }
+
+    /// 表の位置 `index` のファイルの側 `side` の、表の全てのファイルを通した番号。
+    pub fn side_number(&self, index: usize, side: u32) -> u64 {
+        self.files[index].side_base + u64::from(side)
     }
 
     /// キーを続けて引くためのもの。テスト1件の通過記録のキーは昇順に届くので、前のキーの位置から引く
@@ -350,6 +400,7 @@ mod tests {
                     code: Vec::new(),
                     lines: (1..=u32::try_from(*lines).unwrap()).collect(),
                     branches: Vec::new(),
+                    probes: Vec::new(),
                     keys: space.reserve(*lines).unwrap(),
                     mutations: None,
                 })
@@ -367,9 +418,9 @@ mod tests {
         let map = KeyMap::new(&plan, &[2, 0, 2]);
         assert_eq!(map.lines_total(), 4);
         assert_eq!(map.place(2), None);
-        assert_eq!(map.place(3), Some((0, 1)));
+        assert_eq!(map.place(3), Some((0, Place::Line(1))));
         assert_eq!(map.place(5), None);
-        assert_eq!(map.place(8), Some((1, 2)));
+        assert_eq!(map.place(8), Some((1, Place::Line(2))));
     }
 
     #[test]
@@ -383,8 +434,14 @@ mod tests {
                 .map(|(index, line)| (keys.path(index).to_path_buf(), line))
         };
 
-        assert_eq!(read(key(0, 3)), Some((PathBuf::from("a.php"), 3)));
-        assert_eq!(read(key(1, 1)), Some((PathBuf::from("b.php"), 1)));
+        assert_eq!(
+            read(key(0, 3)),
+            Some((PathBuf::from("a.php"), Place::Line(3)))
+        );
+        assert_eq!(
+            read(key(1, 1)),
+            Some((PathBuf::from("b.php"), Place::Line(1)))
+        );
         assert_eq!(read(0), None);
         assert_eq!(read(99), None);
     }
@@ -396,7 +453,10 @@ mod tests {
             base,
             path: PathBuf::from(path),
             lines: lines.to_vec(),
+            reserved: 9,
+            probes: Vec::new(),
             branches: 0,
+            side_base: 0,
         };
         let keys = KeyMap {
             files: vec![
@@ -418,17 +478,17 @@ mod tests {
             vec![
                 None,
                 None,
-                Some((0, 2)),
+                Some((0, Place::Line(2))),
                 None,
-                Some((0, 5)),
-                Some((0, 6)),
+                Some((0, Place::Line(5))),
+                Some((0, Place::Line(6))),
                 None,
                 None,
-                Some((1, 1)),
+                Some((1, Place::Line(1))),
                 None,
-                Some((1, 3)),
+                Some((1, Place::Line(3))),
                 None,
-                Some((2, 4)),
+                Some((2, Place::Line(4))),
                 None,
                 None
             ]
@@ -436,13 +496,13 @@ mod tests {
         assert_eq!(
             out_of_order_places,
             vec![
-                Some((2, 4)),
-                Some((0, 2)),
-                Some((1, 3)),
-                Some((1, 3)),
-                Some((0, 5)),
+                Some((2, Place::Line(4))),
+                Some((0, Place::Line(2))),
+                Some((1, Place::Line(3))),
+                Some((1, Place::Line(3))),
+                Some((0, Place::Line(5))),
                 None,
-                Some((1, 1))
+                Some((1, Place::Line(1)))
             ]
         );
         for (keys_read, places) in [

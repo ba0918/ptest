@@ -32,12 +32,13 @@ fn rerun_text(saved: bool, command: &str) -> String {
 
 pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
-    let mut plan = ptest_core::plan_run(
+    // fuzz は分岐の記録を使わないので、埋め込まない
+    let mut plan = ptest_core::plan_run_with(
         &root,
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
-        true,
+        Some(ptest_core::coverage::Instrumentation::Lines),
     )?;
     let mut total = 0;
     let mut active = 0;

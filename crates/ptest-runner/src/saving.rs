@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use ptest_core::check::{RunCases, RunTest};
 use ptest_core::coverage::{KnownCases, KnownTest};
 
-use crate::coverage::KeyMap;
+use crate::coverage::{KeyMap, Place};
 use crate::protocol::{CaseResult, FailureKind};
 use crate::run::CoverageSummary;
 use crate::store;
@@ -40,9 +40,14 @@ pub struct Saving<'a> {
     pending: BTreeMap<usize, Changes>,
     /// その実行で、テストの実行中に通った行(通過記録を置いた行のキーのビット)。全てのテストを合わせたもの。
     covered: Vec<u64>,
+    /// その実行で、テストの実行中に進んだ分岐の側(表の全てのファイルを通した側の番号のビット)。全てのテストを
+    /// 合わせたもの。
+    sides: Vec<u64>,
     /// 準備ファイルの読み込み中に通った行(ファイルの位置と行)。全てのプロセスを合わせたもの。ワーカーを
     /// 1つも起動しなければ `None`。
     bootstrap: Option<BTreeSet<(usize, u32)>>,
+    /// 結果が届いたテストの、ワーカーとテストの番号(後で決まった分岐の側を足す先)。
+    epochs: HashSet<(usize, u64)>,
 }
 
 /// 同じファイルを複数のワーカーが読んだ場合、1回でも失敗すれば記録を消す。
@@ -92,7 +97,9 @@ impl<'a> Saving<'a> {
             known,
             pending: BTreeMap::new(),
             covered: Vec::new(),
+            sides: Vec::new(),
             bootstrap: None,
+            epochs: HashSet::new(),
         })
     }
 
@@ -108,12 +115,44 @@ impl<'a> Saving<'a> {
         stored_path(&self.root, self.keys.path(index))
     }
 
-    /// 通過記録のキーを、(ファイルの位置, 行) にする。通過記録を置いた行のキーでないものは除く。
+    /// 通過記録のキーを、(ファイルの位置, 行) にする。通過記録を置いた行のキーでないもの(分岐の記録を含む)は
+    /// 除く。
     fn positions(&self, hits: &[u32]) -> impl Iterator<Item = (usize, u32)> + '_ {
         let mut places = self.keys.places();
         let mut sorted = hits.to_vec();
         sorted.sort_unstable();
-        sorted.into_iter().filter_map(move |key| places.place(key))
+        sorted
+            .into_iter()
+            .filter_map(move |key| match places.place(key)? {
+                (index, Place::Line(line)) => Some((index, line)),
+                (_, Place::Probe(_)) => None,
+            })
+    }
+
+    /// 分岐の記録 `probe`(表の位置 `index` のファイル)で進んだと分かる側を、その実行で進んだ側に足す。
+    fn take_sides(&mut self, index: usize, probe: u32) {
+        for &side in self.keys.sides(index, probe) {
+            let number = self.keys.side_number(index, side);
+            set_bit(&mut self.sides, number);
+        }
+    }
+
+    /// ワーカー `worker` の前のテストの実行中に始まり、後で決まった分岐の側 `late`(テストの番号と、分岐の
+    /// 記録のキー)が届いた。番号の分からないもの(テストの外で始まったもの)は捨てる。
+    fn late(&mut self, worker: usize, late: &[(u64, u32)]) {
+        let mut found = Vec::new();
+        let mut places = self.keys.places();
+        for &(epoch, key) in late {
+            if !self.epochs.contains(&(worker, epoch)) {
+                continue;
+            }
+            if let Some((index, Place::Probe(probe))) = places.place(key) {
+                found.push((index, probe));
+            }
+        }
+        for (index, probe) in found {
+            self.take_sides(index, probe);
+        }
     }
 
     /// 準備ファイルの読み込み中に通った行が届いた(ワーカーを起動するたび)。
@@ -147,12 +186,17 @@ impl<'a> Saving<'a> {
     /// `result` が届いた。`id` は、組を含むテストの ID。
     pub fn result(
         &mut self,
+        worker: usize,
         file: usize,
         test_file: &Path,
         test: &RunTest,
         id: String,
         result: &CaseResult,
     ) {
+        self.late(worker, &result.late);
+        if result.epoch != 0 {
+            self.epochs.insert((worker, result.epoch));
+        }
         if result
             .failures
             .iter()
@@ -177,16 +221,20 @@ impl<'a> Saving<'a> {
             return;
         }
         let mut positions = Vec::with_capacity(result.hits.len());
+        let mut probes = Vec::new();
         let mut places = self.keys.places();
         for &key in &result.hits {
-            if let Some(position) = places.place(key) {
-                positions.push(position);
-                let word = (key / 64) as usize;
-                if self.covered.len() <= word {
-                    self.covered.resize(word + 1, 0);
+            match places.place(key) {
+                Some((index, Place::Line(line))) => {
+                    positions.push((index, line));
+                    set_bit(&mut self.covered, u64::from(key));
                 }
-                self.covered[word] |= 1 << (key % 64);
+                Some((index, Place::Probe(probe))) => probes.push((index, probe)),
+                None => {}
             }
+        }
+        for (index, probe) in probes {
+            self.take_sides(index, probe);
         }
         positions.sort_unstable();
         positions.dedup();
@@ -272,7 +320,7 @@ impl<'a> Saving<'a> {
             lines_total: self.keys.lines_total(),
             lines_covered: self.covered.iter().map(|w| u64::from(w.count_ones())).sum(),
             branches_total: self.keys.branches_total(),
-            branches_covered: 0,
+            branches_covered: self.sides.iter().map(|w| u64::from(w.count_ones())).sum(),
         }
     }
 
@@ -412,6 +460,15 @@ impl<'a> Saving<'a> {
         }
         Ok(())
     }
+}
+
+/// ビット列 `bits` の `number` 番目のビットを立てる。
+fn set_bit(bits: &mut Vec<u64>, number: u64) {
+    let word = (number / 64) as usize;
+    if bits.len() <= word {
+        bits.resize(word + 1, 0);
+    }
+    bits[word] |= 1 << (number % 64);
 }
 
 enum CurrentCases<'a> {
