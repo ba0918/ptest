@@ -272,24 +272,35 @@ fn side_decided_after_a_later_test_resumed_the_generator_belongs_to_the_starting
             "require __DIR__ . '/../src/paused.php';\n\
              final class Holder { public static ?\\Generator $g = null; }\n\
              #[Test] function a_starts(): void { Holder::$g = \\paused(); Holder::$g->current(); assert_true(true); }\n\
-             #[Test] function b_resumes(): void { Holder::$g?->send(true); assert_true(true); }\n",
+             #[Test] function b_resumes(): void { Holder::$g?->send(true); assert_true(true); }\n\
+             #[Test] function c_other(): void { assert_true(true); }\n",
         );
-    project.coverage().assert_passed(2);
-    let filtered = project.run(&["--coverage", "--filter", "b_resumes"], &[]);
-    filtered.assert_passed(1);
+    let check = |run: &Run| {
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+        let branches = of_type(run, "branch");
+        assert_eq!(branches.len(), 1, "{}", run.stdout);
+        assert_eq!(branches[0]["side"], "false", "{}", run.stdout);
+        assert_eq!(
+            branches[0]["tests"],
+            serde_json::json!(["T\\A\\a_starts"]),
+            "{}",
+            run.stdout
+        );
+    };
+    project.coverage().assert_passed(3);
+    check(&report(&project, &["src/paused.php"]));
 
-    let run = report(&project, &["src/paused.php"]);
+    // B を実行し直さない絞り込みの後
+    project
+        .run(&["--coverage", "--filter", "c_other"], &[])
+        .assert_passed(1);
+    check(&report(&project, &["src/paused.php"]));
 
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    let branches = of_type(&run, "branch");
-    assert_eq!(branches.len(), 1, "{}", run.stdout);
-    assert_eq!(branches[0]["side"], "false", "{}", run.stdout);
-    assert_eq!(
-        branches[0]["tests"],
-        serde_json::json!(["T\\A\\a_starts"]),
-        "{}",
-        run.stdout
-    );
+    // B だけを実行し直しても、A の記録に入った側は残る
+    project
+        .run(&["--coverage", "--filter", "b_resumes"], &[])
+        .assert_passed(1);
+    check(&report(&project, &["src/paused.php"]));
 }
 
 #[test]
