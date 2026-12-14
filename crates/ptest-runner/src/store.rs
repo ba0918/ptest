@@ -243,25 +243,20 @@ pub(crate) fn keep_only<'p>(
 /// `root` のプロジェクトに保存してある全てのカバレッジ。読めないものと形の違うものは除く。テストファイルの
 /// パスの順。
 pub fn read_all(root: &Path) -> Vec<TestFileCoverage> {
-    let mut all: Vec<TestFileCoverage> = compacts(&dir(root))
-        .into_iter()
-        .map(Compact::expand)
-        .collect();
+    let mut all: Vec<TestFileCoverage> = compacts(&dir(root)).map(Compact::expand).collect();
     all.sort_by(|a, b| a.test_file.cmp(&b.test_file));
     all
 }
 
 /// `dir` にある全てのテストファイルの保存した内容。
-fn compacts(dir: &Path) -> Vec<Compact> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
+fn compacts(dir: &Path) -> impl Iterator<Item = Compact> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .filter_map(Result::ok)
         .filter(|entry| entry.path().extension().is_some_and(|e| e == EXTENSION))
         .filter_map(|entry| read_regular(entry.path()).ok())
         .filter_map(|bytes| decode_compact(&bytes))
-        .collect()
 }
 
 /// 表の位置で持った行を、書く表の位置に付け替えるもの。
@@ -627,7 +622,6 @@ fn read_bootstrap(dir: &Path) -> Option<BTreeMap<String, Vec<(PathBuf, u32)>>> {
 /// `dir` の全てのテストファイルの、保存したテストが指す版の名前。
 pub(crate) fn test_versions(dir: &Path) -> std::collections::HashSet<String> {
     compacts(dir)
-        .into_iter()
         .flat_map(|compact| compact.tests.into_values().map(|e| e.version))
         .collect()
 }
