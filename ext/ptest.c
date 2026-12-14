@@ -1576,9 +1576,9 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_r, 0, 1, IS_NULL, 0)
 ZEND_END_ARG_INFO()
 
 /*
- * The start of the right side of ??=, which php evaluates only when the left side is null: records `key + 1` for the
- * test that started the ??= (s() in the arguments of q()) before the right side runs, so that the side stays when the
- * right side throws, and tells q() so. The right side follows `r(K) ?? `.
+ * The start of the right side of ??=, which php evaluates only when the left side is null (and of ?? and ?: whose left
+ * side may suspend the generator): records `key + 1` for the test that started the decision (s()) before the right
+ * side runs, so that the side stays when the right side throws, and tells q() so. The right side follows `r(K) ?? `.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, r)
 {
@@ -1609,6 +1609,8 @@ ZEND_END_ARG_INFO()
 /*
  * The whole ??=, called as q(K, s(K, $t), ...): records `key` for the test that started it when its right side did not
  * run (no r()), forgets the state, and returns the value. Without the state (the table was emptied) it records nothing.
+ * Where the expression may suspend the generator, it is called after the value is known, as q(K, null, null) in
+ * `s(K, $t) ?? [EXPR, q(K, null, null)][0]`, so that no call is left pending while the generator is suspended.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, q)
 {
@@ -1641,7 +1643,8 @@ ZEND_END_ARG_INFO()
 
 /*
  * The start of a decision that later records find by `state` (the subject of a switch or match, the left side of ??=):
- * the caller passes the test number it read before evaluating `value`. Returns `value`.
+ * the caller passes the test number it read before evaluating `value`. Returns `value`. Where the value may suspend the
+ * generator, it is called without `value`, as `s(S, $t) ?? VALUE` (php keeps no pending call while suspended).
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, s)
 {

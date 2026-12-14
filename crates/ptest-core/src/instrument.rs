@@ -563,8 +563,8 @@ pub(crate) enum WrapKind {
     Coalesce,
     /// `??=` の式全体: 評価する前のテストの番号を状態として拡張に持たせ、右側を評価しなかったなら K を書く。
     AssignOuter,
-    /// `??=` の右側: 評価する前に K+1 を書き、評価したことを `AssignOuter` に伝える(右側が例外で終わっても、左側が
-    /// null だったことは残る)。
+    /// `??=` の右側(と、`SuspendingValue` で包んだ `??` と `?:` の右側): 評価する前に K+1 を書き、評価したことを
+    /// `AssignOuter` か `SuspendingValue` に伝える(右側が例外で終わっても、左側が null だったことは残る)。
     AssignInner,
     /// `match` の腕の結果: 記録 K を、`match` の値を評価したときの状態のテストの記録として書いてから評価する。
     Arm,
@@ -572,6 +572,14 @@ pub(crate) enum WrapKind {
     Start,
     /// 次の `case` の値か腕の条件: 前のものが一致しなかった記録 K を、状態のテストの記録として書いてから評価する。
     Compared,
+    /// `yield` を含む条件(短い三項演算子の条件を除く): 評価する前のテストの番号を状態 K として拡張に持たせ、値の
+    /// 真偽で K か K+1 を状態のテストの記録として書き、真偽を返す。
+    SuspendingTruth,
+    /// `yield` を含む `switch` か `match` の値: 評価する前のテストの番号を、状態として拡張に持たせてから評価する。
+    SuspendingStart,
+    /// 左側か条件に `yield` を含む `??`、`?:`、`??=` の式全体: 評価する前のテストの番号を状態 K として拡張に持たせ、
+    /// 値が決まった後で、右側を評価しなかったなら K を書く。右側は [`WrapKind::AssignInner`] で包む。
+    SuspendingValue,
 }
 
 /// 元のソースに埋め込むもの。
@@ -605,6 +613,7 @@ pub(crate) enum Insertion {
     /// 包む式の終わり。
     WrapClose {
         kind: WrapKind,
+        probe: u32,
         length: u32,
         seq: u32,
     },
@@ -680,19 +689,32 @@ fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
         WrapKind::Arm => format!("\\{class}::h({state},{key},true)??("),
         WrapKind::Start => format!("\\{class}::s({state},{epoch},"),
         WrapKind::Compared => format!("\\{class}::h({state},{key})??("),
+        // 中断した値の評価の間、ptest の呼び出しを途中のまま残さない(php は、中断した generator に途中の呼び出しの
+        // フレームを写して持つ)。どの呼び出しも、値の評価の前か後で終わる
+        WrapKind::SuspendingTruth => format!("((\\{class}::s({key},{epoch})??("),
+        WrapKind::SuspendingStart => format!("(\\{class}::s({state},{epoch})??("),
+        // 配列の初めの要素を評価してから配列を作るので、値の評価の間に途中のものは無い
+        WrapKind::SuspendingValue => format!("(\\{class}::s({key},{epoch})??["),
     }
 }
 
-/// 式を包む呼び出しの終わり。
-fn wrap_close(kind: WrapKind) -> &'static str {
+/// 式を包む呼び出しの終わり。`key` は記録のキー。
+fn wrap_close(kind: WrapKind, key: u32) -> Cow<'static, str> {
+    let class = RECORD_CLASS;
     match kind {
-        WrapKind::Coalesce => ")??null)",
+        WrapKind::Coalesce => Cow::Borrowed(")??null)"),
         WrapKind::Truth
         | WrapKind::AssignOuter
         | WrapKind::AssignInner
         | WrapKind::Arm
         | WrapKind::Start
-        | WrapKind::Compared => ")",
+        | WrapKind::Compared => Cow::Borrowed(")"),
+        WrapKind::SuspendingTruth => Cow::Owned(format!(
+            "))?(\\{class}::h({key},{key},true)??true):(\\{class}::h({key},{},true)??false))",
+            u64::from(key) + 1
+        )),
+        WrapKind::SuspendingStart => Cow::Borrowed("))"),
+        WrapKind::SuspendingValue => Cow::Owned(format!(",\\{class}::q({key},null,null)][0])")),
     }
 }
 
@@ -720,7 +742,7 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) ->
             Insertion::WrapOpen {
                 kind, probe, state, ..
             } => Cow::Owned(wrap_open(kind, probe_key(probe), probe_key(state))),
-            Insertion::WrapClose { kind, .. } => Cow::Borrowed(wrap_close(kind)),
+            Insertion::WrapClose { kind, probe, .. } => wrap_close(kind, probe_key(probe)),
         };
         // `return$a ?? 1` のように名前の文字の直後に `\` か名前で始まるものを埋め込むと、前の語とつながって
         // 1つの名前(`return\Ptest\...`)になる

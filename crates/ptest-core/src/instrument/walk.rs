@@ -117,6 +117,8 @@ struct Walker<'a> {
     embed: bool,
     /// これまでに包んだ式の数。
     wraps: u32,
+    /// テキストの中の `yield` の語(大文字と小文字を区別しない)の位置。初めに要るときに数える。
+    yields: Option<Vec<u32>>,
 }
 
 /// 歩く前の [`Walker`]。
@@ -147,6 +149,7 @@ impl<'a> Walker<'a> {
             arrow: 0,
             embed: false,
             wraps: 0,
+            yields: None,
         }
     }
 }
@@ -219,16 +222,53 @@ impl Walker<'_> {
                 seq,
             },
         ));
-        self.plan
-            .insertions
-            .push((expr.span.end, Insertion::WrapClose { kind, length, seq }));
+        self.plan.insertions.push((
+            expr.span.end,
+            Insertion::WrapClose {
+                kind,
+                probe,
+                length,
+                seq,
+            },
+        ));
     }
 
-    /// 真偽で進む先の決まる分岐 `branch` の条件 `condition` を包む。値が真なら側 `truthy` に進む。
+    /// 真偽で進む先の決まる分岐 `branch` の条件 `condition` を包む。値が真なら側 `truthy` に進む。値は真偽にだけ使う。
     fn truth(&mut self, branch: Option<u32>, condition: &Expr<'_, '_>, truthy: u32) {
         if let Some(branch) = branch {
             let probe = self.probe_pair(branch, truthy);
-            self.wrap_expr(condition, WrapKind::Truth, probe);
+            let kind = if self.suspends(condition) {
+                WrapKind::SuspendingTruth
+            } else {
+                WrapKind::Truth
+            };
+            self.wrap_expr(condition, kind, probe);
+        }
+    }
+
+    /// 左側か条件の値で記録を決め、その値を返す式 `expr`(`??`、`?:`、`??=`)の分岐 `branch` を、評価の途中で
+    /// 中断しても ptest の呼び出しを途中のまま残さない形で包む。`right` は、左側が null か偽のときに評価する右側。
+    fn suspending_value(&mut self, branch: u32, expr: &Expr<'_, '_>, right: &Expr<'_, '_>) {
+        let probe = self.probe_pair(branch, 0);
+        self.wrap_expr(expr, WrapKind::SuspendingValue, probe);
+        self.wrap_expr(right, WrapKind::AssignInner, probe);
+    }
+
+    /// 式 `expr` の評価が、この関数の `yield` で中断することがあるか(クロージャ、アロー関数、無名クラスの中は見ない)。
+    fn suspends(&mut self, expr: &Expr<'_, '_>) -> bool {
+        let yields = self
+            .yields
+            .get_or_insert_with(|| keyword_positions(self.text, b"yield"));
+        let first = yields.partition_point(|&at| at < expr.span.start);
+        yields.get(first).is_some_and(|&at| at < expr.span.end) && contains_yield(expr)
+    }
+
+    /// `switch` か `match` の値 `subject` を包む呼び出しの種類。
+    fn start_kind(&mut self, subject: &Expr<'_, '_>) -> WrapKind {
+        if self.suspends(subject) {
+            WrapKind::SuspendingStart
+        } else {
+            WrapKind::Start
         }
     }
 
@@ -832,7 +872,8 @@ impl Walker<'_> {
         }
         // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
         let state = none;
-        self.wrap_expr_in(subject, WrapKind::Start, state, state);
+        let start = self.start_kind(subject);
+        self.wrap_expr_in(subject, start, state, state);
         for (index, case) in cases.iter().enumerate() {
             let Some(probe) = heads[index] else {
                 continue;
@@ -881,7 +922,8 @@ impl Walker<'_> {
         sides.extend(default.map(|default| found[default] * 2));
         let miss = self.probe(sides);
         // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
-        self.wrap_expr_in(subject, WrapKind::Start, miss, miss);
+        let start = self.start_kind(subject);
+        self.wrap_expr_in(subject, start, miss, miss);
         // 一致したとき、default は選ばれなかった(前の腕が一致しなかったことは、比べたときに記録してある)
         for &index in &compared {
             let mut sides = vec![found[index] * 2];
@@ -1032,21 +1074,37 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                     None => BranchKind::ShortTernary,
                 };
                 let branch = self.branch(kind, ternary.condition.span.start);
-                self.truth(branch, ternary.condition, 0);
+                match branch {
+                    // 短い三項演算子は条件の値を返すので、真偽にできない
+                    Some(branch)
+                        if ternary.then_expr.is_none() && self.suspends(ternary.condition) =>
+                    {
+                        self.suspending_value(branch, expr, ternary.else_expr);
+                    }
+                    _ => self.truth(branch, ternary.condition, 0),
+                }
                 walk_expr(self, expr)
             }
             ExprKind::NullCoalesce(coalesce) => {
                 if let Some(branch) = self.branch(BranchKind::Coalesce, coalesce.left.span.start) {
-                    let probe = self.probe_pair(branch, 0);
-                    self.wrap_expr(coalesce.left, WrapKind::Coalesce, probe);
+                    if self.suspends(coalesce.left) {
+                        self.suspending_value(branch, expr, coalesce.right);
+                    } else {
+                        let probe = self.probe_pair(branch, 0);
+                        self.wrap_expr(coalesce.left, WrapKind::Coalesce, probe);
+                    }
                 }
                 walk_expr(self, expr)
             }
             ExprKind::Assign(assign) if assign.op == AssignOp::Coalesce => {
                 if let Some(branch) = self.branch(BranchKind::Coalesce, assign.target.span.start) {
-                    let probe = self.probe_pair(branch, 0);
-                    self.wrap_expr(expr, WrapKind::AssignOuter, probe);
-                    self.wrap_expr(assign.value, WrapKind::AssignInner, probe);
+                    if self.suspends(expr) {
+                        self.suspending_value(branch, expr, assign.value);
+                    } else {
+                        let probe = self.probe_pair(branch, 0);
+                        self.wrap_expr(expr, WrapKind::AssignOuter, probe);
+                        self.wrap_expr(assign.value, WrapKind::AssignInner, probe);
+                    }
                 }
                 walk_expr(self, expr)
             }
@@ -1219,6 +1277,57 @@ fn evaluated_at_run_time(expr: &Expr<'_, '_>) -> bool {
     let mut finder = Finder(false);
     let _ = finder.visit_expr(expr);
     finder.0
+}
+
+/// 式 `expr` が `yield` か `yield from` を含むか。クロージャ、アロー関数、無名クラスの中は、別の関数なので見ない。
+/// 入れ子が深すぎれば、含むとして扱う(包む形が変わるだけで、記録は変わらない)。
+fn contains_yield(expr: &Expr<'_, '_>) -> bool {
+    struct Finder {
+        depth: usize,
+        found: bool,
+    }
+    impl<'arena, 'src> Visitor<'arena, 'src> for Finder {
+        type Break = ();
+
+        fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<()> {
+            match &expr.kind {
+                ExprKind::Closure(_) | ExprKind::ArrowFunction(_) | ExprKind::AnonymousClass(_) => {
+                    ControlFlow::Continue(())
+                }
+                ExprKind::Yield(_) => {
+                    self.found = true;
+                    ControlFlow::Break(())
+                }
+                _ if self.depth >= MAX_WALK_DEPTH => {
+                    self.found = true;
+                    ControlFlow::Break(())
+                }
+                _ => {
+                    self.depth += 1;
+                    let result = walk_expr(self, expr);
+                    self.depth -= 1;
+                    result
+                }
+            }
+        }
+    }
+    let mut finder = Finder {
+        depth: 0,
+        found: false,
+    };
+    let _ = finder.visit_expr(expr);
+    finder.found
+}
+
+/// テキストの中の語 `word`(ASCII の小文字。大文字と小文字を区別しない)の位置。前後が名前の文字でないものに限らず、
+/// 名前や文字列の中のものも含む。
+fn keyword_positions(text: &str, word: &[u8]) -> Vec<u32> {
+    text.as_bytes()
+        .windows(word.len())
+        .enumerate()
+        .filter(|(_, window)| window.eq_ignore_ascii_case(word))
+        .map(|(at, _)| at as u32)
+        .collect()
 }
 
 /// 位置 `at` の行の終わり(改行の位置か、テキストの終わり)。
