@@ -1609,10 +1609,11 @@ ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_q, 0, 3, IS_MIXED, 0)
 ZEND_END_ARG_INFO()
 
 /*
- * The whole ??=, called as q(K, s(K, $t), ...): records `key` for the test that started it when its right side did not
- * run (no r()), forgets the state, and returns the value. Without the state (the table was emptied) it records nothing.
- * Where the expression may suspend the generator, it is called after the value is known, as q(K, null, null) in
- * `s(K) ?? [EXPR, q(K, null, null)][0]`, so that no call is left pending while the generator is suspended.
+ * The end of a ??= (and of ?? and ?: whose left side may suspend the generator), called after the value is known, as
+ * q(K, null, null) in `s(K) ?? [EXPR, q(K, null, null)][0]`: records `key` for the test that started it (s()) when its
+ * right side did not run (no r()), forgets the state, and returns the value. Without the state (the table was emptied)
+ * it records nothing. No call is left pending while the generator is suspended, and the value stays the operator's, not
+ * a call's: php does not pass it by reference either way.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, q)
 {

@@ -571,10 +571,8 @@ pub(crate) enum WrapKind {
     Truth,
     /// `??` の左側: null でなければ K、null なら K+1。左側は isset の文脈のまま評価させる。
     Coalesce,
-    /// `??=` の式全体: 評価する前のテストの番号を状態として拡張に持たせ、右側を評価しなかったなら K を書く。
-    AssignOuter,
-    /// `??=` の右側(と、`SuspendingValue` で包んだ `??` と `?:` の右側): 評価する前に K+1 を書き、評価したことを
-    /// `AssignOuter` か `SuspendingValue` に伝える(右側が例外で終わっても、左側が null だったことは残る)。
+    /// [`WrapKind::SuspendingValue`] で包んだ式の右側: 評価する前に K+1 を書き、評価したことを
+    /// `SuspendingValue` に伝える(右側が例外で終わっても、左側が null だったことは残る)。
     AssignInner,
     /// `match` の腕の結果: 記録 K を、`match` の値を評価したときの状態のテストの記録として書いてから評価する。
     Arm,
@@ -590,8 +588,9 @@ pub(crate) enum WrapKind {
     SuspendingTruth,
     /// `yield` を含む `match` の値: 評価する前のテストの番号を、状態として拡張に持たせてから評価する。
     SuspendingStart,
-    /// 左側か条件に `yield` を含む `??`、`?:`、`??=` の式全体: 評価する前のテストの番号を状態 K として拡張に持たせ、
-    /// 値が決まった後で、右側を評価しなかったなら K を書く。右側は [`WrapKind::AssignInner`] で包む。
+    /// `??=` と、左側か条件に `yield` を含む `??`、`?:` の式全体: 評価する前のテストの番号を状態 K として拡張に
+    /// 持たせ、値が決まった後で、右側を評価しなかったなら K を書く。右側は [`WrapKind::AssignInner`] で包む。値は
+    /// 演算子の値のまま(呼び出しの戻り値でない)なので、参照で受ける引数に渡せないことも変わらない。
     SuspendingValue,
 }
 
@@ -717,7 +716,6 @@ fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
     match kind {
         WrapKind::Truth => format!("\\{class}::b({key},{epoch},"),
         WrapKind::Coalesce => format!("\\{class}::c({key},{epoch},("),
-        WrapKind::AssignOuter => format!("\\{class}::q({key},\\{class}::s({key},{epoch}),"),
         WrapKind::AssignInner => format!("\\{class}::r({key})??("),
         WrapKind::Arm => format!("\\{class}::h({state},{key},true)??("),
         WrapKind::Start => format!("\\{class}::s({state},{epoch},"),
@@ -740,7 +738,6 @@ fn wrap_close(kind: WrapKind, key: u32) -> Cow<'static, str> {
     match kind {
         WrapKind::Coalesce => Cow::Borrowed(")??null)"),
         WrapKind::Truth
-        | WrapKind::AssignOuter
         | WrapKind::AssignInner
         | WrapKind::Arm
         | WrapKind::Start

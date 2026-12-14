@@ -1250,15 +1250,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                 }
                 walk_expr(self, expr)
             }
+            // php は ??= の値を変数として渡さない(参照で受ける引数には渡せない)ので、値は呼び出しの戻り値でなく
+            // 演算子の値にする
             ExprKind::Assign(assign) if assign.op == AssignOp::Coalesce => {
                 if let Some(branch) = self.branch(BranchKind::Coalesce, assign.target.span.start) {
-                    if self.suspends(expr) {
-                        self.suspending_value(branch, expr, assign.value);
-                    } else {
-                        let probe = self.probe_pair(branch, 0);
-                        self.wrap_expr(expr, WrapKind::AssignOuter, probe);
-                        self.wrap_expr(assign.value, WrapKind::AssignInner, probe);
-                    }
+                    self.suspending_value(branch, expr, assign.value);
                 }
                 walk_expr(self, expr)
             }

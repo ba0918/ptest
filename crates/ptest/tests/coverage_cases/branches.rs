@@ -276,6 +276,42 @@ fn case_right_after_a_body_ending_in_a_nested_statement_falls_through_unchanged(
 }
 
 #[test]
+fn coalescing_assignment_passed_by_reference_fails_the_same_with_and_without_coverage() {
+    // php は ??= の値を変数として渡さないので、参照で受ける引数には渡せない(Error)
+    let project = Project::new()
+        .file(
+            "src/refs.php",
+            "<?php\n\
+             function takes(&$a) { $a = 'set'; return 'ran'; }\n\
+             function unset_left() { $r = takes($b ??= 3); return [$r, $b]; }\n\
+             function set_left() { $b = 1; $r = takes($b ??= 3); return [$r, $b]; }\n\
+             function internal() { $a = null; $x = array_pop($a ??= [1, 2]); return [$x, $a]; }\n\
+             function refs(): array\n\
+             {\n\
+                 $r = [];\n\
+                 $warnings = [];\n\
+                 set_error_handler(function (int $no, string $message, string $file, int $line) use (&$warnings): bool { $warnings[] = \"$line: $message\"; return true; });\n\
+                 foreach (['unset_left', 'set_left', 'internal'] as $f) {\n\
+                     try {\n\
+                         $r[$f] = $f();\n\
+                     } catch (Error $e) {\n\
+                         $r[$f] = [$e->getMessage(), $e->getLine()];\n\
+                     }\n\
+                 }\n\
+                 restore_error_handler();\n\
+                 return [$r, $warnings];\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/refs.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\refs()); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn bodies_that_are_only_a_closing_tag_run_the_same_with_and_without_coverage() {
     // 波括弧の無い本体が `?>` だけ(php はそれを空の文として読む)で、後ろの HTML は本体の外
     let project = Project::new()
