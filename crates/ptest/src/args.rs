@@ -13,6 +13,7 @@ pub const USAGE: &str = "使い方:
   ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <数>] [--format <text|jsonl>]
   ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
+  ptest coverage <ファイルかディレクトリ>... [--format <text|jsonl>]
   ptest --help";
 
 /// 出力の形式(`--format`)。
@@ -61,6 +62,14 @@ pub struct RunArgs {
     pub seed: SeedOption,
 }
 
+/// `ptest coverage` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageArgs {
+    /// 1つ以上のファイルかディレクトリ。
+    pub paths: Vec<PathBuf>,
+    pub format: Format,
+}
+
 /// `ptest mutate` の引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutateArgs {
@@ -84,6 +93,7 @@ pub enum Command {
     Run(RunArgs),
     Mutate(MutateArgs),
     Accept(AcceptArgs),
+    Coverage(CoverageArgs),
     /// `--help`、`-h`、`help`。使い方を表示する。
     Help,
 }
@@ -234,6 +244,21 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             reason: options.reason,
             format: options.format,
         }))
+    } else if subcommand == "coverage" {
+        let options = parse_options(rest, Subcommand::Coverage)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
+        if options.paths.is_empty() {
+            return Err(
+                "カバレッジを出すファイルかディレクトリがありません。sources の中のパスを指定してください。"
+                    .to_owned(),
+            );
+        }
+        Ok(Command::Coverage(CoverageArgs {
+            paths: options.paths,
+            format: options.format,
+        }))
     } else {
         Err(format!("知らないサブコマンド {} です。", text(subcommand)))
     }
@@ -247,6 +272,7 @@ enum Subcommand {
     Run,
     Mutate,
     Accept,
+    Coverage,
 }
 
 #[derive(Default)]
@@ -331,7 +357,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 })?;
                 options.reason = Some(reason.to_owned());
             }
-            "--filter" if !mutate && !accept => {
+            "--filter" if !mutate && !accept && subcommand != Subcommand::Coverage => {
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
                     format!(

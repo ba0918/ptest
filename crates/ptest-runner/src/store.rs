@@ -58,6 +58,9 @@ pub(crate) struct Entry {
     pub marked: bool,
     /// (`paths` の位置, 行)。同じファイルのものは続けて並べ、その中は行の昇順。
     pub lines: Vec<(u32, u32)>,
+    /// 進んだ分岐の側: (`paths` の位置, ファイルの中の側の番号(分岐の番号の 2 倍に、側の 0 か 1 を足したもの))。
+    /// 並べ方は `lines` と同じ。
+    pub sides: Vec<(u32, u32)>,
 }
 
 /// テストの外で通った行の記録1つ。
@@ -351,6 +354,85 @@ pub fn load_saved<'p>(root: &Path, test_files: impl IntoIterator<Item = &'p Path
         }
     }
     saved
+}
+
+/// 保存したテストファイル1つの、`ptest coverage` が読むもの。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredFile {
+    /// テストの ID(組ごとのテストは `[キー]` 付き)ごとの記録。
+    pub tests: BTreeMap<String, StoredTest>,
+    /// `#[CasesFrom]` のテスト関数の ID ごとの、最後に実行したときの組の `[キー]` の中身。
+    pub labels: BTreeMap<String, Vec<String>>,
+}
+
+/// 保存したテスト1件の記録。通った行と進んだ側は保存する形のまま持ち、[`StoredTest::places`] で読む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTest {
+    /// 版の名前。
+    pub version: String,
+    /// 通ったファイルのパス(保存する形)の表。同じテストファイルの記録で共有する。
+    paths: Arc<[Arc<Path>]>,
+    /// 行と側の並び(保存する形)。
+    encoded: Box<[u8]>,
+}
+
+/// テスト1件の、通った行と進んだ分岐の側。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Places {
+    /// ファイル(保存する形のパス)ごとの、通った行。
+    pub lines: Hits,
+    /// ファイル(保存する形のパス)ごとの、進んだ分岐の側の番号。
+    pub sides: Hits,
+}
+
+impl StoredTest {
+    /// 通った行と進んだ分岐の側。
+    pub fn places(&self) -> Places {
+        // 読んだときに形を確かめてあるので、ここで読めないことはない
+        let (lines, sides) =
+            codec::decode_places(&self.encoded, self.paths.len()).unwrap_or_default();
+        Places {
+            lines: Compact::places(&self.paths, &lines),
+            sides: Compact::places(&self.paths, &sides),
+        }
+    }
+}
+
+/// `root` のプロジェクトに保存してある、テストファイル `test_file`(保存する形のパス)の記録。無いか、読めないか、
+/// 形が違えば空。何も書かない。
+pub fn read_stored(root: &Path, test_file: &Path) -> StoredFile {
+    let Some(decoded) = read_regular(dir(root).join(file_name(test_file)))
+        .ok()
+        .and_then(|bytes| codec::decode_lazily(&bytes))
+        .filter(|decoded| decoded.test_file == test_file)
+    else {
+        return StoredFile::default();
+    };
+    let paths: Arc<[Arc<Path>]> = decoded
+        .paths
+        .iter()
+        .map(|path| Arc::from(path.as_path()))
+        .collect();
+    StoredFile {
+        tests: decoded
+            .tests
+            .into_iter()
+            .map(|(id, (version, _, encoded))| {
+                let test = StoredTest {
+                    version,
+                    paths: Arc::clone(&paths),
+                    encoded,
+                };
+                (id, test)
+            })
+            .collect(),
+        labels: decoded.labels,
+    }
+}
+
+/// `root` のプロジェクトに保存してある、名前 `name` の版。無いか読めなければ `None`。
+pub fn read_version(root: &Path, name: &str) -> Option<Version> {
+    load_version(&dir(root), name)
 }
 
 /// テストファイル `test_file`(保存する形のパス)のテスト `id` の、保存した版。

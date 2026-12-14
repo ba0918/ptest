@@ -17,6 +17,7 @@ fn entry(version: &str, lines: &[(u32, u32)]) -> Entry {
         version: version.to_owned(),
         marked: version == "marked",
         lines: lines.to_vec(),
+        sides: Vec::new(),
     }
 }
 
@@ -91,7 +92,11 @@ fn saved_version_is_read_back_as_it_was_and_named_by_its_content() {
                 last: 9,
                 body: 11,
                 recorded: true,
+                statements: vec![1, 2, 200],
+                branches: vec![0, 3],
             }],
+            outside_statements: vec![12],
+            outside_branches: vec![1, 2],
             names: vec!["a".to_owned()],
         },
     );

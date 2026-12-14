@@ -45,6 +45,10 @@ pub struct SourceEntry {
     pub outside: u64,
     /// 名前のある関数。
     pub functions: Vec<FunctionShape>,
+    /// 名前のある関数の本体の外の、通過記録を置ける文の行。位置の順([`Shape::outside_statements`])。
+    pub outside_statements: Vec<u32>,
+    /// 名前のある関数の本体の外の分岐の、ファイルの中の分岐の番号。位置の順。
+    pub outside_branches: Vec<u32>,
     /// 宣言している名前(名前空間なし、小文字)。
     pub names: Vec<String>,
 }
@@ -249,6 +253,8 @@ pub fn current(
             SourceEntry {
                 outside: record.shape.outside,
                 functions: record.shape.functions.clone(),
+                outside_statements: record.shape.outside_statements.clone(),
+                outside_branches: record.shape.outside_branches.clone(),
                 names,
             },
         );

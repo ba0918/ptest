@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 8] = b"ptestcov";
 
 /// 形式の版。
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 const VERSION_MAGIC: &[u8; 8] = b"ptestver";
 const BOOTSTRAP_MAGIC: &[u8; 8] = b"ptestout";
@@ -77,13 +77,14 @@ impl<'a> Table<'a> {
 /// 保存する形にする。
 ///
 /// 印、形式の版、テストファイルのパス、通ったファイルのパスの表、テストの数と、テストごとに ID、版の名前、
-/// 印の有無、行の並び、続いて読み込みの記録の数と、それぞれ版の名前と行の並び、`#[CasesFrom]` の記録の数と、
+/// 印の有無、行の並び、進んだ分岐の側の並び(側の番号に 1 を足して、行の並びと同じ形)、続いて読み込みの記録の数と、それぞれ版の名前と行の並び、`#[CasesFrom]` の記録の数と、
 /// それぞれ ID、版の名前、行の並び、`#[CasesFrom]` の組の一覧の数と、それぞれ ID と組の `[キー]` の中身を並べ、最後に、それまでの全体の XXH64 を置く。数は LEB128 の可変長、
 /// バイト列はその長さを前に置く。表には、どれかの行の並びにあるファイルだけを置く。
 pub(super) fn encode_compact(coverage: &Compact) -> Vec<u8> {
     let mut table = Table::new(&coverage.paths);
     for entry in coverage.tests.values() {
         table.mark(&entry.lines);
+        table.mark(&entry.sides);
     }
     for lines in coverage.loads.values() {
         table.mark(lines);
@@ -104,6 +105,9 @@ pub(super) fn encode_compact(coverage: &Compact) -> Vec<u8> {
         put_bytes(&mut out, entry.version.as_bytes());
         out.push(u8::from(entry.marked));
         table.put_lines(&mut out, &entry.lines);
+        // 側の番号は 0 から始まるので、行の並びと同じ形で書けるように 1 を足す
+        let sides: Vec<(u32, u32)> = entry.sides.iter().map(|&(i, s)| (i, s + 1)).collect();
+        table.put_lines(&mut out, &sides);
     }
     put_number(&mut out, coverage.loads.len() as u64);
     for (version, lines) in &coverage.loads {
@@ -130,6 +134,54 @@ pub(super) fn encode_compact(coverage: &Compact) -> Vec<u8> {
 }
 
 pub(super) fn decode_compact(bytes: &[u8]) -> Option<Compact> {
+    let decoded = decode_with(bytes, |reader, paths| {
+        let lines = reader.lines(paths)?;
+        let sides = reader
+            .lines(paths)?
+            .into_iter()
+            .map(|(i, s)| (i, s - 1))
+            .collect();
+        Some((lines, sides))
+    })?;
+    Some(Compact {
+        test_file: decoded.test_file,
+        paths: decoded.paths,
+        tests: decoded
+            .tests
+            .into_iter()
+            .map(|(id, (version, marked, (lines, sides)))| {
+                let entry = Entry {
+                    version,
+                    marked,
+                    lines,
+                    sides,
+                };
+                (id, entry)
+            })
+            .collect(),
+        loads: decoded.loads,
+        provided: decoded.provided,
+        labels: decoded.labels,
+    })
+}
+
+/// 保存する形の全体を確かめて読んだもの。テストごとの行と側の並びは、読むときに渡した関数の返すもの `T`。
+pub(super) struct Decoded<T> {
+    pub test_file: PathBuf,
+    pub paths: Vec<PathBuf>,
+    /// テストの ID ごとの、版の名前、印の有無、行と側の並び。
+    pub tests: BTreeMap<String, (String, bool, T)>,
+    pub loads: BTreeMap<String, Vec<(u32, u32)>>,
+    pub provided: BTreeMap<String, Outside>,
+    pub labels: BTreeMap<String, Vec<String>>,
+}
+
+/// 保存する形を読む。テストごとの行と側の並びは `test`(読み手と、通ったファイルの表の長さを受け取る)で
+/// 読む。形が違えば `None`。
+fn decode_with<'a, T>(
+    bytes: &'a [u8],
+    mut test: impl FnMut(&mut Reader<'a>, usize) -> Option<T>,
+) -> Option<Decoded<T>> {
     let mut reader = Reader::checked(bytes, MAGIC)?;
     let test_file = PathBuf::from(OsString::from_vec(reader.bytes()?.to_vec()));
     let mut paths = Vec::new();
@@ -145,15 +197,8 @@ pub(super) fn decode_compact(bytes: &[u8]) -> Option<Compact> {
             [1] => true,
             _ => return None,
         };
-        let lines = reader.lines(paths.len())?;
-        tests.insert(
-            id,
-            Entry {
-                version,
-                marked,
-                lines,
-            },
-        );
+        let places = test(&mut reader, paths.len())?;
+        tests.insert(id, (version, marked, places));
     }
     let mut loads = BTreeMap::new();
     for _ in 0..reader.number()? {
@@ -176,7 +221,7 @@ pub(super) fn decode_compact(bytes: &[u8]) -> Option<Compact> {
         let id = reader.text()?;
         labels.insert(id, reader.names()?);
     }
-    reader.finished().then_some(Compact {
+    reader.finished().then_some(Decoded {
         test_file,
         paths,
         tests,
@@ -184,6 +229,33 @@ pub(super) fn decode_compact(bytes: &[u8]) -> Option<Compact> {
         provided,
         labels,
     })
+}
+
+/// 保存する形を読む。テストごとの行と側の並びは、形を確かめて、保存する形のまま持つ([`decode_places`] で
+/// 読む)。全てを一度に展開しないので、テストの多いファイルも、保存した大きさ程度のメモリで読める。
+pub(super) fn decode_lazily(bytes: &[u8]) -> Option<Decoded<Box<[u8]>>> {
+    decode_with(bytes, |reader, paths| {
+        let start = reader.at;
+        reader.each_line(paths, |_, _| {})?;
+        reader.each_line(paths, |_, _| {})?;
+        Some(reader.bytes[start..reader.at].into())
+    })
+}
+
+/// (表の位置, 行か側の番号) の並び。
+type Entries = Vec<(u32, u32)>;
+
+/// [`decode_lazily`] で持ったテスト1件の行と側の並び `encoded` の、通った行と進んだ側。通ったファイルの表の
+/// 長さは `paths`。
+pub(super) fn decode_places(encoded: &[u8], paths: usize) -> Option<(Entries, Entries)> {
+    let mut reader = Reader {
+        bytes: encoded,
+        at: 0,
+    };
+    let lines = reader.lines(paths)?;
+    let mut sides = Vec::new();
+    reader.each_line(paths, |i, s| sides.push((i, s - 1)))?;
+    reader.finished().then_some((lines, sides))
 }
 
 /// 版の名前(内容の XXH64)と、保存する形。
@@ -198,6 +270,12 @@ pub fn encode_version(version: &Version) -> (String, Vec<u8>) {
             put_bytes(out, name.as_bytes());
         }
     };
+    let numbers = |out: &mut Vec<u8>, numbers: &[u32]| {
+        put_number(out, numbers.len() as u64);
+        for number in numbers {
+            put_number(out, u64::from(*number));
+        }
+    };
     put_number(&mut out, version.sources.len() as u64);
     for (path, entry) in &version.sources {
         put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
@@ -209,7 +287,11 @@ pub fn encode_version(version: &Version) -> (String, Vec<u8>) {
             put_number(&mut out, u64::from(function.last));
             out.extend_from_slice(&function.body.to_le_bytes());
             out.push(u8::from(function.recorded));
+            numbers(&mut out, &function.statements);
+            numbers(&mut out, &function.branches);
         }
+        numbers(&mut out, &entry.outside_statements);
+        numbers(&mut out, &entry.outside_branches);
         names(&mut out, &entry.names);
     }
     put_number(&mut out, version.tests.len() as u64);
@@ -254,14 +336,20 @@ pub fn decode_version(bytes: &[u8]) -> Option<Version> {
                 last: u32::try_from(reader.number()?).ok()?,
                 body: reader.u64()?,
                 recorded: reader.flag()?,
+                statements: reader.numbers()?,
+                branches: reader.numbers()?,
             });
         }
+        let outside_statements = reader.numbers()?;
+        let outside_branches = reader.numbers()?;
         let names = reader.names()?;
         version.sources.insert(
             path,
             SourceEntry {
                 outside,
                 functions,
+                outside_statements,
+                outside_branches,
                 names,
             },
         );
@@ -409,6 +497,14 @@ impl<'a> Reader<'a> {
         Some(names)
     }
 
+    fn numbers(&mut self) -> Option<Vec<u32>> {
+        let mut numbers = Vec::new();
+        for _ in 0..self.number()? {
+            numbers.push(u32::try_from(self.number()?).ok()?);
+        }
+        Some(numbers)
+    }
+
     fn text(&mut self) -> Option<String> {
         String::from_utf8(self.bytes()?.to_vec()).ok()
     }
@@ -416,6 +512,12 @@ impl<'a> Reader<'a> {
     /// 行の並び([`Table::put_lines`])。表の長さは `paths`。
     fn lines(&mut self, paths: usize) -> Option<Vec<(u32, u32)>> {
         let mut entries = Vec::new();
+        self.each_line(paths, |index, line| entries.push((index, line)))?;
+        Some(entries)
+    }
+
+    /// 行の並びを読み、(表の位置, 行) ごとに `found` を呼ぶ。
+    fn each_line(&mut self, paths: usize, mut found: impl FnMut(u32, u32)) -> Option<()> {
         for _ in 0..self.number()? {
             let index = u32::try_from(self.number()?)
                 .ok()
@@ -424,10 +526,10 @@ impl<'a> Reader<'a> {
             for _ in 0..self.number()? {
                 let step = u32::try_from(self.number()?).ok().filter(|s| *s > 0)?;
                 line = line.checked_add(step)?;
-                entries.push((index, line));
+                found(index, line);
             }
         }
-        Some(entries)
+        Some(())
     }
 
     fn take(&mut self, length: usize) -> Option<&'a [u8]> {

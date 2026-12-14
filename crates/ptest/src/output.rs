@@ -2,15 +2,19 @@
 
 mod jsonl;
 mod mutation;
-pub(crate) use jsonl::{deprecation_line, error_line, run_test_line, summary_line, test_line};
+mod report;
+pub(crate) use jsonl::{
+    deprecation_line, error_line, file_line, file_lines, run_test_line, summary_line, test_line,
+};
 pub(crate) use jsonl::{fuzz_line, fuzz_summary};
 pub(crate) use mutation::*;
+pub(crate) use report::{coverage_notice_line, coverage_notice_text, report_lines, report_text};
 
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Problem, path_text};
 use ptest_runner::property::seed_text;
 use ptest_runner::protocol::Differences;
-use ptest_runner::run::{Deprecation, FailureOutcome, Status, Summary, TestOutcome};
+use ptest_runner::run::{self, Deprecation, FailureOutcome, Status, Summary, TestOutcome};
 
 use crate::code::Sources;
 use crate::line_diff::{self, Op};
@@ -497,6 +501,15 @@ pub fn deprecation_text(paint: Paint, deprecation: &Deprecation) -> String {
     )
 }
 
+/// 行と分岐の割合(通った数と分母)を、`行 80.0% (4/5)  分岐 50.0% (2/4)` の形にする。分母が 0 なら「対象なし」。
+pub fn ratios_text(lines: (u64, u64), branches: (u64, u64)) -> String {
+    let ratio = |(covered, total): (u64, u64)| match run::percent_tenths(covered, total) {
+        None => "対象なし".to_owned(),
+        Some(tenths) => format!("{}.{}% ({covered}/{total})", tenths / 10, tenths % 10),
+    };
+    format!("行 {}  分岐 {}", ratio(lines), ratio(branches))
+}
+
 /// 集計を text 形式にする(前に空行、末尾に改行を含む)。
 pub fn summary_text(paint: Paint, summary: &Summary) -> String {
     let duration = std::time::Duration::from_secs_f64(summary.duration_ms.max(0.0) / 1000.0);
@@ -513,17 +526,25 @@ pub fn summary_text(paint: Paint, summary: &Summary) -> String {
             summary.workers
         ))
     );
-    if let Some(coverage) = summary.coverage {
-        let line = match coverage.percent_tenths() {
-            None => "カバレッジ: 対象の行なし".to_owned(),
-            Some(tenths) => format!(
-                "カバレッジ: {}.{}% ({}/{} 行)",
-                tenths / 10,
-                tenths % 10,
-                coverage.lines_covered,
-                coverage.lines_total
-            ),
-        };
+    if let Some(coverage) = &summary.coverage {
+        for file in &coverage.files {
+            let line = format!(
+                "{}  {}",
+                path_text(&file.path),
+                ratios_text(
+                    (file.lines_covered, file.lines_total),
+                    (file.branches_covered, file.branches_total)
+                )
+            );
+            text.push_str(&format!(" {line}\n"));
+        }
+        let line = format!(
+            "カバレッジ: {}",
+            ratios_text(
+                (coverage.lines_covered, coverage.lines_total),
+                (coverage.branches_covered, coverage.branches_total)
+            )
+        );
         text.push_str(&format!(" {}\n", paint.bold(&line)));
     }
     text.push_str(&format!(

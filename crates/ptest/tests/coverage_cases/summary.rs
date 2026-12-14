@@ -22,7 +22,7 @@ fn coverage_in_the_summary_is_the_lines_tests_passed_out_of_the_recorded_lines_o
     run.assert_passed(1);
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 100, "lines_covered": 40, "percent": 40.0})
+        &serde_json::json!({"lines_total": 100, "lines_covered": 40, "percent": 40.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -52,7 +52,7 @@ fn percent_is_null_when_the_sources_have_no_recorded_line() {
 
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 0, "lines_covered": 0, "percent": null})
+        &serde_json::json!({"lines_total": 0, "lines_covered": 0, "percent": null, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -146,7 +146,7 @@ fn source_file_reached_by_two_paths_is_counted_once() {
     run.assert_passed(1);
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 2, "lines_covered": 2, "percent": 100.0})
+        &serde_json::json!({"lines_total": 2, "lines_covered": 2, "percent": 100.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -175,7 +175,7 @@ fn lines_of_files_with_a_ticks_declaration_or_halt_compiler_are_not_in_the_total
     run.assert_passed(1);
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 1, "lines_covered": 1, "percent": 100.0})
+        &serde_json::json!({"lines_total": 1, "lines_covered": 1, "percent": 100.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -192,7 +192,7 @@ fn coverage_is_in_the_summary_even_when_every_test_is_skipped() {
 
     assert_eq!(
         coverage_of(&run),
-        &serde_json::json!({"lines_total": 2, "lines_covered": 0, "percent": 0.0})
+        &serde_json::json!({"lines_total": 2, "lines_covered": 0, "percent": 0.0, "branches_total": 0, "branches_covered": 0, "branches_percent": null})
     );
 }
 
@@ -217,24 +217,37 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
         project.execute(command, &[]).1
     };
 
-    for (project, line) in [
-        (&counted, "カバレッジ: 33.3% (1/3 行)"),
-        (&nothing, "カバレッジ: 対象の行なし"),
-    ] {
+    // (プロジェクト、--coverage で件数の行の後に増える行(穴のあるファイルの行とカバレッジの行)が含むもの)
+    let cases: [(&Project, &[&[&str]]); 2] = [
+        (
+            &counted,
+            &[&["src/three.php", "33.3", "1/3"], &["33.3", "1/3"]],
+        ),
+        (&nothing, &[&[]]),
+    ];
+    for (project, added) in cases {
         let stdout = text(project, &["--coverage"]);
+        let plain = text(project, &[]);
+        let counts_of = |text: &str| {
+            text.lines()
+                .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        let (counts, plain_counts) = (counts_of(&stdout), counts_of(&plain));
         let lines: Vec<&str> = stdout.lines().collect();
-        let counts = lines
-            .iter()
-            .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
-            .unwrap_or_else(|| panic!("{stdout}"));
+        let rest = counts + 1 + added.len();
+        assert!(rest <= lines.len(), "{stdout}");
+        for (line, parts) in lines[counts + 1..rest].iter().zip(added) {
+            for part in *parts {
+                assert!(line.contains(part), "{part}: {stdout}");
+            }
+        }
+        assert!(!lines[rest - 1].contains("src/three.php"), "{stdout}");
         assert_eq!(
-            lines.get(counts + 1).map(|l| l.trim()),
-            Some(line),
-            "{stdout}"
+            lines[rest..],
+            plain.lines().skip(plain_counts + 1).collect::<Vec<_>>()[..],
+            "{stdout}{plain}"
         );
-        assert!(
-            !text(project, &[]).contains("カバレッジ"),
-            "--coverage なしには出ない"
-        );
+        assert!(!plain.contains("カバレッジ"), "--coverage なしには出ない");
     }
 }

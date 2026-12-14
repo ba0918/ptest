@@ -764,6 +764,8 @@ impl Driver<'_> {
                     // 配るファイルが無くなったときの回収で通った行と実行した mutant の演算子は、その回収を
                     // 待っていたテストに入れる
                     result.hits.extend(collected.hits);
+                    // その回収で決まった、前に始まった分岐の側も(回収を待っていたテストの側を含む)
+                    result.late.extend(collected.late);
                     if let Some(operators) = collected.operators {
                         result
                             .operators
@@ -1207,6 +1209,8 @@ impl Driver<'_> {
                         seed: None,
                         counterexample: None,
                         unrecorded: false,
+                        epoch: 0,
+                        late: Vec::new(),
                         executions: None,
                     },
                     Duration::ZERO,

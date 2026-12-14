@@ -6,12 +6,16 @@
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる。設定の `php` を、`-d extension=<ビルドした
 //! もの>` を足して php を起動するスクリプトにする(利用者の設定で拡張を読み込んでいる場合に当たる)。
 
+#[path = "coverage_cases/branches.rs"]
+mod branches;
 #[path = "coverage_cases/compilation.rs"]
 mod compilation;
 #[path = "coverage_cases/configuration.rs"]
 mod configuration;
 #[path = "coverage_cases/extension.rs"]
 mod extension;
+#[path = "coverage_cases/file_lines.rs"]
+mod file_lines;
 #[path = "coverage_cases/fuzz.rs"]
 mod fuzz;
 #[path = "coverage_cases/instrumentation.rs"]
@@ -26,6 +30,8 @@ mod opcache;
 mod pbt;
 #[path = "coverage_cases/prepend.rs"]
 mod prepend;
+#[path = "coverage_cases/report.rs"]
+mod report;
 #[path = "coverage_cases/resources.rs"]
 mod resources;
 #[path = "coverage_cases/source_changes.rs"]

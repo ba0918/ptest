@@ -261,45 +261,86 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
     }
     let length = u32::from_be_bytes(length);
     let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
-    let body_length =
-        usize::try_from(length & !HITS_FOLLOW).map_err(|_| invalid("長さを扱えない"))?;
+    let body_length = usize::try_from(length & !(HITS_FOLLOW | LATE_FOLLOW))
+        .map_err(|_| invalid("長さを扱えない"))?;
     if body_length > MAX_BODY {
         return Err(invalid("内容が長すぎる"));
     }
     let mut body = vec![0; body_length];
     input.read_exact(&mut body)?;
     let mut value = Value::decode(&body).map_err(|e| invalid(&format!("読めない内容: {e:?}")))?;
-    // 最上位のビットが立っていれば、内容の後に通過記録が、長さの付いたかたまりの並びで続き、長さ 0 で終わる
+    // 最上位のビットが立っていれば、内容の後に通過記録が、長さの付いたかたまりの並びで続き、長さ 0 で終わる。
+    // 2番目のビットも立っていれば、その後に、後で決まった分岐の側が同じ形で続く
     if length & HITS_FOLLOW != 0 {
-        let mut hits = Vec::new();
-        loop {
-            let mut piece = [0; 4];
-            input.read_exact(&mut piece)?;
-            let piece = usize::try_from(u32::from_be_bytes(piece))
-                .map_err(|_| invalid("長さを扱えない"))?;
-            if piece == 0 {
-                break;
-            }
-            if piece > MAX_HITS_PIECE || piece % 4 != 0 {
-                return Err(invalid("通過記録のかたまりの長さが正しくない"));
-            }
-            let start = hits.len();
-            hits.resize(start + piece, 0);
-            input.read_exact(&mut hits[start..])?;
-        }
+        let hits = read_pieces(input, MAX_HITS_PIECE, 4)
+            .map_err(|e| with_reason(e, "通過記録のかたまりの長さが正しくない"))?;
+        let late =
+            if length & LATE_FOLLOW != 0 {
+                Some(read_pieces(input, MAX_LATE_PIECE, LATE_SIZE).map_err(|e| {
+                    with_reason(e, "後で決まった分岐の側のかたまりの長さが正しくない")
+                })?)
+            } else {
+                None
+            };
         let Value::Array(entries) = &mut value else {
             return Err(invalid("通過記録の付いた内容が配列でない"));
         };
         entries.push((Key::Str(b"hits".to_vec()), Value::Str(hits)));
+        if let Some(late) = late {
+            entries.push((Key::Str(b"late".to_vec()), Value::Str(late)));
+        }
+    } else if length & LATE_FOLLOW != 0 {
+        return Err(invalid(
+            "通過記録の無い内容に、後で決まった分岐の側が続いている",
+        ));
     }
     Ok(Some(value))
+}
+
+/// 長さの付いたかたまりの並びを、長さ 0 まで読んでつなげる。かたまりの長さは `max` 以下の `unit` の倍数。
+/// 長さが正しくなければ、種類が `InvalidData` のエラー。
+fn read_pieces(input: &mut impl Read, max: usize, unit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut piece = [0; 4];
+        input.read_exact(&mut piece)?;
+        let piece = usize::try_from(u32::from_be_bytes(piece))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, ""))?;
+        if piece == 0 {
+            return Ok(bytes);
+        }
+        if piece > max || piece % unit != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, ""));
+        }
+        let start = bytes.len();
+        bytes.resize(start + piece, 0);
+        input.read_exact(&mut bytes[start..])?;
+    }
+}
+
+/// 長さが正しくないことのエラー `error` に、説明 `reason` を付ける(読み込みのエラーはそのまま)。
+fn with_reason(error: io::Error, reason: &str) -> io::Error {
+    if error.kind() == io::ErrorKind::InvalidData {
+        io::Error::new(io::ErrorKind::InvalidData, reason.to_owned())
+    } else {
+        error
+    }
 }
 
 /// 本体に送る内容の長さの、通過記録が後ろに続くことを示すビット。
 const HITS_FOLLOW: u32 = 0x8000_0000;
 
+/// 本体に送る内容の長さの、通過記録の後ろに、後で決まった分岐の側が続くことを示すビット。
+const LATE_FOLLOW: u32 = 0x4000_0000;
+
 /// 通過記録のかたまりの長さの上限(ワーカーは 64 KiB ずつ送る)。
 const MAX_HITS_PIECE: usize = 65536;
+
+/// 後で決まった分岐の側1つの大きさ: テストの番号(8バイト)とキー(4バイト)。リトルエンディアン。
+pub const LATE_SIZE: usize = 12;
+
+/// 後で決まった分岐の側のかたまりの長さの上限(拡張は 4 KiB までずつ渡す)。
+const MAX_LATE_PIECE: usize = 4096;
 
 /// 内容の長さの上限。これより長いものは、やり取りが崩れたものとして扱う(読み込みを待ち続けないように)。
 const MAX_BODY: usize = 256 * 1024 * 1024;

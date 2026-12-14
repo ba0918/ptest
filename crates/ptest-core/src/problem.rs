@@ -22,6 +22,8 @@ pub enum ProblemKind {
     Git,
     /// 確認済みの記録のファイルを読めない、または形が正しくない。
     Accepted,
+    /// `ptest coverage` で、今見つかるテストに、使える記録が1件も無い。
+    NoCoverage,
 }
 
 impl ProblemKind {
@@ -40,6 +42,7 @@ impl ProblemKind {
             ProblemKind::Internal => "internal",
             ProblemKind::Git => "git",
             ProblemKind::Accepted => "accepted",
+            ProblemKind::NoCoverage => "no_coverage",
         }
     }
 }

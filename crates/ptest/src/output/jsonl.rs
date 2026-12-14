@@ -4,7 +4,7 @@ use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
 use ptest_runner::property::seed_text;
 use ptest_runner::run::{
-    Deprecation, FailureOutcome, PropertyOutcome, Status, Summary, TestOutcome,
+    self, Deprecation, FailureOutcome, FileCoverage, PropertyOutcome, Status, Summary, TestOutcome,
 };
 use serde::Serialize;
 
@@ -295,6 +295,49 @@ struct CoverageLine {
     lines_covered: u64,
     /// 小数第1位までの割合。分母が 0 なら null。
     percent: Option<f64>,
+    branches_total: u64,
+    branches_covered: u64,
+    branches_percent: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct FileLine<'a> {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    path: &'a str,
+    lines_total: u64,
+    lines_covered: u64,
+    lines_percent: Option<f64>,
+    branches_total: u64,
+    branches_covered: u64,
+    branches_percent: Option<f64>,
+}
+
+/// ファイル1つの割合を、JSONL の `file` の行にする(改行なし)。
+pub fn file_line(file: &FileCoverage) -> String {
+    let path = path_text(&file.path);
+    let tenths = |covered, total| run::percent_tenths(covered, total).map(|t| t as f64 / 10.0);
+    let line = FileLine {
+        line_type: "file",
+        path: &path,
+        lines_total: file.lines_total,
+        lines_covered: file.lines_covered,
+        lines_percent: tenths(file.lines_covered, file.lines_total),
+        branches_total: file.branches_total,
+        branches_covered: file.branches_covered,
+        branches_percent: tenths(file.branches_covered, file.branches_total),
+    };
+    serde_json::to_string(&line).expect("ファイルの割合は JSON にできる")
+}
+
+/// `--coverage` の実行の、通っていない所が残るファイルの `file` の行(1行ずつ改行を付ける)。
+pub fn file_lines(summary: &Summary) -> String {
+    summary
+        .coverage
+        .iter()
+        .flat_map(|coverage| &coverage.files)
+        .map(|file| file_line(file) + "\n")
+        .collect()
 }
 
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
@@ -316,11 +359,14 @@ fn counts<'a>(summary: &Summary, affected: Option<&'a Affected>) -> SummaryLine<
         duration_ms: summary.duration_ms,
         workers: summary.workers,
         collections_skipped: summary.collections_skipped,
-        coverage: summary.coverage.map(|coverage| CoverageLine {
+        coverage: summary.coverage.as_ref().map(|coverage| CoverageLine {
             lines_total: coverage.lines_total,
             lines_covered: coverage.lines_covered,
             // 10 倍の整数から作るので、JSON の数は小数第1位までの短い形になる
             percent: coverage.percent_tenths().map(|t| t as f64 / 10.0),
+            branches_total: coverage.branches_total,
+            branches_covered: coverage.branches_covered,
+            branches_percent: coverage.branches_percent_tenths().map(|t| t as f64 / 10.0),
         }),
         affected: affected.map(|affected| AffectedLine {
             candidates: affected.candidates,

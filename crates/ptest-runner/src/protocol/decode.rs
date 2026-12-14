@@ -3,7 +3,7 @@ use super::{
     CaseResult, Counterexample, Difference, Differences, Drawn, Failure, FailureKind, Frame,
     Notice, NoticeKind, Place, ProtocolError, Reply, parse_seed,
 };
-use crate::wire::Value;
+use crate::wire::{self, Value};
 
 fn invalid(reason: &str) -> ProtocolError {
     ProtocolError {
@@ -240,7 +240,31 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             .map(Box::new),
         unrecorded: false,
         executions: optional_counter(value, "executions")?,
+        epoch: optional_counter(value, "epoch")?.unwrap_or(0),
+        late: match value.get("late") {
+            None => Vec::new(),
+            Some(late) => late_sides(late)?,
+        },
     })
+}
+
+/// 後で決まった分岐の側の並び(1つ [`wire::LATE_SIZE`] バイト: テストの番号とキー、リトルエンディアン)。
+fn late_sides(bytes: &Value) -> Result<Vec<(u64, u32)>, ProtocolError> {
+    let bytes = bytes.as_bytes().ok_or_else(|| invalid("late"))?;
+    let (sides, rest) = bytes.as_chunks::<{ wire::LATE_SIZE }>();
+    if !rest.is_empty() {
+        return Err(invalid("late"));
+    }
+    Ok(sides
+        .iter()
+        .map(|side| {
+            let (epoch, key) = side.split_at(8);
+            (
+                u64::from_le_bytes(epoch.try_into().expect("8 バイト")),
+                u32::from_le_bytes(key.try_into().expect("4 バイト")),
+            )
+        })
+        .collect())
 }
 
 fn choices(value: &Value) -> Result<Option<Vec<i64>>, ProtocolError> {

@@ -62,6 +62,10 @@ final class Channel
     public function send(array $message): void
     {
         $this->leaveIfForked();
+        // `late` が true なら、通過記録の後ろに、後で決まった分岐の側を続ける。通過記録を付けない内容には付けず、
+        // 拡張の置き場に残す(次に付ける内容で送る)
+        $late = ($message['late'] ?? null) === true;
+        unset($message['late']);
         if (($message['hits'] ?? null) !== true) {
             $body = serialize($message);
             $this->write(pack('N', strlen($body)) . $body);
@@ -74,10 +78,12 @@ final class Channel
         // (最後のかたまりを書いている間)か、キーが探した位置より前のときは、この返事に入らず、置き場に残って
         // 次のテストの初めに消されるので、どのテストにも入らない
         unset($message['hits']);
+        // 後で決まった分岐の側があれば、長さの2番目のビットを立てる
+        $first = $late ? Coverage::late() : '';
         $body = serialize($message);
-        $head = pack('N', strlen($body) | 0x80000000) . $body;
+        $head = pack('N', strlen($body) | 0x80000000 | ($first === '' ? 0 : 0x40000000)) . $body;
         unset($body);
-        Hits::send($this, $head);
+        Hits::send($this, $head, $first);
     }
 
     /** `$bytes` の先頭の `$length` バイト(null なら全て)を書く。 */
@@ -203,11 +209,13 @@ final class Hits
     /**
      * 返事の始まり `$head`(長さと内容)に続けて、通過記録を、キーを1つ4バイト(リトルエンディアン)で詰めて、
      * `PIECE` バイトまでのかたまりごとに長さを付けて `$channel` に書き、長さ 0 で終え、通過記録を消す。
+     * `$late` が空でなければ、その後ろに、後で決まった分岐の側を、拡張が渡すかたまり(`$late` が最初のもの)ごとに
+     * 長さを付けて書き、長さ 0 で終える。
      * 書くのは、かたまりごとに1回で、`$head` は最初のかたまりと、長さ 0 は最後のかたまりと一緒に書く
      * (別々に書くと、本体が続きを待って眠り、テスト1件ごとに時間がかかった)。キーの配列や、全体の大きさの
      * 文字列は作らない。
      */
-    public static function send(Channel $channel, string $head): void
+    public static function send(Channel $channel, string $head, string $late = ''): void
     {
         // 0 で埋めた置き場に書くので、かたまりの後ろの4バイトは、そのまま長さ 0 になる(str_pad() は1バイトずつ
         // 埋めるので、64 KiB で 90 マイクロ秒ほどかかった)
@@ -236,10 +244,21 @@ final class Hits
         if ($to === 0) {
             // 通った行が無い: `$head` の後ろの4バイトの 0 が、終わりの長さ 0 になる
             $channel->write($buffer, $base);
+        } else {
+            self::length($buffer, $base - 4, $to);
+            $channel->write($buffer, $base + $to + 4);
+        }
+        if ($late === '') {
             return;
         }
-        self::length($buffer, $base - 4, $to);
-        $channel->write($buffer, $base + $to + 4);
+        $buffer = null;
+        // 後で決まった分岐の側は、たまに少しだけあるものなので、かたまりごとに書く
+        while ($late !== '') {
+            $channel->write(pack('N', strlen($late)) . $late);
+            $late = '';
+            $late = Coverage::late();
+        }
+        $channel->write(pack('N', 0));
     }
 
     /** `$buffer` の `$at` から4バイトに、`$length` をビッグエンディアンで書く。 */

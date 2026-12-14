@@ -126,7 +126,7 @@ pub struct Deprecation {
 }
 
 /// 実行の最後の集計。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
     pub total: usize,
     pub passed: usize,
@@ -143,31 +143,58 @@ pub struct Summary {
     pub coverage: Option<CoverageSummary>,
 }
 
-/// 行カバレッジ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 行と分岐のカバレッジ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CoverageSummary {
     /// `sources` の計装の対象のファイルの、通過記録を置いた行の数。
     pub lines_total: u64,
     /// そのうち、テストの実行中に通った行の数。
     pub lines_covered: u64,
+    /// 同じファイルの、分岐の側の数。
+    pub branches_total: u64,
+    /// そのうち、テストの実行中に進んだ側の数。
+    pub branches_covered: u64,
+    /// 行か分岐の側に、通っていない所が残るファイル。パスのバイト列の昇順。
+    pub files: Vec<FileCoverage>,
+}
+
+/// ファイル1つの、行と分岐のカバレッジ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileCoverage {
+    /// 出力に使う形のパス(プロジェクトの中はルートからの相対パス、外は絶対パス)。
+    pub path: PathBuf,
+    pub lines_total: u64,
+    pub lines_covered: u64,
+    pub branches_total: u64,
+    pub branches_covered: u64,
 }
 
 impl CoverageSummary {
-    /// 割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、小数第1位
-    /// までを整数で表したもの)。全ての行か、1行も通っていないときだけ 100.0 と 0.0 にし、そうでなければ
-    /// 99.9 と 0.1 に留める。分母が 0 なら `None`。
+    /// 行の割合([`percent_tenths`])。
     pub fn percent_tenths(&self) -> Option<u64> {
-        let total = u128::from(self.lines_total);
-        if total == 0 {
-            return None;
-        }
-        let covered = u128::from(self.lines_covered);
-        let tenths = ((covered * 2000 + total) / (2 * total)).clamp(
-            u128::from(covered > 0),
-            if covered < total { 999 } else { 1000 },
-        );
-        u64::try_from(tenths).ok()
+        percent_tenths(self.lines_covered, self.lines_total)
     }
+
+    /// 分岐の割合([`percent_tenths`])。
+    pub fn branches_percent_tenths(&self) -> Option<u64> {
+        percent_tenths(self.branches_covered, self.branches_total)
+    }
+}
+
+/// `covered / total` の割合(百分率)を 10 倍して、小数点以下を四捨五入したもの(小数第2位を四捨五入した割合の、
+/// 小数第1位までを整数で表したもの)。全てか、1つも通っていないときだけ 100.0 と 0.0 にし、そうでなければ
+/// 99.9 と 0.1 に留める。分母が 0 なら `None`。
+pub fn percent_tenths(covered: u64, total: u64) -> Option<u64> {
+    let total = u128::from(total);
+    if total == 0 {
+        return None;
+    }
+    let covered = u128::from(covered);
+    let tenths = ((covered * 2000 + total) / (2 * total)).clamp(
+        u128::from(covered > 0),
+        if covered < total { 999 } else { 1000 },
+    );
+    u64::try_from(tenths).ok()
 }
 
 /// 結果の受け取り手。起きた順に呼ばれる。
@@ -743,8 +770,12 @@ impl State<'_> {
                     self.output.write(worker, line.as_bytes());
                 }
                 let (run_file, run_test) = job_target(job_files, file, test);
-                if let Some(saving) = self.saving.as_mut() {
-                    saving.result(file, &run_file.path, run_test, id.clone(), &result);
+                if let Some(saving) = self.saving.as_mut()
+                    && let Err((test_file, error)) =
+                        saving.result(worker, file, &run_file.path, run_test, id.clone(), &result)
+                {
+                    self.save_failed = Some(save_problem(&test_file, &error));
+                    return Flow::Stop;
                 }
                 let outcome = outcome_of(self.paths, id, (run_file, run_test), worker, &result);
                 if let Some(seed) = outcome.seed {
@@ -992,11 +1023,7 @@ mod tests {
     use super::*;
 
     fn tenths(lines_covered: u64, lines_total: u64) -> Option<u64> {
-        CoverageSummary {
-            lines_total,
-            lines_covered,
-        }
-        .percent_tenths()
+        percent_tenths(lines_covered, lines_total)
     }
 
     #[test]

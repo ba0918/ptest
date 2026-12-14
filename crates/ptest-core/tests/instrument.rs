@@ -727,6 +727,25 @@ fn nesting_too_deep_is_an_error_and_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn long_chain_in_a_static_initializer_is_analyzed_without_overflowing_the_stack() {
+    let source = format!(
+        "<?php\nfunction f() {{\n    static $v = 1{};\n    return $v;\n}}\n",
+        " + 1".repeat(100_000)
+    );
+
+    let result = with_instrumenter(|instrumenter| {
+        instrumenter.analyze(source.as_bytes(), SyntaxVersion::Php85, true)
+    })
+    .expect("スレッドを作れる");
+
+    match result {
+        Ok(_) => {}
+        Err(InstrumentError::Syntax(error)) if error.cause == SyntaxCause::TooDeep => {}
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
+#[test]
 fn chain_of_calls_too_long_to_walk_is_an_error_and_does_not_overflow_the_stack() {
     let source = format!(
         "<?php\nfunction f($a) {{\n    return $a{};\n}}\n",

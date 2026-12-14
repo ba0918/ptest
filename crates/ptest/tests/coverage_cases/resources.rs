@@ -36,6 +36,34 @@ fn memory_measured_around_a_call_of_a_target_function_is_the_same_with_and_witho
 }
 
 #[test]
+fn memory_measured_around_branch_decisions_left_unfinished_is_the_same_with_and_without_coverage() {
+    // 深さごとに、foreach と try の中から return で抜ける(判定の状態が終わらないまま残る)。??=、match、
+    // switch も通る
+    let project = Project::new()
+        .file(
+            "src/down.php",
+            "<?php\nfunction down(int $n): int\n{\n    foreach ([1] as $x) {\n        try {\n            $y = null;\n            $y ??= $n;\n            $z = match ($y % 2) { 0 => 0, default => 1 };\n            switch ($z) {\n                case 0:\n                    break;\n                default:\n                    break;\n            }\n            if ($n > 0) {\n                return down($n - 1);\n            }\n        } catch (\\Exception $e) {\n        }\n        return $x;\n    }\n    return 0;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/down.php';\n\
+             #[Test] function measures(): void {\n\
+             \\down(1);\n\
+             $before = memory_get_usage();\n\
+             \\down(60);\n\
+             fail('grew: ' . (memory_get_usage() - $before));\n\
+             }\n",
+        );
+
+    let plain = project.plain();
+    let covered = project.coverage();
+
+    let message = |run: &Run| run.failures()["T\\A\\measures"]["failures"][0]["message"].clone();
+    assert_eq!(message(&plain), "grew: 0", "{}", plain.stdout);
+    assert_eq!(message(&plain), message(&covered), "{}", covered.stderr);
+}
+
+#[test]
 fn resource_numbers_and_included_files_seen_in_a_target_are_the_same_with_and_without_coverage() {
     let project = Project::new()
         .file(

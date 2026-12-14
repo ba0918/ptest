@@ -63,6 +63,7 @@
 - 成功したテストとスキップしたテストの行は出さない。`--verbose` を付けると、それらも1件1行で出す。
 - 未実行のテストの行は出さない。
 - `test` の行は、テストが終わり次第出す。並列実行では、行の順は実行のたびに変わる。ただし、[循環参照の回収を省いた](test-run.md#循環参照の回収を省く場合)ままのテストの行は、そのワーカーが次のテスト関数かファイルに進むまで(進む先が無ければ、省いた回収を終えるまで)遅れる。
+- `--coverage` のときは、`summary` の直前に、[穴のあるファイル](coverage-report.md#ファイルごとの割合)ごとに [`file` の行](coverage-report.md#file-の行)を1つ出す。
 - 最後に `summary` の行を1つ出す。
 - [実行前のエラー](test-run.md#実行前のエラー)のときは、`error` の行を問題1件につき1つ出し、`summary` は出さない。
 - [実行を中止](test-run.md#実行の中止)したときは、それまでの `test` の行に続けて `error` の行を1つ出し、`summary` は出さない。
@@ -154,7 +155,7 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 | `duration_ms` | 数値 | 実行全体の時間(ミリ秒) |
 | `workers` | 整数 | 起動した php ワーカーの数(作り直しと `#[Isolated]` のプロセスは数えない) |
 | `collections_skipped` | 真偽値 | テストの後の[循環参照の回収を省いた](test-run.md#循環参照の回収を省く場合)テストがあれば `true`、無ければ `false` |
-| `coverage` | オブジェクト | `--coverage` のときだけ。[カバレッジ](coverage.md#出力)にある |
+| `coverage` | オブジェクト | `--coverage` のときだけ。[カバレッジの内訳](coverage-report.md#summary-の-coverage)にある |
 | `affected` | オブジェクト | `--affected` のときだけ。[影響のあるテストの実行](affected.md#出力)にある |
 
 `--verbose` を付けると、deprecation 1件につき `deprecation` の行(`type`、`message`、`file`、`line`、それが出たテストの `id`)も出す。テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で出た deprecation では `id` を省く。同じ内容の deprecation が複数回出たら、出た回数だけ数える。
@@ -210,7 +211,7 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 - 対象の件数と、成功、失敗、スキップ、未実行の件数
 - deprecation の件数と、失敗にしなかった warning と notice の件数
 - 実行全体の時間と、ワーカーの数
-- `--coverage` のときは、[行カバレッジの割合](coverage.md#出力)
+- `--coverage` のときは、[カバレッジの割合](coverage-report.md#集計)と、その前に[穴のあるファイルの割合](coverage-report.md#ファイルごとの割合)
 
 ## ptest list の出力
 
@@ -233,7 +234,6 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 
 - JUnit XML、HTML などの他の形式のレポート(後の仕様)
 - TUI、ダッシュボード(後の仕様)
-- ファイルごとのカバレッジの内訳(後の仕様)
 
 ## 見送った案
 
