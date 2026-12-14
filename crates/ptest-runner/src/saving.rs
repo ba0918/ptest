@@ -10,7 +10,7 @@
 //! - 準備ファイルとテストファイルの読み込み中に通った行は、この実行の版の記録として置き、前の実行の版の記録は、
 //!   その版のテストが残っている間は残す。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -42,10 +42,20 @@ pub struct Saving<'a> {
     covered: Vec<u64>,
     /// 準備ファイルの読み込み中に通った行(ファイルの位置と行)。全てのプロセスを合わせたもの。ワーカーを
     /// 1つも起動しなければ `None`。
-    bootstrap: Option<std::collections::BTreeSet<(usize, u32)>>,
+    bootstrap: Option<BTreeSet<(usize, u32)>>,
+}
+
+/// 同じファイルを複数のワーカーが読んだ場合、1回でも失敗すれば記録を消す。
+#[derive(Default)]
+enum Load {
+    #[default]
+    Pending,
+    Recorded(BTreeSet<(usize, u32)>),
+    Failed,
 }
 
 /// テストファイル1つの、今回の分。
+#[derive(Default)]
 struct Changes {
     test_file: PathBuf,
     /// テストの ID ごとの、置き換える内容(ファイルの位置と行)。`None` は消す。
@@ -54,13 +64,9 @@ struct Changes {
     wiped: HashSet<String>,
     /// 組が分かった `#[CasesFrom]` のテスト関数の ID と、組の `[キー]` の中身。
     labels: HashMap<String, Vec<String>>,
-    /// テストファイルの読み込み中に通った行。読み込めたときだけ `Some`(全てのプロセスを合わせたもの)。
-    /// この実行の版の記録として保存する。
-    load: Option<std::collections::BTreeSet<(usize, u32)>>,
+    load: Load,
     /// `#[CasesFrom]` のテスト関数の ID ごとの、関数を呼ぶ間に通った行。
-    provided: HashMap<String, std::collections::BTreeSet<(usize, u32)>>,
-    /// テストファイルの読み込みに失敗した結果があったか(読み込みの記録を消す)。
-    load_failed: bool,
+    provided: HashMap<String, BTreeSet<(usize, u32)>>,
 }
 
 impl<'a> Saving<'a> {
@@ -93,12 +99,7 @@ impl<'a> Saving<'a> {
     fn changes(&mut self, file: usize, test_file: &Path) -> &mut Changes {
         self.pending.entry(file).or_insert_with(|| Changes {
             test_file: test_file.to_path_buf(),
-            results: BTreeMap::new(),
-            wiped: HashSet::new(),
-            labels: HashMap::new(),
-            load: None,
-            provided: HashMap::new(),
-            load_failed: false,
+            ..Changes::default()
         })
     }
 
@@ -124,10 +125,12 @@ impl<'a> Saving<'a> {
     /// ワーカーに渡したファイルの位置 `file` の、テストファイル `test_file` の読み込み中に通った行が届いた。
     pub fn load_hits(&mut self, file: usize, test_file: &Path, hits: &[u32]) {
         let found: Vec<(usize, u32)> = self.positions(hits).collect();
-        self.changes(file, test_file)
-            .load
-            .get_or_insert_default()
-            .extend(found);
+        let load = &mut self.changes(file, test_file).load;
+        match load {
+            Load::Pending => *load = Load::Recorded(found.into_iter().collect()),
+            Load::Recorded(lines) => lines.extend(found),
+            Load::Failed => {}
+        }
     }
 
     /// `#[CasesFrom]` のテスト関数 `function` の関数を呼ぶ間に通った行が届いた。
@@ -150,30 +153,26 @@ impl<'a> Saving<'a> {
         id: String,
         result: &CaseResult,
     ) {
-        let load_failed = result
+        if result
             .failures
             .iter()
-            .any(|failure| failure.kind == FailureKind::Load);
+            .any(|failure| failure.kind == FailureKind::Load)
+        {
+            self.changes(file, test_file).load = Load::Failed;
+        }
+        let stopped = result.unrecorded
+            || result.failures.iter().any(|failure| {
+                matches!(
+                    failure.kind,
+                    FailureKind::Timeout | FailureKind::Crash | FailureKind::Load
+                )
+            });
         if matches!(test.cases, RunCases::From(_)) && result.case.is_none() {
             // 組を作れなかった: 関数が失敗を返したなら、呼ぶ間に通った行は、組を作れたときと同じく関数の記録に
             // する(割合には含めない)。止まったか読み込めなかったなら、通過記録は届いていない
-            let stopped = result.unrecorded
-                || result.failures.iter().any(|failure| {
-                    matches!(
-                        failure.kind,
-                        FailureKind::Timeout | FailureKind::Crash | FailureKind::Load
-                    )
-                });
-            let found: Vec<(usize, u32)> = self.positions(&result.hits).collect();
-            let changes = self.changes(file, test_file);
-            changes.load_failed |= load_failed;
-            changes.wiped.insert(test.id.clone());
+            self.changes(file, test_file).wiped.insert(test.id.clone());
             if !stopped {
-                changes
-                    .provided
-                    .entry(test.id.clone())
-                    .or_default()
-                    .extend(found);
+                self.cases_hits(file, test_file, &test.id, &result.hits);
             }
             return;
         }
@@ -193,19 +192,15 @@ impl<'a> Saving<'a> {
         positions.dedup();
         // データの準備の失敗では、テストは実行されていない(空のカバレッジは「どの行も通らない」と区別できない)。
         // PBT のテストの種別 data の失敗(assume で捨てた試行が多すぎる)は、試行を実行している
-        let lost = result.unrecorded
-            || result.failures.iter().any(|failure| match failure.kind {
-                FailureKind::Timeout | FailureKind::Crash | FailureKind::Load => true,
-                FailureKind::Data => result.seed.is_none(),
-                _ => false,
-            });
-        let changes = self.changes(file, test_file);
-        changes.load_failed |= load_failed;
-        if lost {
-            changes.results.insert(id, None);
-        } else {
-            changes.results.insert(id, Some(positions));
-        }
+        let lost = stopped
+            || (result.seed.is_none()
+                && result
+                    .failures
+                    .iter()
+                    .any(|failure| failure.kind == FailureKind::Data));
+        self.changes(file, test_file)
+            .results
+            .insert(id, (!lost).then_some(positions));
     }
 
     /// `#[CasesFrom]` のテスト関数 `function` の組が分かった。
@@ -294,9 +289,7 @@ impl<'a> Saving<'a> {
         Ok(())
     }
 
-    fn write(&mut self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
-        let test_file = stored_path(&self.root, &changes.test_file);
-        let mut saved = store::load(&self.dir, &test_file);
+    fn reconcile_cases(&self, changes: &Changes, saved: &mut store::Compact) {
         if let Some(known) = self.known.get(&changes.test_file) {
             let known: HashMap<&str, CurrentCases<'_>> = known
                 .iter()
@@ -317,10 +310,8 @@ impl<'a> Saving<'a> {
             saved.tests.retain(|id, _| still_there(id, &known));
             saved
                 .provided
-                .retain(|id, _| self.known_function(&changes.test_file, id));
-            saved
-                .labels
-                .retain(|id, _| self.known_function(&changes.test_file, id));
+                .retain(|id, _| known.contains_key(id.as_str()));
+            saved.labels.retain(|id, _| known.contains_key(id.as_str()));
         }
         for (function, labels) in &changes.labels {
             saved.labels.insert(function.clone(), labels.clone());
@@ -328,6 +319,12 @@ impl<'a> Saving<'a> {
         for function in &changes.wiped {
             saved.labels.remove(function);
         }
+    }
+
+    fn write(&mut self, changes: &Changes) -> Result<(), (PathBuf, io::Error)> {
+        let test_file = stored_path(&self.root, &changes.test_file);
+        let mut saved = store::load(&self.dir, &test_file);
+        self.reconcile_cases(changes, &mut saved);
         // 表の位置を、保存してあった表の位置に付け替える(無いファイルは表に足す)
         let mut table: HashMap<PathBuf, u32> = saved
             .paths
@@ -336,8 +333,7 @@ impl<'a> Saving<'a> {
             .map(|(index, path)| (path.clone(), index as u32))
             .collect();
         let mut mapped: HashMap<usize, u32> = HashMap::new();
-        let mut map = |positions: &mut dyn Iterator<Item = (usize, u32)>,
-                       saved: &mut store::Compact| {
+        let mut map = |positions: &mut dyn Iterator<Item = (usize, u32)>| {
             let mut entries: Vec<(u32, u32)> = positions
                 .map(|(index, line)| {
                     let at = *mapped.entry(index).or_insert_with(|| {
@@ -356,7 +352,7 @@ impl<'a> Saving<'a> {
         for (id, result) in &changes.results {
             match result {
                 Some(positions) => {
-                    let lines = map(&mut positions.iter().copied(), &mut saved);
+                    let lines = map(&mut positions.iter().copied());
                     saved.tests.insert(
                         id.clone(),
                         store::Entry {
@@ -371,17 +367,21 @@ impl<'a> Saving<'a> {
                 }
             }
         }
-        if changes.load_failed {
-            saved.loads.remove(&self.version);
-        } else if let Some(load) = &changes.load {
-            let mut lines = map(&mut load.iter().copied(), &mut saved);
-            // 同じ版の前の記録とは合わせる(同じ内容を読み込んだもの)
-            if let Some(before) = saved.loads.remove(&self.version) {
-                lines.extend(before);
-                lines.sort_unstable();
-                lines.dedup();
+        match &changes.load {
+            Load::Pending => {}
+            Load::Failed => {
+                saved.loads.remove(&self.version);
             }
-            saved.loads.insert(self.version.clone(), lines);
+            Load::Recorded(load) => {
+                let mut lines = map(&mut load.iter().copied());
+                // 同じ版の前の記録とは合わせる(同じ内容を読み込んだもの)
+                if let Some(before) = saved.loads.remove(&self.version) {
+                    lines.extend(before);
+                    lines.sort_unstable();
+                    lines.dedup();
+                }
+                saved.loads.insert(self.version.clone(), lines);
+            }
         }
         // 読み込みの記録は、それを取った版のテストが残っている間だけ持つ
         let used: HashSet<&str> = saved.tests.values().map(|e| e.version.as_str()).collect();
@@ -389,7 +389,7 @@ impl<'a> Saving<'a> {
             .loads
             .retain(|version, _| used.contains(version.as_str()));
         for (function, provided) in &changes.provided {
-            let lines = map(&mut provided.iter().copied(), &mut saved);
+            let lines = map(&mut provided.iter().copied());
             saved.provided.insert(
                 function.clone(),
                 store::Outside {
@@ -409,13 +409,6 @@ impl<'a> Saving<'a> {
             self.written.push((test_file, ids));
         }
         Ok(())
-    }
-
-    /// テストファイル `test_file` に、テスト関数 `function` が今もあるか。
-    fn known_function(&self, test_file: &Path, function: &str) -> bool {
-        self.known
-            .get(test_file)
-            .is_some_and(|tests| tests.iter().any(|t| t.id == function))
     }
 }
 
