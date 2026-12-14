@@ -9,7 +9,7 @@ use ptest_core::ReportPlan;
 use ptest_core::affected::select::same_minor;
 use ptest_core::affected::shape::Shape;
 use ptest_core::affected::version::{PTEST_VERSION, SourceEntry, Version, stored_path};
-use ptest_core::coverage::{KnownCases, Target};
+use ptest_core::coverage::{Fingerprint, KnownCases, Target};
 use ptest_core::instrument::{Branch, BranchKind};
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::run::FileCoverage;
@@ -609,8 +609,12 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
             .map(|&line| Item::Line(line)),
     );
     let mut sides_covered = 0;
-    // 分岐を決めるソースを切り出すための、今のファイルの内容(読めなければ切り出さない)
-    let source = std::fs::read(&target.real).unwrap_or_default();
+    // 分岐を決めるソースを切り出すための、分岐の位置を求めた時と同じファイルの内容。読めないか、その後に
+    // 書き換わっていれば切り出さない(位置が別の内容を指すため)
+    let source = std::fs::read(&target.real)
+        .ok()
+        .filter(|bytes| Fingerprint::of(bytes) == target.original)
+        .unwrap_or_default();
     for (number, branch) in target.branches.iter().enumerate() {
         let number = number as u32;
         let side_tests = |side: u32| moved.sides.get(&(number * 2 + side));
