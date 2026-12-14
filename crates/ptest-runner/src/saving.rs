@@ -46,8 +46,27 @@ pub struct Saving<'a> {
     /// 準備ファイルの読み込み中に通った行(ファイルの位置と行)。全てのプロセスを合わせたもの。ワーカーを
     /// 1つも起動しなければ `None`。
     bootstrap: Option<BTreeSet<(usize, u32)>>,
-    /// 結果が届いたテストの、ワーカーとテストの番号(後で決まった分岐の側を足す先)。
-    epochs: HashSet<(usize, u64)>,
+    /// 結果が届いたテストの、ワーカーとテストの番号ごとの、そのテスト(後で決まった分岐の側を足す先)。
+    epochs: HashMap<(usize, u64), Started>,
+}
+
+/// 分岐の判定を始めたテスト。
+struct Started {
+    /// ワーカーに渡したファイルの位置。
+    file: usize,
+    /// テストファイル。
+    test_file: PathBuf,
+    /// 組を含むテストの ID。
+    id: String,
+}
+
+/// テスト1件の、置き換える内容。
+#[derive(Default)]
+struct Recorded {
+    /// (ファイルの位置, 行)。
+    lines: Vec<(usize, u32)>,
+    /// 進んだ分岐の側: (ファイルの位置, ファイルの中の側の番号)。
+    sides: Vec<(usize, u32)>,
 }
 
 /// 同じファイルを複数のワーカーが読んだ場合、1回でも失敗すれば記録を消す。
@@ -63,8 +82,8 @@ enum Load {
 #[derive(Default)]
 struct Changes {
     test_file: PathBuf,
-    /// テストの ID ごとの、置き換える内容(ファイルの位置と行)。`None` は消す。
-    results: BTreeMap<String, Option<Vec<(usize, u32)>>>,
+    /// テストの ID ごとの、置き換える内容。`None` は消す。
+    results: BTreeMap<String, Option<Recorded>>,
     /// 組に分かれない結果になった `#[CasesFrom]` のテスト関数の ID。
     wiped: HashSet<String>,
     /// 組が分かった `#[CasesFrom]` のテスト関数の ID と、組の `[キー]` の中身。
@@ -99,7 +118,7 @@ impl<'a> Saving<'a> {
             covered: Vec::new(),
             sides: Vec::new(),
             bootstrap: None,
-            epochs: HashSet::new(),
+            epochs: HashMap::new(),
         })
     }
 
@@ -129,30 +148,90 @@ impl<'a> Saving<'a> {
             })
     }
 
-    /// 分岐の記録 `probe`(表の位置 `index` のファイル)で進んだと分かる側を、その実行で進んだ側に足す。
-    fn take_sides(&mut self, index: usize, probe: u32) {
+    /// 分岐の記録 `probe`(表の位置 `index` のファイル)で進んだと分かる側を、その実行で進んだ側に足し、
+    /// `sides` にも (ファイルの位置, 側) で足す。
+    fn take_sides(&mut self, index: usize, probe: u32, sides: &mut Vec<(usize, u32)>) {
         for &side in self.keys.sides(index, probe) {
             let number = self.keys.side_number(index, side);
             set_bit(&mut self.sides, number);
+            sides.push((index, side));
         }
     }
 
     /// ワーカー `worker` の前のテストの実行中に始まり、後で決まった分岐の側 `late`(テストの番号と、分岐の
-    /// 記録のキー)が届いた。番号の分からないもの(テストの外で始まったもの)は捨てる。
-    fn late(&mut self, worker: usize, late: &[(u64, u32)]) {
-        let mut found = Vec::new();
+    /// 記録のキー)が届いた。番号の分からないもの(テストの外で始まったもの)は捨てる。判定を始めたテストの
+    /// カバレッジに足す(そのテストファイルを書いた後なら書き直す)。カバレッジを保存しない結果だったテストには
+    /// 足さない。
+    fn late(&mut self, worker: usize, late: &[(u64, u32)]) -> Result<(), (PathBuf, io::Error)> {
+        let mut found: BTreeMap<(usize, u64), Vec<(usize, u32)>> = BTreeMap::new();
         let mut places = self.keys.places();
         for &(epoch, key) in late {
-            if !self.epochs.contains(&(worker, epoch)) {
+            if !self.epochs.contains_key(&(worker, epoch)) {
                 continue;
             }
             if let Some((index, Place::Probe(probe))) = places.place(key) {
-                found.push((index, probe));
+                found
+                    .entry((worker, epoch))
+                    .or_default()
+                    .push((index, probe));
             }
         }
-        for (index, probe) in found {
-            self.take_sides(index, probe);
+        let mut first = Ok(());
+        for (started, probes) in found {
+            let mut sides = Vec::new();
+            for (index, probe) in probes {
+                self.take_sides(index, probe, &mut sides);
+            }
+            let started = &self.epochs[&started];
+            if let Some(changes) = self.pending.get_mut(&started.file) {
+                if let Some(Some(recorded)) = changes.results.get_mut(&started.id) {
+                    recorded.sides.extend(sides);
+                }
+                continue;
+            }
+            let written = self.amend(&started.test_file.clone(), &started.id.clone(), &sides);
+            if first.is_ok() {
+                first = written;
+            }
         }
+        first
+    }
+
+    /// 書いたテストファイル `test_file` の、この実行で書いたテスト `id` のカバレッジに、進んだ側 `sides` を足して
+    /// 書き直す。
+    fn amend(
+        &mut self,
+        test_file: &Path,
+        id: &str,
+        sides: &[(usize, u32)],
+    ) -> Result<(), (PathBuf, io::Error)> {
+        let stored = stored_path(&self.root, test_file);
+        let mut saved = store::load(&self.dir, &stored);
+        if saved
+            .tests
+            .get(id)
+            .is_none_or(|entry| entry.version != self.version)
+        {
+            return Ok(());
+        }
+        let mut added: Vec<(u32, u32)> = Vec::with_capacity(sides.len());
+        for &(index, side) in sides {
+            let path = self.stored(index);
+            let at = match saved.paths.iter().position(|p| *p == path) {
+                Some(at) => at,
+                None => {
+                    saved.paths.push(path);
+                    saved.paths.len() - 1
+                }
+            };
+            added.push((at as u32, side));
+        }
+        let entry = saved.tests.get_mut(id).expect("上で確かめた");
+        added.extend(entry.sides.iter().copied());
+        added.sort_unstable();
+        added.dedup();
+        entry.sides = added;
+        store::save(&self.dir, &saved).map_err(|error| (test_file.to_path_buf(), error))
     }
 
     /// 準備ファイルの読み込み中に通った行が届いた(ワーカーを起動するたび)。
@@ -192,10 +271,15 @@ impl<'a> Saving<'a> {
         test: &RunTest,
         id: String,
         result: &CaseResult,
-    ) {
-        self.late(worker, &result.late);
+    ) -> Result<(), (PathBuf, io::Error)> {
+        let amended = self.late(worker, &result.late);
         if result.epoch != 0 {
-            self.epochs.insert((worker, result.epoch));
+            let started = Started {
+                file,
+                test_file: test_file.to_path_buf(),
+                id: id.clone(),
+            };
+            self.epochs.insert((worker, result.epoch), started);
         }
         if result
             .failures
@@ -218,7 +302,7 @@ impl<'a> Saving<'a> {
             if !stopped {
                 self.cases_hits(file, test_file, &test.id, &result.hits);
             }
-            return;
+            return amended;
         }
         let mut positions = Vec::with_capacity(result.hits.len());
         let mut probes = Vec::new();
@@ -233,8 +317,9 @@ impl<'a> Saving<'a> {
                 None => {}
             }
         }
+        let mut sides = Vec::new();
         for (index, probe) in probes {
-            self.take_sides(index, probe);
+            self.take_sides(index, probe, &mut sides);
         }
         positions.sort_unstable();
         positions.dedup();
@@ -246,9 +331,14 @@ impl<'a> Saving<'a> {
                     .failures
                     .iter()
                     .any(|failure| failure.kind == FailureKind::Data));
+        let recorded = Recorded {
+            lines: positions,
+            sides,
+        };
         self.changes(file, test_file)
             .results
-            .insert(id, (!lost).then_some(positions));
+            .insert(id, (!lost).then_some(recorded));
+        amended
     }
 
     /// `#[CasesFrom]` のテスト関数 `function` の組が分かった。
@@ -426,14 +516,17 @@ impl<'a> Saving<'a> {
         };
         for (id, result) in &changes.results {
             match result {
-                Some(positions) => {
-                    let lines = map(&mut positions.iter().copied());
+                Some(recorded) => {
+                    let lines = map(&mut recorded.lines.iter().copied());
+                    let mut sides = map(&mut recorded.sides.iter().copied());
+                    sides.dedup();
                     saved.tests.insert(
                         id.clone(),
                         store::Entry {
                             version: self.version.clone(),
                             marked: false,
                             lines,
+                            sides,
                         },
                     );
                 }

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 8] = b"ptestcov";
 
 /// 形式の版。
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 const VERSION_MAGIC: &[u8; 8] = b"ptestver";
 const BOOTSTRAP_MAGIC: &[u8; 8] = b"ptestout";
@@ -77,13 +77,14 @@ impl<'a> Table<'a> {
 /// 保存する形にする。
 ///
 /// 印、形式の版、テストファイルのパス、通ったファイルのパスの表、テストの数と、テストごとに ID、版の名前、
-/// 印の有無、行の並び、続いて読み込みの記録の数と、それぞれ版の名前と行の並び、`#[CasesFrom]` の記録の数と、
+/// 印の有無、行の並び、進んだ分岐の側の並び(側の番号に 1 を足して、行の並びと同じ形)、続いて読み込みの記録の数と、それぞれ版の名前と行の並び、`#[CasesFrom]` の記録の数と、
 /// それぞれ ID、版の名前、行の並び、`#[CasesFrom]` の組の一覧の数と、それぞれ ID と組の `[キー]` の中身を並べ、最後に、それまでの全体の XXH64 を置く。数は LEB128 の可変長、
 /// バイト列はその長さを前に置く。表には、どれかの行の並びにあるファイルだけを置く。
 pub(super) fn encode_compact(coverage: &Compact) -> Vec<u8> {
     let mut table = Table::new(&coverage.paths);
     for entry in coverage.tests.values() {
         table.mark(&entry.lines);
+        table.mark(&entry.sides);
     }
     for lines in coverage.loads.values() {
         table.mark(lines);
@@ -104,6 +105,9 @@ pub(super) fn encode_compact(coverage: &Compact) -> Vec<u8> {
         put_bytes(&mut out, entry.version.as_bytes());
         out.push(u8::from(entry.marked));
         table.put_lines(&mut out, &entry.lines);
+        // 側の番号は 0 から始まるので、行の並びと同じ形で書けるように 1 を足す
+        let sides: Vec<(u32, u32)> = entry.sides.iter().map(|&(i, s)| (i, s + 1)).collect();
+        table.put_lines(&mut out, &sides);
     }
     put_number(&mut out, coverage.loads.len() as u64);
     for (version, lines) in &coverage.loads {
@@ -146,12 +150,18 @@ pub(super) fn decode_compact(bytes: &[u8]) -> Option<Compact> {
             _ => return None,
         };
         let lines = reader.lines(paths.len())?;
+        let sides = reader
+            .lines(paths.len())?
+            .into_iter()
+            .map(|(i, s)| (i, s - 1))
+            .collect();
         tests.insert(
             id,
             Entry {
                 version,
                 marked,
                 lines,
+                sides,
             },
         );
     }

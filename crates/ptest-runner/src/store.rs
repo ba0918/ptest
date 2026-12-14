@@ -58,6 +58,9 @@ pub(crate) struct Entry {
     pub marked: bool,
     /// (`paths` の位置, 行)。同じファイルのものは続けて並べ、その中は行の昇順。
     pub lines: Vec<(u32, u32)>,
+    /// 進んだ分岐の側: (`paths` の位置, ファイルの中の側の番号(分岐の番号の 2 倍に、側の 0 か 1 を足したもの))。
+    /// 並べ方は `lines` と同じ。
+    pub sides: Vec<(u32, u32)>,
 }
 
 /// テストの外で通った行の記録1つ。

@@ -770,8 +770,12 @@ impl State<'_> {
                     self.output.write(worker, line.as_bytes());
                 }
                 let (run_file, run_test) = job_target(job_files, file, test);
-                if let Some(saving) = self.saving.as_mut() {
-                    saving.result(worker, file, &run_file.path, run_test, id.clone(), &result);
+                if let Some(saving) = self.saving.as_mut()
+                    && let Err((test_file, error)) =
+                        saving.result(worker, file, &run_file.path, run_test, id.clone(), &result)
+                {
+                    self.save_failed = Some(save_problem(&test_file, &error));
+                    return Flow::Stop;
                 }
                 let outcome = outcome_of(self.paths, id, (run_file, run_test), worker, &result);
                 if let Some(seed) = outcome.seed {

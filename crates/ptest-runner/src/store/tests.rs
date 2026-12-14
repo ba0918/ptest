@@ -17,6 +17,7 @@ fn entry(version: &str, lines: &[(u32, u32)]) -> Entry {
         version: version.to_owned(),
         marked: version == "marked",
         lines: lines.to_vec(),
+        sides: Vec::new(),
     }
 }
 
