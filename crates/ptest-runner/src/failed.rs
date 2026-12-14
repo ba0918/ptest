@@ -7,11 +7,11 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::atomic_file::write_atomic;
 use crate::library::{PTEST_DIR, reject_link};
-use crate::store::temporary_file;
 
 /// ファイルの初めの行。形式の版を含む。
 const HEADER: &str = "ptest failed 1";
@@ -91,15 +91,7 @@ impl Failed {
         let dir = root.join(PTEST_DIR);
         reject_link(&dir)?;
         fs::create_dir_all(&dir)?;
-        let (temporary, mut file) = temporary_file(&dir)?;
-        let written = file
-            .write_all(encode(self).as_bytes())
-            .and_then(|()| fs::rename(&temporary, &target));
-        if written.is_err() {
-            // 書きかけの一時ファイルを残さない(消せなくても、元のエラーを返す)
-            let _ignored = fs::remove_file(&temporary);
-        }
-        written
+        write_atomic(&target, encode(self).as_bytes())
     }
 }
 

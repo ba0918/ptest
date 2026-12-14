@@ -10,10 +10,11 @@
 //! 書くときは、同じディレクトリの一時ファイルに書いてから名前を替える。最後に内容全体の XXH64 を置き、読む
 //! ときに確かめる。途中で切れたものや形の違うものは、無いものとして扱う。
 
+use crate::atomic_file::write_atomic;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,51 +172,9 @@ pub(crate) fn load(dir: &Path, test_file: &Path) -> Compact {
 /// 内容のどちらかが残る。
 pub(crate) fn save(dir: &Path, coverage: &Compact) -> io::Result<()> {
     write_atomic(
-        dir,
-        &file_name(&coverage.test_file),
+        &dir.join(file_name(&coverage.test_file)),
         &encode_compact(coverage),
     )
-}
-
-/// `bytes` を `dir` の `name` に、一時ファイルに書いてから名前を替えて書く。
-fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let (temporary, mut file) = temporary_file(dir)?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|()| fs::rename(&temporary, dir.join(name)));
-    if written.is_err() {
-        // 書きかけの一時ファイルを残さない(消せなくても、元のエラーを返す)
-        let _ignored = fs::remove_file(&temporary);
-    }
-    written
-}
-
-/// `dir` にファイルを作って消せるかを確かめる(ディレクトリがあっても書き込めない場合がある)。
-pub(crate) fn check_writable(dir: &Path) -> io::Result<()> {
-    let (probe, _file) = temporary_file(dir)?;
-    fs::remove_file(&probe)
-}
-
-/// `dir` に新しく作った一時ファイルと、その場所。既にあるもの(リンクを含む)は開かない。止まった前の
-/// プロセスが残したものと名前がぶつかったら、別の名前で作り直す。
-pub(crate) fn temporary_file(dir: &Path) -> io::Result<(PathBuf, fs::File)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut attempts = 0;
-    loop {
-        let path = dir.join(format!(
-            "{}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        match fs::File::create_new(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
-                attempts += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 /// `dir` から、`test_files` 以外のテストファイルのカバレッジを消す。
@@ -539,7 +498,7 @@ pub(crate) fn save_version(dir: &Path, version: &Version) -> io::Result<String> 
     let (name, bytes) = encode_version(version);
     let file = format!("{name}.{VERSION_EXTENSION}");
     if read_regular(dir.join(&file)).ok().as_deref() != Some(bytes.as_slice()) {
-        write_atomic(dir, &file, &bytes)?;
+        write_atomic(&dir.join(&file), &bytes)?;
     }
     Ok(name)
 }
@@ -589,7 +548,7 @@ pub(crate) fn save_bootstrap(
     }
     let sum = xxh64(&out);
     out.extend_from_slice(&sum.to_le_bytes());
-    write_atomic(dir, BOOTSTRAP_FILE, &out)
+    write_atomic(&dir.join(BOOTSTRAP_FILE), &out)
 }
 
 /// `dir` の、準備ファイルの読み込み中に通った行の記録(版の名前ごと)。無いか、読めないか、形が違えば空。
@@ -997,7 +956,7 @@ mod tests {
         for path in ["write-check.tmp".to_owned(), format!("{name}.tmp")] {
             std::os::unix::fs::symlink(outside.path(), dir.path().join(path)).unwrap();
         }
-        check_writable(dir.path()).unwrap();
+        crate::atomic_file::check_writable(dir.path()).unwrap();
         save(dir.path(), &coverage).unwrap();
         assert_eq!(fs::read(outside.path()).unwrap(), b"keep");
     }

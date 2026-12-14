@@ -1,6 +1,7 @@
 //! ptest の本体のうち、php ワーカーを起動してテストを実行する部分。
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
+mod atomic_file;
 pub mod coverage;
 pub mod failed;
 mod failure;

@@ -1,16 +1,16 @@
 //! 1回の実行で通った行だけでコーパスを作り直す。保存するのは選択の並びだけ。
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::atomic_file::write_atomic;
 use crate::library::{PTEST_DIR, reject_link};
 use crate::protocol::{Command, Reply};
 use crate::run::{self, Deprecation, Reporter, RunOptions, Status, Summary, TestOutcome};
-use crate::store::temporary_file;
 use ptest_core::check::RunFile;
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_core::xxh64::{hex, xxh64};
@@ -382,14 +382,7 @@ impl Search {
         let bytes = serde_json::to_vec(&(id, &self.failure, &corpus))?;
         check_size(bytes.len() as u64)?;
         fs::create_dir_all(&dir)?;
-        let (temporary, mut file) = temporary_file(&dir)?;
-        let written = file
-            .write_all(&bytes)
-            .and_then(|()| fs::rename(&temporary, target));
-        if written.is_err() {
-            let _ignored = fs::remove_file(temporary);
-        }
-        written
+        write_atomic(&target, &bytes)
     }
 }
 

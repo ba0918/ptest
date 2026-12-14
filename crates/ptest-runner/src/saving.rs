@@ -75,7 +75,7 @@ impl<'a> Saving<'a> {
         let dir = store::dir(root);
         crate::library::reject_link(&dir)?;
         fs::create_dir_all(&dir)?;
-        store::check_writable(&dir)?;
+        crate::atomic_file::check_writable(&dir)?;
         let version = store::save_version(&dir, version)?;
         Ok(Saving {
             root: root.to_path_buf(),
