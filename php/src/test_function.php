@@ -28,17 +28,17 @@ final class TestFunction
     /** 送った結果が全て成功なら true、失敗があれば false、まだ送っていなければ null。 */
     private ?bool $passed = null;
 
-    private string $function;
+    private readonly string $function;
     /** @var list<string> */
-    private array $beforeEach;
-    private ?string $throws;
+    private readonly array $beforeEach;
+    private readonly ?string $throws;
     /** @var array<string, mixed> */
-    private array $cases;
+    private readonly array $cases;
     /** @var list<string> 組の `[キー]` の中身。分かっていれば。 */
     private array $labels = [];
 
     /** @var array<string, mixed>|null PBT のテストの指示(seed、試行の数)。PBT のテストでなければ null。 */
-    private ?array $property;
+    private readonly ?array $property;
 
     /** @param array<string, mixed> $message */
     public function __construct(array $message)
@@ -47,10 +47,11 @@ final class TestFunction
         $this->beforeEach = array_values(array_map('strval', $message['before_each']));
         $this->throws = $message['throws'] === null ? null : (string) $message['throws'];
         $this->cases = $message['cases'];
-        $this->property = $message['property'] ?? null;
+        $property = $message['property'] ?? null;
         if (isset($message['fuzz'])) {
-            $this->property['fuzz'] = true;
+            $property['fuzz'] = true;
         }
+        $this->property = $property;
     }
 
     /**
@@ -171,8 +172,21 @@ final class TestFunction
             }
         }
         // 選ばれなかった組
-        self::discardValue($rows);
+        Cleanup::discardValue($rows);
         return true;
+    }
+
+    private function provide(Channel $channel): ?array
+    {
+        return CaseProvider::collect($channel, $this->function, (string) $this->cases['function']);
+    }
+
+    /** @param list<string> $labels */
+    private function sendCases(Channel $channel, array $labels): void
+    {
+        // 組を作る間の通過記録は、最初の組を実行する前に取り出す。
+        $channel->send(['type' => 'cases', 'labels' => $labels, 'hits' => Worker::$coverage ? true : '']);
+        $this->labels = $labels;
     }
 
     private function runFrom(Channel $channel): bool
@@ -187,9 +201,7 @@ final class TestFunction
             $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start, true);
             return true;
         }
-        // 計装した実行なら、組の一覧を作る間(#[CasesFrom] の関数)に通った行を、送るときに取り出す
-        $channel->send(['type' => 'cases', 'labels' => $cases['labels'], 'hits' => Worker::$coverage ? true : '']);
-        $this->labels = $cases['labels'];
+        $this->sendCases($channel, $cases['labels']);
         $rows = $cases['rows'];
         unset($cases);
         return $this->runRows($channel, $rows);
@@ -222,19 +234,18 @@ final class TestFunction
             $failure = null;
         }
         if ($failure !== null) {
-            self::discardValue($cases);
+            Cleanup::discardValue($cases);
             foreach ($remaining as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
             }
             return true;
         }
-        $channel->send(['type' => 'cases', 'labels' => $labels, 'hits' => Worker::$coverage ? true : '']);
-        $this->labels = $labels;
+        $this->sendCases($channel, $labels);
         $rows = $cases['rows'];
         unset($cases);
         // 前のワーカーで結果を返した組の値は、テストの引数にならない
         foreach (array_diff(array_keys($rows), $remaining) as $index) {
-            self::discardRow($rows, $index);
+            Cleanup::discardRow($rows, $index);
         }
         return $this->runRows($channel, $rows);
     }
@@ -263,7 +274,7 @@ final class TestFunction
                 'kind' => 'data',
                 'message' => '#[CasesFrom] の関数が、組の一覧を得たときと違うキーの並びの組を返しました',
             ] + $cases['place'];
-            self::discardValue($cases);
+            Cleanup::discardValue($cases);
             $this->sendUnrun($channel, $case, $failure, 0);
             return true;
         }
@@ -276,7 +287,7 @@ final class TestFunction
                     unset($rows[$index]);
                     continue;
                 }
-                self::discardRow($rows, $index);
+                Cleanup::discardRow($rows, $index);
             }
         }
         return $this->runRows($channel, $rows);
@@ -305,7 +316,7 @@ final class TestFunction
                     'file' => (string) $reflection->getFileName(),
                     'line' => (int) $reflection->getStartLine(),
                 ];
-                self::discardRow($rows, $index);
+                Cleanup::discardRow($rows, $index);
                 $this->sendUnrun($channel, $index, $failure, 0);
                 if ($this->stopsAfterFailure()) {
                     break;
@@ -322,7 +333,7 @@ final class TestFunction
         }
         // 始めなかった組の値
         if ($rows !== []) {
-            self::discardValue($rows);
+            Cleanup::discardValue($rows);
         }
         return true;
     }
@@ -345,118 +356,6 @@ final class TestFunction
         $row = $rows[$index];
         unset($rows[$index]);
         return array_values($row);
-    }
-
-    /**
-     * `#[CasesFrom]` の関数を呼んで、組を全て読み切る。テストの外として扱う。`place` は、組を返した関数の場所。
-     *
-     * 出力バッファを閉じられなければ、本体に続行できないことを通知して null を返す。
-     *
-     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}|null
-     */
-    private function provide(Channel $channel): ?array
-    {
-        Output::received();
-        Cycles::outsideBegin();
-        $cases = $this->provideRows((string) $this->cases['function']);
-        $note = Cycles::outsideEnd();
-        if ($note !== '' && isset($cases['failure'])) {
-            $cases['failure']['message'] .= $note;
-        }
-        $left = Output::settle();
-        if ($left !== null) {
-            $channel->send(['type' => 'unrecoverable', 'message' => "#[CasesFrom] の関数が、{$left}"]);
-            return null;
-        }
-        return $cases;
-    }
-
-    /**
-     * テスト関数と同じ名前空間を優先してプロバイダを解決し、組の型とキーの重複を検査する。
-     *
-     * @return array{labels: list<string>, rows: list<array<array-key, mixed>>, place: array{file: string, line: int}}|array{failure: array<string, mixed>}
-     */
-    private function provideRows(string $name): array
-    {
-        $namespace = str_contains($this->function, '\\') ? substr($this->function, 0, strrpos($this->function, '\\')) : '';
-        $candidates = $namespace !== '' && !str_starts_with($name, '\\') ? ["{$namespace}\\{$name}"] : [];
-        $candidates[] = ltrim($name, '\\');
-        $provider = null;
-        foreach ($candidates as $candidate) {
-            if (function_exists($candidate)) {
-                $provider = $candidate;
-                break;
-            }
-        }
-        if ($provider === null) {
-            return ['failure' => ['kind' => 'data', 'message' => "#[CasesFrom] の関数 {$name} が見つかりません"]];
-        }
-        // 組の誤りの場所は、組を返した関数
-        $function = new \ReflectionFunction($provider);
-        $fail = static fn (string $message): array => ['failure' => [
-            'kind' => 'data',
-            'message' => $message,
-            'file' => (string) $function->getFileName(),
-            'line' => (int) $function->getStartLine(),
-        ]];
-        $labels = [];
-        $rows = [];
-        $seen = null;
-        $failure = null;
-        try {
-            $data = $provider();
-            if (!is_array($data) && !$data instanceof \Traversable) {
-                $failure = $fail("#[CasesFrom] の関数 {$provider} が、配列でも繰り返せるものでもない値(" . get_debug_type($data) . ')を返しました');
-            } else {
-                $position = 0;
-                foreach ($data as $key => $row) {
-                    if (!is_array($row)) {
-                        $failure = $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
-                        break;
-                    }
-                    // 位置だけなら重複しない。文字列のキーが初めて現れたら、それまでの位置も含めて調べる。
-                    if (is_string($key)) {
-                        $seen ??= array_fill_keys($labels, true);
-                        $label = $key;
-                    } else {
-                        $label = (string) $position;
-                    }
-                    if ($seen !== null) {
-                        if (isset($seen[$label])) {
-                            $failure = $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
-                            break;
-                        }
-                        $seen[$label] = true;
-                    }
-                    $labels[] = $label;
-                    $rows[] = $row;
-                    $position++;
-                }
-                if ($failure === null) {
-                    // 最後のキーやジェネレータの戻り値のデストラクタも、データの準備中に実行する。
-                    unset($key, $data);
-                }
-            }
-        } catch (\Throwable $error) {
-            Cycles::forget($error);
-            $failure = Runtime::exceptionFailure('data', $error);
-            $failure['message'] = "#[CasesFrom] の関数 {$provider} が例外を投げました: " . $failure['message'];
-            $failure = ['failure' => $failure];
-        }
-        if ($failure !== null) {
-            // 誤りより前に読んだ組と、関数が返した値は、テストの引数にならない。1つが投げても残りを捨てる
-            self::discardValue($key);
-            self::discardValue($row);
-            self::discardValue($data);
-            self::discardValue($rows);
-            self::discardValue($error);
-            return $failure;
-        }
-        if ($rows === []) {
-            return $fail("#[CasesFrom] の関数 {$provider} が組を1つも返しませんでした");
-        }
-        $place = ['file' => (string) $function->getFileName(), 'line' => (int) $function->getStartLine()];
-        return ['labels' => $labels, 'rows' => $rows, 'place' => $place];
     }
 
     /**
@@ -493,16 +392,7 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
-        if (isset($outcome['operators'])) {
-            $result['operators'] = $outcome['operators'];
-        }
-        if (isset($outcome['executed'])) {
-            $result['executed'] = $outcome['executed'];
-        }
-        if (isset($outcome['hits'])) {
-            $result['hits'] = $outcome['hits'];
-        }
-        foreach (['outputs', 'seed', 'property', 'executions'] as $key) {
+        foreach (['operators', 'executed', 'hits', 'outputs', 'seed', 'property', 'executions'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
@@ -790,74 +680,11 @@ final class TestFunction
     private static function inCleanup(TestRun $test, \Closure $step): void
     {
         Errors::ensure();
-        self::guarded($step, static function (\Throwable $error) use ($test): void {
+        Cleanup::guarded($step, static function (\Throwable $error) use ($test): void {
             if (!$test->isRecorded($error)) {
                 $test->record(Runtime::exceptionFailure('cleanup', $error));
             }
         });
-    }
-
-    /** 参照で受け取り、デストラクタが動く最後の参照の解放を discardUnused の中で行う。 */
-    private static function discardValue(mixed &$value): void
-    {
-        self::discardUnused(static function () use (&$value): void {
-            $value = null;
-        });
-    }
-
-    /** @param array<int, array<array-key, mixed>> $rows */
-    private static function discardRow(array &$rows, int $index): void
-    {
-        self::discardUnused(static function () use (&$rows, $index): void {
-            unset($rows[$index]);
-        });
-    }
-
-    /**
-     * テストの引数にならなかった組の値を捨てる `$step` を、テストの外で実行する。デストラクタが投げた
-     * 例外は、テストの外の出来事として標準エラー出力に出して、続ける。
-     */
-    private static function discardUnused(\Closure $step): void
-    {
-        Cycles::outsideBegin();
-        self::guarded($step, static function (\Throwable $error): void {
-            fwrite(STDERR, 'ptest: テストの引数にならなかった組の値を捨てるときに、例外が投げられました: ' . Trace::describe($error) . "\n");
-        });
-        Cycles::outsideEnd();
-    }
-
-    /**
-     * `$step` を実行し、投げられた例外を `$report` に渡す。その例外もここで捨て、捨てるときに投げられた
-     * 例外も同じく扱う。捨てるたびに投げられる場合は、上限の回数で諦める。
-     *
-     * @param \Closure(\Throwable): void $report
-     */
-    private static function guarded(\Closure $step, \Closure $report): void
-    {
-        $caught = self::attempt($step, $report);
-        for ($round = 0; $caught !== null && $round < 100; $round++) {
-            $caught = self::attempt(static function () use (&$caught): void {
-                $caught = null;
-            }, $report);
-        }
-    }
-
-    /**
-     * `$step` を実行し、投げられた例外を `$report` に渡して返す。
-     *
-     * @param \Closure(\Throwable): void $report
-     */
-    private static function attempt(\Closure $step, \Closure $report): ?\Throwable
-    {
-        try {
-            $step();
-        } catch (\Throwable $error) {
-            Worker::leaveIfForked();
-            $report($error);
-            return $error;
-        }
-        Worker::leaveIfForked();
-        return null;
     }
 
     private function judgeBody(TestRun $test, ?\Throwable $thrown): void
