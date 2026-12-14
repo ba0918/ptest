@@ -67,13 +67,14 @@ impl FileReport {
     }
 }
 
-/// 使える記録を合わせたもの。
-#[derive(Default)]
+/// 使える記録を、対象のファイルごとに今の位置に移して合わせたもの。
 struct Records {
-    /// 使える記録の、テストの ID と記録と、記録を取ったときの版。
-    used: Vec<(String, StoredTest, Arc<Version>)>,
+    /// 使える記録の件数。
+    used: usize,
     /// 使える記録の無いテストの件数(`#[Skip]` のテストを除く)。
     missing: usize,
+    /// 対象のファイル(`compilable` の順)ごとの、今の位置に移した記録。
+    moved: Vec<Moved>,
 }
 
 pub fn run(args: &CoverageArgs) -> CommandResult {
@@ -81,8 +82,8 @@ pub fn run(args: &CoverageArgs) -> CommandResult {
     let plan = ptest_core::plan_report(&root, cpu_count(), &args.paths)?;
     tell_short_tag_files(&root, &plan, &args.paths);
     let selected = compilable(&root, &plan, &args.paths)?;
-    let records = records(&root, &plan);
-    if records.used.is_empty() {
+    let records = records(&root, &plan, &selected);
+    if records.used == 0 {
         return Err(vec![Problem::new(
             ProblemKind::NoCoverage,
             "今見つかるテストに、使える保存したカバレッジがありません。ptest run --coverage で取ってください。"
@@ -90,7 +91,7 @@ pub fn run(args: &CoverageArgs) -> CommandResult {
             Vec::new(),
         )]);
     }
-    let reports = reports(&root, &plan, &selected, &records);
+    let reports = reports(&plan, &selected, &records.moved);
     let text = match args.format {
         Format::Jsonl => {
             let mut text: String = reports.iter().map(output::report_lines).collect();
@@ -172,9 +173,10 @@ fn compilable<'p>(
         .collect())
 }
 
-/// 今見つかるテストの、保存した記録のうち使えるもの(読める形式で、ptest の版と PHP の minor 版が今と同じ)と、
-/// 使える記録の無いテストの件数。
-fn records(root: &Path, plan: &ReportPlan) -> Records {
+/// 今見つかるテストの、保存した記録のうち使えるもの(読める形式で、ptest の版と PHP の minor 版が今と同じ)を
+/// 対象のファイル `selected` ごとに今の位置に移して合わせたものと、使える記録の無いテストの件数。記録は1件ずつ
+/// 読んで足し、全てを一度にメモリに置かない。
+fn records(root: &Path, plan: &ReportPlan, selected: &[(&Target, bool)]) -> Records {
     let mut usable_versions: HashMap<String, Option<Arc<Version>>> = HashMap::new();
     let mut usable = |name: &str| {
         usable_versions
@@ -189,7 +191,8 @@ fn records(root: &Path, plan: &ReportPlan) -> Records {
             })
             .clone()
     };
-    let mut records = Records::default();
+    let mut collect = Collect::new(root, plan, selected);
+    let mut missing_total = 0;
     for (test_file, tests) in &plan.tests {
         let mut stored: StoredFile = store::read_stored(root, &stored_path(root, test_file));
         for test in tests {
@@ -248,21 +251,134 @@ fn records(root: &Path, plan: &ReportPlan) -> Records {
                 }
             }
             if !test.skipped {
-                records.missing += missing;
+                missing_total += missing;
             }
-            records.used.extend(found);
+            for (id, record, version) in found {
+                collect.add(&id, &record, &version);
+            }
         }
     }
-    records
+    Records {
+        used: collect.used,
+        missing: missing_total,
+        moved: collect.moved,
+    }
+}
+
+/// 記録を1件ずつ、対象のファイルごとに今の位置に移して足すもの。
+struct Collect<'a> {
+    root: &'a Path,
+    selected: &'a [(&'a Target, bool)],
+    /// 対象のファイルの保存する形のパスから、`selected` の位置へ。
+    index: HashMap<PathBuf, usize>,
+    /// 対象のファイルの、今の形。
+    shapes: Vec<&'a Shape>,
+    /// 足した記録の件数。
+    used: usize,
+    moved: Vec<Moved>,
+}
+
+impl<'a> Collect<'a> {
+    fn new(root: &'a Path, plan: &'a ReportPlan, selected: &'a [(&'a Target, bool)]) -> Self {
+        let shapes = now_shapes(plan);
+        Collect {
+            root,
+            selected,
+            index: selected
+                .iter()
+                .enumerate()
+                .map(|(i, (target, _))| (stored_path(root, &target.path), i))
+                .collect(),
+            shapes: selected
+                .iter()
+                .map(|(target, _)| shapes.get(target.path.as_path()).copied().unwrap_or(&EMPTY))
+                .collect(),
+            used: 0,
+            moved: selected.iter().map(|_| Moved::default()).collect(),
+        }
+    }
+
+    /// テスト `id` の記録 `record`(記録を取ったときの版 `version`)を足す。
+    fn add(&mut self, id: &str, record: &StoredTest, version: &Version) {
+        let ordinal = self.used;
+        self.used += 1;
+        let places = record.places();
+        // ファイルごとの、記録のときの通った行と側
+        let mut by_file: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
+        for (path, lines) in &places.lines {
+            if let Some(&file) = self.index.get(path.as_ref()) {
+                by_file.entry(file).or_default().0.extend(lines.iter());
+            }
+        }
+        for (path, sides) in &places.sides {
+            if let Some(&file) = self.index.get(path.as_ref()) {
+                by_file.entry(file).or_default().1.extend(sides.iter());
+            }
+        }
+        for (file, (lines, sides)) in &by_file {
+            let target = self.selected[*file].0;
+            let Some(before) = version.sources.get(&stored_path(self.root, &target.path)) else {
+                continue;
+            };
+            let test = (ordinal, id);
+            add_record(
+                &mut self.moved[*file],
+                test,
+                before,
+                self.shapes[*file],
+                lines,
+                sides,
+            );
+        }
+    }
+}
+
+/// 形の無いファイルの形。
+static EMPTY: std::sync::LazyLock<Shape> = std::sync::LazyLock::new(Shape::default);
+
+/// 今のファイルの形。
+fn now_shapes(plan: &ReportPlan) -> HashMap<&Path, &Shape> {
+    plan.coverage
+        .sources
+        .iter()
+        .map(|source| (source.path.as_path(), &source.shape))
+        .collect()
+}
+
+/// 分岐の側1つに進んだテスト。
+#[derive(Default)]
+struct SideTests {
+    /// テストの件数。
+    count: usize,
+    /// テストの ID の、バイト列の昇順で先頭から [`LISTED_TESTS`] 件。
+    first: BTreeSet<String>,
+    /// 最後に足した記録の、何件目か(同じ記録を2度数えないため)。
+    last: Option<usize>,
+}
+
+impl SideTests {
+    /// `ordinal` 件目の記録のテスト `id` を足す。
+    fn add(&mut self, ordinal: usize, id: &str) {
+        if self.last == Some(ordinal) {
+            return;
+        }
+        self.last = Some(ordinal);
+        self.count += 1;
+        let listed = self.first.len() < LISTED_TESTS
+            || self.first.last().is_some_and(|last| id < last.as_str());
+        if listed && self.first.insert(id.to_owned()) && self.first.len() > LISTED_TESTS {
+            self.first.pop_last();
+        }
+    }
 }
 
 /// ファイル1つについて、テストの記録を今の位置に移したもの。
 #[derive(Default)]
-struct Moved<'r> {
+struct Moved {
     /// 通った行(今の行)。
     lines: BTreeSet<u32>,
-    /// 側(今のファイルの中の側の番号)ごとの、通ったテストの ID。
-    sides: BTreeMap<u32, BTreeSet<&'r str>>,
+    /// 側(今のファイルの中の側の番号)ごとの、通ったテスト。
+    sides: BTreeMap<u32, SideTests>,
     /// 記録の後に中身が変わった、名前のある関数(今の形の `functions` の位置)。
     stale: BTreeSet<usize>,
     /// 名前のある関数の外の所が、記録の後に変わったか。
@@ -289,13 +405,13 @@ impl Part<'_> {
     }
 }
 
-impl<'r> Moved<'r> {
-    /// テスト `id` の、記録のときの部分 `before` の通った行 `lines` と側 `sides` を、中身が同じ今の部分
+impl Moved {
+    /// テスト `test`(何件目の記録かと ID)の、記録のときの部分 `before` の通った行 `lines` と側 `sides` を、中身が同じ今の部分
     /// `now` の位置に移して足す。文は何番目かで対応させ、記録のときにその文の行を通っていれば、今のその文の
     /// 行を通ったとする。
     fn add(
         &mut self,
-        id: &'r str,
+        (ordinal, id): (usize, &str),
         before: &Part,
         now: &Part,
         lines: &BTreeSet<u32>,
@@ -309,7 +425,10 @@ impl<'r> Moved<'r> {
         for (old, new) in before.branches.iter().zip(now.branches) {
             for side in 0..2 {
                 if sides.contains(&(old * 2 + side)) {
-                    self.sides.entry(new * 2 + side).or_default().insert(id);
+                    self.sides
+                        .entry(new * 2 + side)
+                        .or_default()
+                        .add(ordinal, id);
                 }
             }
         }
@@ -325,12 +444,12 @@ fn touched(before: &Part, lines: &BTreeSet<u32>, sides: &BTreeSet<u32>) -> bool 
             .any(|branch| sides.contains(&(branch * 2)) || sides.contains(&(branch * 2 + 1)))
 }
 
-/// テスト `id` のファイル1つの記録(記録のときの形 `before`、通った行 `lines` と側 `sides`)を、今の形 `now`
+/// テスト `test`(何件目の記録かと ID)のファイル1つの記録(記録のときの形 `before`、通った行 `lines` と側 `sides`)を、今の形 `now`
 /// に合わせて `moved` に足す。関数は名前で対応させ、本体のハッシュが同じで文と分岐が対応すれば位置を移す。
 /// そうでなければ、記録のときの関数を通っていたときだけ、記録の後に変わったものとする。
-fn add_record<'r>(
-    moved: &mut Moved<'r>,
-    id: &'r str,
+fn add_record(
+    moved: &mut Moved,
+    test: (usize, &str),
     before: &SourceEntry,
     now: &Shape,
     lines: &BTreeSet<u32>,
@@ -359,7 +478,7 @@ fn add_record<'r>(
             branches: &function.branches,
         };
         if old.body == function.body && new_part.corresponds(&old_part) {
-            moved.add(id, &old_part, &new_part, lines, sides);
+            moved.add(test, &old_part, &new_part, lines, sides);
         } else if touched(&old_part, lines, sides) {
             moved.stale.insert(index);
         }
@@ -375,7 +494,7 @@ fn add_record<'r>(
         branches: &now.outside_branches,
     };
     if before.outside == now.outside && new_part.corresponds(&old_part) {
-        moved.add(id, &old_part, &new_part, lines, sides);
+        moved.add(test, &old_part, &new_part, lines, sides);
     } else if touched(&old_part, lines, sides) {
         moved.stale_outside = true;
     }
@@ -383,53 +502,13 @@ fn add_record<'r>(
 
 /// 対象のファイルごとの出力。パスのバイト列の昇順。ディレクトリの下だけで見つけたファイルは、通っていない所か
 /// 記録の後に変わった関数があるときだけ出す。
-fn reports(
-    root: &Path,
-    plan: &ReportPlan,
-    selected: &[(&Target, bool)],
-    records: &Records,
-) -> Vec<FileReport> {
-    let index: HashMap<PathBuf, usize> = selected
-        .iter()
-        .enumerate()
-        .map(|(i, (target, _))| (stored_path(root, &target.path), i))
-        .collect();
-    let shapes: HashMap<&Path, &Shape> = plan
-        .coverage
-        .sources
-        .iter()
-        .map(|source| (source.path.as_path(), &source.shape))
-        .collect();
-    let empty = Shape::default();
-    let mut moved: Vec<Moved> = selected.iter().map(|_| Moved::default()).collect();
-    let place = |path: &Arc<Path>| index.get(path.as_ref()).copied();
-    for (id, record, version) in &records.used {
-        // ファイルごとの、記録のときの通った行と側
-        let mut by_file: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
-        for (path, line) in &record.lines {
-            if let Some(file) = place(path) {
-                by_file.entry(file).or_default().0.insert(*line);
-            }
-        }
-        for (path, side) in &record.sides {
-            if let Some(file) = place(path) {
-                by_file.entry(file).or_default().1.insert(*side);
-            }
-        }
-        for (file, (lines, sides)) in &by_file {
-            let target = selected[*file].0;
-            let Some(before) = version.sources.get(&stored_path(root, &target.path)) else {
-                continue;
-            };
-            let now = shapes.get(target.path.as_path()).copied().unwrap_or(&empty);
-            add_record(&mut moved[*file], id, before, now, lines, sides);
-        }
-    }
+fn reports(plan: &ReportPlan, selected: &[(&Target, bool)], moved: &[Moved]) -> Vec<FileReport> {
+    let shapes = now_shapes(plan);
     let mut reports: Vec<FileReport> = selected
         .iter()
-        .zip(&moved)
+        .zip(moved)
         .filter_map(|((target, direct), moved)| {
-            let now = shapes.get(target.path.as_path()).copied().unwrap_or(&empty);
+            let now = shapes.get(target.path.as_path()).copied().unwrap_or(&EMPTY);
             let report = file_report(target, now, moved);
             let holed = report.coverage.lines_covered < report.coverage.lines_total
                 || report.coverage.branches_covered < report.coverage.branches_total;
@@ -486,27 +565,14 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
         if hidden_branches.contains(&number) {
             continue;
         }
-        // 判定に来たテストは、どちらかの側に進んだテスト
-        let came: BTreeSet<&str> = tests
-            .iter()
-            .flatten()
-            .flat_map(|t| t.iter().copied())
-            .collect();
         for (side, tests_of_side) in tests.iter().enumerate() {
             if tests_of_side.is_some() {
                 continue;
             }
-            let listed = (!came.is_empty()).then(|| {
-                let mut ids: Vec<&str> = came.iter().copied().collect();
-                ids.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-                (
-                    ids.iter()
-                        .take(LISTED_TESTS)
-                        .map(|id| (*id).to_owned())
-                        .collect(),
-                    ids.len(),
-                )
-            });
+            // 判定に来たテストは、どちらかの側に進んだテストなので、通っていない側の反対の側に進んだテスト
+            // (`String` の順はバイト列の順)
+            let listed =
+                tests[1 - side].map(|came| (came.first.iter().cloned().collect(), came.count));
             items.push(Item::Side {
                 branch: *branch,
                 side,

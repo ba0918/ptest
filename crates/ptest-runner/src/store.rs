@@ -365,46 +365,68 @@ pub struct StoredFile {
     pub labels: BTreeMap<String, Vec<String>>,
 }
 
-/// 保存したテスト1件の記録。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// 保存したテスト1件の記録。通った行と進んだ側は保存する形のまま持ち、[`StoredTest::places`] で読む。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredTest {
     /// 版の名前。
     pub version: String,
-    /// 通った (ファイル(保存する形のパス), 行)。
-    pub lines: Vec<(Arc<Path>, u32)>,
-    /// 進んだ分岐の側: (ファイル(保存する形のパス), ファイルの中の側の番号)。
-    pub sides: Vec<(Arc<Path>, u32)>,
+    /// 通ったファイルのパス(保存する形)の表。同じテストファイルの記録で共有する。
+    paths: Arc<[Arc<Path>]>,
+    /// 行と側の並び(保存する形)。
+    encoded: Box<[u8]>,
+}
+
+/// テスト1件の、通った行と進んだ分岐の側。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Places {
+    /// ファイル(保存する形のパス)ごとの、通った行。
+    pub lines: Hits,
+    /// ファイル(保存する形のパス)ごとの、進んだ分岐の側の番号。
+    pub sides: Hits,
+}
+
+impl StoredTest {
+    /// 通った行と進んだ分岐の側。
+    pub fn places(&self) -> Places {
+        // 読んだときに形を確かめてあるので、ここで読めないことはない
+        let (lines, sides) =
+            codec::decode_places(&self.encoded, self.paths.len()).unwrap_or_default();
+        Places {
+            lines: Compact::places(&self.paths, &lines),
+            sides: Compact::places(&self.paths, &sides),
+        }
+    }
 }
 
 /// `root` のプロジェクトに保存してある、テストファイル `test_file`(保存する形のパス)の記録。無いか、読めないか、
 /// 形が違えば空。何も書かない。
 pub fn read_stored(root: &Path, test_file: &Path) -> StoredFile {
-    let compact = load(&dir(root), test_file);
-    let table: Vec<Arc<Path>> = compact
+    let Some(decoded) = read_regular(dir(root).join(file_name(test_file)))
+        .ok()
+        .and_then(|bytes| codec::decode_lazily(&bytes))
+        .filter(|decoded| decoded.test_file == test_file)
+    else {
+        return StoredFile::default();
+    };
+    let paths: Arc<[Arc<Path>]> = decoded
         .paths
         .iter()
         .map(|path| Arc::from(path.as_path()))
         .collect();
-    let places = |entries: &[(u32, u32)]| -> Vec<(Arc<Path>, u32)> {
-        entries
-            .iter()
-            .map(|&(index, n)| (Arc::clone(&table[index as usize]), n))
-            .collect()
-    };
     StoredFile {
-        tests: compact
+        tests: decoded
             .tests
-            .iter()
-            .map(|(id, entry)| {
+            .into_iter()
+            .map(|(id, (version, _, encoded))| {
                 let test = StoredTest {
-                    version: entry.version.clone(),
-                    lines: places(&entry.lines),
-                    sides: places(&entry.sides),
+                    version,
+                    paths: Arc::clone(&paths),
+                    encoded,
                 };
-                (id.clone(), test)
+                (id, test)
             })
             .collect(),
-        labels: compact.labels,
+        labels: decoded.labels,
     }
 }
 
