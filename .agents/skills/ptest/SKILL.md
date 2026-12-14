@@ -19,7 +19,7 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 - static プロパティなどで、前のテストが作った状態を使うコード
 - `sources` とテストのディレクトリの外にあるファイルと、`sources` の中の `.php` 以外のファイル(テンプレート、fixture など)。`ptest.toml` の `affected_watch` に書けば、変わったときに全件を実行する
 
-例: テストが `proc_open` で `src/cli.php` を起動して出力を検証するプロジェクトで、`src/cli.php` からだけ呼ばれる関数を変えると、`影響のあるテスト: 7 件のうち 0 件を実行` と出て終了コード 0 で終わる。それでも全件の `ptest run` では失敗する。
+例: テストが `proc_open` で `bin/report.php` を起動して出力を検証するプロジェクトで、`bin/report.php` からだけ呼ばれる関数を変えると、`影響のあるテスト: N 件のうち 0 件を実行` と出て終了コード 0 で終わる。それでも全件の `ptest run` では、その出力を検証するテストが失敗する。
 
 変えたコードがこの形で動く可能性があるとき、または変更が安全だと結論する前には、全件の `ptest run` を実行する。全件を実行できないときは、0 件や少ない件数を根拠にせず、追えていない理由を報告する。
 
@@ -27,9 +27,9 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 
 - `assert_eq($expected, $actual)` は中身で比べる。連想配列のキーの並び順は見ない。オブジェクトは、同じクラスで全てのプロパティが等しければ等しい。数値、文字列、真偽値、null は `===` で比べる(`1` と `'1'` は等しくない)。リスト `[1, 2]` と `[2, 1]` は等しくない。
 - `assert_same($expected, $actual)` は、オブジェクトでは同じインスタンスかどうか、それ以外では `===` で比べる。配列ではキーの並び順も一致が要る。
-- JSON をデコードした配列や連想配列は `assert_eq` で比べる。`ksort` などで並べ直してから比べる必要は無い。`assert_same` は、同じインスタンスであることを確かめたいときだけ使う。
+- JSON をデコードした配列や連想配列は `assert_eq` で比べる。`ksort` などで並べ直してから比べる必要は無い。`assert_same` は、同じインスタンスであることを確認したいときだけ使う。
 
-### 例外は `assert_throws` か `#[Throws]` で確かめる
+### 例外は `assert_throws` か `#[Throws]` で確認する
 
 `try` / `catch` と `fail()` を組み合わせて書かない。
 
@@ -38,7 +38,7 @@ use Ptest\{Test, Throws};
 use function Ptest\{assert_eq, assert_throws};
 
 #[Test]
-#[Throws(\InvalidArgumentException::class)]   // クラスだけを確かめる
+#[Throws(\InvalidArgumentException::class)]   // クラスだけを確認する
 function rejects_zero_quantity(): void
 {
     Pricing::total(['qty' => 0, 'unit' => 100]);
@@ -48,7 +48,7 @@ function rejects_zero_quantity(): void
 function rejects_zero_quantity_with_message(): void
 {
     $e = assert_throws(\InvalidArgumentException::class, fn() => Pricing::total(['qty' => 0, 'unit' => 100]));
-    assert_eq('qty must be positive', $e->getMessage());   // メッセージも確かめるとき
+    assert_eq('qty must be positive', $e->getMessage());   // メッセージも確認するとき
 }
 ```
 
@@ -64,7 +64,7 @@ function rejects_zero_quantity_with_message(): void
 
 ## 検証の関数と属性の全体
 
-このスキルには、よく使うものだけを書いている。全体は、`ptest run` を1回実行するとプロジェクトにできる `.ptest/lib/<版>/src/` の PHP のファイルを読む(`ptest list` だけでは作られない)。版のディレクトリが複数あれば、更新日時の新しいものを読む。
+このスキルには、よく使うものだけを書いている。全体は、`ptest run` を1回実行するとプロジェクトにできる `.ptest/lib/<版>/src/` の PHP のファイルを読む(`ptest list` だけでは作られない)。
 
 - `functions.php`: 検証の関数(名前空間 `Ptest`)、`cleanup()`、`context()`
 - `attributes.php`: 属性(`#[Test]`、`#[Throws]`、`#[Cases]` など)

@@ -14,7 +14,7 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 
 - パスは `sources` の中のファイルかディレクトリで、mutant を作る範囲を絞る。テストは絞らない。
 - `--since <コミット>` は、そのコミットから変えた行を含む関数の mutant だけを対象にする(コミットしていない変更も含む)。
-- `--id` は、出力に出た ID の mutant だけを対象にする。直したテストで、その mutant が killed になったかを確かめるときに使う。
+- `--id` は、出力に出た ID の mutant だけを対象にする。直したテストで、その mutant が killed になったかを確認するときに使う。
 
 ### 結果の読み方
 
@@ -47,7 +47,7 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 
 ### どの入力でも結果が変わらない mutant
 
-置き換えても、どの入力でも結果が変わらない mutant は、テストでは killed にできない。上の例の `>` を `>=` にした mutant は、長さがちょうど `$max` の文字列を切り詰めても同じ文字列になるので、これに当たる。理由を確かめたうえで記録する。
+置き換えても、どの入力でも結果が変わらない mutant は、テストでは killed にできない。上の例の `>` を `>=` にした mutant は、長さがちょうど `$max` の文字列を切り詰めても同じ文字列になるので、これに当たる。理由を確認したうえで記録する。
 
 ```sh
 ptest accept '<mutant の ID>' --reason 'max ちょうどの長さでは rtrim の結果が同じになる'
