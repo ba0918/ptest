@@ -1378,6 +1378,59 @@ static void ptest_state_name(zend_execute_data *execute_data, zend_long key, uin
 	name[1] = (uintptr_t) key;
 }
 
+/* Starts the state `key` in the caller's frame: "not entered" for test `epoch`. */
+static void ptest_state_begin(zend_execute_data *execute_data, zend_long key, zend_long epoch)
+{
+	uintptr_t name[2];
+	HashTable *states;
+	zval value;
+
+	states = ptest_table(&ptest_states, &ptest_states_ready);
+	if (zend_hash_num_elements(states) >= PTEST_STATES_MAX) {
+		zend_hash_clean(states);
+	}
+	ptest_state_name(execute_data, key, name);
+	/* Twice the test number, and 1 once entered. */
+	ZVAL_LONG(&value, (zend_long) ((zend_ulong) epoch << 1));
+	zend_hash_str_update(states, (const char *) name, sizeof(name), &value);
+}
+
+/* The state `key` in the caller's frame, or NULL. */
+static zval *ptest_state_find(zend_execute_data *execute_data, zend_long key)
+{
+	uintptr_t name[2];
+
+	if (!ptest_states_ready) {
+		return NULL;
+	}
+	ptest_state_name(execute_data, key, name);
+	return zend_hash_str_find(&ptest_states, (const char *) name, sizeof(name));
+}
+
+/* Forgets the state `key` in the caller's frame. */
+static void ptest_state_end(zend_execute_data *execute_data, zend_long key)
+{
+	uintptr_t name[2];
+
+	if (!ptest_states_ready) {
+		return;
+	}
+	ptest_state_name(execute_data, key, name);
+	zend_hash_str_del(&ptest_states, (const char *) name, sizeof(name));
+}
+
+/* Records `key` for the test that started the state `state` in the caller's frame (the current test without one). */
+static void ptest_hit_in(zend_execute_data *execute_data, zend_long state, zend_long key)
+{
+	zval *value = ptest_state_find(execute_data, state);
+
+	if (value) {
+		ptest_hit_for(key, (zend_long) ((zend_ulong) Z_LVAL_P(value) >> 1));
+	} else {
+		ptest_hit(key);
+	}
+}
+
 /* A value seen as php sees it in a condition, without the warning php gives for NAN. */
 static bool ptest_truthy(zval *value)
 {
@@ -1484,38 +1537,86 @@ static ZEND_METHOD(Ptest_Internal_Coverage, q)
 	RETURN_COPY_DEREF(value);
 }
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_h, 0, 1, IS_NULL, 0)
-	ZEND_ARG_TYPE_INFO(0, key, IS_LONG, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_s, 0, 2, IS_MIXED, 0)
+	ZEND_ARG_TYPE_INFO(0, state, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, epoch, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, value, IS_MIXED, 0, "null")
 ZEND_END_ARG_INFO()
 
-/* The arm of a match that matched: records `key`; the arm's result follows `h(K) ?? `. */
-static ZEND_METHOD(Ptest_Internal_Coverage, h)
+/*
+ * The start of a decision that later records find by `state` (the subject of a switch or match, the left side of ??=):
+ * the caller passes the test number it read before evaluating `value`. Returns `value`.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, s)
 {
-	zend_long key;
+	zend_long state;
+	zend_long epoch;
+	zval *value = NULL;
 
-	ZEND_PARSE_PARAMETERS_START(1, 1)
-		Z_PARAM_LONG(key)
+	ZEND_PARSE_PARAMETERS_START(2, 3)
+		Z_PARAM_LONG(state)
+		Z_PARAM_LONG(epoch)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	ptest_hit(key);
+	ptest_state_begin(execute_data, state, epoch);
+	if (value) {
+		RETURN_COPY_DEREF(value);
+	}
 	RETURN_NULL();
 }
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_z, 0, 1, IS_DOUBLE, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_h, 0, 2, IS_NULL, 0)
+	ZEND_ARG_TYPE_INFO(0, state, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, key, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, finish, _IS_BOOL, 0, "false")
+ZEND_END_ARG_INFO()
+
+/*
+ * A side of a switch or match that s() started as `state`: records `key` for the test that started it, and forgets the
+ * state when `finish` (the case or arm was chosen). A case head calls it as a statement; in an expression, the value
+ * follows `h(S, K) ?? `.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, h)
+{
+	zend_long state;
+	zend_long key;
+	bool finish = false;
+
+	ZEND_PARSE_PARAMETERS_START(2, 3)
+		Z_PARAM_LONG(state)
+		Z_PARAM_LONG(key)
+		Z_PARAM_OPTIONAL
+		Z_PARAM_BOOL(finish)
+	ZEND_PARSE_PARAMETERS_END();
+	ptest_hit_in(execute_data, state, key);
+	if (finish) {
+		ptest_state_end(execute_data, state);
+	}
+	RETURN_NULL();
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_z, 0, 2, IS_DOUBLE, 0)
+	ZEND_ARG_TYPE_INFO(0, state, IS_LONG, 0)
 	ZEND_ARG_TYPE_INFO(0, key, IS_LONG, 0)
 ZEND_END_ARG_INFO()
 
 /*
- * The condition of the arm added last to a match: php compares it only when no arm matched. Records `key` and returns
- * NAN, which is identical to no value, so the arm never matches and the match goes on as without it.
+ * The condition of the arm added last to a match: php compares it only when no arm matched. Records `key` as h() does,
+ * forgets the state, and returns NAN, which is identical to no value, so the arm never matches and the match goes on as
+ * without it.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, z)
 {
+	zend_long state;
 	zend_long key;
 
-	ZEND_PARSE_PARAMETERS_START(1, 1)
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_LONG(state)
 		Z_PARAM_LONG(key)
 	ZEND_PARSE_PARAMETERS_END();
-	ptest_hit(key);
+	ptest_hit_in(execute_data, state, key);
+	ptest_state_end(execute_data, state);
 	RETURN_DOUBLE(ZEND_NAN);
 }
 
@@ -1529,23 +1630,13 @@ static ZEND_METHOD(Ptest_Internal_Coverage, fb)
 {
 	zend_long state;
 	zend_long epoch;
-	uintptr_t name[2];
-	HashTable *states;
-	zval value;
 
 	(void) return_value;
 	ZEND_PARSE_PARAMETERS_START(2, 2)
 		Z_PARAM_LONG(state)
 		Z_PARAM_LONG(epoch)
 	ZEND_PARSE_PARAMETERS_END();
-	states = ptest_table(&ptest_states, &ptest_states_ready);
-	if (zend_hash_num_elements(states) >= PTEST_STATES_MAX) {
-		zend_hash_clean(states);
-	}
-	ptest_state_name(execute_data, state, name);
-	/* Twice the test number, and 1 once entered. */
-	ZVAL_LONG(&value, (zend_long) ((zend_ulong) epoch << 1));
-	zend_hash_str_update(states, (const char *) name, sizeof(name), &value);
+	ptest_state_begin(execute_data, state, epoch);
 }
 
 ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_fe, 0, 2, IS_VOID, 0)
@@ -1665,6 +1756,7 @@ static const zend_function_entry ptest_coverage_methods[] = {
 	ZEND_ME(Ptest_Internal_Coverage, operators, arginfo_ptest_operators, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, q, arginfo_ptest_b, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, r, arginfo_ptest_r, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, s, arginfo_ptest_s, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, record, arginfo_ptest_record, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, status, arginfo_ptest_status, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, z, arginfo_ptest_z, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

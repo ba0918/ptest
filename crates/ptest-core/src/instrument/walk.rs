@@ -194,6 +194,11 @@ impl Walker<'_> {
 
     /// 式 `expr` を、分岐の記録 `probe` の呼び出しで包む。
     fn wrap_expr(&mut self, expr: &Expr<'_, '_>, kind: WrapKind, probe: u32) {
+        self.wrap_expr_in(expr, kind, probe, probe);
+    }
+
+    /// 式 `expr` を、状態の番号が `state` の分岐の記録 `probe` の呼び出しで包む。
+    fn wrap_expr_in(&mut self, expr: &Expr<'_, '_>, kind: WrapKind, probe: u32, state: u32) {
         let length = expr.span.end - expr.span.start;
         let seq = self.wraps;
         self.wraps += 1;
@@ -202,6 +207,7 @@ impl Walker<'_> {
             Insertion::WrapOpen {
                 kind,
                 probe,
+                state,
                 length,
                 seq,
             },
@@ -458,7 +464,7 @@ impl Walker<'_> {
                     };
                     found.push(self.branch(kind, case.span.start));
                 }
-                self.switch_probes(cases, &found);
+                self.switch_probes(&switch.expr, cases, &found);
                 for case in cases.iter() {
                     if let Some(value) = &case.value {
                         self.visit_expr(value)?;
@@ -774,7 +780,12 @@ impl Walker<'_> {
     /// `switch` の分岐の記録。`found` は `case` と `default` ごとの分岐の番号。`case` の本体の初めに記録を置き、
     /// 前の本体から続けて入ったときは `goto` で飛ばす。`default` が無ければ、どれにも一致しなかったことを記録する
     /// `default` を初めに足す。
-    fn switch_probes(&mut self, cases: &[php_ast::ast::SwitchCase<'_, '_>], found: &[Option<u32>]) {
+    fn switch_probes(
+        &mut self,
+        subject: &Expr<'_, '_>,
+        cases: &[php_ast::ast::SwitchCase<'_, '_>],
+        found: &[Option<u32>],
+    ) {
         let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
             return;
         };
@@ -798,16 +809,18 @@ impl Walker<'_> {
             heads.push(Some(self.probe(sides)));
             earlier.push(found[index] * 2 + 1);
         }
-        let none = match default {
-            Some(default) => {
-                let mut sides = earlier.clone();
-                sides.push(found[default] * 2);
-                let probe = self.probe(sides);
-                heads[default] = Some(probe);
-                None
-            }
-            None => Some(self.probe(earlier)),
-        };
+        // どれにも一致しなかった: 最後まで比べて一致しなかった case と、選ばれた default
+        let mut sides = earlier;
+        if let Some(default) = default {
+            sides.push(found[default] * 2);
+        }
+        let none = self.probe(sides);
+        if let Some(default) = default {
+            heads[default] = Some(none);
+        }
+        // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
+        let state = none;
+        self.wrap_expr_in(subject, WrapKind::Start, state, state);
         for (index, case) in cases.iter().enumerate() {
             let Some(probe) = heads[index] else {
                 continue;
@@ -819,19 +832,24 @@ impl Walker<'_> {
             let Some(head) = self.after_case_colon(from) else {
                 continue;
             };
-            self.probe_text(head, ProbeText::CaseHead, probe, probe);
+            self.probe_text(head, ProbeText::CaseHead, probe, state);
             if index > 0 {
-                self.probe_text(case.span.start, ProbeText::Goto, probe, probe);
+                self.probe_text(case.span.start, ProbeText::Goto, probe, state);
             }
         }
-        if let Some(probe) = none {
-            self.probe_text(cases[0].span.start, ProbeText::Default, probe, probe);
+        if default.is_none() {
+            self.probe_text(cases[0].span.start, ProbeText::Default, none, state);
         }
     }
 
     /// `match` の分岐の記録。`found` は腕ごとの分岐の番号。腕の結果の前に記録を置き、どの腕にも一致しなかった
     /// ときだけ比べられる腕を最後に足す。
-    fn match_probes(&mut self, arms: &[php_ast::ast::MatchArm<'_, '_>], found: &[Option<u32>]) {
+    fn match_probes(
+        &mut self,
+        subject: &Expr<'_, '_>,
+        arms: &[php_ast::ast::MatchArm<'_, '_>],
+        found: &[Option<u32>],
+    ) {
         let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
             return;
         };
@@ -840,6 +858,7 @@ impl Walker<'_> {
         };
         let default = arms.iter().position(|arm| arm.conditions.is_none());
         let mut earlier = Vec::new();
+        let mut heads = Vec::with_capacity(arms.len());
         for (index, arm) in arms.iter().enumerate() {
             if arm.conditions.is_none() {
                 continue;
@@ -849,16 +868,20 @@ impl Walker<'_> {
             if let Some(default) = default {
                 sides.push(found[default] * 2 + 1);
             }
-            let probe = self.probe(sides);
-            self.wrap_expr(&arm.body, WrapKind::Arm, probe);
+            heads.push((index, self.probe(sides)));
             earlier.push(found[index] * 2 + 1);
         }
         if let Some(default) = default {
             earlier.push(found[default] * 2);
         }
-        let probe = self.probe(earlier);
+        let miss = self.probe(earlier);
+        // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
+        self.wrap_expr_in(subject, WrapKind::Start, miss, miss);
+        for (index, probe) in heads {
+            self.wrap_expr_in(&arms[index].body, WrapKind::Arm, probe, miss);
+        }
         let comma = self.text.as_bytes()[..last.span.end as usize].last() != Some(&b',');
-        self.probe_text(last.span.end, ProbeText::Miss { comma }, probe, probe);
+        self.probe_text(last.span.end, ProbeText::Miss { comma }, miss, miss);
     }
 
     /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`try` の初めに状態を置き、`catch` の初めで入った
@@ -1009,7 +1032,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                         self.branch(kind, arm.span.start)
                     })
                     .collect();
-                self.match_probes(&matched.arms, &found);
+                self.match_probes(matched.subject, &matched.arms, &found);
                 walk_expr(self, expr)
             }
             ExprKind::Closure(closure) => {

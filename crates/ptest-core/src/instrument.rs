@@ -530,7 +530,8 @@ pub(crate) fn parsable(source: &[u8]) -> Cow<'_, str> {
 /// 分岐の記録のために、文の位置に埋め込むもの。キーは、分岐の記録の番号から決める。
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ProbeText {
-    /// `$hits[K]=1;` と、前の `case` の本体の終わりから飛ぶ先のラベル。
+    /// 一致した側の記録(`switch` の値を評価したときの状態 `state` のテストの記録にする)と、前の `case` の本体の
+    /// 終わりから飛ぶ先のラベル。
     CaseHead,
     /// 前の `case` の本体から続けて入るときに、次の `case` の記録を飛ばす `goto`。
     Goto,
@@ -546,7 +547,8 @@ pub(crate) enum ProbeText {
     FinallyHead,
     /// `finally` の無い `try` に足す `finally`。
     Finally,
-    /// `match` の最後に足す、どの腕にも一致しなかったときだけ比べられる腕。`comma` なら前に `,` を付ける。
+    /// `match` の最後に足す、どの腕にも一致しなかったときだけ比べられる腕(記録は、状態 `state` のテストの記録に
+    /// する)。`comma` なら前に `,` を付ける。
     Miss { comma: bool },
 }
 
@@ -561,8 +563,10 @@ pub(crate) enum WrapKind {
     AssignOuter,
     /// `??=` の右側: 評価したことを `AssignOuter` に伝える。
     AssignInner,
-    /// `match` の腕の結果: 記録 K を書いてから評価する。
+    /// `match` の腕の結果: 記録 K を、`match` の値を評価したときの状態のテストの記録として書いてから評価する。
     Arm,
+    /// `switch` か `match` の値: 評価する前のテストの番号を、状態として拡張に持たせる。
+    Start,
 }
 
 /// 元のソースに埋め込むもの。
@@ -584,10 +588,12 @@ pub(crate) enum Insertion {
         probe: u32,
         state: u32,
     },
-    /// 分岐の記録 `probe` の呼び出しで包む式(長さ `length`、`seq` 番目に包んだもの)の始まり。
+    /// 分岐の記録 `probe`(状態の番号は記録 `state`)の呼び出しで包む式(長さ `length`、`seq` 番目に包んだもの)の
+    /// 始まり。
     WrapOpen {
         kind: WrapKind,
         probe: u32,
+        state: u32,
         length: u32,
         seq: u32,
     },
@@ -635,9 +641,9 @@ pub const EPOCH_PROPERTY: &str = "t";
 fn probe_text(text: ProbeText, key: u32, state: u32) -> String {
     let class = RECORD_CLASS;
     match text {
-        ProbeText::CaseHead => format!("{}ptest_branch_{key}:", record_statement(key)),
+        ProbeText::CaseHead => format!("\\{class}::h({state},{key},true);ptest_branch_{key}:"),
         ProbeText::Goto => format!("goto ptest_branch_{key};"),
-        ProbeText::Default => format!("default:{}break;", record_statement(key)),
+        ProbeText::Default => format!("default:\\{class}::h({state},{key},true);break;"),
         ProbeText::Begin => format!("\\{class}::fb({state},\\{class}::${EPOCH_PROPERTY});"),
         ProbeText::Entered => format!("\\{class}::fe({state},{key});"),
         ProbeText::End { terminate } => {
@@ -649,13 +655,16 @@ fn probe_text(text: ProbeText, key: u32, state: u32) -> String {
         ProbeText::FinallyHead => format!("\\{class}::fa({state},{key});"),
         ProbeText::Finally => format!("finally{{\\{class}::fa({state},{key});}}"),
         ProbeText::Miss { comma } => {
-            format!("{}\\{class}::z({key})=>null", if comma { "," } else { "" })
+            format!(
+                "{}\\{class}::z({state},{key})=>null",
+                if comma { "," } else { "" }
+            )
         }
     }
 }
 
-/// 式を包む呼び出しの始まり。改行を含まない。
-fn wrap_open(kind: WrapKind, key: u32) -> String {
+/// 式を包む呼び出しの始まり。`state` は状態のキー。改行を含まない。
+fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
     let class = RECORD_CLASS;
     let epoch = format!("\\{class}::${EPOCH_PROPERTY}");
     match kind {
@@ -663,7 +672,8 @@ fn wrap_open(kind: WrapKind, key: u32) -> String {
         WrapKind::Coalesce => format!("\\{class}::c({key},{epoch},("),
         WrapKind::AssignOuter => format!("\\{class}::q({key},{epoch},"),
         WrapKind::AssignInner => format!("\\{class}::r({key},"),
-        WrapKind::Arm => format!("\\{class}::h({key})??("),
+        WrapKind::Arm => format!("\\{class}::h({state},{key},true)??("),
+        WrapKind::Start => format!("\\{class}::s({state},{epoch},"),
     }
 }
 
@@ -671,7 +681,11 @@ fn wrap_open(kind: WrapKind, key: u32) -> String {
 fn wrap_close(kind: WrapKind) -> &'static str {
     match kind {
         WrapKind::Coalesce => ")??null)",
-        WrapKind::Truth | WrapKind::AssignOuter | WrapKind::AssignInner | WrapKind::Arm => ")",
+        WrapKind::Truth
+        | WrapKind::AssignOuter
+        | WrapKind::AssignInner
+        | WrapKind::Arm
+        | WrapKind::Start => ")",
     }
 }
 
@@ -696,9 +710,9 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) ->
             Insertion::Probe { text, probe, state } => {
                 Cow::Owned(probe_text(text, probe_key(probe), probe_key(state)))
             }
-            Insertion::WrapOpen { kind, probe, .. } => {
-                Cow::Owned(wrap_open(kind, probe_key(probe)))
-            }
+            Insertion::WrapOpen {
+                kind, probe, state, ..
+            } => Cow::Owned(wrap_open(kind, probe_key(probe), probe_key(state))),
             Insertion::WrapClose { kind, .. } => Cow::Borrowed(wrap_close(kind)),
         };
         // `return$a ?? 1` のように名前の文字の直後に `\` か名前で始まるものを埋め込むと、前の語とつながって
