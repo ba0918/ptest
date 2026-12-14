@@ -224,6 +224,32 @@ fn undefined_variable_left_of_coalesce_warns_the_same_with_and_without_coverage(
 }
 
 #[test]
+fn operands_written_right_after_a_keyword_run_the_same_with_and_without_coverage() {
+    // 式の分岐の左側が、空白を挟まずにキーワードの直後にある
+    let project = Project::new()
+        .file(
+            "src/tight.php",
+            "<?php\n\
+             function tight($a, $b): array\n\
+             {\n\
+                 $r = [];\n\
+                 $r[] = (function () use ($a) { return$a ?? 2; })();\n\
+                 $r[] = (function () use ($a) { return$a ?: 3; })();\n\
+                 $r[] = (function () use ($a, $b) { return$a && $b; })();\n\
+                 $r[] = (function () use ($a) { return$a ? 4 : 5; })();\n\
+                 return $r;\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/tight.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\tight(0, true)); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn nan_condition_warns_once_with_and_without_coverage() {
     let project = Project::new()
         .file(

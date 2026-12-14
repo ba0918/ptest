@@ -681,34 +681,40 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) ->
         let offset = offset as usize;
         out.extend_from_slice(&source[copied..offset]);
         copied = offset;
-        match insertion {
-            Insertion::Open => out.push(b'{'),
-            Insertion::Record(line) => {
-                let key = keys.base + line;
-                out.extend_from_slice(record_statement(key).as_bytes());
-            }
-            Insertion::Close { terminate } => {
-                if terminate {
-                    out.push(b';');
-                }
-                out.push(b'}');
-            }
-            Insertion::SwitchOpen { number, .. } => {
-                out.extend_from_slice(switch_call(number).as_bytes());
-            }
-            Insertion::SwitchClose { .. } => out.push(b')'),
+        let text: Cow<'static, str> = match insertion {
+            Insertion::Open => Cow::Borrowed("{"),
+            Insertion::Record(line) => Cow::Owned(record_statement(keys.base + line)),
+            Insertion::Close { terminate: true } => Cow::Borrowed(";}"),
+            Insertion::Close { terminate: false } => Cow::Borrowed("}"),
+            Insertion::SwitchOpen { number, .. } => Cow::Owned(switch_call(number)),
+            Insertion::SwitchClose { .. } => Cow::Borrowed(")"),
             Insertion::Probe { text, probe, state } => {
-                let text = probe_text(text, probe_key(probe), probe_key(state));
-                out.extend_from_slice(text.as_bytes());
+                Cow::Owned(probe_text(text, probe_key(probe), probe_key(state)))
             }
             Insertion::WrapOpen { kind, probe, .. } => {
-                out.extend_from_slice(wrap_open(kind, probe_key(probe)).as_bytes());
+                Cow::Owned(wrap_open(kind, probe_key(probe)))
             }
-            Insertion::WrapClose { kind, .. } => out.extend_from_slice(wrap_close(kind).as_bytes()),
+            Insertion::WrapClose { kind, .. } => Cow::Borrowed(wrap_close(kind)),
+        };
+        // `return$a ?? 1` のように名前の文字の直後に `\` か名前で始まるものを埋め込むと、前の語とつながって
+        // 1つの名前(`return\Ptest\...`)になる
+        if out.last().copied().is_some_and(is_name_byte)
+            && text
+                .bytes()
+                .next()
+                .is_some_and(|b| b == b'\\' || is_name_byte(b))
+        {
+            out.push(b' ');
         }
+        out.extend_from_slice(text.as_bytes());
     }
     out.extend_from_slice(&source[copied..]);
     out
+}
+
+/// PHP の名前に使われるバイトか。
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 /// `ptest mutate` のための計装の結果。
