@@ -286,7 +286,7 @@ impl Walker<'_> {
     fn decided_after(&mut self, stmt: &Stmt<'_, '_>, probe: u32) {
         let terminate = self.unterminated(stmt);
         self.probe_text(
-            stmt.span.end,
+            self.code_end(stmt),
             ProbeText::Decided {
                 truthy: false,
                 terminate,
@@ -331,10 +331,23 @@ impl Walker<'_> {
 
     /// 文 `stmt` の終わりの前が `;` か `}` でないか(`?>` で終わっている)。
     fn unterminated(&self, stmt: &Stmt<'_, '_>) -> bool {
-        let last = self.text.as_bytes()[..stmt.span.end as usize]
+        let last = self.text.as_bytes()[..self.code_end(stmt) as usize]
             .last()
             .copied();
         !matches!(last, Some(b';' | b'}'))
+    }
+
+    /// 文 `stmt` の後ろに埋め込む位置。波括弧の無い本体が `?>` だけの文(php はそれを空の文として読む)なら、それで
+    /// 終わる文の `?>` の前(`?>` の後ろはコードの外)。
+    fn code_end(&self, stmt: &Stmt<'_, '_>) -> u32 {
+        let text = &self.text.as_bytes()[stmt.span.start as usize..stmt.span.end as usize];
+        let text = text.strip_suffix(b"\n").unwrap_or(text);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        if text.ends_with(b"?>") {
+            stmt.span.start + text.len() as u32 - 2
+        } else {
+            stmt.span.end
+        }
     }
 
     /// 制御構文の本体 `body` の初めに、分岐の記録の文を埋め込んでから、本体を歩く。波括弧の無い本体は、波括弧で
@@ -360,7 +373,7 @@ impl Walker<'_> {
         let terminate = self.unterminated(body);
         self.plan
             .insertions
-            .push((body.span.end, Insertion::Close { terminate }));
+            .push((self.code_end(body), Insertion::Close { terminate }));
         ControlFlow::Continue(())
     }
 
@@ -506,7 +519,7 @@ impl Walker<'_> {
             let terminate = self.unterminated(stmt);
             self.plan
                 .insertions
-                .push((stmt.span.end, Insertion::Close { terminate }));
+                .push((self.code_end(stmt), Insertion::Close { terminate }));
         }
         self.depth -= 1;
         ControlFlow::Continue(())
@@ -606,7 +619,8 @@ impl Walker<'_> {
                 self.body_with_head(looped.body, head)?;
                 if let Some((_, _, state)) = head {
                     let terminate = self.unterminated(stmt);
-                    self.probe_text(stmt.span.end, ProbeText::End { terminate }, state, state);
+                    let end = self.code_end(stmt);
+                    self.probe_text(end, ProbeText::End { terminate }, state, state);
                 }
                 ControlFlow::Continue(())
             }

@@ -276,6 +276,44 @@ fn case_right_after_a_body_ending_in_a_nested_statement_falls_through_unchanged(
 }
 
 #[test]
+fn bodies_that_are_only_a_closing_tag_run_the_same_with_and_without_coverage() {
+    // 波括弧の無い本体が `?>` だけ(php はそれを空の文として読む)で、後ろの HTML は本体の外
+    let project = Project::new()
+        .file(
+            "src/tags.php",
+            "<?php\n\
+             function in_foreach($xs) { foreach ($xs as $x) ?>e<?php\n    return 1; }\n\
+             function nested($a, $xs) { if ($a) foreach ($xs as $x) ?>n<?php\n    return 2; }\n\
+             function in_if() { if (yield) ?>i<?php\n    return 3; }\n\
+             function in_while() { while (yield) ?>w<?php\n    return 4; }\n\
+             function in_for() { for (; yield;) ?>f<?php\n    return 5; }\n\
+             function in_elseif() { if (false) { } elseif (yield) ?>l<?php\n    return 6; }\n\
+             function tags(): string\n\
+             {\n\
+                 ob_start();\n\
+                 in_foreach([]);\n\
+                 in_foreach([1, 2]);\n\
+                 nested(true, [1]);\n\
+                 nested(false, []);\n\
+                 foreach (['in_if', 'in_while', 'in_for', 'in_elseif'] as $f) {\n\
+                     $g = $f();\n\
+                     $g->current();\n\
+                     $g->send(true);\n\
+                     $g->send(false);\n\
+                 }\n\
+                 return ob_get_clean();\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/tags.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\tags()); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn switch_in_a_function_with_labels_named_like_the_added_ones_runs_the_same_with_and_without_coverage()
  {
     // 計装が case に足すラベルと同じ形の名前のラベルを、記録のキーになりうる番号の分だけ置く
