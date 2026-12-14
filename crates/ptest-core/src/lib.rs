@@ -238,6 +238,154 @@ pub fn plan_mutate(
     }
 }
 
+/// `ptest coverage` で使うもの。
+pub struct ReportPlan {
+    pub config: Config,
+    pub php: PhpFacts,
+    /// 今のソースの解析(計装済みコードは書かない)。
+    pub coverage: CoveragePlan,
+    /// 出す対象の、`coverage.targets` の位置と、そのファイルを直接渡したか。位置の昇順。
+    pub selected: Vec<(usize, bool)>,
+    /// 今見つかるテスト(絞り込みなし)。テストファイル(出力に使う形のパス)ごと。
+    pub tests: Vec<(PathBuf, Vec<ReportTest>)>,
+}
+
+/// 今見つかるテスト関数1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportTest {
+    pub known: coverage::KnownTest,
+    /// `#[Skip]` が付いているか。
+    pub skipped: bool,
+}
+
+/// `ptest coverage` の確認と解析。設定、php(拡張は確かめない)、テストの発見と検査、`sources` の解析は
+/// `ptest run --coverage` と同じ実行前のエラーにする。`paths` が無い、`sources` の外にある、計装の対象でない
+/// ファイルを直接渡した、は絞り込みの誤り。何も書かない。
+pub fn plan_report(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    paths: &[PathBuf],
+) -> Result<ReportPlan, Vec<Problem>> {
+    let config = config::load_for(root, cpu_count, Purpose::Instrument)?;
+    let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
+    let discovery = discovery::discover_with_sources(
+        root,
+        &config.tests,
+        &config.sources,
+        php.syntax,
+        cpu_count,
+    )
+    .map_err(|p| vec![p])?;
+    let checked = check::check_for_run(
+        root,
+        &config.tests,
+        &discovery,
+        &Selection {
+            paths: &[],
+            filter: None,
+        },
+    );
+    let planned = coverage::plan(
+        root,
+        &config,
+        &discovery,
+        php.syntax,
+        cpu_count,
+        coverage::Instrumentation::Branches,
+    );
+    let outside = mutation::check_paths(root, &config, paths);
+    let planned = match (checked, planned, outside) {
+        (Ok(_), Ok(planned), Ok(())) => planned,
+        (checked, planned, outside) => {
+            let mut problems = checked.err().unwrap_or_default();
+            problems.extend(planned.err().unwrap_or_default());
+            problems.extend(outside.err().unwrap_or_default());
+            check::sort_problems(&mut problems);
+            problems.dedup();
+            return Err(problems);
+        }
+    };
+    let selected = report_targets(root, &planned, paths)?;
+    let tests = discovery
+        .files
+        .iter()
+        .filter(|file| file.is_test_file())
+        .map(|file| {
+            let tests = file
+                .tests()
+                .into_iter()
+                .map(|test| ReportTest {
+                    skipped: test.skip_reason.is_some(),
+                    known: coverage::KnownTest {
+                        id: test.id,
+                        cases: match (test.cases, test.cases_from) {
+                            (Some(labels), _) => coverage::KnownCases::Listed(labels),
+                            (None, Some(_)) => coverage::KnownCases::From,
+                            (None, None) => coverage::KnownCases::None,
+                        },
+                    },
+                })
+                .collect();
+            (file.file.path.clone(), tests)
+        })
+        .collect();
+    Ok(ReportPlan {
+        config,
+        php,
+        coverage: planned,
+        selected,
+        tests,
+    })
+}
+
+/// `paths`(どれも存在し、`sources` の中にある)を、計装の対象のファイルの位置と、直接渡したかにする。同じ
+/// 実体のファイルは1回にし、直接渡していればファイルを渡した扱いにする。計装の対象でないファイルを直接渡したら
+/// 絞り込みの誤り。
+fn report_targets(
+    root: &Path,
+    plan: &CoveragePlan,
+    paths: &[PathBuf],
+) -> Result<Vec<(usize, bool)>, Vec<Problem>> {
+    let mut selected: std::collections::BTreeMap<usize, bool> = std::collections::BTreeMap::new();
+    let mut problems = Vec::new();
+    for path in paths {
+        let Ok(real) = std::fs::canonicalize(root.join(path)) else {
+            continue;
+        };
+        if real.is_dir() {
+            for (index, target) in plan.targets.iter().enumerate() {
+                if target.real.starts_with(&real) {
+                    selected.entry(index).or_insert(false);
+                }
+            }
+            continue;
+        }
+        match plan.targets.iter().position(|target| target.real == real) {
+            Some(index) => {
+                selected.insert(index, true);
+            }
+            None => problems.push(not_a_target(path)),
+        }
+    }
+    if problems.is_empty() {
+        Ok(selected.into_iter().collect())
+    } else {
+        Err(problems)
+    }
+}
+
+/// 計装の対象でないファイル `path` を直接渡した、絞り込みの誤り。
+pub fn not_a_target(path: &Path) -> Problem {
+    Problem::new(
+        problem::ProblemKind::Filter,
+        format!(
+            "ファイル {} は計装の対象ではありません(.php でない、計装しない、または php がコンパイルできないファイル)。sources の中の計装の対象のファイルかディレクトリを指定してください。",
+            problem::path_text(path)
+        ),
+        Vec::new(),
+    )
+}
+
 /// `ptest accept` で、今のソースの mutant を求めるもの。
 pub struct AcceptPlan {
     pub config: Config,

@@ -356,6 +356,63 @@ pub fn load_saved<'p>(root: &Path, test_files: impl IntoIterator<Item = &'p Path
     saved
 }
 
+/// 保存したテストファイル1つの、`ptest coverage` が読むもの。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredFile {
+    /// テストの ID(組ごとのテストは `[キー]` 付き)ごとの記録。
+    pub tests: BTreeMap<String, StoredTest>,
+    /// `#[CasesFrom]` のテスト関数の ID ごとの、最後に実行したときの組の `[キー]` の中身。
+    pub labels: BTreeMap<String, Vec<String>>,
+}
+
+/// 保存したテスト1件の記録。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredTest {
+    /// 版の名前。
+    pub version: String,
+    /// 通った (ファイル(保存する形のパス), 行)。
+    pub lines: Vec<(Arc<Path>, u32)>,
+    /// 進んだ分岐の側: (ファイル(保存する形のパス), ファイルの中の側の番号)。
+    pub sides: Vec<(Arc<Path>, u32)>,
+}
+
+/// `root` のプロジェクトに保存してある、テストファイル `test_file`(保存する形のパス)の記録。無いか、読めないか、
+/// 形が違えば空。何も書かない。
+pub fn read_stored(root: &Path, test_file: &Path) -> StoredFile {
+    let compact = load(&dir(root), test_file);
+    let table: Vec<Arc<Path>> = compact
+        .paths
+        .iter()
+        .map(|path| Arc::from(path.as_path()))
+        .collect();
+    let places = |entries: &[(u32, u32)]| -> Vec<(Arc<Path>, u32)> {
+        entries
+            .iter()
+            .map(|&(index, n)| (Arc::clone(&table[index as usize]), n))
+            .collect()
+    };
+    StoredFile {
+        tests: compact
+            .tests
+            .iter()
+            .map(|(id, entry)| {
+                let test = StoredTest {
+                    version: entry.version.clone(),
+                    lines: places(&entry.lines),
+                    sides: places(&entry.sides),
+                };
+                (id.clone(), test)
+            })
+            .collect(),
+        labels: compact.labels,
+    }
+}
+
+/// `root` のプロジェクトに保存してある、名前 `name` の版。無いか読めなければ `None`。
+pub fn read_version(root: &Path, name: &str) -> Option<Version> {
+    load_version(&dir(root), name)
+}
+
 /// テストファイル `test_file`(保存する形のパス)のテスト `id` の、保存した版。
 pub fn version_of(root: &Path, test_file: &Path, id: &str) -> Option<Version> {
     let dir = dir(root);

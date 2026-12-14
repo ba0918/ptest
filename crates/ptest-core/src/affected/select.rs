@@ -125,6 +125,11 @@ pub struct Selection {
     pub changed_files: usize,
 }
 
+/// PHP の版 `a` と `b` が、minor 版まで同じか(どちらかが読めなければ違うものとする)。
+pub fn same_minor(a: &str, b: &str) -> bool {
+    minor(a).is_some() && minor(a) == minor(b)
+}
+
 /// PHP の版の major と minor。読めなければ `None`。
 fn minor(version: &str) -> Option<(u32, u32)> {
     let mut parts = version.trim().split('.');

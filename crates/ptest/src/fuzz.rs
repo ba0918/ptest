@@ -63,7 +63,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
         .duration
         .unwrap_or(if filtered && active == 1 { 5 } else { 30 });
     if let Some(coverage) = &plan.coverage {
-        tell_short_tag_files(coverage);
+        tell_short_tag_files(&coverage.short_tag_files);
     }
     let options = RunOptions {
         root: &root,

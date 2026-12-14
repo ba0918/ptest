@@ -22,6 +22,62 @@ pub(super) fn lint(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, Pro
     lint_files(setup, files).map_err(|failure| failure.problem(setup, files))
 }
 
+/// 元のソース `files` を、`php -n -l` で確かめ、php がコンパイルできないファイルの位置を返す(`ptest coverage`
+/// が、計装の対象から外すファイルを `ptest run --coverage` と同じに決めるため)。まとめて確かめ、失敗したファイルを
+/// 1つずつ確かめ直すのは [`lint`] と同じ。php が確認をやり終えなかったときは、続けられない問題を返す。
+pub fn lint_sources(
+    php: &str,
+    root: &Path,
+    processes: usize,
+    files: &[&Path],
+) -> Result<Vec<usize>, Problem> {
+    let failure = |failure: LintFailure| match failure {
+        LintFailure::Spawn(error) => lint_spawn_problem(&error),
+        LintFailure::Broken(problem) => problem,
+        LintFailure::Unfinished { status, output, .. } => Problem::new(
+            ProblemKind::Internal,
+            format!(
+                "ソースの構文の確認(php -n -l)を行えませんでした(php が {status} で終わり、全てのファイルの判定を出しませんでした)。php の出力: {}",
+                bytes_text(output.trim_ascii())
+            ),
+            Vec::new(),
+        ),
+    };
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let processes = processes.clamp(1, files.len());
+    let indexes: Vec<usize> = (0..files.len()).collect();
+    let groups: Vec<&[usize]> = indexes.chunks(files.len().div_ceil(processes)).collect();
+    let mut failed = Vec::new();
+    for outcome in in_parallel(&groups, |group| {
+        let mut failed = Vec::new();
+        for batch in group.chunks(LINT_BATCH) {
+            let paths: Vec<&Path> = batch.iter().map(|&i| files[i]).collect();
+            let (compiles, _) = run_lint(php, root, &paths)?;
+            failed.extend(
+                batch
+                    .iter()
+                    .zip(compiles)
+                    .filter(|(_, compiles)| !compiles)
+                    .map(|(&index, _)| index),
+            );
+        }
+        Ok(failed)
+    }) {
+        failed.extend(outcome.map_err(failure)?);
+    }
+    let mut left_out = Vec::new();
+    for index in failed {
+        let (compiles, _) = run_lint(php, root, &[files[index]]).map_err(failure)?;
+        if !compiles.iter().all(|c| *c) {
+            left_out.push(index);
+        }
+    }
+    left_out.sort_unstable();
+    Ok(left_out)
+}
+
 fn lint_files(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, LintFailure> {
     if files.is_empty() {
         return Ok(Vec::new());
@@ -35,7 +91,7 @@ fn lint_files(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, LintFail
         let mut failed = Vec::new();
         for batch in group.chunks(LINT_BATCH) {
             let paths: Vec<&Path> = batch.iter().map(|&i| files[i]).collect();
-            let (compiles, _) = run_lint(setup, &paths)?;
+            let (compiles, _) = run_lint(setup.php, setup.root, &paths)?;
             failed.extend(
                 batch
                     .iter()
@@ -59,12 +115,12 @@ fn lint_files(setup: &Setup<'_>, files: &[&Path]) -> Result<Vec<usize>, LintFail
         let mut left_out = Vec::new();
         let mut broken = Vec::new();
         for &index in *group {
-            let (compiles, output) = run_lint(setup, &[files[index]])?;
+            let (compiles, output) = run_lint(setup.php, setup.root, &[files[index]])?;
             if compiles.iter().all(|c| *c) {
                 continue;
             }
             let original = setup.plan.targets[index].real.as_path();
-            let (original_compiles, _) = run_lint(setup, &[original])?;
+            let (original_compiles, _) = run_lint(setup.php, setup.root, &[original])?;
             if original_compiles.iter().all(|c| *c) {
                 broken.push((index, output));
             } else {
@@ -164,8 +220,8 @@ fn lint_spawn_problem(error: &io::Error) -> Problem {
 
 /// `paths` を1回の `php -n -l` で確かめ、ファイルごとに、php がコンパイルできると判定したかと、php が出した
 /// 内容を返す。
-fn run_lint(setup: &Setup<'_>, paths: &[&Path]) -> Result<(Vec<bool>, Vec<u8>), LintFailure> {
-    let output = php_command(setup.php, setup.root, None, &[])
+fn run_lint(php: &str, root: &Path, paths: &[&Path]) -> Result<(Vec<bool>, Vec<u8>), LintFailure> {
+    let output = php_command(php, root, None, &[])
         .arg("-n")
         // ptest の確認のためのプロセスなので、利用者の設定(-n で読まない)の代わりに、メモリの上限を外す
         .arg("-d")

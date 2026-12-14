@@ -30,6 +30,8 @@ mod opcache;
 mod pbt;
 #[path = "coverage_cases/prepend.rs"]
 mod prepend;
+#[path = "coverage_cases/report.rs"]
+mod report;
 #[path = "coverage_cases/resources.rs"]
 mod resources;
 #[path = "coverage_cases/source_changes.rs"]

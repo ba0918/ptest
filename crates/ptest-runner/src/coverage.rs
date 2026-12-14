@@ -7,6 +7,7 @@
 mod lint;
 mod reports;
 use lint::lint;
+pub use lint::lint_sources;
 pub use reports::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use std::ffi::{OsStr, OsString};
 use std::fs;

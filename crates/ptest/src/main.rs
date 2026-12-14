@@ -8,6 +8,7 @@ mod line_diff;
 mod live;
 mod mutation;
 mod output;
+mod report;
 mod style;
 
 use std::io::{IsTerminal, Write};
@@ -40,6 +41,7 @@ fn main() -> ExitCode {
         Ok(Command::Fuzz(args)) => finish(fuzz::run(&args, started), args.format),
         Ok(Command::Mutate(mutate)) => finish(mutation::mutate(&mutate), mutate.format),
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
+        Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
         Ok(Command::Help) => {
             write_all(&mut std::io::stdout().lock(), &format!("{}\n", args::USAGE));
             ExitCode::SUCCESS
@@ -87,12 +89,12 @@ fn run_list(args: &ListArgs) -> CommandResult {
 }
 
 /// 短い開始タグ `<?` があるので計装しなかったファイルがあれば、件数と最初のファイルを標準エラー出力に1行出す。
-fn tell_short_tag_files(plan: &ptest_core::coverage::CoveragePlan) {
-    if let Some(first) = plan.short_tag_files.first() {
+fn tell_short_tag_files(files: &[PathBuf]) {
+    if let Some(first) = files.first() {
         let line = format!(
             "ptest: PHP のコードの外に短い開始タグ <? があるファイル {} 件を計装しませんでした(最初のファイル: {})。\
              そのファイルの行は、カバレッジと mutant の対象になりません\n",
-            plan.short_tag_files.len(),
+            files.len(),
             ptest_core::problem::path_text(first)
         );
         write_all(&mut std::io::stderr().lock(), &line);
@@ -118,7 +120,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         args.coverage || args.affected,
     )?;
     if let Some(coverage) = &plan.coverage {
-        tell_short_tag_files(coverage);
+        tell_short_tag_files(&coverage.short_tag_files);
     }
     let chosen = args
         .affected

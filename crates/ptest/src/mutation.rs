@@ -153,7 +153,7 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
     }
     let root = project_root().map_err(|p| vec![p])?;
     let plan = ptest_core::plan_mutate(&root, cpu_count(), &args.paths)?;
-    tell_short_tag_files(&plan.coverage);
+    tell_short_tag_files(&plan.coverage.short_tag_files);
     let (prepared, mut chosen) = prepare_selection(
         &root,
         &plan.coverage,
