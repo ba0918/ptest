@@ -106,8 +106,6 @@ struct Walker<'a> {
     switching: Option<u64>,
     /// アロー関数の中にいる深さ。
     arrow: usize,
-    /// `static` の変数の初期値(PHP 8.3 より前は定数式)の中にいる深さ。
-    static_init: usize,
     /// 分岐の記録を埋め込むか。
     embed: bool,
     /// これまでに包んだ式の数。
@@ -140,7 +138,6 @@ impl<'a> Walker<'a> {
             anonymous: [0; 3],
             switching: None,
             arrow: 0,
-            static_init: 0,
             embed: false,
             wraps: 0,
         }
@@ -161,14 +158,9 @@ impl Walker<'_> {
         }
     }
 
-    /// 分岐を数える所か: 通過記録を置く本体の中で、`assert()` の引数、定数式、アロー関数、`static` の変数の
-    /// 初期値の中でない。
+    /// 分岐を数える所か: 通過記録を置く本体の中で、`assert()` の引数、定数式、アロー関数の中でない。
     fn counts_branches(&self) -> bool {
-        self.in_body
-            && self.in_assert == 0
-            && self.constant == 0
-            && self.arrow == 0
-            && self.static_init == 0
+        self.in_body && self.in_assert == 0 && self.constant == 0 && self.arrow == 0
     }
 
     /// 位置 `at` の分岐を数える所なら、分岐を足して、分岐の記録を埋め込むならその番号を返す。
@@ -544,11 +536,20 @@ impl Walker<'_> {
                 self.catch_probes(attempt, &found);
                 walk_stmt(self, stmt)
             }
-            StmtKind::StaticVar(_) => {
-                self.static_init += 1;
-                let result = walk_stmt(self, stmt);
-                self.static_init -= 1;
-                result
+            StmtKind::StaticVar(vars) => {
+                // 定数式の初期値は、php がコンパイルのときか関数を呼ぶ前に評価する(リフレクションで見える)ので、
+                // 定数式として扱う。それ以外の初期値は、最初に実行したときに評価する式なので、分岐を数える
+                for var in vars.iter() {
+                    let Some(default) = &var.default else {
+                        continue;
+                    };
+                    let constant = !evaluated_at_run_time(default);
+                    self.constant += usize::from(constant);
+                    let result = self.visit_expr(default);
+                    self.constant -= usize::from(constant);
+                    result?;
+                }
+                ControlFlow::Continue(())
             }
             StmtKind::Label(_) => {
                 self.labels += 1;
@@ -1117,6 +1118,54 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             _ => walk_property_hook(self, hook),
         }
     }
+}
+
+/// 式 `expr` が定数式になれず、php が実行のときに評価するか。定数式に書けない式(変数、呼び出し、代入など)を
+/// 含めば真。分からない式は定数式として扱う(分岐を数えないだけで、実行は変えない)。クロージャとアロー関数の
+/// 中は見ない。
+fn evaluated_at_run_time(expr: &Expr<'_, '_>) -> bool {
+    struct Finder(bool);
+    impl<'arena, 'src> Visitor<'arena, 'src> for Finder {
+        type Break = ();
+
+        fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<()> {
+            match &expr.kind {
+                ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => ControlFlow::Continue(()),
+                ExprKind::Variable(_)
+                | ExprKind::VariableVariable(_)
+                | ExprKind::Assign(_)
+                | ExprKind::UnaryPostfix(_)
+                | ExprKind::FunctionCall(_)
+                | ExprKind::MethodCall(_)
+                | ExprKind::NullsafeMethodCall(_)
+                | ExprKind::StaticMethodCall(_)
+                | ExprKind::StaticMethodCallDynamic(_)
+                | ExprKind::StaticPropertyAccess(_)
+                | ExprKind::StaticPropertyAccessDynamic { .. }
+                | ExprKind::InterpolatedString(_)
+                | ExprKind::ShellExec(_)
+                | ExprKind::Print(_)
+                | ExprKind::Isset(_)
+                | ExprKind::Empty(_)
+                | ExprKind::Include(..)
+                | ExprKind::Eval(_)
+                | ExprKind::Exit(_)
+                | ExprKind::Clone(_)
+                | ExprKind::CloneWith(..)
+                | ExprKind::Match(_)
+                | ExprKind::Throw(_)
+                | ExprKind::Yield(_)
+                | ExprKind::AnonymousClass(_) => {
+                    self.0 = true;
+                    ControlFlow::Break(())
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut finder = Finder(false);
+    let _ = finder.visit_expr(expr);
+    finder.0
 }
 
 /// 位置 `at` の行の終わり(改行の位置か、テキストの終わり)。
