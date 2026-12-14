@@ -137,6 +137,12 @@ fn word_byte(byte: u8) -> bool {
 /// `bytes` の語。`bodies`(関数の本体の範囲)の中で始まる語は、本体の外の語に入れない。
 pub fn words(bytes: &[u8], bodies: &[(u32, u32)]) -> Words {
     let mut found = Words::default();
+    let mut ranges = std::borrow::Cow::Borrowed(bodies);
+    if !ranges.is_sorted() {
+        ranges.to_mut().sort_unstable();
+    }
+    let mut ranges = ranges.iter().copied().peekable();
+    let mut body_end = 0;
     let mut at = 0;
     while at < bytes.len() {
         if !word_byte(bytes[at]) {
@@ -148,15 +154,27 @@ pub fn words(bytes: &[u8], bodies: &[(u32, u32)]) -> Words {
             at += 1;
         }
         let word = bytes[start..at].to_ascii_lowercase();
-        let inside = bodies
-            .iter()
-            .any(|&(s, e)| (s as usize) <= start && start < e as usize);
-        if !inside {
+        while let Some((_, end)) = ranges.next_if(|&(s, _)| s as usize <= start) {
+            body_end = body_end.max(end as usize);
+        }
+        if start >= body_end {
             found.outside.insert(word.clone());
         }
         found.all.insert(word);
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_bodies_do_not_expose_the_rest_of_the_outer_body() {
+        let found = words(b"A B C D E", &[(4, 5), (2, 8)]);
+        assert_eq!(found.outside, HashSet::from([b"a".to_vec(), b"e".to_vec()]));
+        assert!(found.all.contains(b"d".as_slice()));
+    }
 }
 
 /// 出力に使う形のパス `path` を、保存する形(ルートからの相対パス)にする。ルートの外の絶対パスは、`root`
