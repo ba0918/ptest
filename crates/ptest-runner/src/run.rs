@@ -161,7 +161,7 @@ pub struct CoverageSummary {
 /// ファイル1つの、行と分岐のカバレッジ。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileCoverage {
-    /// プロジェクトのルートからの相対パス。
+    /// 出力に使う形のパス(プロジェクトの中はルートからの相対パス、外は絶対パス)。
     pub path: PathBuf,
     pub lines_total: u64,
     pub lines_covered: u64,

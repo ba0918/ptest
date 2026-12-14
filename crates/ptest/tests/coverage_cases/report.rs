@@ -304,6 +304,34 @@ fn side_decided_after_a_later_test_resumed_the_generator_belongs_to_the_starting
 }
 
 #[test]
+fn file_outside_the_project_is_shown_by_its_absolute_path_in_the_run_and_in_the_report() {
+    let project = Project::named("app")
+        .file("ptest.toml", "sources = [\"src\", \"../shared\"]\n")
+        .file("../shared/s.php", &holed("shared"))
+        .tests(
+            "A",
+            "require __DIR__ . '/../../shared/s.php';\n\
+             #[Test] function opens(): void { assert_eq(1, \\shared(true)); }\n",
+        );
+    let absolute = fs::canonicalize(project.root().join("../shared/s.php")).expect("ある");
+
+    let run = project.coverage();
+    let shown = report(&project, &["../shared"]);
+
+    run.assert_passed(1);
+    let in_run = of_type(&run, "file");
+    let in_report = of_type(&shown, "file");
+    assert_eq!(in_run.len(), 1, "{}", run.stdout);
+    assert_eq!(
+        in_run[0]["path"],
+        absolute.to_str().expect("UTF-8"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(in_report, in_run, "{}", shown.stdout);
+}
+
+#[test]
 fn side_decided_after_an_isolated_test_ran_between_belongs_to_the_starting_test_of_the_worker() {
     let project = Project::new()
         .file(

@@ -429,7 +429,8 @@ impl<'a> Saving<'a> {
             })
             .map(
                 |(index, ((lines, lines_total), (sides, sides_total)))| FileCoverage {
-                    path: self.stored(index),
+                    // 出力に使う形(プロジェクトの外は絶対パス)
+                    path: self.keys.path(index).to_path_buf(),
                     lines_total,
                     lines_covered: lines,
                     branches_total: sides_total,
