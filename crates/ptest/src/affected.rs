@@ -37,12 +37,11 @@ pub fn always(root: &Path) -> Always {
     }
 }
 
-/// 選ぶ単位1つと、それが一覧のどこのものか。
-struct Unit {
-    file: usize,
-    test: usize,
-    /// `#[Cases]` の組なら、対象の組の中での位置。
-    case: Option<usize>,
+fn unit_count(test: &RunTest) -> usize {
+    match &test.cases {
+        RunCases::Listed { selected, .. } => selected.len(),
+        RunCases::None | RunCases::From(_) => 1,
+    }
 }
 
 /// `plan` の絞った後のテストから選んだものだけの、実行の一覧。`always` は影響が無くても選ぶテスト。
@@ -52,36 +51,30 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
         .as_ref()
         .expect("--affected の計画には今の内容がある");
     let mut candidates = Vec::new();
-    let mut units = Vec::new();
     let mut counted = 0;
-    for (file_index, file) in plan.files.iter().enumerate() {
+    for file in &plan.files {
         let test_file = stored_path(root, &file.path);
-        for (test_index, test) in file.tests.iter().enumerate() {
-            let cases_from = matches!(test.cases, RunCases::From(_));
-            let cases: Vec<Option<(usize, String)>> = match &test.cases {
-                RunCases::Listed { labels, selected } => selected
-                    .iter()
-                    .map(|&at| Some((at, format!("{}[{}]", test.id, labels[at]))))
-                    .collect(),
-                _ => vec![None],
-            };
-            counted += cases.len();
+        for test in &file.tests {
+            counted += unit_count(test);
             // `#[Skip]` のテストは数えるが、選ばない
             if test.skip_reason.is_some() {
                 continue;
             }
-            for case in cases {
-                units.push(Unit {
-                    file: file_index,
-                    test: test_index,
-                    case: case.as_ref().map(|(at, _)| *at),
-                });
-                candidates.push(Candidate {
-                    test_file: test_file.clone(),
-                    function: test.id.clone(),
-                    case: case.map(|(_, id)| id),
-                    cases_from,
-                });
+            let candidate = |case| Candidate {
+                test_file: test_file.clone(),
+                function: test.id.clone(),
+                case,
+                cases_from: matches!(test.cases, RunCases::From(_)),
+            };
+            match &test.cases {
+                RunCases::Listed { labels, selected } => {
+                    candidates.extend(
+                        selected
+                            .iter()
+                            .map(|&at| candidate(Some(format!("{}[{}]", test.id, labels[at])))),
+                    );
+                }
+                RunCases::None | RunCases::From(_) => candidates.push(candidate(None)),
             }
         }
     }
@@ -95,7 +88,7 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
         always,
         plan.config.bootstrap.is_some(),
     );
-    let files = narrowed(&plan.files, &units, &selection.selected);
+    let files = narrowed(&plan.files, &selection.selected);
     let affected = Affected {
         candidates: counted,
         selected: selection.selected.iter().filter(|s| **s).count(),
@@ -107,45 +100,37 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
 }
 
 /// `files` から、選んだ単位のテスト(`#[Cases]` は選んだ組)だけを残す。
-fn narrowed(files: &[RunFile], units: &[Unit], selected: &[bool]) -> Vec<RunFile> {
-    let mut kept: Vec<Vec<(usize, Option<usize>)>> = vec![Vec::new(); files.len()];
-    for (unit, chosen) in units.iter().zip(selected) {
-        if *chosen {
-            kept[unit.file].push((unit.test, unit.case));
-        }
-    }
-    files
+fn narrowed(files: &[RunFile], mut selected: &[bool]) -> Vec<RunFile> {
+    let result = files
         .iter()
-        .zip(kept)
-        .filter(|(_, kept)| !kept.is_empty())
-        .map(|(file, kept)| {
+        .filter_map(|file| {
             let tests: Vec<RunTest> = file
                 .tests
                 .iter()
-                .enumerate()
-                .filter_map(|(index, test)| {
-                    let cases: Vec<usize> = kept
-                        .iter()
-                        .filter(|(at, _)| *at == index)
-                        .filter_map(|(_, case)| *case)
-                        .collect();
-                    if !kept.iter().any(|(at, _)| *at == index) {
+                .filter(|test| test.skip_reason.is_none())
+                .filter_map(|test| {
+                    let (choices, rest) = selected.split_at(unit_count(test));
+                    selected = rest;
+                    if !choices.contains(&true) {
                         return None;
                     }
                     let mut test = test.clone();
                     if let RunCases::Listed { selected, .. } = &mut test.cases {
-                        *selected = cases;
+                        let mut choices = choices.iter();
+                        selected.retain(|_| *choices.next().expect("組ごとに選択結果がある"));
                     }
                     Some(test)
                 })
                 .collect();
-            RunFile {
+            (!tests.is_empty()).then(|| RunFile {
                 path: file.path.clone(),
                 absolute: file.absolute.clone(),
                 tests,
-            }
+            })
         })
-        .collect()
+        .collect();
+    debug_assert!(selected.is_empty());
+    result
 }
 
 /// 数を3桁ごとに `,` で区切る。

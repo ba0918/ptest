@@ -20,6 +20,8 @@ require __DIR__ . '/ptest.php';
 require __DIR__ . '/src/channel.php';
 require __DIR__ . '/src/errors.php';
 require __DIR__ . '/src/cycles.php';
+require __DIR__ . '/src/cleanup.php';
+require __DIR__ . '/src/case_provider.php';
 require __DIR__ . '/src/property_run.php';
 require __DIR__ . '/src/test_function.php';
 require __DIR__ . '/src/output.php';

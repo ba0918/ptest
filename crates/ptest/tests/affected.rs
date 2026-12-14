@@ -174,6 +174,11 @@ impl Run {
 
     /// 全件に戻らずに選び、結果の出たテストが `ids` だけだったこと。
     fn assert_selected(&self, ids: &[&str]) {
+        self.assert_selection(ids.len(), ids);
+    }
+
+    /// `#[CasesFrom]` は実行した組が複数でも、選択した件数には1件と数える。
+    fn assert_selection(&self, selected: usize, ids: &[&str]) {
         assert_eq!(self.code, Some(0), "{}{}", self.stdout, self.stderr);
         assert_eq!(
             self.affected()["full_reason"],
@@ -184,7 +189,7 @@ impl Run {
         );
         let expected: BTreeSet<String> = ids.iter().map(|id| (*id).to_owned()).collect();
         assert_eq!(self.ran(), expected, "{}{}", self.stdout, self.stderr);
-        assert_eq!(self.affected()["selected"], ids.len(), "{}", self.stdout);
+        assert_eq!(self.affected()["selected"], selected, "{}", self.stdout);
     }
 
     /// 全件に戻ったこと(`full_reason` が null でない)。

@@ -1,11 +1,13 @@
 //! テストの選び方: 保存したカバレッジと版、今の内容から、影響を受けうるテストを選ぶ。ファイルは読まない。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+mod diff;
 use super::version::{Current, Version};
 use crate::problem::path_text;
+use diff::{Diff, diff, record_hits};
 
 /// 通ったファイル(保存する形のパス)ごとの、そのファイルで通った行。パスは、同じファイルのもので共有する。
 /// 同じファイルが2回以上現れてもよい。
@@ -63,15 +65,40 @@ pub struct Candidate {
     pub cases_from: bool,
 }
 
+/// `#[CasesFrom]` だけは組をまとめて選ぶ。以前の組なしの記録とは区別する。
+#[derive(PartialEq, Eq, Hash)]
+enum Unit<'a> {
+    Exact(&'a str),
+    From(&'a str),
+}
+
+fn coverage_index(saved: &Saved) -> HashMap<(&Path, Unit<'_>), Vec<&SavedTest>> {
+    let mut index: HashMap<(&Path, Unit<'_>), Vec<&SavedTest>> = HashMap::new();
+    for test in &saved.tests {
+        if !saved.versions.contains_key(&test.version) {
+            continue;
+        }
+        let file = test.test_file.as_path();
+        index
+            .entry((file, Unit::Exact(&test.id)))
+            .or_default()
+            .push(test);
+        if let Some((function, _)) = test.id.split_once('[') {
+            index
+                .entry((file, Unit::From(function)))
+                .or_default()
+                .push(test);
+        }
+    }
+    index
+}
+
 impl Candidate {
-    /// 保存したカバレッジのテストの ID `id` が、この単位のものか。
-    fn owns(&self, id: &str) -> bool {
+    fn unit(&self) -> Unit<'_> {
         match &self.case {
-            Some(case) => case == id,
-            None if self.cases_from => id
-                .strip_prefix(self.function.as_str())
-                .is_some_and(|rest| rest.starts_with('[')),
-            None => id == self.function,
+            Some(id) => Unit::Exact(id),
+            None if self.cases_from => Unit::From(&self.function),
+            None => Unit::Exact(&self.function),
         }
     }
 }
@@ -98,56 +125,6 @@ pub struct Selection {
     pub changed_files: usize,
 }
 
-/// 版1つと今の内容の違い。
-#[derive(Debug, Default)]
-struct Diff {
-    /// 本体が変わった関数(パス、名前)。版の中で通過記録を持つものだけ。
-    bodies: HashMap<PathBuf, HashSet<String>>,
-    /// 関数の本体の外が変わったファイル。
-    outside: BTreeSet<PathBuf>,
-    /// 名前でたどって、どこかを通ったテストを選ぶファイル(関数の本体の外が変わったファイルを含む)。
-    reached: HashSet<PathBuf>,
-    /// 名前でたどって、全てのテストを選ぶテストファイル。
-    test_files: HashSet<PathBuf>,
-    /// 変わったテストファイル。
-    changed_tests: HashSet<PathBuf>,
-    /// 名前を1つも宣言していない、関数の本体の外が変わったファイル(全件に戻る)。
-    nameless: Option<PathBuf>,
-}
-
-impl Diff {
-    /// 版 `version` で、`path` の `lines` の行のどれかを通ったことが、この違いに当たるか。
-    fn hit(&self, version: &Version, path: &Path, lines: &[u32]) -> bool {
-        if lines.is_empty() {
-            return false;
-        }
-        if self.reached.contains(path) {
-            return true;
-        }
-        // 本体が変わった関数の無いファイルは、行を見ない
-        let Some(names) = self.bodies.get(path) else {
-            return false;
-        };
-        version.sources.get(path).is_some_and(|entry| {
-            entry
-                .functions
-                .iter()
-                .filter(|f| names.contains(&f.name))
-                .any(|f| lines.iter().any(|&line| f.first <= line && line <= f.last))
-        })
-    }
-}
-
-/// `version`(関数の範囲)で読んだ `hits` が、`diff`(`version` とは別の版と今の違いでもよい)に当たるか。
-/// 関数は名前で対応させる。
-fn record_hits(diff: &Diff, version: &Version, hits: &Hits) -> bool {
-    if diff.reached.is_empty() && diff.bodies.is_empty() {
-        return false;
-    }
-    hits.iter()
-        .any(|(path, lines)| diff.hit(version, path, lines))
-}
-
 /// PHP の版の major と minor。読めなければ `None`。
 fn minor(version: &str) -> Option<(u32, u32)> {
     let mut parts = version.trim().split('.');
@@ -159,144 +136,55 @@ fn minor(version: &str) -> Option<(u32, u32)> {
     Some((major, minor_text[..digits].parse().ok()?))
 }
 
-/// 版 `old` と今 `current` の違い。
-fn diff(old: &Version, current: &Current) -> Diff {
-    let now = &current.version;
-    let mut found = Diff::default();
-    let paths: BTreeSet<&PathBuf> = old.sources.keys().chain(now.sources.keys()).collect();
-    for path in paths {
-        match (old.sources.get(path), now.sources.get(path)) {
-            (Some(before), Some(after)) => {
-                let mut outside = before.outside != after.outside;
-                for function in &before.functions {
-                    let Some(now) = after.functions.iter().find(|f| f.name == function.name) else {
-                        // 関数の削除は、関数の本体の外の変更
-                        outside = true;
-                        continue;
-                    };
-                    if now.body == function.body {
-                        continue;
-                    }
-                    if function.recorded {
-                        found
-                            .bodies
-                            .entry(path.clone())
-                            .or_default()
-                            .insert(function.name.clone());
-                    } else {
-                        // 通過記録の無い関数は、どのテストも通ったことにならない
-                        outside = true;
-                    }
-                }
-                if outside {
-                    found.outside.insert(path.clone());
-                }
-            }
-            // 足したファイルと消したファイル
-            _ => {
-                found.outside.insert(path.clone());
-            }
-        }
-    }
-    for (path, entry) in &now.tests {
-        if entry.test_file
-            && old
-                .tests
-                .get(path)
-                .is_none_or(|before| before.hash != entry.hash || !before.test_file)
-        {
-            found.changed_tests.insert(path.clone());
-        }
-    }
-    // 消したテストファイル(宣言していたクラスの名前は、版の中のものでたどる)
-    for (path, entry) in &old.tests {
-        if entry.test_file && !now.tests.contains_key(path) {
-            found.changed_tests.insert(path.clone());
-        }
-    }
-    follow_names(old, current, &mut found);
-    found
-}
-
-/// 関数の本体の外が変わったファイルと、変わったテストファイルから、名前でたどる。
-fn follow_names(old: &Version, current: &Current, found: &mut Diff) {
-    let now = &current.version;
-    let names_of = |path: &Path| -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        for version in [old, now] {
-            if let Some(entry) = version.sources.get(path) {
-                names.extend(entry.names.iter().cloned());
-            }
-            if let Some(entry) = version.tests.get(path) {
-                names.extend(entry.names.iter().cloned());
-            }
-        }
-        names
-    };
-    let mut visited: HashSet<PathBuf> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    let mut queued: HashSet<String> = HashSet::new();
-    for path in &found.outside {
-        found.reached.insert(path.clone());
-        visited.insert(path.clone());
-        let names = names_of(path);
-        if names.is_empty() && found.nameless.is_none() {
-            found.nameless = Some(path.clone());
-        }
-        for name in names {
-            if queued.insert(name.clone()) {
-                queue.push_back(name);
-            }
-        }
-    }
-    // 変わったテストファイルが宣言したクラスも、名前でたどる(テストファイルの多くは名前を宣言しないので、
-    // 名前の無いファイルの規則は当てない)
-    for path in &found.changed_tests {
-        visited.insert(path.clone());
-        for name in names_of(path) {
-            if queued.insert(name.clone()) {
-                queue.push_back(name);
-            }
-        }
-    }
-    while let Some(name) = queue.pop_front() {
-        let word = name.as_bytes();
-        for (path, words) in &current.words {
-            if !words.all.contains(word) {
-                continue;
-            }
-            let follow = if now.sources.contains_key(path) {
-                found.reached.insert(path.clone());
-                words.outside.contains(word)
-            } else if let Some(entry) = now.tests.get(path) {
-                if entry.test_file {
-                    found.test_files.insert(path.clone());
-                }
-                true
-            } else {
-                false
-            };
-            if follow && visited.insert(path.clone()) {
-                for next in names_of(path) {
-                    if queued.insert(next.clone()) {
-                        queue.push_back(next);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// `#[CasesFrom]` のテスト `candidate` の、最後に実行したときの組のどれかにカバレッジが無いか(組の一覧が
 /// 保存されていなければ、無いものとする)。`tests` は、そのテストの保存したカバレッジ。
 fn lost_case(saved: &Saved, candidate: &Candidate, tests: &[&SavedTest]) -> bool {
     let key = (candidate.test_file.clone(), candidate.function.clone());
     saved.labels.get(&key).is_none_or(|labels| {
-        labels.iter().any(|label| {
-            let id = format!("{}[{label}]", candidate.function);
-            !tests.iter().any(|t| t.id == id)
-        })
+        let covered: HashSet<&str> = tests
+            .iter()
+            .filter_map(|test| test.id.split_once('[')?.1.strip_suffix(']'))
+            .collect();
+        labels.iter().any(|label| !covered.contains(label.as_str()))
     })
+}
+
+/// 全件実行の理由は ptest、PHP、見張るファイルの順で優先する。
+fn incompatible(now: &Version, saved: &Saved, used: &BTreeSet<&str>) -> Option<String> {
+    for name in used {
+        let version = &saved.versions[*name];
+        if version.ptest != now.ptest {
+            return Some(format!(
+                "保存したカバレッジを取った ptest の版 {} が、今の版 {} と違います",
+                version.ptest, now.ptest
+            ));
+        }
+    }
+    for name in used {
+        let version = &saved.versions[*name];
+        if minor(&version.php).is_none() || minor(&version.php) != minor(&now.php) {
+            return Some(format!(
+                "保存したカバレッジを取った PHP の版 {} が、今の版 {} と minor 版まで同じではありません",
+                version.php, now.php
+            ));
+        }
+    }
+    let mut changed_watch: Option<&PathBuf> = None;
+    for name in used {
+        let version = &saved.versions[*name];
+        let paths: BTreeSet<&PathBuf> = version.watched.keys().chain(now.watched.keys()).collect();
+        if let Some(path) = paths
+            .into_iter()
+            .find(|p| version.watched.get(*p) != now.watched.get(*p))
+            && changed_watch.is_none_or(|first| path < first)
+        {
+            changed_watch = Some(path);
+        }
+    }
+    if let Some(path) = changed_watch {
+        return Some(format!("見張るファイル {} が変わりました", path_text(path)));
+    }
+    None
 }
 
 /// `candidates` から、影響を受けうるものを選ぶ。`bootstrap` は、設定に準備ファイルがあるか。
@@ -313,67 +201,25 @@ pub fn select(
         changed_functions: 0,
         changed_files: 0,
     };
-    // 単位ごとの、保存したカバレッジ(版が読めるもの)
-    let mut by_file: HashMap<&Path, Vec<&SavedTest>> = HashMap::new();
-    for test in saved
-        .tests
-        .iter()
-        .filter(|t| saved.versions.contains_key(&t.version))
-    {
-        by_file.entry(&test.test_file).or_default().push(test);
-    }
-    let covered: Vec<Vec<&SavedTest>> = candidates
+    let index = coverage_index(saved);
+    let covered: Vec<&[&SavedTest]> = candidates
         .iter()
         .map(|candidate| {
-            by_file
-                .get(candidate.test_file.as_path())
-                .into_iter()
-                .flatten()
-                .filter(|t| candidate.owns(&t.id))
-                .copied()
-                .collect()
+            index
+                .get(&(candidate.test_file.as_path(), candidate.unit()))
+                .map_or(&[][..], Vec::as_slice)
         })
         .collect();
     let used: BTreeSet<&str> = covered
         .iter()
+        .copied()
         .flatten()
         .map(|t| t.version.as_str())
         .collect();
-    let now = &current.version;
-    for name in &used {
-        let version = &saved.versions[*name];
-        if version.ptest != now.ptest {
-            return full(format!(
-                "保存したカバレッジを取った ptest の版 {} が、今の版 {} と違います",
-                version.ptest, now.ptest
-            ));
-        }
+    if let Some(reason) = incompatible(&current.version, saved, &used) {
+        return full(reason);
     }
-    for name in &used {
-        let version = &saved.versions[*name];
-        if minor(&version.php).is_none() || minor(&version.php) != minor(&now.php) {
-            return full(format!(
-                "保存したカバレッジを取った PHP の版 {} が、今の版 {} と minor 版まで同じではありません",
-                version.php, now.php
-            ));
-        }
-    }
-    let mut changed_watch: Option<&PathBuf> = None;
-    for name in &used {
-        let version = &saved.versions[*name];
-        let paths: BTreeSet<&PathBuf> = version.watched.keys().chain(now.watched.keys()).collect();
-        if let Some(path) = paths
-            .into_iter()
-            .find(|p| version.watched.get(*p) != now.watched.get(*p))
-            && changed_watch.is_none_or(|first| path < first)
-        {
-            changed_watch = Some(path);
-        }
-    }
-    if let Some(path) = changed_watch {
-        return full(format!("見張るファイル {} が変わりました", path_text(path)));
-    }
-    if !candidates.is_empty() && covered.iter().all(Vec::is_empty) {
+    if !candidates.is_empty() && used.is_empty() {
         return full("保存したカバレッジがありません".to_owned());
     }
     // 準備ファイルの記録は、テストの版ごとに、その版を取った実行のものを使う
@@ -405,24 +251,32 @@ pub fn select(
             (*name, hit)
         })
         .collect();
-    let mut loads: HashMap<(&Path, &str), bool> = HashMap::new();
     // テストファイルごとの `#[CasesFrom]` の記録(絞り込みで外したテスト関数のものを含む)
     let mut records_of: HashMap<&Path, Vec<&Record>> = HashMap::new();
     for ((test_file, _), record) in &saved.provided {
         records_of.entry(test_file).or_default().push(record);
     }
-    let mut provided: HashMap<(&Path, &str), bool> = HashMap::new();
+    let failed_cases: HashSet<&str> = always
+        .failed
+        .iter()
+        .filter_map(|id| id.split_once('[').map(|(function, _)| function))
+        .collect();
+    let mut checked_files = HashSet::new();
     let mut selected = vec![false; candidates.len()];
-    let mut by_bootstrap = vec![false; candidates.len()];
+    let mut by_bootstrap = false;
     // テストファイルの読み込みの分か `#[CasesFrom]` の分が当たった、テストファイル(そのテストを全て選ぶ)
     let mut outside_files: HashSet<&Path> = HashSet::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        let tests = &covered[index];
+        let tests = covered[index];
         if tests.is_empty()
             || tests.iter().any(|t| t.marked)
             || always.seeded.contains(&candidate.function)
             || always.failed.contains(&candidate.function)
-            || always.failed.iter().any(|id| candidate.owns(id))
+            || candidate
+                .case
+                .as_ref()
+                .is_some_and(|id| always.failed.contains(id))
+            || candidate.cases_from && failed_cases.contains(candidate.function.as_str())
             || candidate.cases_from && lost_case(saved, candidate, tests)
         {
             selected[index] = true;
@@ -432,26 +286,23 @@ pub fn select(
             let name = test.version.as_str();
             let version = &saved.versions[name];
             let diff = &diffs[name];
-            let load = *loads.entry((file, name)).or_insert_with(|| {
-                saved
+            if checked_files.insert((file, name)) {
+                let load = saved
                     .loads
                     .get(&(candidate.test_file.clone(), test.version.clone()))
-                    .is_some_and(|hits| record_hits(diff, version, hits))
-            });
-            let cases = *provided.entry((file, name)).or_insert_with(|| {
-                records_of.get(file).into_iter().flatten().any(|record| {
-                    saved
-                        .versions
-                        .get(&record.version)
-                        .is_some_and(|at| record_hits(diff, at, &record.hits))
-                })
-            });
-            if booted[name] {
-                by_bootstrap[index] = true;
+                    .is_some_and(|hits| record_hits(diff, version, hits));
+                if load
+                    || records_of.get(file).into_iter().flatten().any(|record| {
+                        saved
+                            .versions
+                            .get(&record.version)
+                            .is_some_and(|at| record_hits(diff, at, &record.hits))
+                    })
+                {
+                    outside_files.insert(file);
+                }
             }
-            if load || cases {
-                outside_files.insert(file);
-            }
+            by_bootstrap |= booted[name];
             if diff.changed_tests.contains(&candidate.test_file)
                 || diff.test_files.contains(&candidate.test_file)
                 || record_hits(diff, version, &test.hits)
@@ -466,7 +317,7 @@ pub fn select(
             selected[index] = true;
         }
     }
-    if by_bootstrap.iter().any(|b| *b) && selected.iter().all(|s| *s) {
+    if by_bootstrap && selected.iter().all(|s| *s) {
         return full("準備ファイルの読み込み中に通った関数が変わりました".to_owned());
     }
     let functions: HashSet<(&PathBuf, &String)> = diffs
@@ -514,24 +365,66 @@ mod tests {
         }
     }
 
+    fn candidates() -> [Candidate; 2] {
+        ["T\\a", "T\\b"].map(|id| Candidate {
+            test_file: PathBuf::from("tests/A.php"),
+            function: id.to_owned(),
+            case: None,
+            cases_from: false,
+        })
+    }
+
     fn chosen(other: Version) -> Selection {
         let current = Current {
             version: version("0.1.0", "8.5.13"),
             ..Current::default()
         };
-        let candidate = |id: &str| Candidate {
-            test_file: PathBuf::from("tests/A.php"),
-            function: id.to_owned(),
-            case: None,
-            cases_from: false,
-        };
         select(
             &current,
             &saved(other),
-            &[candidate("T\\a"), candidate("T\\b")],
+            &candidates(),
             &Always::default(),
             false,
         )
+    }
+
+    #[test]
+    fn reordered_functions_use_the_saved_line_ranges_and_current_bodies_by_name() {
+        use crate::affected::{shape::FunctionShape, version::SourceEntry};
+
+        let function = |name: &str, line, body| FunctionShape {
+            name: name.to_owned(),
+            first: line,
+            last: line,
+            body,
+            recorded: true,
+        };
+        let source = |functions| SourceEntry {
+            functions,
+            ..SourceEntry::default()
+        };
+        let mut old = version("0.1.0", "8.5");
+        old.sources.insert(
+            "src.php".into(),
+            source(vec![function("a", 1, 10), function("b", 2, 20)]),
+        );
+        let mut current = Current {
+            version: old.clone(),
+            ..Current::default()
+        };
+        current.version.sources.insert(
+            "src.php".into(),
+            source(vec![function("b", 1, 21), function("a", 2, 10)]),
+        );
+        let mut saved = saved(old);
+        for (line, test) in (1..).zip(&mut saved.tests) {
+            test.version = "02".into();
+            test.hits
+                .push((Arc::from(Path::new("src.php")), Box::new([line])));
+        }
+        let selection = select(&current, &saved, &candidates(), &Always::default(), false);
+        assert_eq!(selection.changed_functions, 1);
+        assert_eq!(selection.selected, [false, true]);
     }
 
     #[test]

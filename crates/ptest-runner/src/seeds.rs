@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::atomic_file::write_atomic;
 use crate::library::{PTEST_DIR, reject_link};
 use crate::property::{parse_seed, seed_text};
-use crate::store::temporary_file;
 
 /// 読むファイルの大きさの上限(バイト)。超えるものは、保存した seed が無いものとして扱う。
 const LOAD_LIMIT: usize = 64 * 1024 * 1024;
@@ -82,15 +82,7 @@ impl Seeds {
         reject_link(&dir)?;
         fs::create_dir_all(&dir)?;
         // 一時ファイルは新しく作ったものだけを使い、既にあるファイルやリンクの先には書かない
-        let (temporary, mut file) = temporary_file(&dir)?;
-        let written = file
-            .write_all(encode(self).as_bytes())
-            .and_then(|()| fs::rename(&temporary, &target));
-        if written.is_err() {
-            // 書きかけの一時ファイルを残さない(消せなくても、元のエラーを返す)
-            let _ignored = fs::remove_file(&temporary);
-        }
-        written
+        write_atomic(&target, encode(self).as_bytes())
     }
 }
 

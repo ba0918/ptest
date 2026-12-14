@@ -19,6 +19,43 @@ fn data_project(data: &str) -> Project {
 }
 
 #[test]
+fn a_failed_case_selects_only_that_listed_case_but_all_cases_from_a_provider() {
+    let project = Project::new();
+    project
+        .file("data/value", "ok")
+        .file("src/twice.php", TWICE)
+        .tests(
+            "A",
+            r#"
+        function checkValue(bool $check): void {
+            assert_true(!$check || file_get_contents(__DIR__ . '/../data/value') === 'ok');
+        }
+        #[Test] #[Cases(['first' => [false], 'bad[key]' => [true]])]
+        function listed(bool $check): void { checkValue($check); }
+        function rows(): array { return [[true], [false]]; }
+        #[Test] #[CasesFrom('rows')]
+        function provided(bool $check): void { checkValue($check); }
+        #[Test] function providedMore(): void { assert_true(true); }
+    "#,
+        );
+    project.coverage();
+    project.file("data/value", "ng");
+    assert_eq!(project.run(&[]).code, Some(1));
+    project.file("data/value", "ok");
+
+    let run = project.affected();
+    run.assert_selection(
+        2,
+        &[
+            "T\\A\\listed[bad[key]]",
+            "T\\A\\provided[0]",
+            "T\\A\\provided[1]",
+        ],
+    );
+    project.affected().assert_selected(&[]);
+}
+
+#[test]
 fn a_test_failed_in_the_last_run_without_coverage_is_selected_until_it_passes() {
     let project = data_project("ok");
     project.coverage();

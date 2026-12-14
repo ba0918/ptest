@@ -56,17 +56,16 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) 
         .filter(|unit| named(unit))
         .filter_map(|unit| unit.body.map(|body| (unit, body)))
         .collect();
-    let in_body = |offset: u32| units.iter().any(|(_, (s, e))| *s <= offset && offset < *e);
-    // 関数の直前の docblock(トークンの位置)
-    let mut docblocks = Vec::new();
+    // 入れ子の関数があっても、どれかの本体に含めたトークンは外側のハッシュから除く。
+    let mut in_function = vec![false; tokens.len()];
     let mut functions = Vec::new();
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (unit, (body_start, body_end)) in &units {
         let first = tokens.partition_point(|t| t.1 < unit.start);
         let doc = docblock_before(&tokens, first);
-        docblocks.extend(doc);
         let mut joined = Vec::new();
         if let Some(doc) = doc {
+            in_function[doc] = true;
             push(&mut joined, source, tokens[doc]);
         }
         let mut index = tokens.partition_point(|t| t.1 < *body_start);
@@ -75,6 +74,7 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) 
             if !is_comment(token.0)
                 && (token.0 != TokenKind::DocComment || before_closure(&tokens, index))
             {
+                in_function[index] = true;
                 push(&mut joined, source, token);
             }
             index += 1;
@@ -99,16 +99,8 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) 
         });
     }
     let mut outside = Vec::new();
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        index += 1;
-        if is_comment(token.0) || docblocks.contains(&(index - 1)) {
-            continue;
-        }
-        if in_body(token.1)
-            && (token.0 != TokenKind::DocComment || before_closure(&tokens, index - 1))
-        {
+    for (token, included) in tokens.into_iter().zip(in_function) {
+        if included || is_comment(token.0) {
             continue;
         }
         push(&mut outside, source, token);
