@@ -1516,6 +1516,12 @@ static void ptest_hit_in(zend_execute_data *execute_data, zend_long state, zend_
 	}
 }
 
+/* The key of the second side of a branch recorded at `key`: -1, which records nothing, when there is none. */
+static zend_long ptest_next_key(zend_long key)
+{
+	return key >= 0 && key < ZEND_LONG_MAX ? key + 1 : -1;
+}
+
 /* A value seen as php sees it in a condition, without the warning php gives for NAN. */
 static bool ptest_truthy(zval *value)
 {
@@ -1544,7 +1550,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, b)
 		Z_PARAM_LONG(epoch)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	ptest_hit_for(ptest_truthy(value) ? key : key + 1, epoch);
+	ptest_hit_for(ptest_truthy(value) ? key : ptest_next_key(key), epoch);
 	RETURN_COPY_DEREF(value);
 }
 
@@ -1561,7 +1567,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, c)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
 	ZVAL_DEREF(value);
-	ptest_hit_for(Z_TYPE_P(value) == IS_NULL ? key + 1 : key, epoch);
+	ptest_hit_for(Z_TYPE_P(value) == IS_NULL ? ptest_next_key(key) : key, epoch);
 	RETURN_COPY(value);
 }
 
@@ -1584,11 +1590,11 @@ static ZEND_METHOD(Ptest_Internal_Coverage, r)
 	ZEND_PARSE_PARAMETERS_END();
 	state = ptest_state_find(execute_data, key);
 	if (!state) {
-		ptest_hit(key + 1);
+		ptest_hit(ptest_next_key(key));
 		RETURN_NULL();
 	}
 	if (!(*state & 1)) {
-		ptest_hit_for(key + 1, (zend_long) ((zend_ulong) *state >> 1));
+		ptest_hit_for(ptest_next_key(key), (zend_long) ((zend_ulong) *state >> 1));
 		*state |= 1;
 	}
 	RETURN_NULL();
