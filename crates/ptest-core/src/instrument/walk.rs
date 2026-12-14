@@ -97,7 +97,7 @@ struct Walker<'a> {
     statement_line: Option<u32>,
     /// 引数の既定値か属性の引数(定数式)の中にいる深さ。
     constant: usize,
-    /// 書き換えない `match` の条件([`Walker::match_bodies`])の中にいる深さ。
+    /// 書き換えない `match`([`Walker::match_bodies`])の値か条件の中にいる深さ。
     untouched: usize,
     /// 今の名前空間の名前(グローバルなら空)。
     namespace: String,
@@ -172,7 +172,7 @@ impl Walker<'_> {
     }
 
     /// 分岐を数える所か: 通過記録を置く本体の中で、`assert()` の引数、定数式、アロー関数、書き換えない `match` の
-    /// 条件の中でない。
+    /// 値か条件の中でない。
     fn counts_branches(&self) -> bool {
         self.in_body
             && self.in_assert == 0
@@ -1122,15 +1122,18 @@ impl Walker<'_> {
         false
     }
 
-    /// [`Walker::match_bodies`] の `match`(値 `subject`、腕 `arms`)の中を歩く。条件の中の分岐は数えない: php は
-    /// コンパイルのときに値の決まる条件(`(1 ?: 2)` など)を書いたままの値として扱うので、中を包むと、未定義の値の
-    /// 警告の数や UnhandledMatchError の行が変わる。
+    /// [`Walker::match_bodies`] の `match`(値 `subject`、腕 `arms`)の中を歩く。値と条件の中の分岐は数えない: php は
+    /// コンパイルのときに値の決まる条件(`(1 ?: 2)` など)を書いたままの値として扱い、UnhandledMatchError の行を
+    /// 値と条件をコンパイルした行で決めるので、中を包むと、未定義の値の警告の数やその行が変わる。
     fn untouched_conditions(
         &mut self,
         subject: &Expr<'_, '_>,
         arms: &[php_ast::ast::MatchArm<'_, '_>],
     ) -> ControlFlow<TooDeep> {
-        self.visit_expr(subject)?;
+        self.untouched += 1;
+        let result = self.visit_expr(subject);
+        self.untouched -= 1;
+        result?;
         for arm in arms {
             if let Some(conditions) = &arm.conditions {
                 self.untouched += 1;

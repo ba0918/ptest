@@ -321,11 +321,12 @@ fn unhandled_match_errors_report_the_same_line_with_and_without_coverage() {
              function many($x) {\n    return match ($x) {\n        1 => 1,\n        2 => 2,\n        3, 4 => 3,\n        5 => 5,\n    };\n}\n\
              function computed($x, $y) {\n    return match ($x) {\n        $y => 1,\n        $y + 1 => 2,\n    };\n}\n\
              function subject($x) {\n    return match (\n        $x + 0\n    ) {\n        1 => strlen(\n            'a'),\n        2 => 2,\n    };\n}\n\
+             function assigned($x) {\n    return match ($x ??=\n        1\n    ) {\n        1 => 1,\n        2 => 2,\n    };\n}\n\
              function one_line($x) { return match ($x) { 1 => 1, 2 => 2 }; }\n\
              function unhandled(): array\n\
              {\n\
                  $r = [];\n\
-                 foreach ([['strings', ['z']], ['ints', [9]], ['many', [9]], ['computed', [9, 1]], ['subject', [9]], ['one_line', [9]], ['ints', [2]]] as [$f, $args]) {\n\
+                 foreach ([['strings', ['z']], ['ints', [9]], ['many', [9]], ['computed', [9, 1]], ['subject', [9]], ['assigned', [9]], ['one_line', [9]], ['ints', [2]]] as [$f, $args]) {\n\
                      try {\n\
                          $r[] = $f(...$args);\n\
                      } catch (UnhandledMatchError $e) {\n\
