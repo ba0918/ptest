@@ -269,7 +269,7 @@ struct Moved<'r> {
     stale_outside: bool,
 }
 
-/// 記録のときと今の、関数1つか名前のある関数の外の所の、通過記録の行と分岐。
+/// 記録のときと今の、関数1つか名前のある関数の外の所の、通過記録を置ける文の行と分岐。
 struct Part<'s> {
     /// 行の基準(関数なら宣言の先頭の行、関数の外なら 0)。
     first: u32,
@@ -281,11 +281,18 @@ impl Part<'_> {
     fn lines(&self) -> impl Iterator<Item = u32> + '_ {
         self.statements.iter().map(|line| self.first + line)
     }
+
+    /// 中身のハッシュが同じ記録のときの部分 `before` と、文と分岐が1つずつ対応するか。
+    fn corresponds(&self, before: &Part) -> bool {
+        self.statements.len() == before.statements.len()
+            && self.branches.len() == before.branches.len()
+    }
 }
 
 impl<'r> Moved<'r> {
     /// テスト `id` の、記録のときの部分 `before` の通った行 `lines` と側 `sides` を、中身が同じ今の部分
-    /// `now` の位置に移して足す。
+    /// `now` の位置に移して足す。文は何番目かで対応させ、記録のときにその文の行を通っていれば、今のその文の
+    /// 行を通ったとする。
     fn add(
         &mut self,
         id: &'r str,
@@ -319,8 +326,8 @@ fn touched(before: &Part, lines: &BTreeSet<u32>, sides: &BTreeSet<u32>) -> bool 
 }
 
 /// テスト `id` のファイル1つの記録(記録のときの形 `before`、通った行 `lines` と側 `sides`)を、今の形 `now`
-/// に合わせて `moved` に足す。関数は名前で対応させ、本体のハッシュが同じなら位置を移す。違えば、記録のときの
-/// 関数を通っていたときだけ、記録の後に変わったものとする。
+/// に合わせて `moved` に足す。関数は名前で対応させ、本体のハッシュが同じで文と分岐が対応すれば位置を移す。
+/// そうでなければ、記録のときの関数を通っていたときだけ、記録の後に変わったものとする。
 fn add_record<'r>(
     moved: &mut Moved<'r>,
     id: &'r str,
@@ -346,12 +353,12 @@ fn add_record<'r>(
             statements: &old.statements,
             branches: &old.branches,
         };
-        if old.body == function.body {
-            let new_part = Part {
-                first: function.first,
-                statements: &function.statements,
-                branches: &function.branches,
-            };
+        let new_part = Part {
+            first: function.first,
+            statements: &function.statements,
+            branches: &function.branches,
+        };
+        if old.body == function.body && new_part.corresponds(&old_part) {
             moved.add(id, &old_part, &new_part, lines, sides);
         } else if touched(&old_part, lines, sides) {
             moved.stale.insert(index);
@@ -362,12 +369,12 @@ fn add_record<'r>(
         statements: &before.outside_statements,
         branches: &before.outside_branches,
     };
-    if before.outside == now.outside {
-        let new_part = Part {
-            first: 0,
-            statements: &now.outside_statements,
-            branches: &now.outside_branches,
-        };
+    let new_part = Part {
+        first: 0,
+        statements: &now.outside_statements,
+        branches: &now.outside_branches,
+    };
+    if before.outside == now.outside && new_part.corresponds(&old_part) {
         moved.add(id, &old_part, &new_part, lines, sides);
     } else if touched(&old_part, lines, sides) {
         moved.stale_outside = true;

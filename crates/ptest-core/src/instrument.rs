@@ -467,21 +467,17 @@ fn analyze_walking(
     let walk::Plan {
         insertions,
         mut recorded,
+        mut statements,
         found,
         branches: found_branches,
         probes,
     } = walk::analyze(source, syntax, switching, branches).map_err(InstrumentError::Syntax)?;
     recorded.sort_unstable();
     recorded.dedup();
-    let mut records: Vec<u32> = insertions
-        .iter()
-        .filter(|(_, insertion)| matches!(insertion, Insertion::Record(_)))
-        .map(|(at, _)| *at)
-        .collect();
-    records.sort_unstable();
+    statements.sort_unstable();
     let at: Vec<u32> = found_branches.iter().map(|branch| branch.at).collect();
     let shape =
-        crate::affected::shape::shape(source, &parsable(source), &found.units, &records, &at);
+        crate::affected::shape::shape(source, &parsable(source), &found.units, &statements, &at);
     let analyzed = Analyzed {
         lines: line_count(source),
         insertions,

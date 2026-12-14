@@ -688,6 +688,39 @@ fn adding_a_line_at_the_top_moves_the_positions() {
     assert_eq!(of_type(&run, "file").len(), 1, "{}", run.stdout);
 }
 
+/// 文 `$a = 1;` と `$b = 2;` を `between` で区切り、`if` と2つの `return` を続ける関数 `pair(bool $x)`。
+fn pair(between: &str) -> String {
+    format!(
+        "<?php\nfunction pair(bool $x): int\n{{\n    $a = 1;{between}$b = 2;\n    if ($x) {{\n        return $a;\n    }}\n    return $b;\n}}\n"
+    )
+}
+
+#[test]
+fn splitting_or_joining_statements_on_a_line_keeps_each_line_with_its_statement() {
+    let split = "\n    ";
+    // (記録のときの区切り、今の区切り、今の、通っていない行、今の if の行)
+    for (recorded, now, uncovered, branch) in [(" ", split, 9, 6), (split, " ", 8, 5)] {
+        let project = Project::new().file("src/pair.php", &pair(recorded)).tests(
+            "A",
+            "require __DIR__ . '/../src/pair.php';\n\
+             #[Test] function taken(): void { assert_eq(1, \\pair(true)); }\n",
+        );
+        project.coverage().assert_passed(1);
+        let project = project.file("src/pair.php", &pair(now));
+
+        let run = report(&project, &["src/pair.php"]);
+
+        assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+        assert_eq!(uncovered_lines(&run), vec![uncovered], "{}", run.stdout);
+        assert_eq!(
+            sides(&run),
+            BTreeSet::from([(branch, "if".to_owned(), "false".to_owned())]),
+            "{}",
+            run.stdout
+        );
+    }
+}
+
 /// 関数 g と h を持つファイル。`g_return` は g の最後の `return` の式。
 fn g_and_h(g_return: &str) -> String {
     format!(

@@ -24,6 +24,8 @@ use crate::php_version::SyntaxVersion;
 pub(super) struct Plan {
     pub(super) insertions: Vec<(u32, Insertion)>,
     pub(super) recorded: Vec<u32>,
+    /// 通過記録を置ける文(同じ行の前の文が記録を持つので置かなかったものを含む)の始まり。歩いた順。
+    pub(super) statements: Vec<u32>,
     pub(super) found: Found,
     pub(super) branches: Vec<Branch>,
     pub(super) probes: Vec<Vec<u32>>,
@@ -352,6 +354,7 @@ impl Walker<'_> {
         }
         let outer = (self.covered, self.statement_line);
         if counts {
+            self.plan.statements.push(stmt.span.start);
             self.covered = Some(line);
             self.statement_line = Some(line);
         } else {
