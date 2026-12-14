@@ -1,0 +1,136 @@
+---
+name: ptest
+description: PHP のテストランナー ptest の使い方。ptest.toml があるプロジェクトで、テストを書く、テストを実行する、テストの結果を読む、カバレッジ(ptest run --coverage、ptest coverage)、影響のあるテストの実行(ptest run --affected)、ptest mutate、ptest fuzz、PBT を使うときに、最初に読む。検証の関数と属性の選び方、--affected の限界、出力の読み方を扱う。ptest をプロジェクトに入れる作業は ptest-install スキルが扱う。
+---
+
+# ptest の使い方
+
+ptest は、`#[Test]` を付けた PHP の関数をテストとして実行するテストランナーである。
+この本文には、どの場面でも誤りにつながる注意と、使う順番を置く。場面ごとの詳しい内容は、最後の表のファイルを読む。
+
+## 必ず守ること
+
+### `--affected` の件数が 0 件でも、回帰が無いとは言えない
+
+`ptest run --affected` は、保存したカバレッジ(どのテストがどの関数を通ったか)から、変更の影響を受けうるテストだけを選ぶ。次のコードは追えないので、変えても選ばれないことがある。
+
+- テストが別のプロセスとして起動した php で動くコード(`proc_open`、`exec`、`shell_exec` で `php src/cli.php` などを起動するテスト)。そのプロセスで通った行は、どのテストのカバレッジにも入らない
+- 文字列や変数でクラスを指すコード(`$name::RATE`、設定ファイルにクラス名を書く DI コンテナなど)
+- static プロパティなどで、前のテストが作った状態を使うコード
+- `sources` とテストのディレクトリの外にあるファイルと、`sources` の中の `.php` 以外のファイル(テンプレート、fixture など)。`ptest.toml` の `affected_watch` に書けば、変わったときに全件を実行する
+
+例: テストが `proc_open` で `src/cli.php` を起動して出力を検証するプロジェクトで、`src/cli.php` からだけ呼ばれる関数を変えると、`影響のあるテスト: 7 件のうち 0 件を実行` と出て終了コード 0 で終わる。それでも全件の `ptest run` では失敗する。
+
+変えたコードがこの形で動く可能性があるとき、または変更が安全だと結論する前には、全件の `ptest run` を実行する。全件を実行できないときは、0 件や少ない件数を根拠にせず、追えていない理由を報告する。
+
+### `assert_eq` と `assert_same` は比べ方が違う
+
+- `assert_eq($expected, $actual)` は中身で比べる。連想配列のキーの並び順は見ない。オブジェクトは、同じクラスで全てのプロパティが等しければ等しい。数値、文字列、真偽値、null は `===` で比べる(`1` と `'1'` は等しくない)。リスト `[1, 2]` と `[2, 1]` は等しくない。
+- `assert_same($expected, $actual)` は、オブジェクトでは同じインスタンスかどうか、それ以外では `===` で比べる。配列ではキーの並び順も一致が要る。
+- JSON をデコードした配列や連想配列は `assert_eq` で比べる。`ksort` などで並べ直してから比べる必要は無い。`assert_same` は、同じインスタンスであることを確かめたいときだけ使う。
+
+### 例外は `assert_throws` か `#[Throws]` で確かめる
+
+`try` / `catch` と `fail()` を組み合わせて書かない。
+
+```php
+use Ptest\{Test, Throws};
+use function Ptest\{assert_eq, assert_throws};
+
+#[Test]
+#[Throws(\InvalidArgumentException::class)]   // クラスだけを確かめる
+function rejects_zero_quantity(): void
+{
+    Pricing::total(['qty' => 0, 'unit' => 100]);
+}
+
+#[Test]
+function rejects_zero_quantity_with_message(): void
+{
+    $e = assert_throws(\InvalidArgumentException::class, fn() => Pricing::total(['qty' => 0, 'unit' => 100]));
+    assert_eq('qty must be positive', $e->getMessage());   // メッセージも確かめるとき
+}
+```
+
+検証の関数の失敗は、テストが `try` / `catch` で捕まえても失敗として残る。
+
+### ptest の拡張が要る操作と、要らない操作
+
+| 拡張が要る | 拡張が要らない |
+|---|---|
+| `ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` | `ptest run`、`ptest list`、`ptest coverage` |
+
+拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `エラー[extension]` を出して終了コード 2 で終わる。そのときは `ptest.toml` の `extension` を確認する。拡張がまだ無ければ、入れる作業は ptest-install スキルの手順で行い、ビルドや設定の変更は利用者に確認してから行う。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。
+
+## 検証の関数と属性の全体
+
+このスキルには、よく使うものだけを書いている。全体は、`ptest run` を1回実行するとプロジェクトにできる `.ptest/lib/<版>/src/` の PHP のファイルを読む(`ptest list` だけでは作られない)。版のディレクトリが複数あれば、更新日時の新しいものを読む。
+
+- `functions.php`: 検証の関数(名前空間 `Ptest`)、`cleanup()`、`context()`
+- `attributes.php`: 属性(`#[Test]`、`#[Throws]`、`#[Cases]` など)
+- `draw.php`: PBT で値を取る `Draw` の関数
+
+## 使う順番
+
+1. 作業の始めに、全件を `ptest run --coverage` で実行する。全件の結果を知り、`--affected` が比べるカバレッジを記録する。
+2. コードやテストを変える。
+3. 変えるたびに `ptest run --affected` で、影響のあるテストだけを実行する(上の 0 件の注意を守る)。
+4. 最後に、全件を `ptest run` で実行する。次の作業でも `--affected` を使うなら、`ptest run --coverage` で記録を新しくしておく。
+
+## 空のプロジェクトから最初の1件まで
+
+composer に ptest を足す必要は無い。PHP 側のライブラリは ptest の本体に入っている。
+
+```toml
+# ptest.toml
+tests = ["tests"]
+sources = ["src"]
+bootstrap = "bootstrap.php"   # 書かないと vendor/autoload.php(無ければ準備ファイルなし)
+```
+
+```php
+<?php
+// src/Calc.php(テストする対象)
+namespace App;
+
+final class Calc
+{
+    public static function add(int $a, int $b): int
+    {
+        return $a + $b;
+    }
+}
+```
+
+```php
+<?php
+// bootstrap.php(php ワーカーが起動時に1回読み込む)
+require __DIR__ . '/src/Calc.php';
+```
+
+```php
+<?php
+// tests/CalcTest.php(tests の下ならファイル名は自由)
+namespace Tests;
+
+use App\Calc;
+use Ptest\Test;
+use function Ptest\assert_eq;
+
+#[Test]
+function adds_two_numbers(): void
+{
+    assert_eq(3, Calc::add(1, 2));
+}
+```
+
+`ptest list` で `Tests\adds_two_numbers  (tests/CalcTest.php:10)` のように出れば、テストが見つかっている。`ptest run` で実行する。
+
+## 場面ごとに読むファイル
+
+| 場面 | 読むファイル |
+|---|---|
+| テストを書く、直す(検証の選び方、前準備と片付け、データを変えて繰り返すテスト、warning と検証なしの失敗) | `references/writing.md` |
+| テストを実行する、失敗の出力や JSONL を読む、`--affected` の結果を読む、終了コード | `references/running.md` |
+| カバレッジの割合を読む、`ptest coverage` で通っていない行と分岐を辿ってテストを足す | `references/coverage.md` |
+| `ptest mutate` の結果を読む、PBT のテストを書く、`ptest fuzz` を使う | `references/mutate-fuzz-pbt.md` |

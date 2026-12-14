@@ -1,0 +1,108 @@
+# テストの書き方
+
+本文の注意(`assert_eq` と `assert_same`、例外の確かめ方)に加えて、テストを書くときに知っておくこと。
+検証の関数と属性の全体は `.ptest/lib/<版>/src/functions.php` と `attributes.php` にある。
+
+## テストの形
+
+```php
+<?php
+namespace Tests\Cart;
+
+use Ptest\Test;
+use function Ptest\assert_eq;
+
+#[Test]                       // #[Test('説明')] と書くと、その文字列を表示名にする
+function empty_cart_total_is_zero(): void
+{
+    assert_eq(0, (new Cart())->total());
+}
+```
+
+- テストは、`#[Test]` を付けた、名前空間かグローバルの関数である。クラスのメソッドやクロージャには付けられない(付けると実行前のエラー)。
+- `ptest.toml` の `tests`(既定は `tests`)の下の `.php` ファイルなら、ファイル名は自由である。`#[Test]` の関数が1つも無いファイル(ヘルパーだけのファイル)は、テストファイルとして読み込まれない。
+- テストの ID は名前空間込みの関数名(`Tests\Cart\empty_cart_total_is_zero`)である。`--filter` はこの ID の一部で絞る。
+- テストのディレクトリと `sources` の中で、名前空間込みで同じ名前の関数やクラスが2つあると、実行前のエラー(終了コード 2)になる。ヘルパー関数も対象なので、テストファイルごとに名前空間を分ける。
+- `use Ptest\Test;` を書き忘れた `#[Test]` は、実行前のエラーになる。
+- 検証の関数(`assert_eq` など)は `use function Ptest\...;` で取り込むか、`\Ptest\assert_eq()` と書く。
+- テストのクラスは、[準備ファイル](#準備ファイル)で読み込む(オートローダーなど)。
+
+## よく使う検証
+
+比べる検証の引数は、期待した値、実際の値の順である。どの検証も、最後の引数に失敗時のメッセージを渡せる。
+
+| 書き方 | 使う場面 |
+|---|---|
+| `assert_eq($expected, $actual)` | 値を中身で比べる。配列、連想配列、値オブジェクト、JSON をデコードしたもの |
+| `assert_same($expected, $actual)` | 同じインスタンスであること。スカラーなら `===` |
+| `assert_true($value)`、`assert_false($value)` | 値が `true`、`false` そのものであること(`1` や `'yes'` は失敗) |
+| `assert_throws(クラス::class, fn() => ...)` | 例外が投げられること。投げられた例外を返すので、メッセージも確かめられる |
+| `#[Throws(クラス::class)]` | テスト本体が、そのクラスか子クラスの例外を投げること。メッセージは照合しない |
+| `assert_no_exception()` | 例外が出ないことだけを確かめるテストで、意図を示すために呼ぶ |
+| `fail('理由')` | 常に失敗する |
+
+つなげて書く形(`expect($x)->toBe(...)`)は無い。
+
+## テストが失敗になる条件で、気づきにくいもの
+
+- **検証なし**: 検証の関数を1回も呼ばずに終わったテストは失敗する。例外が出ないことだけを確かめるなら `assert_no_exception()` を呼ぶ。`#[Throws]` のテストは対象外である。
+- **warning と notice**: テストの間に PHP の warning か notice が出たら、検証が全て通っても失敗する(未定義の配列キーを読んだ、など)。`@` で抑えたものは数えない。deprecation は失敗にせず、件数だけ出す。`ptest.toml` で `fail_on_warning = false` にすると、warning と notice も件数だけになる。
+- **検証の失敗を捕まえても消えない**: 検証の関数は、失敗した時点で ptest に記録してから例外を投げる。`try` / `catch` で捕まえても、そのテストは失敗のままである。
+
+## 前準備と片付け
+
+```php
+use Ptest\BeforeEach;
+use function Ptest\cleanup;
+
+#[BeforeEach]
+function setup(): void
+{
+    $db = open_test_db();
+    cleanup(fn() => $db->rollBack());   // テストが成功しても失敗しても、後で実行する
+}
+```
+
+- `#[BeforeEach]` の関数は、同じファイルのテストの前に、テスト1件ごとに実行する。他のファイルのテストには掛からない。全てのテストに掛ける前準備の仕組みは無い。
+- `cleanup($fn)` で登録した処理は、テストの後に、登録の逆順で実行する。`#[BeforeEach]`、テスト本体、そこから呼ばれた関数の中で呼べる。
+- 前準備で作った値をテストに渡す入れ物は `context()` にある(`functions.php` を読む)。static 変数やグローバル変数で渡さない。
+
+## データを変えて繰り返すテスト
+
+```php
+use Ptest\{Test, Cases, CasesFrom};
+
+#[Test]
+#[Cases([[1, 100, 100], 'bulk' => [10, 100, 1000]])]
+function total_is_quantity_times_price(int $qty, int $price, int $expected): void
+{
+    assert_eq($expected, total($qty, $price));
+}
+
+function price_cases(): iterable
+{
+    yield 'tax included' => [1, 100, 110];
+}
+
+#[Test]
+#[CasesFrom('price_cases')]
+function total_with_tax(int $qty, int $price, int $expected): void { /* ... */ }
+```
+
+- 組ごとに1件のテストとして実行し、結果も組ごとに出す。ID は `...total_is_quantity_times_price[0]`、`...[bulk]` のように、文字列のキーか位置が付く。
+- `#[Cases]` の引数は、配列をそのまま書く(定数や展開は使えない)。組の中の値には、`new Money(100)` のような式も書ける。計算で作るデータは `#[CasesFrom]` の関数で返す。
+- `#[Test]`、`#[Skip]` の理由、`#[CasesFrom]` の関数名は、文字列をそのまま書く。`#[Throws]` は `クラス::class` で書く。
+
+## スキップ
+
+`#[Skip('理由')]` を付けたテストは実行せず、スキップに数える。理由は必須である。
+
+## 準備ファイル
+
+`ptest.toml` の `bootstrap`(既定は `vendor/autoload.php`。書かずにそのファイルも無ければ、準備ファイルなし)は、php ワーカーが起動時に1回読み込む。オートローダーの読み込みなど、ワーカーごとに1回で足りる準備を書く。テストごとの準備は書けない(テストファイルの `#[BeforeEach]` に書く)。
+
+## テストの間で残る状態
+
+- 1つのテストファイルのテストは、同じ php ワーカーで、書いた順に実行する。static 変数、静的プロパティ、グローバル変数は、次のテストに残る。他のテストが残した状態に頼るテストは書かない。
+- テストごとに新しいプロセスで実行したいテストには、`#[Isolated]` を付ける。
+- テストの標準出力(`echo` など)は、失敗したテストでだけ結果に添える。
