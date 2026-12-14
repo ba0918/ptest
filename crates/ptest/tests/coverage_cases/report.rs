@@ -355,6 +355,47 @@ function long($value, $other)\n{{\n    if ({long}) {{\n        return 1;\n    }}
     assert_eq!(code_of(12, "if"), format!("{cut}…"), "{}", run.stdout);
 }
 
+/// 条件の文字列リテラルに `byte` をそのまま置いた分岐を1つ持ち、片側だけ通るプロジェクトを作って記録する。
+fn branch_with_raw_byte(byte: u8) -> Project {
+    let project = Project::new().tests(
+        "A",
+        "require __DIR__ . '/../src/raw.php';\n\
+         #[Test] function calls(): void { assert_eq(0, \\raw('')); }\n",
+    );
+    let mut source = b"<?php\nfunction raw($x)\n{\n    if ($x === 'a".to_vec();
+    source.push(byte);
+    source.extend_from_slice(b"b') {\n        return 1;\n    }\n    return 0;\n}\n");
+    fs::write(project.root().join("src/raw.php"), source).expect("書ける");
+    project.coverage().assert_passed(1);
+    project
+}
+
+/// `ptest coverage` の、JSONL 形式の `branch` の行の `code` と、text 形式の出力。
+fn codes_in_both_formats(project: &Project) -> (Vec<String>, String) {
+    let run = report(project, &["src/raw.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let codes = of_type(&run, "branch")
+        .into_iter()
+        .map(|l| l["code"].as_str().expect("code").to_owned())
+        .collect();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command.args(["coverage", "src/raw.php"]);
+    let (code, text, stderr) = project.execute(command, &[]);
+    assert_eq!(code, Some(0), "{text}{stderr}");
+    (codes, text)
+}
+
+#[test]
+fn branch_code_shows_a_byte_that_is_not_utf8_as_hex() {
+    let project = branch_with_raw_byte(0xE9);
+
+    let (codes, text) = codes_in_both_formats(&project);
+
+    assert_eq!(codes, ["$x === 'a\\xE9b'"], "{text}");
+    assert!(text.contains("$x === 'a\\xE9b'"), "{text}");
+    assert!(!text.contains('\u{FFFD}'), "{text}");
+}
+
 #[test]
 fn text_report_shows_the_code_and_calls_the_listed_tests_those_that_went_the_other_way() {
     let project = Project::new()

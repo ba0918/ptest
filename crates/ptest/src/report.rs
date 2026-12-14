@@ -11,7 +11,7 @@ use ptest_core::affected::shape::Shape;
 use ptest_core::affected::version::{PTEST_VERSION, SourceEntry, Version, stored_path};
 use ptest_core::coverage::{Fingerprint, KnownCases, Target};
 use ptest_core::instrument::{Branch, BranchKind};
-use ptest_core::problem::{Problem, ProblemKind};
+use ptest_core::problem::{Problem, ProblemKind, bytes_text};
 use ptest_runner::run::FileCoverage;
 use ptest_runner::store::{self, StoredFile, StoredTest};
 
@@ -655,12 +655,12 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
 /// `code` に出す文字数の上限。超えた分は切って `…` を付ける。
 const CODE_CHARACTERS: usize = 60;
 
-/// ファイルの内容 `source` から切り出した、分岐 `branch` を決めるソース。空白と改行の並びは空白1つにまとめ、
-/// [`CODE_CHARACTERS`] 文字を超えたら切って `…` を付ける。
+/// ファイルの内容 `source` から切り出した、分岐 `branch` を決めるソース。UTF-8 として正しくないバイトは
+/// `\xHH` で表し、空白と改行の並びは空白1つにまとめ、[`CODE_CHARACTERS`] 文字を超えたら切って `…` を付ける。
 pub fn branch_code(source: &[u8], branch: &Branch) -> String {
     let (start, end) = branch.code;
     let bytes = source.get(start as usize..end as usize).unwrap_or_default();
-    let text = String::from_utf8_lossy(bytes);
+    let text = bytes_text(bytes);
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match joined.char_indices().nth(CODE_CHARACTERS) {
         Some((cut, _)) => format!("{}…", &joined[..cut]),
