@@ -262,7 +262,8 @@ impl<'a> Saving<'a> {
     }
 
     /// ワーカーに渡したファイルの位置 `file` の、テストファイル `test_file` のテスト関数 `test` の結果
-    /// `result` が届いた。`id` は、組を含むテストの ID。
+    /// `result` が届いた。`id` は、組を含むテストの ID。結果に添えられた、後で決まった分岐の側は、この結果を
+    /// 入れた後に足す(このテストが始めた判定の側が、このテストの後の回収で決まって添えられることがある)。
     pub fn result(
         &mut self,
         worker: usize,
@@ -272,7 +273,20 @@ impl<'a> Saving<'a> {
         id: String,
         result: &CaseResult,
     ) -> Result<(), (PathBuf, io::Error)> {
-        let amended = self.late(worker, &result.late);
+        self.record(worker, file, test_file, test, id, result);
+        self.late(worker, &result.late)
+    }
+
+    /// [`Saving::result`] の、後で決まった分岐の側を除く部分。
+    fn record(
+        &mut self,
+        worker: usize,
+        file: usize,
+        test_file: &Path,
+        test: &RunTest,
+        id: String,
+        result: &CaseResult,
+    ) {
         if result.epoch != 0 {
             let started = Started {
                 file,
@@ -302,7 +316,7 @@ impl<'a> Saving<'a> {
             if !stopped {
                 self.cases_hits(file, test_file, &test.id, &result.hits);
             }
-            return amended;
+            return;
         }
         let mut positions = Vec::with_capacity(result.hits.len());
         let mut probes = Vec::new();
@@ -338,7 +352,6 @@ impl<'a> Saving<'a> {
         self.changes(file, test_file)
             .results
             .insert(id, (!lost).then_some(recorded));
-        amended
     }
 
     /// `#[CasesFrom]` のテスト関数 `function` の組が分かった。
