@@ -28,6 +28,7 @@ pub fn report_lines(report: &FileReport) -> String {
                 branch,
                 side,
                 tests,
+                code,
             } => {
                 let mut line = json!({
                     "type": "branch",
@@ -36,6 +37,7 @@ pub fn report_lines(report: &FileReport) -> String {
                     "column": branch.column,
                     "kind": branch.kind.name(),
                     "side": side_name(branch.kind, *side),
+                    "code": code,
                 });
                 if let Some((ids, total)) = tests {
                     line["tests"] = Value::from(ids.clone());
@@ -92,16 +94,20 @@ pub fn report_text(report: &FileReport) -> String {
                 branch,
                 side,
                 tests,
+                code,
             } => {
                 let mut line = format!(
-                    "  {:>5}  {} の{}側を通っていない(桁 {})",
+                    "  {:>5}  {} の{}側を通っていない(桁 {})  {code}",
                     branch.line,
                     branch.kind.name(),
                     side_text(side_name(branch.kind, *side)),
                     branch.column
                 );
                 if let Some((ids, total)) = tests {
-                    line.push_str(&format!("  通ったテスト {total} 件: {}", ids.join(", ")));
+                    line.push_str(&format!(
+                        "  反対の側に進んだテスト {total} 件: {}",
+                        ids.join(", ")
+                    ));
                 }
                 text.push_str(&line);
                 text.push('\n');

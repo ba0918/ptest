@@ -181,8 +181,9 @@ impl Walker<'_> {
             && self.untouched == 0
     }
 
-    /// 位置 `at` の分岐を数える所なら、分岐を足して、分岐の記録を埋め込むならその番号を返す。
-    fn branch(&mut self, kind: BranchKind, at: u32) -> Option<u32> {
+    /// 位置 `at` の分岐を数える所なら、分岐を足して、分岐の記録を埋め込むならその番号を返す。`code` は分岐を
+    /// 決めるソースの範囲([`Branch::code`])。
+    fn branch(&mut self, kind: BranchKind, at: u32, code: (u32, u32)) -> Option<u32> {
         if !self.counts_branches() {
             return None;
         }
@@ -193,6 +194,7 @@ impl Walker<'_> {
             line: self.line(at),
             column,
             at,
+            code,
         });
         self.embed.then(|| self.plan.branches.len() as u32 - 1)
     }
@@ -552,13 +554,21 @@ impl Walker<'_> {
             // 続けて文の後ろに来ても、偽の側は記録されない。`elseif` の状態は、前の本体からは消されないので、文の前で
             // 消す)
             StmtKind::If(branches) => {
-                let branch = self.branch(BranchKind::If, branches.condition.span.start);
+                let branch = self.branch(
+                    BranchKind::If,
+                    branches.condition.span.start,
+                    range(branches.condition.span),
+                );
                 let mut pending =
                     self.condition(branch, &branches.condition, Some(stmt.span.start));
                 self.visit_expr(&branches.condition)?;
                 self.body_with_head(branches.then_branch, pending.map(decided(true)))?;
                 for elseif in branches.elseif_branches.iter() {
-                    let branch = self.branch(BranchKind::ElseIf, elseif.condition.span.start);
+                    let branch = self.branch(
+                        BranchKind::ElseIf,
+                        elseif.condition.span.start,
+                        range(elseif.condition.span),
+                    );
                     if let Some(previous) = pending {
                         // 前の条件が偽だった記録を、この条件を評価する前に書く
                         self.wrap_condition(
@@ -586,7 +596,11 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             StmtKind::While(looped) => {
-                let branch = self.branch(BranchKind::While, looped.condition.span.start);
+                let branch = self.branch(
+                    BranchKind::While,
+                    looped.condition.span.start,
+                    range(looped.condition.span),
+                );
                 let decision = self.condition(branch, &looped.condition, None);
                 self.visit_expr(&looped.condition)?;
                 self.body_with_head(looped.body, decision.map(decided(true)))?;
@@ -598,7 +612,7 @@ impl Walker<'_> {
             StmtKind::For(looped) => {
                 // 条件が複数あれば、php は最後の式でループを続けるか決める
                 let decision = looped.condition.last().and_then(|last| {
-                    let branch = self.branch(BranchKind::For, last.span.start);
+                    let branch = self.branch(BranchKind::For, last.span.start, range(last.span));
                     self.condition(branch, last, None)
                 });
                 for expr in looped
@@ -616,7 +630,11 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             StmtKind::Foreach(looped) => {
-                let branch = self.branch(BranchKind::Foreach, looped.expr.span.start);
+                let branch = self.branch(
+                    BranchKind::Foreach,
+                    looped.expr.span.start,
+                    range(looped.expr.span),
+                );
                 // 1回以上回ったことは本体の初めで、1回も回らなかったことはループの後で記録する。どちらも、ループの
                 // 始めに拡張に持たせた、その呼び出しの中の状態で決める
                 let head = branch.map(|branch| {
@@ -640,7 +658,11 @@ impl Walker<'_> {
             }
             // 真の側は、次の回の本体の初めで記録する。初めの回の前に、前に条件の途中で例外になって残った状態を消す
             StmtKind::DoWhile(looped) => {
-                let branch = self.branch(BranchKind::Do, looped.condition.span.start);
+                let branch = self.branch(
+                    BranchKind::Do,
+                    looped.condition.span.start,
+                    range(looped.condition.span),
+                );
                 let decision = self.condition(branch, &looped.condition, None);
                 if let Some(probe) = decision {
                     self.probe_text(stmt.span.start, ProbeText::Forget, probe, probe);
@@ -667,11 +689,11 @@ impl Walker<'_> {
                 let cases = &switch.body.cases;
                 let mut found = Vec::with_capacity(cases.len());
                 for case in cases.iter() {
-                    let kind = match case.value {
-                        Some(_) => BranchKind::Case,
-                        None => BranchKind::Default,
+                    let (kind, code) = match &case.value {
+                        Some(value) => (BranchKind::Case, range(value.span)),
+                        None => (BranchKind::Default, keyword(case.span.start, "default")),
                     };
-                    found.push(self.branch(kind, case.span.start));
+                    found.push(self.branch(kind, case.span.start, code));
                 }
                 self.switch_probes(stmt.span.start, &switch.expr, cases, &found);
                 for case in cases.iter() {
@@ -746,7 +768,13 @@ impl Walker<'_> {
                 let found: Vec<Option<u32>> = attempt
                     .catches
                     .iter()
-                    .map(|catch| self.branch(BranchKind::Catch, catch.span.start))
+                    .map(|catch| {
+                        let code = match (catch.types.first(), catch.types.last()) {
+                            (Some(first), Some(last)) => (first.span().start, last.span().end),
+                            _ => (catch.span.start, catch.span.start),
+                        };
+                        self.branch(BranchKind::Catch, catch.span.start, code)
+                    })
                     .collect();
                 self.catch_probes(attempt, &found);
                 walk_stmt(self, stmt)
@@ -981,7 +1009,7 @@ impl Walker<'_> {
                 BinaryOp::BooleanOr | BinaryOp::LogicalOr => (BranchKind::Or, 1),
                 _ => continue,
             };
-            let branch = self.branch(kind, binary.right.span.start);
+            let branch = self.branch(kind, binary.right.span.start, range(binary.right.span));
             self.truth(branch, binary.left, truthy);
         }
     }
@@ -1089,7 +1117,7 @@ impl Walker<'_> {
         }
         let found: Vec<Option<u32>> = arms
             .iter()
-            .map(|arm| self.branch(arm_kind(arm), arm.span.start))
+            .map(|arm| self.branch(arm_kind(arm), arm.span.start, arm_code(arm)))
             .collect();
         let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
             return false;
@@ -1179,7 +1207,7 @@ impl Walker<'_> {
         };
         let found: Vec<Option<u32>> = arms[..counted]
             .iter()
-            .map(|arm| self.branch(arm_kind(arm), arm.span.start))
+            .map(|arm| self.branch(arm_kind(arm), arm.span.start, arm_code(arm)))
             .collect();
         let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
             return;
@@ -1354,7 +1382,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                     Some(_) => BranchKind::Ternary,
                     None => BranchKind::ShortTernary,
                 };
-                let branch = self.branch(kind, ternary.condition.span.start);
+                let branch = self.branch(
+                    kind,
+                    ternary.condition.span.start,
+                    range(ternary.condition.span),
+                );
                 match branch {
                     // 短い三項演算子は条件の値を返すので、真偽にできない
                     Some(branch)
@@ -1367,7 +1399,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                 walk_expr(self, expr)
             }
             ExprKind::NullCoalesce(coalesce) => {
-                if let Some(branch) = self.branch(BranchKind::Coalesce, coalesce.left.span.start) {
+                if let Some(branch) = self.branch(
+                    BranchKind::Coalesce,
+                    coalesce.left.span.start,
+                    range(coalesce.left.span),
+                ) {
                     if self.suspends(coalesce.left) {
                         self.suspending_value(branch, expr, coalesce.right);
                     } else {
@@ -1380,7 +1416,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             // php は ??= の値を変数として渡さない(参照で受ける引数には渡せない)ので、値は呼び出しの戻り値でなく
             // 演算子の値にする
             ExprKind::Assign(assign) if assign.op == AssignOp::Coalesce => {
-                if let Some(branch) = self.branch(BranchKind::Coalesce, assign.target.span.start) {
+                if let Some(branch) = self.branch(
+                    BranchKind::Coalesce,
+                    assign.target.span.start,
+                    range(assign.target.span),
+                ) {
                     self.suspending_value(branch, expr, assign.value);
                 }
                 walk_expr(self, expr)
@@ -1665,6 +1705,28 @@ fn arm_kind(arm: &php_ast::ast::MatchArm<'_, '_>) -> BranchKind {
         Some(_) => BranchKind::MatchArm,
         None => BranchKind::MatchDefault,
     }
+}
+
+/// 腕 `arm` を決めるソースの範囲: 条件(`,` で並ぶときは全て)か、`default`。
+fn arm_code(arm: &php_ast::ast::MatchArm<'_, '_>) -> (u32, u32) {
+    match arm
+        .conditions
+        .as_ref()
+        .and_then(|c| Some((c.first()?, c.last()?)))
+    {
+        Some((first, last)) => (first.span.start, last.span.end),
+        None => keyword(arm.span.start, "default"),
+    }
+}
+
+/// 構文木の範囲 `span` の、分岐を決めるソースの範囲([`Branch::code`])。
+fn range(span: php_ast::Span) -> (u32, u32) {
+    (span.start, span.end)
+}
+
+/// 位置 `at` から始まる語 `word` の範囲。
+fn keyword(at: u32, word: &str) -> (u32, u32) {
+    (at, at + word.len() as u32)
 }
 
 /// 式 `expr` が変数1つ(括弧で囲んだものを含む)か。php は、`switch` と `match` の値がそうなら、比べるたびにその
