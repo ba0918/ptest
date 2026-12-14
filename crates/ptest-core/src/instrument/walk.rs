@@ -932,18 +932,22 @@ impl Walker<'_> {
             self.covered,
             self.statement_line,
             self.constant,
+            self.arrow,
         );
-        // php は、失敗した assert() の説明に引数のコードを入れるので、そこにある本体には記録を置かない
+        // php は、失敗した assert() の説明に引数のコードを入れるので、そこにある本体には記録を置かない。
+        // アロー関数の中のクロージャやメソッドの本体には記録を置くので、分岐も数える
         self.in_body = in_body && self.in_assert == 0;
         self.covered = None;
         self.statement_line = None;
         self.constant = 0;
+        self.arrow = 0;
         let result = walk(self);
         (
             self.in_body,
             self.covered,
             self.statement_line,
             self.constant,
+            self.arrow,
         ) = outer;
         result
     }
