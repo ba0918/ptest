@@ -57,7 +57,7 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 ptest accept '<mutant の ID>' --reason '前で末尾の - を trim 済みなので、max ちょうどの長さでは rtrim しても同じ文字列になる'
 ```
 
-記録はプロジェクトのルートの `ptest-accepted.toml` に書かれる(バージョン管理に入れるファイル)。関数の中身を変えると記録は「古い」と出て、survived に戻る。
+記録はプロジェクトのルートの `ptest-accepted.toml` に書かれる(バージョン管理に入れるファイル)。関数の中身を変えると、記録は `確認済みの記録 stale`(JSONL では `"state":"stale"` の `record` の行)と出て、その mutant は survived に戻る。
 
 ## PBT のテスト
 
