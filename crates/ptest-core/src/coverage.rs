@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::affected::version::SourceRecord;
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::collect::SyntaxCause;
@@ -37,6 +38,8 @@ pub struct CoveragePlan {
     /// PHP のコードの外に短い開始タグ `<?` があるので、計装しなかったファイル(出力に使う形のパス)。
     /// パスのバイト列の昇順。
     pub short_tag_files: Vec<PathBuf>,
+    /// 読んだ `sources` のファイル(計装しなかったものを含む)の、版に入れる形。パスのバイト列の昇順。
+    pub sources: Vec<SourceRecord>,
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -139,7 +142,18 @@ pub fn plan(
         .filter(|error| !excluded.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
-    let files: Vec<SourceFile> = files.into_iter().filter(|f| !excluded.file(f)).collect();
+    let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
+        files.into_iter().partition(|f| !excluded.file(f));
+    // ルートの `vendor/` の下のファイルは計装しないが、版には入れる(計装しないファイルとして、関数の本体の外の
+    // 変更で比べる)。`ptest mutate` は版を作らない
+    let vendor: Vec<SourceFile> = if mutating {
+        Vec::new()
+    } else {
+        excluded_files
+            .into_iter()
+            .filter(|f| excluded.vendor(f))
+            .collect()
+    };
     let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
     // 読むのは、このスレッドで順に行う。同時に読んでも速くならず、スレッドごとに malloc がアドレス空間を
     // 確保するので、上限(`ulimit -v`)があると、計装のスレッドを作る余地が無くなった
@@ -153,7 +167,7 @@ pub fn plan(
         .map(|content| match content {
             Read::Failed(content) => Step::Failed(content),
             // 開始タグが無ければ、ファイル全体が PHP のコードの外の文字で、実行可能な行が無い
-            Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip,
+            Read::Source(bytes) if !bytes.windows(2).any(|w| w == b"<?") => Step::Skip(bytes),
             Read::Source(bytes) => match space.reserve(line_count(&bytes)) {
                 Ok(keys) => {
                     let first = numbers;
@@ -166,7 +180,7 @@ pub fn plan(
         .collect();
     let outcomes = on_threads(threads, steps.len(), |instrumenter, index| {
         match &steps[index] {
-            Step::Skip => Outcome::Skip,
+            Step::Skip(_) => Outcome::Skip,
             Step::Failed(content) => Outcome::Failed(content.clone()),
             Step::TooManyLines => Outcome::TooManyLines,
             Step::Instrument(bytes, keys, first) if mutating => {
@@ -195,7 +209,36 @@ pub fn plan(
         }
     })
     .map_err(thread_problems)?;
+    let mut sources = Vec::new();
+    for ((file, step), outcome) in files.iter().zip(&steps).zip(&outcomes) {
+        let path = file.path.clone();
+        match (step, outcome) {
+            (Step::Skip(bytes), _) => sources.push(SourceRecord::whole(path, bytes, false)),
+            (Step::Instrument(bytes, ..), Outcome::Instrumented(Ok((result, ..)))) => {
+                sources.push(SourceRecord::shaped(path, bytes, result.shape.clone()));
+            }
+            (Step::Instrument(bytes, ..), Outcome::Instrumented(Err(_))) => {
+                sources.push(SourceRecord::whole(path, bytes, true));
+            }
+            _ => {}
+        }
+    }
     drop(steps);
+    let vendor_contents: Vec<Read> = vendor.iter().map(read).collect();
+    let vendor_records = on_threads(threads, vendor.len(), |_, index| {
+        match &vendor_contents[index] {
+            Read::Source(bytes) => Some(SourceRecord::vendor(
+                vendor[index].path.clone(),
+                bytes,
+                syntax,
+            )),
+            Read::Failed(_) => None,
+        }
+    })
+    .map_err(thread_problems)?;
+    drop(vendor_contents);
+    sources.extend(vendor_records.into_iter().flatten());
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
     let mut targets = Vec::new();
     let mut short_tag_files = Vec::new();
     for (file, outcome) in files.into_iter().zip(outcomes) {
@@ -242,6 +285,7 @@ pub fn plan(
             tests: known_tests(discovery),
             took: started.elapsed(),
             short_tag_files,
+            sources,
         })
     } else {
         Err(problems)
@@ -283,6 +327,8 @@ struct Excluded {
     files: HashSet<PathBuf>,
     /// ルートの `vendor/` と `.ptest/`。書いたままの形と、リンクを解決した形。
     dirs: Vec<PathBuf>,
+    /// ルートの `vendor/`。書いたままの形と、リンクを解決した形。
+    vendor: [PathBuf; 2],
 }
 
 impl Excluded {
@@ -304,7 +350,21 @@ impl Excluded {
             .iter()
             .flat_map(|dir| [resolved.join(dir), real.join(dir)])
             .collect();
-        Excluded { files, dirs }
+        let vendor = [resolved.join("vendor"), real.join("vendor")];
+        Excluded {
+            files,
+            dirs,
+            vendor,
+        }
+    }
+
+    /// ルートの `vendor/` の下にあり、テストファイルでも準備ファイルでもないファイルか。
+    fn vendor(&self, file: &SourceFile) -> bool {
+        !self.files.contains(&file.real)
+            && self
+                .vendor
+                .iter()
+                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
     }
 
     fn dir(&self, path: &Path) -> bool {
@@ -329,8 +389,8 @@ enum Read {
 
 /// 読んだファイル1つを、どう扱うか(キーの範囲を予約した後)。
 enum Step {
-    /// 開始タグが無い。
-    Skip,
+    /// 開始タグが無い。読んだ内容。
+    Skip(Vec<u8>),
     Failed(FileContent),
     /// キーの範囲が足りない。
     TooManyLines,

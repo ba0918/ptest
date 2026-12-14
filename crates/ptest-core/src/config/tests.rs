@@ -28,6 +28,7 @@ fn defaults_apply_without_a_config_file() {
             fail_on_warning: true,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).unwrap(),
+            affected_watch: Vec::new(),
         }
     );
 }

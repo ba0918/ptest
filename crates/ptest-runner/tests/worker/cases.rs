@@ -66,7 +66,7 @@ fn cases_from_reports_the_cases_before_running_each_of_them() {
 
     let replies = session.run(from("same", "provider"));
 
-    let Reply::Cases { labels } = &replies[0] else {
+    let Reply::Cases { labels, .. } = &replies[0] else {
         panic!("{replies:?}");
     };
     assert_eq!(
@@ -225,7 +225,7 @@ fn cases_from_keys_that_are_neither_strings_nor_integers_use_the_position() {
 
     let replies = session.run(from("t", "provider"));
 
-    let Reply::Cases { labels } = &replies[0] else {
+    let Reply::Cases { labels, .. } = &replies[0] else {
         panic!("{replies:?}");
     };
     assert_eq!(
@@ -263,7 +263,7 @@ fn cases_from_continued_runs_only_the_remaining_cases_after_the_same_keys() {
 
     let replies = session.run(again("each", "rows", &["a", "b", "c"], &[2]));
 
-    let Reply::Cases { labels } = &replies[0] else {
+    let Reply::Cases { labels, .. } = &replies[0] else {
         panic!("{replies:?}");
     };
     assert_eq!(labels, &vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);

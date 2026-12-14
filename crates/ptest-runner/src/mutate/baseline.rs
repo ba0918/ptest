@@ -169,8 +169,12 @@ fn record_parent(
                 operators,
             });
         }
-        pool::Event::Skipped { .. } | pool::Event::Notice { .. } | pool::Event::FileDone { .. } => {
-        }
+        pool::Event::Skipped { .. }
+        | pool::Event::Notice { .. }
+        | pool::Event::FileDone { .. }
+        | pool::Event::BootstrapHits { .. }
+        | pool::Event::LoadHits { .. }
+        | pool::Event::CasesHits { .. } => {}
     };
     let served = pool::serve_parent(
         &pool_config,
@@ -266,7 +270,7 @@ fn record_isolated(
         let mut listed = false;
         for (reply, at) in ran.replies.into_iter().zip(&ran.arrivals) {
             match reply {
-                Reply::Cases { labels: found } => {
+                Reply::Cases { labels: found, .. } => {
                     listed = true;
                     provider = at.saturating_sub(previous);
                     previous = *at;

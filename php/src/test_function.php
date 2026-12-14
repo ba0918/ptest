@@ -183,10 +183,12 @@ final class TestFunction
             return true;
         }
         if (isset($cases['failure'])) {
-            $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start);
+            // 計装した実行なら、失敗するまでに #[CasesFrom] の関数で通った行も送る
+            $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start, true);
             return true;
         }
-        $channel->send(['type' => 'cases', 'labels' => $cases['labels']]);
+        // 計装した実行なら、組の一覧を作る間(#[CasesFrom] の関数)に通った行を、送るときに取り出す
+        $channel->send(['type' => 'cases', 'labels' => $cases['labels'], 'hits' => Worker::$coverage ? true : '']);
         $this->labels = $cases['labels'];
         $rows = $cases['rows'];
         unset($cases);
@@ -226,7 +228,7 @@ final class TestFunction
             }
             return true;
         }
-        $channel->send(['type' => 'cases', 'labels' => $labels]);
+        $channel->send(['type' => 'cases', 'labels' => $labels, 'hits' => Worker::$coverage ? true : '']);
         $this->labels = $labels;
         $rows = $cases['rows'];
         unset($cases);
@@ -511,19 +513,23 @@ final class TestFunction
 
     /**
      * テストを実行せずに、組 `$case` の失敗の結果を送る。本体は結果ごとに区切りの対を読むので、
-     * 空の出力の区切りを書いてから送る。
+     * 空の出力の区切りを書いてから送る。`$hits` なら、計装した実行で、前に送った後に通った行を付ける。
      *
      * @param array<string, mixed> $failure
      */
-    private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs): void
+    private function sendUnrun(Channel $channel, ?int $case, array $failure, int $durationNs, bool $hits = false): void
     {
         Output::none();
-        $this->sendResult($channel, $case, [
+        $outcome = [
             'failures' => [$failure],
             'duration_ns' => $durationNs,
             'restart' => false,
             'handler' => null,
-        ]);
+        ];
+        if ($hits && Worker::$coverage) {
+            $outcome['hits'] = true;
+        }
+        $this->sendResult($channel, $case, $outcome);
     }
 
     /**

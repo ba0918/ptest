@@ -2,6 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod coverage;
+pub mod failed;
 mod failure;
 pub mod fuzz;
 pub mod library;

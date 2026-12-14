@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ptest_core::affected::version::Version;
 use ptest_core::check::{RunCases, RunFile, RunTest};
 use ptest_core::config::Config;
 use ptest_core::coverage::CoveragePlan;
@@ -208,6 +209,13 @@ pub struct RunOptions<'a> {
     pub seed_fixed: bool,
     /// テストのディレクトリの全ての PBT のテストの ID。これに無いテストの保存した seed を捨てる。
     pub pbt_tests: &'a [String],
+    /// テストのディレクトリの全てのテスト関数の ID(パスと `--filter` で絞る前)。前回失敗したテストの記録の
+    /// うち、捨てるものを決めるのに使う。
+    pub known_tests: &'a [String],
+    /// 計装した実行で、集計に行カバレッジを出すか(`--affected` では出さない)。
+    pub coverage_summary: bool,
+    /// 計装した実行で、保存するカバレッジに持たせる版。
+    pub version: Option<&'a Version>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -242,6 +250,8 @@ pub(crate) fn execute(
         saving: None,
         save_failed: None,
         pbt_results: Vec::new(),
+        results: Vec::new(),
+        case_labels: Vec::new(),
         bootstrap: options
             .config
             .bootstrap
@@ -311,7 +321,9 @@ pub(crate) fn execute(
                 mutate: false,
             })?;
             if fuzz.is_none() {
-                let saving = Saving::new(options.root, prepared.keys, &plan.tests).map_err(|error| {
+                let empty = Version::default();
+                let version = options.version.unwrap_or(&empty);
+                let saving = Saving::new(options.root, prepared.keys, &plan.tests, version).map_err(|error| {
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
@@ -330,6 +342,7 @@ pub(crate) fn execute(
         // 実行したテストが無くても、テストのディレクトリから無くなったテストの seed は捨てる
         if fuzz.is_none() {
             save_seeds(options, &[])?;
+            save_failed(options, &[], &[])?;
         }
         0
     } else {
@@ -361,6 +374,7 @@ pub(crate) fn execute(
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
             files_done: options.coverage.is_some(),
+            outside_hits: options.coverage.is_some() && fuzz.is_none(),
             watch: options.watch.clone(),
         };
         state
@@ -390,7 +404,16 @@ pub(crate) fn execute(
         let saved = match state.saving.as_mut() {
             Some(saving) => match saving.finish() {
                 Err((test_file, error)) => Err(save_problem(&test_file, &error)),
-                Ok(()) => saving.forget_removed().map_err(|error| {
+                Ok(()) => saving
+                    .forget_removed()
+                    .and_then(|()| {
+                        // 計装されないまま実行されたファイルがあれば、この実行で保存したテストに印を付ける
+                        match reports.as_ref().and_then(Reports::wrapper) {
+                            Some(_) => saving.mark_written(),
+                            None => Ok(()),
+                        }
+                    })
+                    .map_err(|error| {
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
@@ -403,7 +426,11 @@ pub(crate) fn execute(
             None => Ok(()),
         };
         let seeds = if fuzz.is_none() {
-            save_seeds(options, &state.pbt_results)
+            save_seeds(options, &state.pbt_results).and(save_failed(
+                options,
+                &state.results,
+                &state.case_labels,
+            ))
         } else {
             Ok(())
         };
@@ -458,7 +485,11 @@ pub(crate) fn execute(
         },
         workers,
         collections_skipped: state.skipping_told,
-        coverage: state.saving.as_ref().map(Saving::summary),
+        coverage: state
+            .saving
+            .as_ref()
+            .filter(|_| options.coverage_summary)
+            .map(Saving::summary),
     })
 }
 
@@ -491,6 +522,31 @@ fn initial_count(test: &RunTest) -> usize {
         RunCases::Listed { selected, .. } => selected.len(),
         RunCases::None | RunCases::From(_) => 1,
     }
+}
+
+/// 結果が出たテストの、前回失敗したテストの記録を更新する。実行を中止するときも、それまでに結果が出たテストの
+/// 分を反映する。記録は読み直してから、この実行の分だけを変える。`case_labels` は、組が分かった
+/// `#[CasesFrom]` のテストの (テスト関数の ID, 組のキー)。
+fn save_failed(
+    options: &RunOptions<'_>,
+    results: &[(String, bool)],
+    case_labels: &[(String, Vec<String>)],
+) -> Result<(), Problem> {
+    let mut failed = crate::failed::Failed::load(options.root);
+    failed.update(
+        results.iter().map(|(id, failed)| (id.as_str(), *failed)),
+        case_labels,
+        options.known_tests,
+    );
+    failed.save(options.root).map_err(|error| {
+        Problem::new(
+            ProblemKind::Internal,
+            format!(
+                "失敗したテストの記録を保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+            ),
+            Vec::new(),
+        )
+    })
 }
 
 /// 失敗した PBT のテストの seed を保存し、全ての試行が成功したテストと、テストのディレクトリから無くなった
@@ -539,6 +595,10 @@ struct State<'a> {
     save_failed: Option<Problem>,
     /// 結果が出た PBT のテスト: (テストの ID, 使った seed, 失敗したか)。
     pbt_results: Vec<(String, u64, bool)>,
+    /// 結果が出たテスト: (組を含むテストの ID, 失敗したか)。
+    results: Vec<(String, bool)>,
+    /// 組が分かった `#[CasesFrom]` のテスト: (テスト関数の ID, 組のキー)。
+    case_labels: Vec<(String, Vec<String>)>,
 }
 
 /// テストの実行に使うスレッドを OS が作らせなかった(プロセスの数の制限など)ので、実行を中止する問題。
@@ -602,6 +662,7 @@ impl State<'_> {
                 seed: None,
                 property: None,
             };
+            self.results.push((outcome.id.clone(), false));
             self.reporter.test(&outcome);
         }
     }
@@ -639,10 +700,11 @@ impl State<'_> {
             }
             Event::Cases { file, test, labels } => {
                 let labels: Vec<String> = labels.iter().map(|l| bytes_text(l)).collect();
+                let (run_file, run_test) = job_target(job_files, file, test);
                 if let Some(saving) = self.saving.as_mut() {
-                    let (run_file, run_test) = job_target(job_files, file, test);
                     saving.cases(file, &run_file.path, &run_test.id, &labels);
                 }
+                self.case_labels.push((run_test.id.clone(), labels.clone()));
                 // 1件と数えていたテストを、組の数で数え直す
                 self.total = self.total - 1 + labels.len();
                 self.cases_from.entry((file, test)).or_insert(labels);
@@ -696,6 +758,10 @@ impl State<'_> {
                     Status::Skipped => self.skipped += 1,
                     Status::NotRun => {}
                 }
+                self.results.push((
+                    outcome.id.clone(),
+                    matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated),
+                ));
                 self.reporter.test(&outcome);
             }
             Event::Notice {
@@ -715,6 +781,23 @@ impl State<'_> {
                     self.reporter.deprecation(&deprecation);
                 }
             },
+            Event::BootstrapHits { hits } => {
+                if let Some(saving) = self.saving.as_mut() {
+                    saving.bootstrap_hits(&hits);
+                }
+            }
+            Event::LoadHits { file, hits } => {
+                if let Some(saving) = self.saving.as_mut() {
+                    let (run_file, _) = &job_files[file];
+                    saving.load_hits(file, &run_file.path, &hits);
+                }
+            }
+            Event::CasesHits { file, test, hits } => {
+                if let Some(saving) = self.saving.as_mut() {
+                    let (run_file, run_test) = job_target(job_files, file, test);
+                    saving.cases_hits(file, &run_file.path, &run_test.id, &hits);
+                }
+            }
             Event::FileDone { file } => {
                 if let Some(saving) = self.saving.as_mut()
                     && let Err((test_file, error)) = saving.file_done(file)
@@ -959,6 +1042,8 @@ mod tests {
             saving: None,
             save_failed: None,
             pbt_results: Vec::new(),
+            results: Vec::new(),
+            case_labels: Vec::new(),
         };
         let stopped = Stopped {
             worker: 2,

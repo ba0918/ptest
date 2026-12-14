@@ -348,6 +348,7 @@ mod tests {
             tests: Default::default(),
             took: Default::default(),
             short_tag_files: Vec::new(),
+            sources: Vec::new(),
         }
     }
 
@@ -454,6 +455,7 @@ mod tests {
                 tests: Default::default(),
                 took: Default::default(),
                 short_tag_files: Vec::new(),
+                sources: Vec::new(),
             }),
             Ok(1)
         );

@@ -149,6 +149,10 @@ final class Worker
                     // 数(`ptest mutate` の親)
                     self::$channel->send(['type' => 'load_hits', 'sockets' => self::sockets(), 'hits' => true]);
                     break;
+                case 'outside_hits':
+                    // 準備ファイルかテストファイルの読み込みの間に通った行(計装した `ptest run`)
+                    self::$channel->send(['type' => 'load_hits', 'sockets' => null, 'hits' => true]);
+                    break;
                 case 'sockets':
                     self::$channel->send(['type' => 'sockets', 'count' => self::sockets()]);
                     break;

@@ -50,6 +50,9 @@ pub struct PoolConfig {
     pub fail_fast: bool,
     /// テストファイルの全てのテストを終えたことを、`Event::FileDone` で知らせるか。
     pub files_done: bool,
+    /// 計装した実行で、テストの外(準備ファイルとテストファイルの読み込み、`#[CasesFrom]` の関数)で通った行を
+    /// 取り出して、`Event::BootstrapHits`、`Event::LoadHits`、`Event::CasesHits` で渡すか。
+    pub outside_hits: bool,
     /// ワーカーごとに、実行しているテストを書く場所(実行中の表示のため)。`None` なら書かない。
     pub watch: Option<Arc<Watching>>,
 }
@@ -113,6 +116,19 @@ pub enum Event {
     /// ファイル `file` の全てのテストを終え、その結果を全て渡した(`PoolConfig::files_done` のときだけ)。
     /// `--fail-fast` で途中で止まったファイルと、実行の中止で終わらなかったファイルでは渡さない。
     FileDone { file: usize },
+    /// 準備ファイルの読み込み中に通った行の通過記録のキー(`PoolConfig::outside_hits` のときだけ)。
+    /// ワーカーを起動するたびに渡す(作り直したワーカーと `#[Isolated]` のプロセスを含む)。
+    BootstrapHits { hits: Vec<u32> },
+    /// ファイル `file` の読み込み中に通った行の通過記録のキー(`PoolConfig::outside_hits` のときだけ)。
+    /// 読み込むたびに渡す。
+    LoadHits { file: usize, hits: Vec<u32> },
+    /// `#[CasesFrom]` のテスト `test` の関数を呼ぶ間に通った行の通過記録のキー(`PoolConfig::outside_hits`
+    /// のときだけ)。関数を呼ぶたびに渡す。
+    CasesHits {
+        file: usize,
+        test: usize,
+        hits: Vec<u32>,
+    },
 }
 
 /// `run_until` の呼び出し側が、実行を続けるかどうか。
@@ -320,6 +336,7 @@ fn run_until_spawning(
                     timeout: config.timeout,
                     held: RefCell::new(None),
                     files_done: config.files_done,
+                    outside_hits: config.outside_hits,
                     watch: config.watch.clone(),
                     done: RefCell::new(Vec::new()),
                     parent: None,
@@ -423,6 +440,7 @@ pub fn serve_parent(
         timeout: config.timeout,
         held: RefCell::new(None),
         files_done: false,
+        outside_hits: false,
         watch: config.watch.clone(),
         done: RefCell::new(Vec::new()),
         parent: Some(hooks),
@@ -487,6 +505,8 @@ struct Driver<'a> {
     held: RefCell<Option<Held>>,
     /// `PoolConfig::files_done`。
     files_done: bool,
+    /// `PoolConfig::outside_hits`。
+    outside_hits: bool,
     /// `PoolConfig::watch`。
     watch: Option<Arc<Watching>>,
     /// 全てのテストを終えたが、`held` の結果を渡すまで `Event::FileDone` を待たせているファイル。
@@ -843,6 +863,20 @@ impl Driver<'_> {
             .map_err(|error| self.stopped(None, StopReason::Worker(error)))
     }
 
+    /// `outside_hits` なら、読み込みの間に通った行の通過記録を取り出す(返事の後、通過記録は消える)。
+    fn outside_hits(&self, worker: &mut Worker) -> Result<Option<Vec<u32>>, Stopped> {
+        if !self.outside_hits {
+            return Ok(None);
+        }
+        match self.exchange(worker, &Command::OutsideHits)? {
+            Reply::LoadHits { hits, .. } => Ok(Some(hits)),
+            Reply::CoverageUnavailable { message } => {
+                Err(self.stopped(None, StopReason::Coverage(message)))
+            }
+            reply => Err(self.unexpected(None, &reply)),
+        }
+    }
+
     /// `worker` の返事を待つ上限を、`from` から `timeout` の後にする。
     /// 時刻で表せないほど長い上限は、上限なしとする。
     fn limit(&self, worker: &mut Worker, from: Instant) {
@@ -949,11 +983,18 @@ impl Driver<'_> {
         }
         self.limit(&mut worker, Instant::now());
         match self.exchange(&mut worker, &init) {
-            Ok(Reply::Ready) => Ok(Live {
-                worker,
-                loaded: None,
-                _registered: registered,
-            }),
+            Ok(Reply::Ready) => {
+                match self.outside_hits(&mut worker) {
+                    Ok(Some(hits)) => self.event(Event::BootstrapHits { hits }),
+                    Ok(None) => {}
+                    Err(stopped) => return Err(failed(stopped, &mut worker)),
+                }
+                Ok(Live {
+                    worker,
+                    loaded: None,
+                    _registered: registered,
+                })
+            }
             Ok(Reply::CoverageUnavailable { message }) => Err(failed(
                 self.stopped(None, StopReason::Coverage(message)),
                 &mut worker,
@@ -1220,6 +1261,14 @@ impl Driver<'_> {
             match reply {
                 Ok(Reply::Loaded) => {
                     self.release();
+                    match self.outside_hits(&mut current.worker) {
+                        Ok(Some(hits)) => self.event(Event::LoadHits { file, hits }),
+                        Ok(None) => {}
+                        Err(stopped) => {
+                            *live = Some(current);
+                            return Err(stopped);
+                        }
+                    }
                     current.loaded = Some(file);
                     if let Some(parent) = self.parent
                         && let Err(reason) = parent.loaded(file, &mut current.worker)
@@ -1631,8 +1680,11 @@ impl Driver<'_> {
                     progress.counterexample(result);
                     continue;
                 }
-                Reply::Cases { labels } => {
+                Reply::Cases { labels, hits } => {
                     provider = mark.elapsed();
+                    if self.outside_hits {
+                        self.event(Event::CasesHits { file, test, hits });
+                    }
                     let first = progress
                         .cases(&labels)
                         .map_err(|reason| mismatch(progress, reason))?;
@@ -1882,6 +1934,7 @@ mod tests {
             timeout: Duration::from_secs(60),
             fail_fast: false,
             files_done: false,
+            outside_hits: false,
             watch: None,
         }
     }

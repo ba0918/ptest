@@ -155,6 +155,7 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 | `workers` | 整数 | 起動した php ワーカーの数(作り直しと `#[Isolated]` のプロセスは数えない) |
 | `collections_skipped` | 真偽値 | テストの後の[循環参照の回収を省いた](test-run.md#循環参照の回収を省く場合)テストがあれば `true`、無ければ `false` |
 | `coverage` | オブジェクト | `--coverage` のときだけ。[カバレッジ](coverage.md#出力)にある |
+| `affected` | オブジェクト | `--affected` のときだけ。[影響のあるテストの実行](affected.md#出力)にある |
 
 `--verbose` を付けると、deprecation 1件につき `deprecation` の行(`type`、`message`、`file`、`line`、それが出たテストの `id`)も出す。テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で出た deprecation では `id` を省く。同じ内容の deprecation が複数回出たら、出た回数だけ数える。
 

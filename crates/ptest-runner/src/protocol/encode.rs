@@ -59,6 +59,7 @@ impl Command {
             ]),
             Command::Collect => Value::map(vec![("type", Value::str("collect"))]),
             Command::LoadHits => Value::map(vec![("type", Value::str("load_hits"))]),
+            Command::OutsideHits => Value::map(vec![("type", Value::str("outside_hits"))]),
             Command::Sockets => Value::map(vec![("type", Value::str("sockets"))]),
             Command::Fork {
                 token,

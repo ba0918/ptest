@@ -17,6 +17,8 @@ pub struct PhpFacts {
     /// Xdebug の、実際に有効なモード(環境変数 `XDEBUG_MODE` と ini の設定を反映したもの)。Xdebug が
     /// 入っていないか、どのモードも有効でなければ空。
     pub xdebug_modes: Vec<String>,
+    /// 問い合わせた `PHP_VERSION` の文字列(前後の空白を除く)。
+    pub version: String,
 }
 
 /// 解析に使う PHP の構文バージョン。
@@ -66,6 +68,7 @@ pub(crate) fn parse(php: &str, stdout: &[u8]) -> Result<PhpFacts, Problem> {
         Some(Ok(syntax)) => Ok(PhpFacts {
             syntax,
             xdebug_modes,
+            version: version.trim().to_owned(),
         }),
         Some(Err(TooOld)) => Err(unavailable(format!(
             "バージョン {} は 8.5 より古いです",

@@ -1,4 +1,5 @@
 //! エラー、テスト一覧、実行結果の JSONL への変換。
+use crate::affected::Affected;
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Problem, path_text};
 use ptest_runner::property::seed_text;
@@ -253,7 +254,7 @@ pub fn fuzz_line(outcome: &TestOutcome, stats: ptest_runner::fuzz::Stats) -> Str
 }
 
 pub fn fuzz_summary(summary: &Summary, seconds: u64, stats: ptest_runner::fuzz::Stats) -> String {
-    let mut line = serde_json::json!(counts(summary));
+    let mut line = serde_json::json!(counts(summary, None));
     line["duration_secs"] = seconds.into();
     line["trials"] = stats.trials.into();
     line["discarded"] = stats.discarded.into();
@@ -262,7 +263,7 @@ pub fn fuzz_summary(summary: &Summary, seconds: u64, stats: ptest_runner::fuzz::
 }
 
 #[derive(Serialize)]
-struct SummaryLine {
+struct SummaryLine<'a> {
     #[serde(rename = "type")]
     line_type: &'static str,
     total: usize,
@@ -277,6 +278,15 @@ struct SummaryLine {
     collections_skipped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     coverage: Option<CoverageLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    affected: Option<AffectedLine<'a>>,
+}
+
+#[derive(Serialize)]
+struct AffectedLine<'a> {
+    candidates: usize,
+    selected: usize,
+    full_reason: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -288,11 +298,12 @@ struct CoverageLine {
 }
 
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
-pub fn summary_line(summary: &Summary) -> String {
-    serde_json::to_string(&counts(summary)).expect("集計は JSON にできる")
+/// `--affected` のときは、`affected` に選んだ結果を足す。
+pub fn summary_line(summary: &Summary, affected: Option<&Affected>) -> String {
+    serde_json::to_string(&counts(summary, affected)).expect("集計は JSON にできる")
 }
 
-fn counts(summary: &Summary) -> SummaryLine {
+fn counts<'a>(summary: &Summary, affected: Option<&'a Affected>) -> SummaryLine<'a> {
     SummaryLine {
         line_type: "summary",
         total: summary.total,
@@ -310,6 +321,11 @@ fn counts(summary: &Summary) -> SummaryLine {
             lines_covered: coverage.lines_covered,
             // 10 倍の整数から作るので、JSON の数は小数第1位までの短い形になる
             percent: coverage.percent_tenths().map(|t| t as f64 / 10.0),
+        }),
+        affected: affected.map(|affected| AffectedLine {
+            candidates: affected.candidates,
+            selected: affected.selected,
+            full_reason: affected.full_reason.as_deref(),
         }),
     }
 }
