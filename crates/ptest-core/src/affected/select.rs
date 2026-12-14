@@ -63,15 +63,40 @@ pub struct Candidate {
     pub cases_from: bool,
 }
 
+/// `#[CasesFrom]` だけは組をまとめて選ぶ。以前の組なしの記録とは区別する。
+#[derive(PartialEq, Eq, Hash)]
+enum Unit<'a> {
+    Exact(&'a str),
+    From(&'a str),
+}
+
+fn coverage_index(saved: &Saved) -> HashMap<(&Path, Unit<'_>), Vec<&SavedTest>> {
+    let mut index: HashMap<(&Path, Unit<'_>), Vec<&SavedTest>> = HashMap::new();
+    for test in &saved.tests {
+        if !saved.versions.contains_key(&test.version) {
+            continue;
+        }
+        let file = test.test_file.as_path();
+        index
+            .entry((file, Unit::Exact(&test.id)))
+            .or_default()
+            .push(test);
+        if let Some((function, _)) = test.id.split_once('[') {
+            index
+                .entry((file, Unit::From(function)))
+                .or_default()
+                .push(test);
+        }
+    }
+    index
+}
+
 impl Candidate {
-    /// 保存したカバレッジのテストの ID `id` が、この単位のものか。
-    fn owns(&self, id: &str) -> bool {
+    fn unit(&self) -> Unit<'_> {
         match &self.case {
-            Some(case) => case == id,
-            None if self.cases_from => id
-                .strip_prefix(self.function.as_str())
-                .is_some_and(|rest| rest.starts_with('[')),
-            None => id == self.function,
+            Some(id) => Unit::Exact(id),
+            None if self.cases_from => Unit::From(&self.function),
+            None => Unit::Exact(&self.function),
         }
     }
 }
@@ -292,10 +317,11 @@ fn follow_names(old: &Version, current: &Current, found: &mut Diff) {
 fn lost_case(saved: &Saved, candidate: &Candidate, tests: &[&SavedTest]) -> bool {
     let key = (candidate.test_file.clone(), candidate.function.clone());
     saved.labels.get(&key).is_none_or(|labels| {
-        labels.iter().any(|label| {
-            let id = format!("{}[{label}]", candidate.function);
-            !tests.iter().any(|t| t.id == id)
-        })
+        let covered: HashSet<&str> = tests
+            .iter()
+            .filter_map(|test| test.id.split_once('[')?.1.strip_suffix(']'))
+            .collect();
+        labels.iter().any(|label| !covered.contains(label.as_str()))
     })
 }
 
@@ -313,29 +339,18 @@ pub fn select(
         changed_functions: 0,
         changed_files: 0,
     };
-    // 単位ごとの、保存したカバレッジ(版が読めるもの)
-    let mut by_file: HashMap<&Path, Vec<&SavedTest>> = HashMap::new();
-    for test in saved
-        .tests
-        .iter()
-        .filter(|t| saved.versions.contains_key(&t.version))
-    {
-        by_file.entry(&test.test_file).or_default().push(test);
-    }
-    let covered: Vec<Vec<&SavedTest>> = candidates
+    let index = coverage_index(saved);
+    let covered: Vec<&[&SavedTest]> = candidates
         .iter()
         .map(|candidate| {
-            by_file
-                .get(candidate.test_file.as_path())
-                .into_iter()
-                .flatten()
-                .filter(|t| candidate.owns(&t.id))
-                .copied()
-                .collect()
+            index
+                .get(&(candidate.test_file.as_path(), candidate.unit()))
+                .map_or(&[][..], Vec::as_slice)
         })
         .collect();
     let used: BTreeSet<&str> = covered
         .iter()
+        .copied()
         .flatten()
         .map(|t| t.version.as_str())
         .collect();
@@ -373,7 +388,7 @@ pub fn select(
     if let Some(path) = changed_watch {
         return full(format!("見張るファイル {} が変わりました", path_text(path)));
     }
-    if !candidates.is_empty() && covered.iter().all(Vec::is_empty) {
+    if !candidates.is_empty() && used.is_empty() {
         return full("保存したカバレッジがありません".to_owned());
     }
     // 準備ファイルの記録は、テストの版ごとに、その版を取った実行のものを使う
@@ -405,24 +420,32 @@ pub fn select(
             (*name, hit)
         })
         .collect();
-    let mut loads: HashMap<(&Path, &str), bool> = HashMap::new();
     // テストファイルごとの `#[CasesFrom]` の記録(絞り込みで外したテスト関数のものを含む)
     let mut records_of: HashMap<&Path, Vec<&Record>> = HashMap::new();
     for ((test_file, _), record) in &saved.provided {
         records_of.entry(test_file).or_default().push(record);
     }
-    let mut provided: HashMap<(&Path, &str), bool> = HashMap::new();
+    let failed_cases: HashSet<&str> = always
+        .failed
+        .iter()
+        .filter_map(|id| id.split_once('[').map(|(function, _)| function))
+        .collect();
+    let mut checked_files = HashSet::new();
     let mut selected = vec![false; candidates.len()];
-    let mut by_bootstrap = vec![false; candidates.len()];
+    let mut by_bootstrap = false;
     // テストファイルの読み込みの分か `#[CasesFrom]` の分が当たった、テストファイル(そのテストを全て選ぶ)
     let mut outside_files: HashSet<&Path> = HashSet::new();
     for (index, candidate) in candidates.iter().enumerate() {
-        let tests = &covered[index];
+        let tests = covered[index];
         if tests.is_empty()
             || tests.iter().any(|t| t.marked)
             || always.seeded.contains(&candidate.function)
             || always.failed.contains(&candidate.function)
-            || always.failed.iter().any(|id| candidate.owns(id))
+            || candidate
+                .case
+                .as_ref()
+                .is_some_and(|id| always.failed.contains(id))
+            || candidate.cases_from && failed_cases.contains(candidate.function.as_str())
             || candidate.cases_from && lost_case(saved, candidate, tests)
         {
             selected[index] = true;
@@ -432,26 +455,23 @@ pub fn select(
             let name = test.version.as_str();
             let version = &saved.versions[name];
             let diff = &diffs[name];
-            let load = *loads.entry((file, name)).or_insert_with(|| {
-                saved
+            if checked_files.insert((file, name)) {
+                let load = saved
                     .loads
                     .get(&(candidate.test_file.clone(), test.version.clone()))
-                    .is_some_and(|hits| record_hits(diff, version, hits))
-            });
-            let cases = *provided.entry((file, name)).or_insert_with(|| {
-                records_of.get(file).into_iter().flatten().any(|record| {
-                    saved
-                        .versions
-                        .get(&record.version)
-                        .is_some_and(|at| record_hits(diff, at, &record.hits))
-                })
-            });
-            if booted[name] {
-                by_bootstrap[index] = true;
+                    .is_some_and(|hits| record_hits(diff, version, hits));
+                if load
+                    || records_of.get(file).into_iter().flatten().any(|record| {
+                        saved
+                            .versions
+                            .get(&record.version)
+                            .is_some_and(|at| record_hits(diff, at, &record.hits))
+                    })
+                {
+                    outside_files.insert(file);
+                }
             }
-            if load || cases {
-                outside_files.insert(file);
-            }
+            by_bootstrap |= booted[name];
             if diff.changed_tests.contains(&candidate.test_file)
                 || diff.test_files.contains(&candidate.test_file)
                 || record_hits(diff, version, &test.hits)
@@ -466,7 +486,7 @@ pub fn select(
             selected[index] = true;
         }
     }
-    if by_bootstrap.iter().any(|b| *b) && selected.iter().all(|s| *s) {
+    if by_bootstrap && selected.iter().all(|s| *s) {
         return full("準備ファイルの読み込み中に通った関数が変わりました".to_owned());
     }
     let functions: HashSet<(&PathBuf, &String)> = diffs

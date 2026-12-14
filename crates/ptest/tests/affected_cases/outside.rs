@@ -58,18 +58,15 @@ fn a_function_passed_by_a_cases_from_provider_selects_the_tests_of_that_file() {
         "return [[1], [2], [3]];",
     );
 
-    let run = project.affected();
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.affected()["full_reason"], Value::Null, "{}", run.stdout);
-    let ran = run.ran();
-    assert!(ran.contains("T\\A\\also"), "{}", run.stdout);
-    assert!(
-        ran.iter().any(|id| id.starts_with("T\\A\\doubles[")),
-        "{}",
-        run.stdout
+    project.affected().assert_selection(
+        2,
+        &[
+            "T\\A\\also",
+            "T\\A\\doubles[0]",
+            "T\\A\\doubles[1]",
+            "T\\A\\doubles[2]",
+        ],
     );
-    assert!(!ran.contains("T\\B\\plain"), "{}", run.stdout);
-    assert_eq!(run.affected()["selected"], 2, "{}", run.stdout);
 }
 
 #[test]
