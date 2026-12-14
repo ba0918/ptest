@@ -506,7 +506,8 @@ impl Walker<'_> {
         match &stmt.kind {
             // `yield` を含む条件は、状態を条件の前で始め、真の側は本体の初めで、偽の側は次の `elseif` の条件の前、
             // `else` の本体の初め、それも無ければ文の後ろで記録する(真の側の記録が状態を消すので、本体から
-            // 続けて文の後ろに来ても、偽の側は記録されない)
+            // 続けて文の後ろに来ても、偽の側は記録されない。`elseif` の状態は、前の本体からは消されないので、文の前で
+            // 消す)
             StmtKind::If(branches) => {
                 let branch = self.branch(BranchKind::If, branches.condition.span.start);
                 let mut pending =
@@ -525,6 +526,10 @@ impl Walker<'_> {
                         );
                     }
                     pending = self.condition(branch, &elseif.condition, None);
+                    if let Some(probe) = pending {
+                        // 前の本体から文の後ろに来ても、この条件の前の評価で残った状態で偽の側を記録しない
+                        self.probe_text(stmt.span.start, ProbeText::Forget, probe, probe);
+                    }
                     self.visit_expr(&elseif.condition)?;
                     self.body_with_head(&elseif.body, pending.map(decided(true)))?;
                 }
