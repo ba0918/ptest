@@ -165,18 +165,6 @@ pub fn words(bytes: &[u8], bodies: &[(u32, u32)]) -> Words {
     found
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_bodies_do_not_expose_the_rest_of_the_outer_body() {
-        let found = words(b"A B C D E", &[(4, 5), (2, 8)]);
-        assert_eq!(found.outside, HashSet::from([b"a".to_vec(), b"e".to_vec()]));
-        assert!(found.all.contains(b"d".as_slice()));
-    }
-}
-
 /// 出力に使う形のパス `path` を、保存する形(ルートからの相対パス)にする。ルートの外の絶対パスは、`root`
 /// からの字句の上の相対パス(`../` で始まる)にする。
 pub fn stored_path(root: &Path, path: &Path) -> PathBuf {
@@ -395,5 +383,17 @@ fn all_files(dir: &Path, found: &mut Vec<PathBuf>) {
         } else {
             found.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_bodies_do_not_expose_the_rest_of_the_outer_body() {
+        let found = words(b"A B C D E", &[(4, 5), (2, 8)]);
+        assert_eq!(found.outside, HashSet::from([b"a".to_vec(), b"e".to_vec()]));
+        assert!(found.all.contains(b"d".as_slice()));
     }
 }
