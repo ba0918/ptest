@@ -38,7 +38,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
-        Some(ptest_core::coverage::Instrumentation::Lines),
+        Some((ptest_core::coverage::Instrumentation::Lines, "ptest fuzz")),
     )?;
     let mut total = 0;
     let mut active = 0;

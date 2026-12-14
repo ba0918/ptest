@@ -115,12 +115,18 @@ pub(crate) fn run_seed(seed: SeedOption) -> u64 {
 
 fn run_tests(args: &RunArgs) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
-    let plan = ptest_core::plan_run(
+    let operation = if args.affected {
+        "ptest run --affected"
+    } else {
+        "ptest run --coverage"
+    };
+    let plan = ptest_core::plan_run_with(
         &root,
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
-        args.coverage || args.affected,
+        (args.coverage || args.affected)
+            .then_some((ptest_core::coverage::Instrumentation::Branches, operation)),
     )?;
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);

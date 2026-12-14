@@ -125,9 +125,15 @@ pub(crate) fn inspect(
 }
 
 /// 設定の `php` を `root` で起動して、拡張を使えるかを確かめる。使えなければ、当たった条件ごとの問題を返す。
-/// `file` は設定の `extension`(プロジェクトのルートからの相対パスか、絶対パス)。
-pub fn check(php: &str, root: &Path, file: Option<&Path>) -> Result<ExtensionUse, Vec<Problem>> {
-    check_with(php, root, file, None)
+/// `file` は設定の `extension`(プロジェクトのルートからの相対パスか、絶対パス)。`operation` は、拡張が入って
+/// いないときのエラーに書く、拡張の要る操作の名前(`ptest mutate` など)。
+pub fn check(
+    php: &str,
+    root: &Path,
+    file: Option<&Path>,
+    operation: &str,
+) -> Result<ExtensionUse, Vec<Problem>> {
+    check_with(php, root, file, None, operation)
 }
 
 pub(crate) fn check_with(
@@ -135,6 +141,7 @@ pub(crate) fn check_with(
     root: &Path,
     file: Option<&Path>,
     first: Option<Answer>,
+    operation: &str,
 ) -> Result<ExtensionUse, Vec<Problem>> {
     let first = match first {
         Some(answer) => answer,
@@ -171,9 +178,10 @@ pub(crate) fn check_with(
             "ptest.toml の extension のファイル {} を、設定の php が ptest の拡張として読み込めません。この ptest と同じリポジトリの ext/ を、設定の php でビルドしたものか確認してください。",
             file.display()
         ))),
+        // 拡張のディレクトリのパスとビルドのコマンドは書かない。入れ方は、拡張をプロジェクトの中に置いて設定に
+        // 書く形だけである
         _ if !found.loaded => problems.push(problem(format!(
-            "設定の php に ptest の拡張が入っていません。--coverage には ptest の拡張が要ります。ptest のリポジトリの ext/ をビルドして(phpize、./configure、make)、できた ptest.so を php の拡張のディレクトリ({})に置くか、php の設定で読み込むか(extension=<ptest.so のパス>)、ptest.toml の extension にそのパスを書いてください。",
-            found.extension_dir
+            "{operation} には ptest の拡張が要りますが、設定の php に入っていません。ptest.toml の extension に ptest.so のパスを書いてください。ビルドの手順はスキル ptest-install にあります。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。"
         ))),
         Some(required) if found.version == required => {}
         required => problems.push(problem(format!(
@@ -326,7 +334,7 @@ mod tests {
     fn problems(plain: &[&str], loading: &[&str]) -> Vec<Problem> {
         let dir = tempfile::tempdir().unwrap();
         let php = fake_php(dir.path(), plain, loading);
-        check(&php, dir.path(), None).unwrap_err()
+        check(&php, dir.path(), None, "ptest run --coverage").unwrap_err()
     }
 
     const NOT_LOADED: [&str; 6] = ["0", "", "0", "cli", "0", "/usr/lib/php/ext"];
@@ -348,7 +356,7 @@ mod tests {
         let php = fake_php(dir.path(), &loaded, &loaded);
 
         assert_eq!(
-            check(&php, dir.path(), None),
+            check(&php, dir.path(), None, "ptest run --coverage"),
             Ok(ExtensionUse { load: None })
         );
     }
@@ -363,7 +371,7 @@ mod tests {
         );
 
         assert_eq!(
-            check(&php, dir.path(), None),
+            check(&php, dir.path(), None, "ptest run --coverage"),
             Ok(ExtensionUse {
                 load: Some(OsString::from("ptest"))
             })
@@ -377,9 +385,11 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].kind, ProblemKind::Extension);
         let message = &problems[0].message;
-        assert!(message.contains("ext/"), "{message}");
-        assert!(message.contains("/usr/lib/php/ext"), "{message}");
-        assert!(message.contains("extension="), "{message}");
+        assert!(message.contains("ptest run --coverage"), "{message}");
+        assert!(message.contains("extension"), "{message}");
+        assert!(message.contains("ptest-install"), "{message}");
+        // php の拡張のディレクトリは書かない
+        assert!(!message.contains("/usr/lib/php/ext"), "{message}");
     }
 
     #[test]
@@ -439,7 +449,13 @@ mod tests {
     fn php_that_does_not_answer_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
 
-        let problems = check(&fixture("failing"), dir.path(), None).unwrap_err();
+        let problems = check(
+            &fixture("failing"),
+            dir.path(),
+            None,
+            "ptest run --coverage",
+        )
+        .unwrap_err();
 
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert_eq!(problems[0].kind, ProblemKind::Extension);

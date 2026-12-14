@@ -59,15 +59,43 @@ fn php_without_the_extension_stops_coverage_before_the_run_and_tells_how_to_inst
     let covered = project.coverage();
     let plain = project.plain();
 
-    assert_extension_error(&covered, "ext/");
-    assert!(
-        covered.lines[0]["message"]
-            .as_str()
-            .expect("文字列")
-            .contains("extension=")
-    );
+    assert_extension_error(&covered, "ptest-install");
+    let message = covered.lines[0]["message"].as_str().expect("文字列");
+    assert!(message.contains("extension"), "{message}");
     assert!(!project.root().join(".ptest/instrumented").exists());
     plain.assert_passed(1);
+}
+
+#[test]
+fn error_without_the_extension_names_the_operation_but_not_the_extension_directory() {
+    let project = Project::new()
+        .file("src/twice.php", TWICE)
+        .tests("A", USES_TWICE);
+    let directory = "/opt/php-extensions-of-this-php";
+    answer_probe(&project, ["0", "", "0", "cli", "0", directory]);
+
+    for (args, operation) in [
+        (&["run", "--coverage"][..], "ptest run --coverage"),
+        (&["run", "--affected"][..], "ptest run --affected"),
+        (&["mutate"][..], "ptest mutate"),
+        (&["fuzz", "--duration", "1s"][..], "ptest fuzz"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+        command.args(args).args(["--format", "jsonl"]);
+
+        let run = project.run_command(command, &[]);
+
+        assert_extension_error(&run, operation);
+        let message = run.lines[0]["message"].as_str().expect("文字列");
+        assert!(!message.contains(directory), "{message}");
+        for part in ["extension", "ptest-install", "ptest list", "ptest coverage"] {
+            assert!(message.contains(part), "{operation}: {part}: {message}");
+        }
+        assert!(
+            !message.contains("--coverage には") || operation == "ptest run --coverage",
+            "{message}"
+        );
+    }
 }
 
 #[test]
