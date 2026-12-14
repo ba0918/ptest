@@ -24,7 +24,7 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 | 1 | 失敗したテストがある |
 | 2 | 実行前のエラー(設定の誤り、構文エラー、名前の重複、属性の誤り、拡張が使えない、など)で、テストを1件も実行していない。または、実行を中止した |
 
-終了コード 2 のときは、テストの結果ではなく、標準エラー出力のエラー(`エラー[種類]: ...`)と、示された場所を読む。
+終了コード 2 のときは、テストの結果ではなく、エラーと、示された場所を読む。エラーは、text 形式では標準エラー出力の `エラー[種類]: ...`、JSONL 形式では標準出力の `error` の行である。
 
 ## text 形式の出力
 
@@ -66,7 +66,7 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 
 - 失敗したテスト1件につき `{"type":"test", ...}` の行を1つ出す。成功とスキップの行は `--verbose` のときだけ出す。
 - 最後に `{"type":"summary", "total":..., "passed":..., "failed":..., "skipped":..., "not_run":..., ...}` の行を1つ出す。
-- 実行前のエラーでは、`{"type":"error","kind":...,"message":...,"locations":[...]}` を出し、`summary` は出さない。
+- 実行前のエラーでは、`{"type":"error","kind":...,"message":...,"locations":[...]}` を出し、`summary` は出さない。実行を中止したときも、それまでの `test` の行に続けて `error` の行を出し、`summary` は出さない。
 - `test` の行の `failures` は、起きた順の失敗の内容である。`kind` が失敗の種別、`message` が説明、`file` と `line` が場所である。`assert_eq` の失敗で、両方が配列かオブジェクト、または両方が改行を含む文字列のときは、違う所が `differences`(`path` は `['x']['z']` のような PHP の書き方)に入る。それ以外の `assert_eq` の失敗と、`assert_ne`、`assert_same` の失敗では、`expected` と `actual` に入る。
 
 失敗の種別(`kind`)。text 形式では、失敗の説明の先頭に `no_assertion:`、`exception:`、`warning:` のように出る(検証の失敗では、`assert_eq:` のように検証の関数の名前が出る)。
