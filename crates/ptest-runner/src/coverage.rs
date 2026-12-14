@@ -279,6 +279,8 @@ struct KeyedFile {
     branches: u64,
     /// 表の全てのファイルの側を通した番号での、このファイルの側の番号の始まり。
     side_base: u64,
+    /// `declare(ticks=...)` か `__halt_compiler()` があるので、計装の対象から外したファイルか。
+    excluded: bool,
 }
 
 impl KeyedFile {
@@ -320,6 +322,7 @@ impl KeyMap {
                 probes: t.probes.clone(),
                 branches: t.branches.len() as u64,
                 side_base: 0,
+                excluded: t.excluded,
             })
             .collect();
         files.sort_by_key(|file| file.base);
@@ -404,6 +407,12 @@ impl KeyMap {
     /// 表の位置 `index` のファイルの、出力に使う形のパス。
     pub fn path(&self, index: usize) -> &Path {
         &self.files[index].path
+    }
+
+    /// 表の位置 `index` のファイルが、計装の対象から外したファイル(`declare(ticks=...)` か
+    /// `__halt_compiler()` がある)か。
+    pub fn excluded(&self, index: usize) -> bool {
+        self.files[index].excluded
     }
 }
 

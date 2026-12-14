@@ -420,7 +420,10 @@ impl<'a> Saving<'a> {
     /// 集計に出す行と分岐のカバレッジと、通っていない所が残るファイルの分。
     pub fn summary(&self) -> CoverageSummary {
         let per_file = self.keys.per_file(&self.covered, &self.sides);
-        let all_files = per_file.len();
+        // 計装の対象から外したファイルは、穴の無いファイルに数えない
+        let all_files = (0..per_file.len())
+            .filter(|&index| !self.keys.excluded(index))
+            .count();
         let mut files: Vec<FileCoverage> = per_file
             .into_iter()
             .enumerate()

@@ -256,3 +256,37 @@ fn file_line_counts_only_this_run() {
     assert_eq!(lines[0]["lines_covered"], 2, "{}", run.stdout);
     assert_eq!(lines[0]["branches_covered"], 1, "{}", run.stdout);
 }
+
+#[test]
+fn files_left_out_of_the_instrumentation_are_not_counted_as_files_without_holes() {
+    let project = Project::new()
+        .file(
+            "src/full.php",
+            "<?php\nfunction full(): int\n{\n    return 1;\n}\n",
+        )
+        .file(
+            "src/ticks.php",
+            "<?php\ndeclare(ticks=1);\nfunction ticked(): int\n{\n    return 1;\n}\n",
+        )
+        .file(
+            "src/halt.php",
+            "<?php\nfunction halted(): int\n{\n    return 1;\n}\n__halt_compiler();data",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/full.php';\n\
+             #[Test] function calls(): void { assert_eq(1, \\full()); }\n",
+        );
+
+    let stdout = coverage_text(&project);
+
+    let lines: Vec<&str> = stdout.lines().collect();
+    let counts = lines
+        .iter()
+        .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(lines.len() > counts + 1, "{stdout}");
+    // 穴の無いファイルは src/full.php の 1 個
+    assert!(lines[counts + 1].contains('1'), "{stdout}");
+    assert!(!lines[counts + 1].contains('3'), "{stdout}");
+}
