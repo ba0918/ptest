@@ -12,3 +12,5 @@
 .ptest/
 # 作業用の worktree
 /.agents/worktrees/
+/.agents/tmp/
+/.agents/HANDOFF.md
