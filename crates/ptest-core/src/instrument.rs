@@ -427,6 +427,8 @@ pub struct Analyzed {
     probes: Vec<Vec<u32>>,
     shape: crate::affected::shape::Shape,
     excluded: bool,
+    /// `case` に足すラベルの名前の初め([`label_prefix`])。
+    label: String,
 }
 
 impl Analyzed {
@@ -450,7 +452,7 @@ impl Analyzed {
         }
         let mut insertions = self.insertions;
         Ok(Instrumented {
-            source: apply(source, &mut insertions, keys),
+            source: apply(source, &mut insertions, keys, &self.label),
             lines: self.recorded,
             branches: self.branches,
             probes: self.probes,
@@ -491,6 +493,7 @@ fn analyze_walking(
         probes,
         shape,
         excluded,
+        label: label_prefix(source),
     };
     Ok((analyzed, found))
 }
@@ -661,12 +664,25 @@ pub fn switch_call(number: u64) -> String {
 /// 静的プロパティ。
 pub const EPOCH_PROPERTY: &str = "t";
 
-/// 分岐の記録の文。改行を含まない。
-fn probe_text(text: ProbeText, key: u32, state: u32) -> String {
+/// `case` に足すラベルの名前の初め。ソースのどこにも(大文字と小文字を区別せずに)現れない文字列にするので、
+/// それに記録のキーを続けた名前は、利用者のラベルと重ならない。
+fn label_prefix(source: &[u8]) -> String {
+    let mut prefix = String::from("ptest_branch_");
+    while source
+        .windows(prefix.len())
+        .any(|window| window.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
+        prefix.insert(prefix.len() - 1, '0');
+    }
+    prefix
+}
+
+/// 分岐の記録の文。改行を含まない。`label` は `case` に足すラベルの名前の初め。
+fn probe_text(text: ProbeText, key: u32, state: u32, label: &str) -> String {
     let class = RECORD_CLASS;
     match text {
-        ProbeText::CaseHead => format!("\\{class}::h({state},{key},true);ptest_branch_{key}:"),
-        ProbeText::Goto => format!("goto ptest_branch_{key};"),
+        ProbeText::CaseHead => format!("\\{class}::h({state},{key},true);{label}{key}:"),
+        ProbeText::Goto => format!("goto {label}{key};"),
         ProbeText::Default => format!("default:\\{class}::h({state},{key},true);break;"),
         ProbeText::Begin => format!("\\{class}::fb({state},\\{class}::${EPOCH_PROPERTY});"),
         ProbeText::Entered => format!("\\{class}::fe({state},{key});"),
@@ -739,8 +755,14 @@ fn wrap_close(kind: WrapKind, key: u32) -> Cow<'static, str> {
 }
 
 /// `insertions` を位置の順(同じ位置なら足した順)に `source` に埋め込む。
-/// 記録のキーは `keys` から取る(行と分岐の記録が範囲の中にあることは、呼び出し側が確かめてある)。
-fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) -> Vec<u8> {
+/// 記録のキーは `keys` から取る(行と分岐の記録が範囲の中にあることは、呼び出し側が確かめてある)。`label` は
+/// `case` に足すラベルの名前の初め。
+fn apply(
+    source: &[u8],
+    insertions: &mut [(u32, Insertion)],
+    keys: &FileKeys,
+    label: &str,
+) -> Vec<u8> {
     insertions.sort_by_key(|&(offset, insertion)| (offset, insertion.order()));
     let mut out = Vec::with_capacity(source.len() + insertions.len() * 48);
     let mut copied = 0;
@@ -757,7 +779,7 @@ fn apply(source: &[u8], insertions: &mut [(u32, Insertion)], keys: &FileKeys) ->
             Insertion::SwitchOpen { number, .. } => Cow::Owned(switch_call(number)),
             Insertion::SwitchClose { .. } => Cow::Borrowed(")"),
             Insertion::Probe { text, probe, state } => {
-                Cow::Owned(probe_text(text, probe_key(probe), probe_key(state)))
+                Cow::Owned(probe_text(text, probe_key(probe), probe_key(state), label))
             }
             Insertion::WrapOpen {
                 kind, probe, state, ..

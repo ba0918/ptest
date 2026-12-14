@@ -276,6 +276,23 @@ fn case_right_after_a_body_ending_in_a_nested_statement_falls_through_unchanged(
 }
 
 #[test]
+fn switch_in_a_function_with_labels_named_like_the_added_ones_runs_the_same_with_and_without_coverage()
+ {
+    // 計装が case に足すラベルと同じ形の名前のラベルを、記録のキーになりうる番号の分だけ置く
+    let labels: String = (1..=200).map(|n| format!("ptest_branch_{n}: ")).collect();
+    let source = format!(
+        "<?php\nfunction labeled($x) {{ switch ($x) {{ case 1: return 1; case 2: return 2; }} {labels}return 0; }}\n"
+    );
+    let project = Project::new().file("src/labels.php", &source).tests(
+        "A",
+        "require_once __DIR__ . '/../src/labels.php';\n\
+         #[Test] function shows(): void { assert_eq([], [\\labeled(1), \\labeled(2), \\labeled(3)]); }\n",
+    );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn nan_condition_warns_once_with_and_without_coverage() {
     let project = Project::new()
         .file(
