@@ -65,22 +65,28 @@ fn text_shows_the_file_line_just_before_the_coverage_line() {
 
     assert_eq!(code, Some(0), "{stdout}");
     let lines: Vec<&str> = stdout.lines().collect();
-    let counts = lines
+    let first = lines
         .iter()
-        .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+        .position(|l| l.contains("src/a_hole.php"))
         .unwrap_or_else(|| panic!("{stdout}"));
-    assert!(lines.len() > counts + 3, "{stdout}");
+    assert!(lines.len() > first + 2, "{stdout}");
+    // ファイルの行とカバレッジの行は、--coverage を付けない実行の件数の行の後ろに入る
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    plain.arg("run");
+    let (_, plain, _) = project.execute(plain, &[]);
+    let plain: Vec<&str> = plain.lines().collect();
+    assert_eq!(lines[first + 3..], plain[first..], "{stdout}");
     for (line, parts) in [
         (
-            lines[counts + 1],
+            lines[first],
             &["src/a_hole.php", "66.7", "2/3", "50.0", "1/2"][..],
         ),
         (
-            lines[counts + 2],
+            lines[first + 1],
             &["src/b_hole.php", "66.7", "2/3", "50.0", "1/2"][..],
         ),
         // カバレッジの割合の行(行 5/7、分岐 2/4)
-        (lines[counts + 3], &["71.4", "5/7", "50.0", "2/4"][..]),
+        (lines[first + 2], &["71.4", "5/7", "50.0", "2/4"][..]),
     ] {
         for part in parts {
             assert!(line.contains(part), "{part}: {stdout}");

@@ -219,7 +219,10 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
 
     // (プロジェクト、--coverage で件数の行の後に増える行(穴のあるファイルの行とカバレッジの行)が含むもの)
     let cases: [(&Project, &[&[&str]]); 2] = [
-        (&counted, &[&["src/three.php", "33.3"], &["33.3"]]),
+        (
+            &counted,
+            &[&["src/three.php", "33.3", "1/3"], &["33.3", "1/3"]],
+        ),
         (&nothing, &[&[]]),
     ];
     for (project, added) in cases {
