@@ -339,6 +339,62 @@ fn nan_sent_into_a_condition_split_over_lines_warns_on_the_same_line_with_and_wi
 }
 
 #[test]
+fn generators_suspended_in_a_decision_whose_condition_yields_hold_no_more_memory_with_coverage() {
+    // 表の構文ごとに、判定の条件(catch は try の中)の yield で止める。記録の呼び出しを途中のまま抱えて止まると、
+    // php はその呼び出しのフレームを generator に移すので、止める前後でメモリの使用量が増える
+    let project = Project::new()
+        .file(
+            "src/held.php",
+            "<?php\n\
+             function g_if() { if (yield) { return 1; } return 0; }\n\
+             function g_elseif() { if (false) { return 2; } elseif (yield) { return 1; } return 0; }\n\
+             function g_while() { while (yield) { return 1; } return 0; }\n\
+             function g_for() { for (; yield;) { return 1; } return 0; }\n\
+             function g_do() { do { $x = 1; } while (yield); return 0; }\n\
+             function g_foreach() { foreach ((yield) ?? [] as $x) { return 1; } return 0; }\n\
+             function g_case() { switch (1) { case yield: return 1; default: return 0; } }\n\
+             function g_switch() { switch (yield) { case 1: return 1; default: return 0; } }\n\
+             function g_arm() { return match (1) { yield => 1, default => 0 }; }\n\
+             function g_match() { return match (yield) { 1 => 1, default => 0 }; }\n\
+             function g_catch() { try { $x = yield; } catch (\\Exception $e) { return 1; } return 0; }\n\
+             function g_ternary() { return (yield) ? 1 : 0; }\n\
+             function g_short() { return (yield) ?: 0; }\n\
+             function g_coalesce() { return (yield) ?? 0; }\n\
+             function g_assign() { $a = []; $a[yield] ??= 1; return $a; }\n\
+             function g_and() { return (yield) && true; }\n\
+             function g_or() { return (yield) || false; }\n\
+             function g_and_word() { return (yield) and true; }\n\
+             function g_or_word() { return (yield) or false; }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/held.php';\n\
+             function grown(\\Generator $g): int {\n\
+                 $before = memory_get_usage();\n\
+                 $g->current();\n\
+                 return memory_get_usage() - $before;\n\
+             }\n\
+             #[Test] function holds(): void {\n\
+                 $names = ['g_if', 'g_elseif', 'g_while', 'g_for', 'g_do', 'g_foreach', 'g_case', 'g_switch', 'g_arm',\n\
+                     'g_match', 'g_catch', 'g_ternary', 'g_short', 'g_coalesce', 'g_assign', 'g_and', 'g_or',\n\
+                     'g_and_word', 'g_or_word'];\n\
+                 $held = [];\n\
+                 $grown = [];\n\
+                 foreach ($names as $name) {\n\
+                     $g = $name();\n\
+                     $grown[$name] = grown($g);\n\
+                     $held[] = $g;\n\
+                 }\n\
+                 assert_eq(array_fill_keys($names, 0), $grown);\n\
+             }\n",
+        );
+
+    let run = project.coverage();
+
+    run.assert_passed(1);
+}
+
+#[test]
 fn defined_variables_are_the_same_with_and_without_coverage() {
     let project = Project::new()
         .file(
