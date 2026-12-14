@@ -264,6 +264,19 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 
 出力の形は[出力](output.md#ptest-list-の出力)にある。
 
+## ptest --help
+
+`ptest --help` は、サブコマンドの書式に続けて、テストの書き方の一覧を出す。属性と検証の関数の名前に、一言の説明を付けたもので、全ての引数はプロジェクトの `.ptest/lib/<版>/src/` の `functions.php` と `attributes.php` にあることを添える。エージェントは最初に `--help` を読むが、`.ptest/lib/` は読まずに、例外の検証を try/catch で書いたためである。文面と並びは定めない。
+
+```text
+テストの書き方(全部の引数は .ptest/lib/<版>/src/ の functions.php と attributes.php):
+  #[Test]                       テストにする関数に付ける
+  #[Throws(クラス::class)]      テストがその例外で終わることを確かめる
+  assert_eq(期待, 実際)         等しい(配列のキーの順とオブジェクトの同一性は見ない)
+  assert_throws(クラス::class, fn)  例外が投げられる。投げられた例外を返す
+  ...
+```
+
 ## 作らないもの
 
 - 通過記録を使った探索は [`ptest fuzz`](fuzz.md) で行う

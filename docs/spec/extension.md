@@ -51,6 +51,15 @@ ptest が php ワーカーに読み込ませる、C で書いた PHP の拡張�
 | php がスレッド対応版(ZTS)である | この仕様の範囲では対応しない |
 | php が、CLI 以外の実行方法で動いている | CLI 以外では、CLI 用の設定に関わらず OPcache が働く。1つ上の行の条件を調べても、OPcache を避けられない |
 
+- 拡張が入っていないときのエラーには、実行した操作(`ptest mutate`、`ptest run --coverage` など)に拡張が要ること、[設定](config.md#設定の項目)の `extension` に拡張のファイルのパスを書くこと、ビルドの手順は[入れるスキル](install.md#入れるスキル) `ptest-install` にあること、拡張の要らない操作(`--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage`)を書く。php の拡張のディレクトリのパスとビルドのコマンドは書かない。[入れ方](install.md)は、拡張をプロジェクトの中に置いて設定に書く形だけだからである。
+
+```text
+$ ptest mutate
+エラー[extension]: ptest mutate には ptest の拡張が要りますが、設定の php に入っていません。ptest.toml の extension に ptest.so のパスを書いてください。ビルドの手順はスキル ptest-install にあります。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。
+```
+
+文面は定めない。
+
 - 本体は、これらに当たっても、利用者の php の設定を変えて動かすことはしない(OPcache を無効にして起動する、など)。`--coverage` の有無で php の構成を変えないためである。
 - `--coverage` も `--affected` も付けない `ptest run` と、`ptest list` では、これらを確認しない。
 - 設定の `php` に `php-cgi` を指定した場合は、この確認より前に、`--coverage` の有無に関わらず「php が使えない」の[実行前のエラー](test-run.md#実行前のエラー)になる(本体のバージョンの問い合わせに答えられないため)。
