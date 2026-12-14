@@ -602,11 +602,16 @@ pub(crate) enum Insertion {
 impl Insertion {
     /// 同じ位置に埋め込むものの順番。包む式の終わりは、文の埋め込みより前で、内側のものから(長さが同じなら
     /// 後から包んだものから)。包む式の始まりは、文の埋め込みより後ろで、外側のものから(長さが同じなら先に
-    /// 包んだものから)。文の埋め込みどうしは、足した順。
+    /// 包んだものから)。文の埋め込みどうしは、足した順。ただし `case` の前の `goto` は、その位置で終わる前の
+    /// `case` の本体の文(足した `}` や `finally`)を全て閉じた後ろ、包む式の始まりより前に置く。
     fn order(&self) -> (u8, u32, u32) {
         match *self {
             Insertion::SwitchClose { length } => (0, length, 0),
             Insertion::WrapClose { length, seq, .. } => (0, length, u32::MAX - seq),
+            Insertion::Probe {
+                text: ProbeText::Goto,
+                ..
+            } => (1, 1, 0),
             Insertion::Open
             | Insertion::Record(_)
             | Insertion::Close { .. }

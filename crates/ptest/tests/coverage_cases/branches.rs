@@ -250,6 +250,32 @@ fn operands_written_right_after_a_keyword_run_the_same_with_and_without_coverage
 }
 
 #[test]
+fn case_right_after_a_body_ending_in_a_nested_statement_falls_through_unchanged() {
+    // 前の case の本体が try、foreach、波括弧の無い if で終わり、空白を挟まずに次の case が続く
+    let source = "<?php\n\
+         function after_try($x) { $r = []; switch ($x) { case 1: try { $r[] = 't'; } catch (\\Exception $e) { $r[] = 'c'; }case 2: $r[] = 2; } return $r; }\n\
+         function after_foreach($x, $xs) { $r = []; switch ($x) { case 1: foreach ($xs as $v) $r[] = $v;case 2: $r[] = 2; } return $r; }\n\
+         function after_if($x, $a) { $r = []; switch ($x) { case 1: if ($a)\n $r[] = 'i';case 2: $r[] = 2; } return $r; }\n";
+    let project = Project::new().file("src/fall.php", source).tests(
+        "A",
+        "require_once __DIR__ . '/../src/fall.php';\n\
+         #[Test] function shows(): void { assert_eq([], [\\after_try(1), \\after_foreach(1, [7, 8]), \\after_if(1, false), \\after_if(1, true)]); }\n",
+    );
+
+    same_with_and_without_coverage(&project, 1);
+
+    // after_if の case 1 の一致と if の偽だけに進む。続けて入った case 2 を一致と数えない
+    let project = Project::new().file("src/fall.php", source).tests(
+        "A",
+        "require_once __DIR__ . '/../src/fall.php';\n\
+         #[Test] function falls(): void { assert_eq([2], \\after_if(1, false)); }\n",
+    );
+    let run = project.coverage();
+    run.assert_passed(1);
+    assert_eq!(coverage_of(&run)["branches_covered"], 2, "{}", run.stdout);
+}
+
+#[test]
 fn nan_condition_warns_once_with_and_without_coverage() {
     let project = Project::new()
         .file(
