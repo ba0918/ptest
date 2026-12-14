@@ -567,6 +567,8 @@ pub(crate) enum WrapKind {
     Arm,
     /// `switch` か `match` の値: 評価する前のテストの番号を、状態として拡張に持たせる。
     Start,
+    /// 次の `case` の値か腕の条件: 前のものが一致しなかった記録 K を、状態のテストの記録として書いてから評価する。
+    Compared,
 }
 
 /// 元のソースに埋め込むもの。
@@ -674,6 +676,7 @@ fn wrap_open(kind: WrapKind, key: u32, state: u32) -> String {
         WrapKind::AssignInner => format!("\\{class}::r({key},"),
         WrapKind::Arm => format!("\\{class}::h({state},{key},true)??("),
         WrapKind::Start => format!("\\{class}::s({state},{epoch},"),
+        WrapKind::Compared => format!("\\{class}::h({state},{key})??("),
     }
 }
 
@@ -685,7 +688,8 @@ fn wrap_close(kind: WrapKind) -> &'static str {
         | WrapKind::AssignOuter
         | WrapKind::AssignInner
         | WrapKind::Arm
-        | WrapKind::Start => ")",
+        | WrapKind::Start
+        | WrapKind::Compared => ")",
     }
 }
 

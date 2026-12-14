@@ -777,9 +777,9 @@ impl Walker<'_> {
         }
     }
 
-    /// `switch` の分岐の記録。`found` は `case` と `default` ごとの分岐の番号。`case` の本体の初めに記録を置き、
-    /// 前の本体から続けて入ったときは `goto` で飛ばす。`default` が無ければ、どれにも一致しなかったことを記録する
-    /// `default` を初めに足す。
+    /// `switch` の分岐の記録。`found` は `case` と `default` ごとの分岐の番号。`case` の本体の初めに一致した記録を
+    /// 置き、前の本体から続けて入ったときは `goto` で飛ばす。次の `case` の値の前に、一致しなかった記録を置く。
+    /// `default` が無ければ、どれにも一致しなかったことを記録する `default` を初めに足す。
     fn switch_probes(
         &mut self,
         subject: &Expr<'_, '_>,
@@ -793,30 +793,34 @@ impl Walker<'_> {
             return;
         }
         let default = cases.iter().position(|case| case.value.is_none());
-        // 一致したとき、前の case(default を除く)は比べて一致しなかった。default は選ばれなかった
-        let mut earlier = Vec::new();
-        let mut heads = Vec::with_capacity(cases.len());
-        for (index, case) in cases.iter().enumerate() {
-            if case.value.is_none() {
-                heads.push(None);
-                continue;
-            }
+        let compared: Vec<usize> = (0..cases.len())
+            .filter(|&index| cases[index].value.is_some())
+            .collect();
+        // 一致したとき、default は選ばれなかった(前の case が一致しなかったことは、比べたときに記録してある)
+        let mut heads = vec![None; cases.len()];
+        for &index in &compared {
             let mut sides = vec![found[index] * 2];
-            sides.extend(earlier.iter().copied());
-            if let Some(default) = default {
-                sides.push(found[default] * 2 + 1);
-            }
-            heads.push(Some(self.probe(sides)));
-            earlier.push(found[index] * 2 + 1);
+            sides.extend(default.map(|default| found[default] * 2 + 1));
+            heads[index] = Some(self.probe(sides));
         }
-        // どれにも一致しなかった: 最後まで比べて一致しなかった case と、選ばれた default
-        let mut sides = earlier;
-        if let Some(default) = default {
-            sides.push(found[default] * 2);
-        }
+        // どれにも一致しなかった: 最後に比べて一致しなかった case と、選ばれた default
+        let mut sides: Vec<u32> = compared
+            .last()
+            .map(|&last| found[last] * 2 + 1)
+            .into_iter()
+            .collect();
+        sides.extend(default.map(|default| found[default] * 2));
         let none = self.probe(sides);
         if let Some(default) = default {
             heads[default] = Some(none);
+        }
+        // 次の case の値を評価するのは、前の case と比べて一致しなかったとき。値の評価が例外で終わっても残るように、
+        // 評価する前に記録する
+        for pair in compared.windows(2) {
+            let probe = self.probe(vec![found[pair[0]] * 2 + 1]);
+            if let Some(value) = &cases[pair[1]].value {
+                self.wrap_expr_in(value, WrapKind::Compared, probe, none);
+            }
         }
         // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
         let state = none;
@@ -842,8 +846,8 @@ impl Walker<'_> {
         }
     }
 
-    /// `match` の分岐の記録。`found` は腕ごとの分岐の番号。腕の結果の前に記録を置き、どの腕にも一致しなかった
-    /// ときだけ比べられる腕を最後に足す。
+    /// `match` の分岐の記録。`found` は腕ごとの分岐の番号。腕の結果の前に一致した記録を、次の腕の初めの条件の前に
+    /// 一致しなかった記録を置き、どの腕にも一致しなかったときだけ比べられる腕を最後に足す。
     fn match_probes(
         &mut self,
         subject: &Expr<'_, '_>,
@@ -857,28 +861,32 @@ impl Walker<'_> {
             return;
         };
         let default = arms.iter().position(|arm| arm.conditions.is_none());
-        let mut earlier = Vec::new();
-        let mut heads = Vec::with_capacity(arms.len());
-        for (index, arm) in arms.iter().enumerate() {
-            if arm.conditions.is_none() {
-                continue;
-            }
-            let mut sides = vec![found[index] * 2];
-            sides.extend(earlier.iter().copied());
-            if let Some(default) = default {
-                sides.push(found[default] * 2 + 1);
-            }
-            heads.push((index, self.probe(sides)));
-            earlier.push(found[index] * 2 + 1);
-        }
-        if let Some(default) = default {
-            earlier.push(found[default] * 2);
-        }
-        let miss = self.probe(earlier);
+        let compared: Vec<usize> = (0..arms.len())
+            .filter(|&index| arms[index].conditions.is_some())
+            .collect();
+        // どの腕にも一致しなかった: 最後に比べて一致しなかった腕と、選ばれた default
+        let mut sides: Vec<u32> = compared
+            .last()
+            .map(|&last| found[last] * 2 + 1)
+            .into_iter()
+            .collect();
+        sides.extend(default.map(|default| found[default] * 2));
+        let miss = self.probe(sides);
         // 判定は、値を評価する前のテストのもの(値の中で中断して、後のテストで再開されることがある)
         self.wrap_expr_in(subject, WrapKind::Start, miss, miss);
-        for (index, probe) in heads {
+        // 一致したとき、default は選ばれなかった(前の腕が一致しなかったことは、比べたときに記録してある)
+        for &index in &compared {
+            let mut sides = vec![found[index] * 2];
+            sides.extend(default.map(|default| found[default] * 2 + 1));
+            let probe = self.probe(sides);
             self.wrap_expr_in(&arms[index].body, WrapKind::Arm, probe, miss);
+        }
+        // 次の腕の条件を評価するのは、前の腕の条件が全て一致しなかったとき。評価する前に記録する
+        for pair in compared.windows(2) {
+            let probe = self.probe(vec![found[pair[0]] * 2 + 1]);
+            if let Some(first) = arms[pair[1]].conditions.as_ref().and_then(|c| c.first()) {
+                self.wrap_expr_in(first, WrapKind::Compared, probe, miss);
+            }
         }
         let comma = self.text.as_bytes()[..last.span.end as usize].last() != Some(&b',');
         self.probe_text(last.span.end, ProbeText::Miss { comma }, miss, miss);
