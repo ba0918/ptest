@@ -395,6 +395,39 @@ fn generators_suspended_in_a_decision_whose_condition_yields_hold_no_more_memory
 }
 
 #[test]
+fn static_initializers_php_folds_keep_their_value_before_the_first_call_with_and_without_coverage()
+{
+    // php は、条件か左側がコンパイルのときに決まる初期値を畳み、呼び出しの前からリフレクションで値が見える
+    let project = Project::new()
+        .file(
+            "src/folded.php",
+            "<?php\n\
+             function seed() { return 5; }\n\
+             function f_ternary() { static $v = true ? 1 : seed(); return $v; }\n\
+             function f_coalesce() { static $v = 1 ?? seed(); return $v; }\n\
+             function f_and() { static $v = false && seed(); return $v; }\n\
+             function f_or() { static $v = true || seed(); return $v; }\n\
+             function f_short() { static $v = 2 ?: seed(); return $v; }\n\
+             function f_run() { static $v = seed() ? 1 : 2; return $v; }\n\
+             function statics(): array\n\
+             {\n\
+                 $r = [];\n\
+                 foreach (['f_ternary', 'f_coalesce', 'f_and', 'f_or', 'f_short', 'f_run'] as $f) {\n\
+                     $r[$f] = (new ReflectionFunction($f))->getStaticVariables();\n\
+                 }\n\
+                 return $r;\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/folded.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\statics()); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn defined_variables_are_the_same_with_and_without_coverage() {
     let project = Project::new()
         .file(

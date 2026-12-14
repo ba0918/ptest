@@ -1354,9 +1354,6 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
     }
 }
 
-/// 式 `expr` が定数式になれず、php が実行のときに評価するか。定数式に書けない式(変数、呼び出し、代入など)を
-/// 含めば真。分からない式は定数式として扱う(分岐を数えないだけで、実行は変えない)。クロージャとアロー関数の
-/// 中は見ない。
 /// 状態を始めた条件の記録 `probe` の、側 `truthy` を記録する、本体の初めの文。
 fn decided(truthy: bool) -> impl Fn(u32) -> (ProbeText, u32, u32) {
     move |probe| {
@@ -1368,49 +1365,88 @@ fn decided(truthy: bool) -> impl Fn(u32) -> (ProbeText, u32, u32) {
     }
 }
 
+/// 式 `expr` を、php がコンパイルのときに値にできず、実行のときに評価すると言えるか。定数式に書けない式(変数、
+/// 呼び出し、代入など)を、php がコンパイルのときに畳んで捨てることのない所に含めば真。三項演算子、`?:`、`??`、
+/// `&&`、`||`、`and`、`or` は、条件か左側の値がコンパイルのときに決まれば、php が畳んで、評価しない側を捨てる
+/// (`true ? 1 : f()` は 1 になる)。分からない式と、入れ子が深すぎる式は定数式として扱う(分岐を数えないだけで、
+/// 実行は変えない)。クロージャとアロー関数の中は見ない。
 fn evaluated_at_run_time(expr: &Expr<'_, '_>) -> bool {
-    struct Finder(bool);
-    impl<'arena, 'src> Visitor<'arena, 'src> for Finder {
+    run_time_within(expr, 0)
+}
+
+/// [`evaluated_at_run_time`]。`depth` は、初めの式からの入れ子の深さ。
+fn run_time_within(expr: &Expr<'_, '_>, depth: usize) -> bool {
+    struct Children {
+        depth: usize,
+        found: bool,
+    }
+    impl<'arena, 'src> Visitor<'arena, 'src> for Children {
         type Break = ();
 
         fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<()> {
-            match &expr.kind {
-                ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => ControlFlow::Continue(()),
-                ExprKind::Variable(_)
-                | ExprKind::VariableVariable(_)
-                | ExprKind::Assign(_)
-                | ExprKind::UnaryPostfix(_)
-                | ExprKind::FunctionCall(_)
-                | ExprKind::MethodCall(_)
-                | ExprKind::NullsafeMethodCall(_)
-                | ExprKind::StaticMethodCall(_)
-                | ExprKind::StaticMethodCallDynamic(_)
-                | ExprKind::StaticPropertyAccess(_)
-                | ExprKind::StaticPropertyAccessDynamic { .. }
-                | ExprKind::InterpolatedString(_)
-                | ExprKind::ShellExec(_)
-                | ExprKind::Print(_)
-                | ExprKind::Isset(_)
-                | ExprKind::Empty(_)
-                | ExprKind::Include(..)
-                | ExprKind::Eval(_)
-                | ExprKind::Exit(_)
-                | ExprKind::Clone(_)
-                | ExprKind::CloneWith(..)
-                | ExprKind::Match(_)
-                | ExprKind::Throw(_)
-                | ExprKind::Yield(_)
-                | ExprKind::AnonymousClass(_) => {
-                    self.0 = true;
-                    ControlFlow::Break(())
-                }
-                _ => walk_expr(self, expr),
+            if run_time_within(expr, self.depth) {
+                self.found = true;
+                return ControlFlow::Break(());
             }
+            ControlFlow::Continue(())
         }
     }
-    let mut finder = Finder(false);
-    let _ = finder.visit_expr(expr);
-    finder.0
+    if depth >= MAX_WALK_DEPTH {
+        return false;
+    }
+    let inner = |expr: &Expr<'_, '_>| run_time_within(expr, depth + 1);
+    match &expr.kind {
+        ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => false,
+        ExprKind::Ternary(ternary) => match ternary.then_expr {
+            Some(then) => inner(ternary.condition) || (inner(then) && inner(ternary.else_expr)),
+            None => inner(ternary.condition),
+        },
+        ExprKind::NullCoalesce(coalesce) => inner(coalesce.left),
+        ExprKind::Binary(binary)
+            if matches!(
+                binary.op,
+                BinaryOp::BooleanAnd
+                    | BinaryOp::BooleanOr
+                    | BinaryOp::LogicalAnd
+                    | BinaryOp::LogicalOr
+            ) =>
+        {
+            inner(binary.left)
+        }
+        ExprKind::Variable(_)
+        | ExprKind::VariableVariable(_)
+        | ExprKind::Assign(_)
+        | ExprKind::UnaryPostfix(_)
+        | ExprKind::FunctionCall(_)
+        | ExprKind::MethodCall(_)
+        | ExprKind::NullsafeMethodCall(_)
+        | ExprKind::StaticMethodCall(_)
+        | ExprKind::StaticMethodCallDynamic(_)
+        | ExprKind::StaticPropertyAccess(_)
+        | ExprKind::StaticPropertyAccessDynamic { .. }
+        | ExprKind::InterpolatedString(_)
+        | ExprKind::ShellExec(_)
+        | ExprKind::Print(_)
+        | ExprKind::Isset(_)
+        | ExprKind::Empty(_)
+        | ExprKind::Include(..)
+        | ExprKind::Eval(_)
+        | ExprKind::Exit(_)
+        | ExprKind::Clone(_)
+        | ExprKind::CloneWith(..)
+        | ExprKind::Match(_)
+        | ExprKind::Throw(_)
+        | ExprKind::Yield(_)
+        | ExprKind::AnonymousClass(_) => true,
+        _ => {
+            let mut children = Children {
+                depth: depth + 1,
+                found: false,
+            };
+            let _ = walk_expr(&mut children, expr);
+            children.found
+        }
+    }
 }
 
 /// 式 `expr` が `yield` か `yield from` を含むか。クロージャ、アロー関数、無名クラスの中は、別の関数なので見ない。
