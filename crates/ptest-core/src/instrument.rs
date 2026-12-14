@@ -479,7 +479,9 @@ fn analyze_walking(
         .map(|(at, _)| *at)
         .collect();
     records.sort_unstable();
-    let shape = crate::affected::shape::shape(source, &parsable(source), &found.units, &records);
+    let at: Vec<u32> = found_branches.iter().map(|branch| branch.at).collect();
+    let shape =
+        crate::affected::shape::shape(source, &parsable(source), &found.units, &records, &at);
     let analyzed = Analyzed {
         lines: line_count(source),
         insertions,

@@ -208,6 +208,12 @@ pub fn encode_version(version: &Version) -> (String, Vec<u8>) {
             put_bytes(out, name.as_bytes());
         }
     };
+    let numbers = |out: &mut Vec<u8>, numbers: &[u32]| {
+        put_number(out, numbers.len() as u64);
+        for number in numbers {
+            put_number(out, u64::from(*number));
+        }
+    };
     put_number(&mut out, version.sources.len() as u64);
     for (path, entry) in &version.sources {
         put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
@@ -219,7 +225,11 @@ pub fn encode_version(version: &Version) -> (String, Vec<u8>) {
             put_number(&mut out, u64::from(function.last));
             out.extend_from_slice(&function.body.to_le_bytes());
             out.push(u8::from(function.recorded));
+            numbers(&mut out, &function.statements);
+            numbers(&mut out, &function.branches);
         }
+        numbers(&mut out, &entry.outside_statements);
+        numbers(&mut out, &entry.outside_branches);
         names(&mut out, &entry.names);
     }
     put_number(&mut out, version.tests.len() as u64);
@@ -264,14 +274,20 @@ pub fn decode_version(bytes: &[u8]) -> Option<Version> {
                 last: u32::try_from(reader.number()?).ok()?,
                 body: reader.u64()?,
                 recorded: reader.flag()?,
+                statements: reader.numbers()?,
+                branches: reader.numbers()?,
             });
         }
+        let outside_statements = reader.numbers()?;
+        let outside_branches = reader.numbers()?;
         let names = reader.names()?;
         version.sources.insert(
             path,
             SourceEntry {
                 outside,
                 functions,
+                outside_statements,
+                outside_branches,
                 names,
             },
         );
@@ -417,6 +433,14 @@ impl<'a> Reader<'a> {
             names.push(self.text()?);
         }
         Some(names)
+    }
+
+    fn numbers(&mut self) -> Option<Vec<u32>> {
+        let mut numbers = Vec::new();
+        for _ in 0..self.number()? {
+            numbers.push(u32::try_from(self.number()?).ok()?);
+        }
+        Some(numbers)
     }
 
     fn text(&mut self) -> Option<String> {

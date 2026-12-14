@@ -403,6 +403,8 @@ mod tests {
             last: line,
             body,
             recorded: true,
+            statements: Vec::new(),
+            branches: Vec::new(),
         };
         let source = |functions| SourceEntry {
             functions,

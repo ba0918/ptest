@@ -545,3 +545,109 @@ fn uncovered_places_exit_with_0() {
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
     assert_eq!(uncovered_lines(&run), vec![5], "{}", run.stdout);
 }
+
+#[test]
+fn adding_a_line_at_the_top_moves_the_positions() {
+    let project = two_tests();
+    project
+        .run(&["--coverage", "--filter", "opens"], &[])
+        .assert_passed(1);
+    let project = project.file(
+        "src/hole.php",
+        &holed("hole").replacen("<?php\n", "<?php\nconst ADDED = 1;\n", 1),
+    );
+
+    let run = report(&project, &["src/hole.php"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(uncovered_lines(&run), vec![8], "{}", run.stdout);
+    assert_eq!(
+        sides(&run),
+        BTreeSet::from([(5, "if".to_owned(), "false".to_owned())]),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(of_type(&run, "file").len(), 1, "{}", run.stdout);
+}
+
+/// 関数 g と h を持つファイル。`g_return` は g の最後の `return` の式。
+fn g_and_h(g_return: &str) -> String {
+    format!(
+        "<?php\nfunction g(bool $x): int\n{{\n    if ($x) {{\n        return 1;\n    }}\n    return {g_return};\n}}\n\
+         function h(bool $x): int\n{{\n    if ($x) {{\n        return 1;\n    }}\n    return 0;\n}}\n"
+    )
+}
+
+#[test]
+fn changed_function_is_stale_until_an_affected_run() {
+    let project = Project::new().file("src/gh.php", &g_and_h("0")).tests(
+        "A",
+        "require __DIR__ . '/../src/gh.php';\n\
+         #[Test] function g_true(): void { assert_eq(1, \\g(true)); }\n\
+         #[Test] function h_true(): void { assert_eq(1, \\h(true)); }\n",
+    );
+    project.coverage().assert_passed(2);
+    let project = project.file("src/gh.php", &g_and_h("0 + 0"));
+
+    let run = report(&project, &["src/gh.php"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let stale = of_type(&run, "stale");
+    assert_eq!(stale.len(), 1, "{}", run.stdout);
+    assert_eq!(stale[0]["path"], "src/gh.php");
+    assert_eq!(stale[0]["line"], 2);
+    assert_eq!(stale[0]["function"], "g");
+    assert!(stale[0]["message"].is_string());
+    assert!(of_type(&run, "file").is_empty(), "{}", run.stdout);
+    assert_eq!(uncovered_lines(&run), vec![14], "{}", run.stdout);
+    assert_eq!(
+        sides(&run),
+        BTreeSet::from([(11, "if".to_owned(), "false".to_owned())]),
+        "{}",
+        run.stdout
+    );
+
+    project.run(&["--affected"], &[]).assert_passed(1);
+    let run = report(&project, &["src/gh.php"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(of_type(&run, "stale").is_empty(), "{}", run.stdout);
+    assert_eq!(of_type(&run, "file").len(), 1, "{}", run.stdout);
+    assert_eq!(uncovered_lines(&run), vec![7, 14], "{}", run.stdout);
+    assert_eq!(
+        sides(&run),
+        BTreeSet::from([
+            (4, "if".to_owned(), "false".to_owned()),
+            (11, "if".to_owned(), "false".to_owned()),
+        ]),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn directory_shows_a_file_whose_only_news_is_a_stale_function() {
+    let full = |value: &str| format!("<?php\nfunction full(): int\n{{\n    return {value};\n}}\n");
+    let project = Project::new()
+        .file("src/full.php", &full("1"))
+        .file(
+            "src/same.php",
+            "<?php\nfunction same(): int\n{\n    return 1;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/full.php';\n\
+             require __DIR__ . '/../src/same.php';\n\
+             #[Test] function calls(): void { assert_eq(2, \\full() + \\same()); }\n",
+        );
+    project.coverage().assert_passed(1);
+    let project = project.file("src/full.php", &full("0 + 1"));
+
+    let run = report(&project, &["src"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let stale = of_type(&run, "stale");
+    assert_eq!(stale.len(), 1, "{}", run.stdout);
+    assert_eq!(stale[0]["path"], "src/full.php", "{}", run.stdout);
+    assert_eq!(run.lines.len(), 1, "{}", run.stdout);
+}

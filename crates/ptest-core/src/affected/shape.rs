@@ -18,6 +18,13 @@ pub struct Shape {
     pub functions: Vec<FunctionShape>,
     /// 名前のある関数の本体の範囲(バイト)。書いた順。
     pub bodies: Vec<(u32, u32)>,
+    /// 名前のある関数の本体の外の、通過記録を置いた文の行。位置の順。
+    pub outside_statements: Vec<u32>,
+    /// 名前のある関数の本体の外の分岐の、ファイルの中の分岐の番号。位置の順。
+    pub outside_branches: Vec<u32>,
+    /// 名前のある関数の外の、文を持つ本体のある無名の関数とそのメソッドの、名前(`ptest mutate` と同じ)と
+    /// 宣言の先頭の行。書いた順。版には入れない。
+    pub anonymous: Vec<(String, u32)>,
 }
 
 /// 名前のある関数1つ。
@@ -33,6 +40,11 @@ pub struct FunctionShape {
     pub body: u64,
     /// 範囲に通過記録を置いた行があるか。
     pub recorded: bool,
+    /// 本体の中の、通過記録を置いた文の行の、宣言の先頭の行からの差。位置の順。本体のハッシュが同じ関数の
+    /// 間で、記録の行を今の行に移すのに使う。
+    pub statements: Vec<u32>,
+    /// 本体の中の分岐の、ファイルの中の分岐の番号。位置の順。
+    pub branches: Vec<u32>,
 }
 
 /// 名前のある関数か(名前のある関数の外の無名の関数とそのメソッドは、本体の外に含める)。
@@ -41,8 +53,14 @@ fn named(unit: &Unit) -> bool {
 }
 
 /// 元のソース `source`、解析したテキスト `text`、歩いて見つけた関数 `units`、通過記録を置いた位置(バイト)
-/// `records`(昇順)から、ファイルの形を作る。
-pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) -> Shape {
+/// `records`(昇順)、ファイルの中の分岐の番号の順の分岐の位置(バイト) `branches` から、ファイルの形を作る。
+pub(crate) fn shape(
+    source: &[u8],
+    text: &str,
+    units: &[Unit],
+    records: &[u32],
+    branches: &[u32],
+) -> Shape {
     let tokens = tokens(text);
     let newlines: Vec<usize> = source
         .iter()
@@ -51,6 +69,11 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) 
         .map(|(i, _)| i)
         .collect();
     let line_of = |offset: u32| newlines.partition_point(|&n| n < offset as usize) as u32 + 1;
+    // 分岐の番号を位置の順に並べたもの
+    let mut by_position: Vec<u32> = (0..branches.len() as u32).collect();
+    by_position.sort_by_key(|&number| branches[number as usize]);
+    let in_body = |at: u32, body: &(u32, u32)| body.0 <= at && at < body.1;
+    let all_units = units;
     let units: Vec<(&Unit, (u32, u32))> = units
         .iter()
         .filter(|unit| named(unit))
@@ -90,12 +113,23 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) 
         let last_line = line_of(unit.end.saturating_sub(1).max(unit.start));
         // 行でなく位置で見る(同じ行の別の関数の記録を、この関数のものと見なさない)
         let from = records.partition_point(|&at| at < *body_start);
+        let to = records.partition_point(|&at| at < *body_end);
+        let body = (*body_start, *body_end);
         functions.push(FunctionShape {
             name,
             first: first_line,
             last: last_line,
             body: xxh64(&joined),
-            recorded: records.get(from).is_some_and(|&at| at < *body_end),
+            recorded: from < to,
+            statements: records[from..to]
+                .iter()
+                .map(|&at| line_of(at) - first_line)
+                .collect(),
+            branches: by_position
+                .iter()
+                .copied()
+                .filter(|&number| in_body(branches[number as usize], &body))
+                .collect(),
         });
     }
     let mut outside = Vec::new();
@@ -111,10 +145,28 @@ pub(crate) fn shape(source: &[u8], text: &str, units: &[Unit], records: &[u32]) 
             break;
         }
     }
+    let bodies: Vec<(u32, u32)> = units.iter().map(|(_, body)| *body).collect();
+    let outside_of = |at: u32| !bodies.iter().any(|body| in_body(at, body));
     Shape {
         outside: xxh64(&outside),
         functions,
-        bodies: units.iter().map(|(_, body)| *body).collect(),
+        outside_statements: records
+            .iter()
+            .copied()
+            .filter(|&at| outside_of(at))
+            .map(line_of)
+            .collect(),
+        outside_branches: by_position
+            .iter()
+            .copied()
+            .filter(|&number| outside_of(branches[number as usize]))
+            .collect(),
+        anonymous: all_units
+            .iter()
+            .filter(|unit| !named(unit) && unit.body.is_some() && outside_of(unit.start))
+            .map(|unit| (unit.name.clone(), line_of(unit.start)))
+            .collect(),
+        bodies,
     }
 }
 
@@ -181,5 +233,5 @@ fn push(joined: &mut Vec<u8>, source: &[u8], token: Token) {
 /// ファイル全体を本体の外として扱うときのハッシュ(関数の表を作れないファイル)。
 pub fn whole(source: &[u8]) -> u64 {
     let text = crate::instrument::parsable(source);
-    shape(source, &text, &[], &[]).outside
+    shape(source, &text, &[], &[], &[]).outside
 }

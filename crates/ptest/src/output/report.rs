@@ -9,9 +9,20 @@ use crate::report::{FileReport, Item, side_name};
 /// ファイル1つの JSONL の行(`file` の行と、通っていない所の `line` と `branch` の行。1行ずつ改行を付ける)。
 pub fn report_lines(report: &FileReport) -> String {
     let path = path_text(&report.coverage.path);
-    let mut text = file_line(&report.coverage) + "\n";
+    let mut text = if report.stale() {
+        String::new()
+    } else {
+        file_line(&report.coverage) + "\n"
+    };
     for item in &report.items {
         let line = match item {
+            Item::Stale { line, function } => json!({
+                "type": "stale",
+                "path": path,
+                "line": line,
+                "function": function,
+                "message": stale_message(function),
+            }),
             Item::Line(line) => json!({"type": "line", "path": path, "line": line}),
             Item::Side {
                 branch,
@@ -39,6 +50,12 @@ pub fn report_lines(report: &FileReport) -> String {
     text
 }
 
+fn stale_message(function: &str) -> String {
+    format!(
+        "{function} は保存したカバレッジを取った後に変わったので、中の位置を出していません。ptest run --affected で記録を新しくしてください。"
+    )
+}
+
 /// 使える記録の無いテストの件数 `missing` の `notice` の行(改行なし)。
 pub fn coverage_notice_line(missing: usize) -> String {
     json!({"type": "notice", "missing": missing, "message": notice_message(missing)}).to_string()
@@ -53,16 +70,23 @@ fn notice_message(missing: usize) -> String {
 /// ファイル1つの text 形式(末尾に改行を含む)。
 pub fn report_text(report: &FileReport) -> String {
     let coverage = &report.coverage;
-    let mut text = format!(
-        "{}  {}\n",
-        path_text(&coverage.path),
-        ratios_text(
-            (coverage.lines_covered, coverage.lines_total),
-            (coverage.branches_covered, coverage.branches_total)
+    let mut text = if report.stale() {
+        format!("{}\n", path_text(&coverage.path))
+    } else {
+        format!(
+            "{}  {}\n",
+            path_text(&coverage.path),
+            ratios_text(
+                (coverage.lines_covered, coverage.lines_total),
+                (coverage.branches_covered, coverage.branches_total)
+            )
         )
-    );
+    };
     for item in &report.items {
         match item {
+            Item::Stale { line, function } => {
+                text.push_str(&format!("  {line:>5}  {}\n", stale_message(function)));
+            }
             Item::Line(line) => text.push_str(&format!("  {line:>5}  行を通っていない\n")),
             Item::Side {
                 branch,

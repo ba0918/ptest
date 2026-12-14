@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use ptest_core::ReportPlan;
 use ptest_core::affected::select::same_minor;
-use ptest_core::affected::version::{PTEST_VERSION, stored_path};
+use ptest_core::affected::shape::Shape;
+use ptest_core::affected::version::{PTEST_VERSION, SourceEntry, Version, stored_path};
 use ptest_core::coverage::{KnownCases, Target};
 use ptest_core::instrument::{Branch, BranchKind};
 use ptest_core::problem::{Problem, ProblemKind};
@@ -39,22 +40,38 @@ pub enum Item {
         /// 片側だけ通っていないときの、判定に来たテストの ID(バイト列の昇順で先頭から [`LISTED_TESTS`] 件)と件数。
         tests: Option<(Vec<String>, usize)>,
     },
+    /// 記録の後に中身が変わった関数。
+    Stale {
+        /// 今の宣言の先頭の行。
+        line: u32,
+        /// 名前(`ptest mutate` と同じ)。
+        function: String,
+    },
 }
 
 impl Item {
     fn position(&self) -> (u32, u32) {
         match self {
-            Item::Line(line) => (*line, 0),
+            Item::Line(line) | Item::Stale { line, .. } => (*line, 0),
             Item::Side { branch, .. } => (branch.line, branch.column),
         }
+    }
+}
+
+impl FileReport {
+    /// 記録の後に中身が変わった関数があるか(あれば割合の1行を出さない)。
+    pub fn stale(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, Item::Stale { .. }))
     }
 }
 
 /// 使える記録を合わせたもの。
 #[derive(Default)]
 struct Records {
-    /// 使える記録の、テストの ID と記録。
-    used: Vec<(String, StoredTest)>,
+    /// 使える記録の、テストの ID と記録と、記録を取ったときの版。
+    used: Vec<(String, StoredTest, Arc<Version>)>,
     /// 使える記録の無いテストの件数(`#[Skip]` のテストを除く)。
     missing: usize,
 }
@@ -73,7 +90,7 @@ pub fn run(args: &CoverageArgs) -> CommandResult {
             Vec::new(),
         )]);
     }
-    let reports = reports(&root, &selected, &records);
+    let reports = reports(&root, &plan, &selected, &records);
     let text = match args.format {
         Format::Jsonl => {
             let mut text: String = reports.iter().map(output::report_lines).collect();
@@ -158,13 +175,19 @@ fn compilable<'p>(
 /// 今見つかるテストの、保存した記録のうち使えるもの(読める形式で、ptest の版と PHP の minor 版が今と同じ)と、
 /// 使える記録の無いテストの件数。
 fn records(root: &Path, plan: &ReportPlan) -> Records {
-    let mut usable_versions: HashMap<String, bool> = HashMap::new();
+    let mut usable_versions: HashMap<String, Option<Arc<Version>>> = HashMap::new();
     let mut usable = |name: &str| {
-        *usable_versions.entry(name.to_owned()).or_insert_with(|| {
-            store::read_version(root, name).is_some_and(|version| {
-                version.ptest == PTEST_VERSION && same_minor(&version.php, &plan.php.version)
+        usable_versions
+            .entry(name.to_owned())
+            .or_insert_with(|| {
+                store::read_version(root, name)
+                    .filter(|version| {
+                        version.ptest == PTEST_VERSION
+                            && same_minor(&version.php, &plan.php.version)
+                    })
+                    .map(Arc::new)
             })
-        })
+            .clone()
     };
     let mut records = Records::default();
     for (test_file, tests) in &plan.tests {
@@ -174,16 +197,24 @@ fn records(root: &Path, plan: &ReportPlan) -> Records {
             let mut found = Vec::new();
             let mut missing = 0;
             match &test.known.cases {
-                KnownCases::None => match stored.tests.remove(id) {
-                    Some(record) if usable(&record.version) => found.push((id.clone(), record)),
-                    _ => missing += 1,
+                KnownCases::None => match stored
+                    .tests
+                    .remove(id)
+                    .and_then(|record| Some((usable(&record.version)?, record)))
+                {
+                    Some((version, record)) => found.push((id.clone(), record, version)),
+                    None => missing += 1,
                 },
                 KnownCases::Listed(labels) => {
                     for label in labels {
                         let case = format!("{id}[{label}]");
-                        match stored.tests.remove(&case) {
-                            Some(record) if usable(&record.version) => found.push((case, record)),
-                            _ => missing += 1,
+                        match stored
+                            .tests
+                            .remove(&case)
+                            .and_then(|record| Some((usable(&record.version)?, record)))
+                        {
+                            Some((version, record)) => found.push((case, record, version)),
+                            None => missing += 1,
                         }
                     }
                 }
@@ -197,9 +228,9 @@ fn records(root: &Path, plan: &ReportPlan) -> Records {
                         .collect();
                     for case in cases {
                         if let Some(record) = stored.tests.remove(&case)
-                            && usable(&record.version)
+                            && let Some(version) = usable(&record.version)
                         {
-                            found.push((case, record));
+                            found.push((case, record, version));
                         }
                     }
                     // 組は実行するまで分からないので、最後に実行したときの組の一覧があればその組ごとに、
@@ -209,7 +240,7 @@ fn records(root: &Path, plan: &ReportPlan) -> Records {
                             .iter()
                             .filter(|label| {
                                 let case = format!("{id}[{label}]");
-                                !found.iter().any(|(id, _)| *id == case)
+                                !found.iter().any(|(id, _, _)| *id == case)
                             })
                             .count(),
                         None => usize::from(found.is_empty()),
@@ -225,38 +256,177 @@ fn records(root: &Path, plan: &ReportPlan) -> Records {
     records
 }
 
-/// 対象のファイルごとの出力。パスのバイト列の昇順。ディレクトリの下だけで見つけたファイルは、通っていない所が
-/// あるときだけ出す。
-fn reports(root: &Path, selected: &[(&Target, bool)], records: &Records) -> Vec<FileReport> {
+/// ファイル1つについて、テストの記録を今の位置に移したもの。
+#[derive(Default)]
+struct Moved<'r> {
+    /// 通った行(今の行)。
+    lines: BTreeSet<u32>,
+    /// 側(今のファイルの中の側の番号)ごとの、通ったテストの ID。
+    sides: BTreeMap<u32, BTreeSet<&'r str>>,
+    /// 記録の後に中身が変わった、名前のある関数(今の形の `functions` の位置)。
+    stale: BTreeSet<usize>,
+    /// 名前のある関数の外の所が、記録の後に変わったか。
+    stale_outside: bool,
+}
+
+/// 記録のときと今の、関数1つか名前のある関数の外の所の、通過記録の行と分岐。
+struct Part<'s> {
+    /// 行の基準(関数なら宣言の先頭の行、関数の外なら 0)。
+    first: u32,
+    statements: &'s [u32],
+    branches: &'s [u32],
+}
+
+impl Part<'_> {
+    fn lines(&self) -> impl Iterator<Item = u32> + '_ {
+        self.statements.iter().map(|line| self.first + line)
+    }
+}
+
+impl<'r> Moved<'r> {
+    /// テスト `id` の、記録のときの部分 `before` の通った行 `lines` と側 `sides` を、中身が同じ今の部分
+    /// `now` の位置に移して足す。
+    fn add(
+        &mut self,
+        id: &'r str,
+        before: &Part,
+        now: &Part,
+        lines: &BTreeSet<u32>,
+        sides: &BTreeSet<u32>,
+    ) {
+        for (old, new) in before.lines().zip(now.lines()) {
+            if lines.contains(&old) {
+                self.lines.insert(new);
+            }
+        }
+        for (old, new) in before.branches.iter().zip(now.branches) {
+            for side in 0..2 {
+                if sides.contains(&(old * 2 + side)) {
+                    self.sides.entry(new * 2 + side).or_default().insert(id);
+                }
+            }
+        }
+    }
+}
+
+/// 記録のときの部分 `before` の行か側を、テストが通ったか。
+fn touched(before: &Part, lines: &BTreeSet<u32>, sides: &BTreeSet<u32>) -> bool {
+    before.lines().any(|line| lines.contains(&line))
+        || before
+            .branches
+            .iter()
+            .any(|branch| sides.contains(&(branch * 2)) || sides.contains(&(branch * 2 + 1)))
+}
+
+/// テスト `id` のファイル1つの記録(記録のときの形 `before`、通った行 `lines` と側 `sides`)を、今の形 `now`
+/// に合わせて `moved` に足す。関数は名前で対応させ、本体のハッシュが同じなら位置を移す。違えば、記録のときの
+/// 関数を通っていたときだけ、記録の後に変わったものとする。
+fn add_record<'r>(
+    moved: &mut Moved<'r>,
+    id: &'r str,
+    before: &SourceEntry,
+    now: &Shape,
+    lines: &BTreeSet<u32>,
+    sides: &BTreeSet<u32>,
+) {
+    let by_name: HashMap<&str, usize> = before
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    for (index, function) in now.functions.iter().enumerate() {
+        // 記録の後に足した関数には、このテストは何も足さない
+        let Some(&old) = by_name.get(function.name.as_str()) else {
+            continue;
+        };
+        let old = &before.functions[old];
+        let old_part = Part {
+            first: old.first,
+            statements: &old.statements,
+            branches: &old.branches,
+        };
+        if old.body == function.body {
+            let new_part = Part {
+                first: function.first,
+                statements: &function.statements,
+                branches: &function.branches,
+            };
+            moved.add(id, &old_part, &new_part, lines, sides);
+        } else if touched(&old_part, lines, sides) {
+            moved.stale.insert(index);
+        }
+    }
+    let old_part = Part {
+        first: 0,
+        statements: &before.outside_statements,
+        branches: &before.outside_branches,
+    };
+    if before.outside == now.outside {
+        let new_part = Part {
+            first: 0,
+            statements: &now.outside_statements,
+            branches: &now.outside_branches,
+        };
+        moved.add(id, &old_part, &new_part, lines, sides);
+    } else if touched(&old_part, lines, sides) {
+        moved.stale_outside = true;
+    }
+}
+
+/// 対象のファイルごとの出力。パスのバイト列の昇順。ディレクトリの下だけで見つけたファイルは、通っていない所か
+/// 記録の後に変わった関数があるときだけ出す。
+fn reports(
+    root: &Path,
+    plan: &ReportPlan,
+    selected: &[(&Target, bool)],
+    records: &Records,
+) -> Vec<FileReport> {
     let index: HashMap<PathBuf, usize> = selected
         .iter()
         .enumerate()
         .map(|(i, (target, _))| (stored_path(root, &target.path), i))
         .collect();
-    let mut lines: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); selected.len()];
-    // ファイルごとの、側ごとの通ったテストの ID
-    let mut sides: Vec<BTreeMap<u32, BTreeSet<&str>>> = vec![BTreeMap::new(); selected.len()];
+    let shapes: HashMap<&Path, &Shape> = plan
+        .coverage
+        .sources
+        .iter()
+        .map(|source| (source.path.as_path(), &source.shape))
+        .collect();
+    let empty = Shape::default();
+    let mut moved: Vec<Moved> = selected.iter().map(|_| Moved::default()).collect();
     let place = |path: &Arc<Path>| index.get(path.as_ref()).copied();
-    for (id, record) in &records.used {
+    for (id, record, version) in &records.used {
+        // ファイルごとの、記録のときの通った行と側
+        let mut by_file: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
         for (path, line) in &record.lines {
             if let Some(file) = place(path) {
-                lines[file].insert(*line);
+                by_file.entry(file).or_default().0.insert(*line);
             }
         }
         for (path, side) in &record.sides {
             if let Some(file) = place(path) {
-                sides[file].entry(*side).or_default().insert(id.as_str());
+                by_file.entry(file).or_default().1.insert(*side);
             }
+        }
+        for (file, (lines, sides)) in &by_file {
+            let target = selected[*file].0;
+            let Some(before) = version.sources.get(&target.path) else {
+                continue;
+            };
+            let now = shapes.get(target.path.as_path()).copied().unwrap_or(&empty);
+            add_record(&mut moved[*file], id, before, now, lines, sides);
         }
     }
     let mut reports: Vec<FileReport> = selected
         .iter()
-        .enumerate()
-        .filter_map(|(file, (target, direct))| {
-            let report = file_report(target, &lines[file], &sides[file]);
+        .zip(&moved)
+        .filter_map(|((target, direct), moved)| {
+            let now = shapes.get(target.path.as_path()).copied().unwrap_or(&empty);
+            let report = file_report(target, now, moved);
             let holed = report.coverage.lines_covered < report.coverage.lines_total
                 || report.coverage.branches_covered < report.coverage.branches_total;
-            (*direct || holed).then_some(report)
+            (*direct || holed || report.stale()).then_some(report)
         })
         .collect();
     reports.sort_by(|a, b| {
@@ -269,23 +439,46 @@ fn reports(root: &Path, selected: &[(&Target, bool)], records: &Records) -> Vec<
     reports
 }
 
-/// ファイル `target` の出力。`covered` は通った行、`taken` は側ごとの通ったテストの ID。
-fn file_report(
-    target: &Target,
-    covered: &BTreeSet<u32>,
-    taken: &BTreeMap<u32, BTreeSet<&str>>,
-) -> FileReport {
-    let mut items: Vec<Item> = target
-        .lines
-        .iter()
-        .filter(|line| !covered.contains(line))
-        .map(|&line| Item::Line(line))
-        .collect();
+/// ファイル `target`(今の形 `shape`)の出力。`moved` は今の位置に移した記録。記録の後に変わった関数の中の位置は
+/// 出さず、関数ごとに [`Item::Stale`] を出す。
+fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
+    let mut hidden_lines: BTreeSet<u32> = BTreeSet::new();
+    let mut hidden_branches: BTreeSet<u32> = BTreeSet::new();
+    let mut items = Vec::new();
+    for &index in &moved.stale {
+        let function = &shape.functions[index];
+        hidden_lines.extend(function.statements.iter().map(|line| function.first + line));
+        hidden_branches.extend(&function.branches);
+        items.push(Item::Stale {
+            line: function.first,
+            function: function.name.clone(),
+        });
+    }
+    if moved.stale_outside {
+        hidden_lines.extend(&shape.outside_statements);
+        hidden_branches.extend(&shape.outside_branches);
+        items.extend(shape.anonymous.iter().map(|(name, line)| Item::Stale {
+            line: *line,
+            function: name.clone(),
+        }));
+    }
+    let covered = &moved.lines;
+    items.extend(
+        target
+            .lines
+            .iter()
+            .filter(|line| !covered.contains(line) && !hidden_lines.contains(line))
+            .map(|&line| Item::Line(line)),
+    );
     let mut sides_covered = 0;
     for (number, branch) in target.branches.iter().enumerate() {
-        let side_tests = |side: u32| taken.get(&(number as u32 * 2 + side));
+        let number = number as u32;
+        let side_tests = |side: u32| moved.sides.get(&(number * 2 + side));
         let tests = [side_tests(0), side_tests(1)];
         sides_covered += tests.iter().filter(|t| t.is_some()).count() as u64;
+        if hidden_branches.contains(&number) {
+            continue;
+        }
         // 判定に来たテストは、どちらかの側に進んだテスト
         let came: BTreeSet<&str> = tests
             .iter()
