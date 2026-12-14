@@ -62,8 +62,24 @@ pub(super) fn diff(old: &Version, current: &Current) -> Diff {
         match (old.sources.get(path), now.sources.get(path)) {
             (Some(before), Some(after)) => {
                 let mut outside = before.outside != after.outside;
-                for function in &before.functions {
-                    let Some(now) = after.functions.iter().find(|f| f.name == function.name) else {
+                // 宣言順が変わったときだけ名前の索引を作る。
+                let mut by_name = None;
+                for (index, function) in before.functions.iter().enumerate() {
+                    let same_position = after
+                        .functions
+                        .get(index)
+                        .filter(|f| f.name == function.name);
+                    let matched = same_position.or_else(|| {
+                        let functions = by_name.get_or_insert_with(|| {
+                            after
+                                .functions
+                                .iter()
+                                .map(|f| (f.name.as_str(), f))
+                                .collect::<HashMap<_, _>>()
+                        });
+                        functions.get(function.name.as_str()).copied()
+                    });
+                    let Some(now) = matched else {
                         // 関数の削除は、関数の本体の外の変更
                         outside = true;
                         continue;

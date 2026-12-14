@@ -365,24 +365,66 @@ mod tests {
         }
     }
 
+    fn candidates() -> [Candidate; 2] {
+        ["T\\a", "T\\b"].map(|id| Candidate {
+            test_file: PathBuf::from("tests/A.php"),
+            function: id.to_owned(),
+            case: None,
+            cases_from: false,
+        })
+    }
+
     fn chosen(other: Version) -> Selection {
         let current = Current {
             version: version("0.1.0", "8.5.13"),
             ..Current::default()
         };
-        let candidate = |id: &str| Candidate {
-            test_file: PathBuf::from("tests/A.php"),
-            function: id.to_owned(),
-            case: None,
-            cases_from: false,
-        };
         select(
             &current,
             &saved(other),
-            &[candidate("T\\a"), candidate("T\\b")],
+            &candidates(),
             &Always::default(),
             false,
         )
+    }
+
+    #[test]
+    fn reordered_functions_use_the_saved_line_ranges_and_current_bodies_by_name() {
+        use crate::affected::{shape::FunctionShape, version::SourceEntry};
+
+        let function = |name: &str, line, body| FunctionShape {
+            name: name.to_owned(),
+            first: line,
+            last: line,
+            body,
+            recorded: true,
+        };
+        let source = |functions| SourceEntry {
+            functions,
+            ..SourceEntry::default()
+        };
+        let mut old = version("0.1.0", "8.5");
+        old.sources.insert(
+            "src.php".into(),
+            source(vec![function("a", 1, 10), function("b", 2, 20)]),
+        );
+        let mut current = Current {
+            version: old.clone(),
+            ..Current::default()
+        };
+        current.version.sources.insert(
+            "src.php".into(),
+            source(vec![function("b", 1, 21), function("a", 2, 10)]),
+        );
+        let mut saved = saved(old);
+        for (line, test) in (1..).zip(&mut saved.tests) {
+            test.version = "02".into();
+            test.hits
+                .push((Arc::from(Path::new("src.php")), Box::new([line])));
+        }
+        let selection = select(&current, &saved, &candidates(), &Always::default(), false);
+        assert_eq!(selection.changed_functions, 1);
+        assert_eq!(selection.selected, [false, true]);
     }
 
     #[test]
