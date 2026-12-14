@@ -16,6 +16,29 @@ pub const USAGE: &str = "使い方:
   ptest coverage <ファイルかディレクトリ>... [--format <text|jsonl>]
   ptest --help";
 
+/// `ptest --help` で、書式に続けて出すテストの書き方の一覧(ptest のライブラリの属性と関数)。
+pub const WRITING: &str = "テストの書き方(全部の引数は .ptest/lib/<版>/src/ の functions.php と attributes.php。名前空間は Ptest):
+  #[Test]                       テストにする関数に付ける。引数で表示名を付けられる
+  #[BeforeEach]                 同じファイルのテストの前に、テスト1件ごとに実行する関数に付ける
+  #[Cases([[引数...], ...])]    組ごとに引数を変えて繰り返す。キーが組の名前になる
+  #[CasesFrom('関数名')]        組の配列を返す関数から組を取る
+  #[Throws(クラス::class)]      テストがその例外(子クラスを含む)で終わることを確かめる
+  #[Skip('理由')]               実行しない
+  #[Isolated]                   新しいプロセスで実行する
+  #[Runs(回数)]                 PBT のテストで試す試行の数
+  assert_eq(期待, 実際)         等しい(配列のキーの順とオブジェクトの同一性は見ない)
+  assert_ne(期待, 実際)         assert_eq の意味で等しくない
+  assert_same(期待, 実際)       === で同じ(オブジェクトは同じインスタンス)
+  assert_true(値)               true である(=== true)
+  assert_false(値)              false である(=== false)
+  assert_null(値)               null である
+  assert_throws(クラス::class, fn)  fn がその例外を投げる。投げられた例外を返す
+  assert_no_exception()         例外が出ないことだけを確かめるテストで、検証を1つ数える
+  fail(メッセージ)              テストをそこで失敗にする
+  cleanup(fn)                   テストの後に実行する処理を登録する(登録の逆順に実行)
+  context(クラス::class)        テスト1件の間だけ有効なインスタンスを返す
+  検証の関数の最後の引数に、失敗したときのメッセージを渡せる(assert_no_exception と fail を除く)";
+
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {

@@ -43,7 +43,10 @@ fn main() -> ExitCode {
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
         Ok(Command::Help) => {
-            write_all(&mut std::io::stdout().lock(), &format!("{}\n", args::USAGE));
+            write_all(
+                &mut std::io::stdout().lock(),
+                &format!("{}\n\n{}\n", args::USAGE, args::WRITING),
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {
