@@ -69,16 +69,20 @@ fn text_shows_the_file_line_just_before_the_coverage_line() {
         .iter()
         .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
         .unwrap_or_else(|| panic!("{stdout}"));
-    let coverage = lines
-        .iter()
-        .position(|l| l.trim().starts_with("カバレッジ:"))
-        .unwrap_or_else(|| panic!("{stdout}"));
-    assert_eq!(coverage, counts + 3, "{stdout}");
-    for (line, path) in [
-        (lines[counts + 1], "src/a_hole.php"),
-        (lines[counts + 2], "src/b_hole.php"),
+    assert!(lines.len() > counts + 3, "{stdout}");
+    for (line, parts) in [
+        (
+            lines[counts + 1],
+            &["src/a_hole.php", "66.7", "2/3", "50.0", "1/2"][..],
+        ),
+        (
+            lines[counts + 2],
+            &["src/b_hole.php", "66.7", "2/3", "50.0", "1/2"][..],
+        ),
+        // カバレッジの割合の行(行 5/7、分岐 2/4)
+        (lines[counts + 3], &["71.4", "5/7", "50.0", "2/4"][..]),
     ] {
-        for part in [path, "(2/3)", "(1/2)"] {
+        for part in parts {
             assert!(line.contains(part), "{part}: {stdout}");
         }
     }

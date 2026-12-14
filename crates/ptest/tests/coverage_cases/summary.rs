@@ -217,26 +217,34 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
         project.execute(command, &[]).1
     };
 
-    for (project, line) in [
-        (&counted, "カバレッジ: 行 33.3% (1/3)  分岐 対象なし"),
-        (&nothing, "カバレッジ: 行 対象なし  分岐 対象なし"),
-    ] {
+    // (プロジェクト、--coverage で件数の行の後に増える行(穴のあるファイルの行とカバレッジの行)が含むもの)
+    let cases: [(&Project, &[&[&str]]); 2] = [
+        (&counted, &[&["src/three.php", "33.3"], &["33.3"]]),
+        (&nothing, &[&[]]),
+    ];
+    for (project, added) in cases {
         let stdout = text(project, &["--coverage"]);
+        let plain = text(project, &[]);
+        let counts_of = |text: &str| {
+            text.lines()
+                .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+                .unwrap_or_else(|| panic!("{text}"))
+        };
+        let (counts, plain_counts) = (counts_of(&stdout), counts_of(&plain));
         let lines: Vec<&str> = stdout.lines().collect();
-        let counts = lines
-            .iter()
-            .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
-            .unwrap_or_else(|| panic!("{stdout}"));
-        // 件数の行とカバレッジの行の間には、通っていない所が残るファイルの行だけがある
-        let coverage = lines
-            .iter()
-            .position(|l| l.trim().starts_with("カバレッジ:"))
-            .unwrap_or_else(|| panic!("{stdout}"));
-        assert!(counts < coverage, "{stdout}");
-        assert_eq!(lines[coverage].trim(), line, "{stdout}");
-        assert!(
-            !text(project, &[]).contains("カバレッジ"),
-            "--coverage なしには出ない"
+        let rest = counts + 1 + added.len();
+        assert!(rest <= lines.len(), "{stdout}");
+        for (line, parts) in lines[counts + 1..rest].iter().zip(added) {
+            for part in *parts {
+                assert!(line.contains(part), "{part}: {stdout}");
+            }
+        }
+        assert!(!lines[rest - 1].contains("src/three.php"), "{stdout}");
+        assert_eq!(
+            lines[rest..],
+            plain.lines().skip(plain_counts + 1).collect::<Vec<_>>()[..],
+            "{stdout}{plain}"
         );
+        assert!(!plain.contains("カバレッジ"), "--coverage なしには出ない");
     }
 }
