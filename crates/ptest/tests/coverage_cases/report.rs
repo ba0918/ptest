@@ -397,6 +397,17 @@ fn branch_code_shows_a_byte_that_is_not_utf8_as_hex() {
 }
 
 #[test]
+fn branch_code_shows_a_control_character_as_hex() {
+    let project = branch_with_raw_byte(0x1B);
+
+    let (codes, text) = codes_in_both_formats(&project);
+
+    assert_eq!(codes, ["$x === 'a\\x1Bb'"], "{text}");
+    assert!(text.contains("$x === 'a\\x1Bb'"), "{text}");
+    assert!(!text.contains('\u{1B}'), "{text:?}");
+}
+
+#[test]
 fn text_report_shows_the_code_and_calls_the_listed_tests_those_that_went_the_other_way() {
     let project = Project::new()
         .file(

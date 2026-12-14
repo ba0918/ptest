@@ -656,12 +656,25 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
 const CODE_CHARACTERS: usize = 60;
 
 /// ファイルの内容 `source` から切り出した、分岐 `branch` を決めるソース。UTF-8 として正しくないバイトは
-/// `\xHH` で表し、空白と改行の並びは空白1つにまとめ、[`CODE_CHARACTERS`] 文字を超えたら切って `…` を付ける。
+/// `\xHH` で表し、空白と改行の並びは空白1つにまとめ、残る制御文字(ESC など)は端末を操作しないよう
+/// `\x1B` の形で表す。[`CODE_CHARACTERS`] 文字を超えたら切って `…` を付ける。
 pub fn branch_code(source: &[u8], branch: &Branch) -> String {
     let (start, end) = branch.code;
     let bytes = source.get(start as usize..end as usize).unwrap_or_default();
     let text = bytes_text(bytes);
-    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let joined: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\x{:02X}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
     match joined.char_indices().nth(CODE_CHARACTERS) {
         Some((cut, _)) => format!("{}…", &joined[..cut]),
         None => joined,
