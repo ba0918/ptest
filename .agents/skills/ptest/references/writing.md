@@ -90,6 +90,7 @@ function total_with_tax(int $qty, int $price, int $expected): void { /* ... */ }
 ```
 
 - 組ごとに1件のテストとして実行し、結果も組ごとに出す。ID は `...total_is_quantity_times_price[0]`、`...[bulk]` のように、文字列のキーか位置が付く。
+- `--filter` で組を1つだけ選べるのは `#[Cases]` のテストである。`#[CasesFrom]` の組は実行するまで分からないので、`--filter` は `[キー]` を除いた ID と照合し、当たれば全ての組を実行する。
 - `#[Cases]` の引数は、配列をそのまま書く(定数や展開は使えない)。組の中の値には、`new Money(100)` のような式も書ける。計算で作るデータは `#[CasesFrom]` の関数で返す。
 - `#[Test]`、`#[Skip]` の理由、`#[CasesFrom]` の関数名は、文字列をそのまま書く。`#[Throws]` は `クラス::class` で書く。
 
