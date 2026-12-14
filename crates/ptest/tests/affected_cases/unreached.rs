@@ -153,3 +153,23 @@ fn a_function_passed_by_a_test_outside_the_given_path_is_not_named() {
     run.assert_selected(&[]);
     assert_eq!(unreached(&run), serde_json::json!([]), "{}", run.stdout);
 }
+
+#[test]
+fn removing_the_last_statement_of_a_function_no_test_passes_names_none() {
+    let project = shop_project();
+    project.edit(
+        "src/Invoice.php",
+        "public int $amount = 0)\n    {\n",
+        "public int $amount = 0)\n    {\n        $this->amount += 1;\n",
+    );
+    project.coverage();
+    project.edit("src/Invoice.php", "        $this->amount += 1;\n", "");
+
+    let run = project.affected();
+
+    run.assert_selected(&[]);
+    assert_eq!(unreached(&run), serde_json::json!([]), "{}", run.stdout);
+    let (code, text) = project.run_text(&["--affected"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("Shop\\"), "{text}");
+}

@@ -340,17 +340,22 @@ pub fn select(
         full_reason: None,
         changed_functions: functions.len(),
         changed_files: files.len(),
-        unreached: unreached(saved, &functions),
+        unreached: unreached(current, saved, &functions),
     }
 }
 
 /// 本体が変わった関数 `functions`(パス、名前)のうち、保存したどの記録(テスト、テストファイルの読み込み、
 /// `#[CasesFrom]` の関数、準備ファイルの読み込み)も通っていない関数の名前。記録の行は、その記録を取ったときの
-/// 版の関数の範囲で関数に当てる。
-fn unreached(saved: &Saved, functions: &HashSet<(&PathBuf, &String)>) -> Vec<String> {
+/// 版の関数の範囲で関数に当てる。今の内容で計装する行が1行も無い関数は、どのテストも通らないので数えない。
+fn unreached(
+    current: &Current,
+    saved: &Saved,
+    functions: &HashSet<(&PathBuf, &String)>,
+) -> Vec<String> {
     if functions.is_empty() {
         return Vec::new();
     }
+    let now = &current.version;
     let changed_paths: HashSet<&Path> = functions.iter().map(|(path, _)| path.as_path()).collect();
     let records = saved
         .tests
@@ -396,8 +401,18 @@ fn unreached(saved: &Saved, functions: &HashSet<(&PathBuf, &String)>) -> Vec<Str
             }
         }
     }
+    let recorded_now = |path: &PathBuf, name: &String| {
+        now.sources.get(path).is_none_or(|entry| {
+            entry
+                .functions
+                .iter()
+                .find(|f| &f.name == name)
+                .is_none_or(|f| f.recorded)
+        })
+    };
     let names: BTreeSet<&str> = functions
         .iter()
+        .filter(|(path, name)| recorded_now(path, name))
         .filter(|(path, name)| !reached.contains(&(path.as_path(), name.as_str())))
         .map(|(_, name)| name.as_str())
         .collect();
