@@ -419,9 +419,9 @@ impl<'a> Saving<'a> {
 
     /// 集計に出す行と分岐のカバレッジと、通っていない所が残るファイルの分。
     pub fn summary(&self) -> CoverageSummary {
-        let mut files: Vec<FileCoverage> = self
-            .keys
-            .per_file(&self.covered, &self.sides)
+        let per_file = self.keys.per_file(&self.covered, &self.sides);
+        let all_files = per_file.len();
+        let mut files: Vec<FileCoverage> = per_file
             .into_iter()
             .enumerate()
             .filter(|(_, ((lines, lines_total), (sides, sides_total)))| {
@@ -449,6 +449,7 @@ impl<'a> Saving<'a> {
             lines_covered: self.covered.iter().map(|w| u64::from(w.count_ones())).sum(),
             branches_total: self.keys.branches_total(),
             branches_covered: self.sides.iter().map(|w| u64::from(w.count_ones())).sum(),
+            complete_files: (all_files - files.len()) as u64,
             files,
         }
     }

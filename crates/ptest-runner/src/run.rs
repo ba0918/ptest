@@ -156,6 +156,8 @@ pub struct CoverageSummary {
     pub branches_covered: u64,
     /// 行か分岐の側に、通っていない所が残るファイル。パスのバイト列の昇順。
     pub files: Vec<FileCoverage>,
+    /// 計装の対象のファイルのうち、通っていない所が1つも無いファイルの数(`files` に入らないファイル)。
+    pub complete_files: u64,
 }
 
 /// ファイル1つの、行と分岐のカバレッジ。

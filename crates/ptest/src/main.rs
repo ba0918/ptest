@@ -171,6 +171,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         file_index: std::collections::HashMap::new(),
         failed: Vec::new(),
         deprecations: Vec::new(),
+        sources: plan.config.sources.clone(),
     };
     let reporter: &mut dyn Reporter = match args.format {
         Format::Jsonl => &mut jsonl,
@@ -274,6 +275,8 @@ struct TextReporter {
     file_index: std::collections::HashMap<PathBuf, usize>,
     failed: Vec<TestOutcome>,
     deprecations: Vec<Deprecation>,
+    /// 設定の `sources`(集計で、通っていない位置を見るコマンドに並べる)。
+    sources: Vec<PathBuf>,
 }
 
 impl TextReporter {
@@ -301,7 +304,7 @@ impl TextReporter {
         let mut text = String::from("\n");
         text.push_str(&output::files_text(self.paint, &self.files));
         text.push_str(&self.failures());
-        text.push_str(&output::summary_text(self.paint, summary));
+        text.push_str(&output::summary_text(self.paint, summary, &self.sources));
         text
     }
 

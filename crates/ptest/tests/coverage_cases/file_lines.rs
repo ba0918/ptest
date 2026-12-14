@@ -55,27 +55,46 @@ fn only_files_with_holes_get_a_file_line_before_the_summary() {
     assert_eq!(file_lines(&run).len(), 2, "{}", run.stdout);
 }
 
-#[test]
-fn text_shows_the_file_line_just_before_the_coverage_line() {
-    let project = project();
+/// `ptest run --coverage` の text 形式の出力。
+fn coverage_text(project: &Project) -> String {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
     command.args(["run", "--coverage"]);
+    let (code, stdout, stderr) = project.execute(command, &[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    stdout
+}
 
-    let (code, stdout, _) = project.execute(command, &[]);
+/// `ptest run` の text 形式の出力の、件数の行より後ろ。
+fn plain_after_counts(project: &Project) -> Vec<String> {
+    let mut plain = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    plain.arg("run");
+    let (_, plain, _) = project.execute(plain, &[]);
+    plain
+        .lines()
+        .skip_while(|l| !(l.contains(" 件  ") && l.contains(" 成功")))
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
 
-    assert_eq!(code, Some(0), "{stdout}");
+#[test]
+fn text_shows_the_file_lines_the_count_of_files_without_holes_and_the_command_to_see_the_holes() {
+    let project = project();
+
+    let stdout = coverage_text(&project);
+
     let lines: Vec<&str> = stdout.lines().collect();
     let first = lines
         .iter()
         .position(|l| l.contains("src/a_hole.php"))
         .unwrap_or_else(|| panic!("{stdout}"));
-    assert!(lines.len() > first + 2, "{stdout}");
-    // ファイルの行とカバレッジの行は、--coverage を付けない実行の件数の行の後ろに入る
-    let mut plain = Command::new(env!("CARGO_BIN_EXE_ptest"));
-    plain.arg("run");
-    let (_, plain, _) = project.execute(plain, &[]);
-    let plain: Vec<&str> = plain.lines().collect();
-    assert_eq!(lines[first + 3..], plain[first..], "{stdout}");
+    assert!(lines.len() > first + 4, "{stdout}");
+    // 増える行は、--coverage を付けない実行の件数の行の後ろに入る
+    assert_eq!(
+        lines[first + 5..],
+        plain_after_counts(&project)[..],
+        "{stdout}"
+    );
     for (line, parts) in [
         (
             lines[first],
@@ -85,13 +104,121 @@ fn text_shows_the_file_line_just_before_the_coverage_line() {
             lines[first + 1],
             &["src/b_hole.php", "66.7", "2/3", "50.0", "1/2"][..],
         ),
+        // 穴の無いファイル(src/full.php)の数
+        (lines[first + 2], &["1"][..]),
         // カバレッジの割合の行(行 5/7、分岐 2/4)
-        (lines[first + 2], &["71.4", "5/7", "50.0", "2/4"][..]),
+        (lines[first + 3], &["71.4", "5/7", "50.0", "2/4"][..]),
+        // 通っていない位置を見るコマンド(sources の既定は src)
+        (lines[first + 4], &["ptest coverage src"][..]),
     ] {
         for part in parts {
             assert!(line.contains(part), "{part}: {stdout}");
         }
     }
+    assert!(!lines[first + 2].contains("src/"), "{stdout}");
+    assert!(
+        !lines[first + 4].contains("ptest coverage src "),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn text_without_holes_shows_the_count_of_files_but_no_command() {
+    let project = Project::new()
+        .file(
+            "src/one.php",
+            "<?php\nfunction one(): int\n{\n    return 1;\n}\n",
+        )
+        .file(
+            "src/two.php",
+            "<?php\nfunction two(): int\n{\n    return 2;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/one.php';\n\
+             require __DIR__ . '/../src/two.php';\n\
+             #[Test] function calls(): void { assert_eq(3, \\one() + \\two()); }\n",
+        );
+
+    let stdout = coverage_text(&project);
+
+    assert!(!stdout.contains("ptest coverage"), "{stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    let counts = lines
+        .iter()
+        .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(lines.len() > counts + 2, "{stdout}");
+    // 件数の行の後は、穴の無いファイル 2 個の行、カバレッジの割合の行の順
+    assert!(lines[counts + 1].contains('2'), "{stdout}");
+    assert!(!lines[counts + 1].contains("src/"), "{stdout}");
+    assert!(lines[counts + 2].contains("2/2"), "{stdout}");
+    assert_eq!(
+        lines[counts + 3..],
+        plain_after_counts(&project)[..],
+        "{stdout}"
+    );
+}
+
+#[test]
+fn text_with_two_sources_names_both_in_the_command() {
+    let project = Project::new()
+        .file("ptest.toml", "sources = [\"src\", \"lib\"]\n")
+        .file("src/hole.php", &holed("hole"))
+        .file(
+            "lib/full.php",
+            "<?php\nfunction full(): int\n{\n    return 1;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/hole.php';\n\
+             require __DIR__ . '/../lib/full.php';\n\
+             #[Test] function calls(): void { assert_eq(2, \\hole(true) + \\full()); }\n",
+        );
+
+    let stdout = coverage_text(&project);
+
+    let command = stdout
+        .lines()
+        .find(|l| l.contains("ptest coverage"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .skip_while(|w| *w != "ptest")
+        .collect();
+    assert_eq!(words, ["ptest", "coverage", "src", "lib"], "{stdout}");
+}
+
+#[test]
+fn jsonl_has_no_line_for_files_without_holes_or_for_the_command() {
+    let run = project().coverage();
+
+    run.assert_passed(1);
+    let types: Vec<&str> = run
+        .lines
+        .iter()
+        .map(|l| l["type"].as_str().expect("type"))
+        .collect();
+    assert_eq!(types, ["test", "file", "file", "summary"], "{}", run.stdout);
+    assert!(!run.stdout.contains("ptest coverage"), "{}", run.stdout);
+    let keys: Vec<&String> = run.summary()["coverage"]
+        .as_object()
+        .expect("coverage")
+        .keys()
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "branches_covered",
+            "branches_percent",
+            "branches_total",
+            "lines_covered",
+            "lines_total",
+            "percent"
+        ],
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
