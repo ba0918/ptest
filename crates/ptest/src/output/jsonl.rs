@@ -287,6 +287,7 @@ struct AffectedLine<'a> {
     candidates: usize,
     selected: usize,
     full_reason: Option<&'a str>,
+    unreached: &'a [String],
 }
 
 #[derive(Serialize)]
@@ -372,6 +373,7 @@ fn counts<'a>(summary: &Summary, affected: Option<&'a Affected>) -> SummaryLine<
             candidates: affected.candidates,
             selected: affected.selected,
             full_reason: affected.full_reason.as_deref(),
+            unreached: &affected.unreached,
         }),
     }
 }

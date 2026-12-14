@@ -123,6 +123,9 @@ pub struct Selection {
     pub changed_functions: usize,
     /// 関数の本体の外が変わったと判定したファイルの数。
     pub changed_files: usize,
+    /// 本体が変わった関数のうち、保存したどの記録も通っていない関数の名前。バイト列の昇順で重複なし。全件に
+    /// 戻ったときは空。
+    pub unreached: Vec<String>,
 }
 
 /// PHP の版 `a` と `b` が、minor 版まで同じか(どちらかが読めなければ違うものとする)。
@@ -205,6 +208,7 @@ pub fn select(
         full_reason: Some(reason),
         changed_functions: 0,
         changed_files: 0,
+        unreached: Vec::new(),
     };
     let index = coverage_index(saved);
     let covered: Vec<&[&SavedTest]> = candidates
@@ -336,7 +340,68 @@ pub fn select(
         full_reason: None,
         changed_functions: functions.len(),
         changed_files: files.len(),
+        unreached: unreached(saved, &functions),
     }
+}
+
+/// 本体が変わった関数 `functions`(パス、名前)のうち、保存したどの記録(テスト、テストファイルの読み込み、
+/// `#[CasesFrom]` の関数、準備ファイルの読み込み)も通っていない関数の名前。記録の行は、その記録を取ったときの
+/// 版の関数の範囲で関数に当てる。
+fn unreached(saved: &Saved, functions: &HashSet<(&PathBuf, &String)>) -> Vec<String> {
+    if functions.is_empty() {
+        return Vec::new();
+    }
+    let changed_paths: HashSet<&Path> = functions.iter().map(|(path, _)| path.as_path()).collect();
+    let records = saved
+        .tests
+        .iter()
+        .map(|test| (test.version.as_str(), &test.hits))
+        .chain(
+            saved
+                .loads
+                .iter()
+                .map(|((_, version), hits)| (version.as_str(), hits)),
+        )
+        .chain(
+            saved
+                .provided
+                .values()
+                .map(|record| (record.version.as_str(), &record.hits)),
+        )
+        .chain(
+            saved
+                .bootstrap
+                .iter()
+                .map(|(version, hits)| (version.as_str(), hits)),
+        );
+    let mut reached: HashSet<(&Path, &str)> = HashSet::new();
+    for (name, hits) in records {
+        let Some(version) = saved.versions.get(name) else {
+            continue;
+        };
+        for (path, lines) in hits {
+            if !changed_paths.contains(path.as_ref()) {
+                continue;
+            }
+            let Some(entry) = version.sources.get(path.as_ref()) else {
+                continue;
+            };
+            for function in &entry.functions {
+                if lines
+                    .iter()
+                    .any(|&line| function.first <= line && line <= function.last)
+                {
+                    reached.insert((path.as_ref(), function.name.as_str()));
+                }
+            }
+        }
+    }
+    let names: BTreeSet<&str> = functions
+        .iter()
+        .filter(|(path, name)| !reached.contains(&(path.as_path(), name.as_str())))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    names.into_iter().map(str::to_owned).collect()
 }
 
 #[cfg(test)]
