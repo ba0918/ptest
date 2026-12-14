@@ -29,6 +29,8 @@ pub(super) struct Plan {
     pub(super) found: Found,
     pub(super) branches: Vec<Branch>,
     pub(super) probes: Vec<Vec<u32>>,
+    /// `declare(ticks=...)` か `__halt_compiler()` があるので、何も埋め込まず計装の対象から外すファイルか。
+    pub(super) excluded: bool,
 }
 
 pub(super) fn analyze(
@@ -57,7 +59,10 @@ pub(super) fn analyze(
         .iter()
         .any(|stmt| matches!(stmt.kind, StmtKind::HaltCompiler(_)));
     if halts || walker.ticks {
-        return Ok(Plan::default());
+        return Ok(Plan {
+            excluded: true,
+            ..Plan::default()
+        });
     }
     Ok(walker.plan)
 }

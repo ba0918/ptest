@@ -117,6 +117,9 @@ pub struct Target {
     pub keys: FileKeys,
     /// `ptest mutate` の計装なら、mutant と関数の一覧と、最初の mutant の番号。
     pub mutations: Option<(Mutations, u64)>,
+    /// `declare(ticks=...)` か `__halt_compiler()` があるので、何も埋め込まなかったファイルか。計装の対象では
+    /// ないが、計装済みコードは元と同じなので、差し替えても動きは変わらない。
+    pub excluded: bool,
 }
 
 /// ファイルの内容の長さと XXH64。
@@ -300,6 +303,7 @@ pub fn plan(
                     probes: result.probes,
                     keys,
                     mutations,
+                    excluded: result.excluded,
                 })
             }
             // `short_open_tag` の設定によってコードかどうかが変わり、計装の仕方が決まらない

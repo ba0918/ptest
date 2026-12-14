@@ -428,6 +428,7 @@ mod tests {
                     probes: Vec::new(),
                     keys: space.reserve(*lines).unwrap(),
                     mutations: None,
+                    excluded: false,
                 })
                 .collect(),
             tests: Default::default(),

@@ -611,7 +611,11 @@ fn tests_without_usable_records_are_counted_in_a_notice() {
 #[test]
 fn errors_before_output_exit_with_2_and_their_kind() {
     let fresh = two_tests().file("src/readme.txt", "x\n");
-    let recorded = two_tests().file("src/readme.txt", "x\n");
+    let recorded = two_tests()
+        .file("src/readme.txt", "x\n")
+        .file("src/ticks.php", "<?php\ndeclare(ticks=1);\n$x = 1;\n")
+        .file("src/halt.php", "<?php\n$x = 1;\n__halt_compiler();data")
+        .file("src/constant.php", "<?php\nconst X = 1;\n");
     recorded.coverage().assert_passed(2);
 
     for (project, args, kind) in [
@@ -619,6 +623,8 @@ fn errors_before_output_exit_with_2_and_their_kind() {
         (&recorded, &["src/missing.php"][..], "filter"),
         (&recorded, &["tests/A.php"][..], "filter"),
         (&recorded, &["src/readme.txt"][..], "filter"),
+        (&recorded, &["src/ticks.php"][..], "filter"),
+        (&recorded, &["src/halt.php"][..], "filter"),
         (&recorded, &[][..], "usage"),
     ] {
         let run = report(project, args);
@@ -635,6 +641,11 @@ fn errors_before_output_exit_with_2_and_their_kind() {
         assert!(stdout.is_empty(), "{args:?}: {stdout}");
         assert!(!stderr.is_empty(), "{args:?}");
     }
+
+    // 実行可能な行の無い、計装の対象のファイルは渡せる
+    let run = report(&recorded, &["src/constant.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(of_type(&run, "file").len(), 1, "{}", run.stdout);
 }
 
 #[test]

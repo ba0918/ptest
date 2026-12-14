@@ -248,6 +248,8 @@ pub struct Instrumented {
     pub probes: Vec<Vec<u32>>,
     /// 版に入れる、関数ごとの範囲とハッシュ([`crate::affected`])。
     pub shape: crate::affected::shape::Shape,
+    /// `declare(ticks=...)` か `__halt_compiler()` があるので、何も埋め込まず計装の対象から外したファイルか。
+    pub excluded: bool,
 }
 
 /// 計装できなかった理由。
@@ -424,6 +426,7 @@ pub struct Analyzed {
     branches: Vec<Branch>,
     probes: Vec<Vec<u32>>,
     shape: crate::affected::shape::Shape,
+    excluded: bool,
 }
 
 impl Analyzed {
@@ -452,6 +455,7 @@ impl Analyzed {
             branches: self.branches,
             probes: self.probes,
             shape: self.shape,
+            excluded: self.excluded,
         })
     }
 }
@@ -471,6 +475,7 @@ fn analyze_walking(
         found,
         branches: found_branches,
         probes,
+        excluded,
     } = walk::analyze(source, syntax, switching, branches).map_err(InstrumentError::Syntax)?;
     recorded.sort_unstable();
     recorded.dedup();
@@ -485,6 +490,7 @@ fn analyze_walking(
         branches: found_branches,
         probes,
         shape,
+        excluded,
     };
     Ok((analyzed, found))
 }

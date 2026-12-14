@@ -339,8 +339,9 @@ pub fn plan_report(
 }
 
 /// `paths`(どれも存在し、`sources` の中にある)を、計装の対象のファイルの位置と、直接渡したかにする。同じ
-/// 実体のファイルは1回にし、直接渡していればファイルを渡した扱いにする。計装の対象でないファイルを直接渡したら
-/// 絞り込みの誤り。
+/// 実体のファイルは1回にし、直接渡していればファイルを渡した扱いにする。計装の対象でないファイル(計装しない
+/// `declare(ticks=...)` か `__halt_compiler()` のあるファイルを含む)を直接渡したら絞り込みの誤り。ディレクトリの
+/// 下のそれらのファイルは出さない。
 fn report_targets(
     root: &Path,
     plan: &CoveragePlan,
@@ -354,13 +355,17 @@ fn report_targets(
         };
         if real.is_dir() {
             for (index, target) in plan.targets.iter().enumerate() {
-                if target.real.starts_with(&real) {
+                if !target.excluded && target.real.starts_with(&real) {
                     selected.entry(index).or_insert(false);
                 }
             }
             continue;
         }
-        match plan.targets.iter().position(|target| target.real == real) {
+        match plan
+            .targets
+            .iter()
+            .position(|target| !target.excluded && target.real == real)
+        {
             Some(index) => {
                 selected.insert(index, true);
             }
