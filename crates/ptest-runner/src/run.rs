@@ -126,7 +126,7 @@ pub struct Deprecation {
 }
 
 /// 実行の最後の集計。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
     pub total: usize,
     pub passed: usize,
@@ -144,7 +144,7 @@ pub struct Summary {
 }
 
 /// 行と分岐のカバレッジ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CoverageSummary {
     /// `sources` の計装の対象のファイルの、通過記録を置いた行の数。
     pub lines_total: u64,
@@ -153,6 +153,19 @@ pub struct CoverageSummary {
     /// 同じファイルの、分岐の側の数。
     pub branches_total: u64,
     /// そのうち、テストの実行中に進んだ側の数。
+    pub branches_covered: u64,
+    /// 行か分岐の側に、通っていない所が残るファイル。パスのバイト列の昇順。
+    pub files: Vec<FileCoverage>,
+}
+
+/// ファイル1つの、行と分岐のカバレッジ。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileCoverage {
+    /// プロジェクトのルートからの相対パス。
+    pub path: PathBuf,
+    pub lines_total: u64,
+    pub lines_covered: u64,
+    pub branches_total: u64,
     pub branches_covered: u64,
 }
 

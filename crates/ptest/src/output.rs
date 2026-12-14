@@ -2,7 +2,9 @@
 
 mod jsonl;
 mod mutation;
-pub(crate) use jsonl::{deprecation_line, error_line, run_test_line, summary_line, test_line};
+pub(crate) use jsonl::{
+    deprecation_line, error_line, file_lines, run_test_line, summary_line, test_line,
+};
 pub(crate) use jsonl::{fuzz_line, fuzz_summary};
 pub(crate) use mutation::*;
 
@@ -522,7 +524,18 @@ pub fn summary_text(paint: Paint, summary: &Summary) -> String {
             summary.workers
         ))
     );
-    if let Some(coverage) = summary.coverage {
+    if let Some(coverage) = &summary.coverage {
+        for file in &coverage.files {
+            let line = format!(
+                "{}  {}",
+                path_text(&file.path),
+                ratios_text(
+                    (file.lines_covered, file.lines_total),
+                    (file.branches_covered, file.branches_total)
+                )
+            );
+            text.push_str(&format!(" {line}\n"));
+        }
         let line = format!(
             "カバレッジ: {}",
             ratios_text(

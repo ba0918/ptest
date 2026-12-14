@@ -202,7 +202,9 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         vec![problem]
     })?;
     let out = match args.format {
-        Format::Jsonl => output::summary_line(&summary, affected.as_ref()) + "\n",
+        Format::Jsonl => {
+            output::file_lines(&summary) + &output::summary_line(&summary, affected.as_ref()) + "\n"
+        }
         Format::Text => text.finish(&summary),
     };
     write_all(&mut std::io::stdout().lock(), &out);

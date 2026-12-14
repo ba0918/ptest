@@ -356,6 +356,30 @@ impl KeyMap {
         self.files[index].side_base + u64::from(side)
     }
 
+    /// 表のファイルごとの、行と分岐の側の (通った数, 分母)。`covered` は通った行のキーのビット、`sides` は
+    /// 進んだ側(表の全てのファイルを通した番号)のビット。表の位置の順。
+    pub fn per_file(&self, covered: &[u64], sides: &[u64]) -> Vec<((u64, u64), (u64, u64))> {
+        let set = |bits: &[u64], n: u64| {
+            bits.get((n / 64) as usize)
+                .is_some_and(|word| word & (1 << (n % 64)) != 0)
+        };
+        self.files
+            .iter()
+            .map(|file| {
+                let lines = file
+                    .lines
+                    .iter()
+                    .filter(|&&line| set(covered, u64::from(file.base + line)))
+                    .count() as u64;
+                let total = file.branches * 2;
+                let taken = (file.side_base..file.side_base + total)
+                    .filter(|&n| set(sides, n))
+                    .count() as u64;
+                ((lines, file.lines.len() as u64), (taken, total))
+            })
+            .collect()
+    }
+
     /// キーを続けて引くためのもの。テスト1件の通過記録のキーは昇順に届くので、前のキーの位置から引く
     /// (キーごとに表全体を探すと、通った行の多い実行で、本体が結果を読む合間に時間がかかった)。
     pub fn places(&self) -> Places<'_> {

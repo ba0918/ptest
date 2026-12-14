@@ -20,7 +20,7 @@ use ptest_core::coverage::{KnownCases, KnownTest};
 
 use crate::coverage::{KeyMap, Place};
 use crate::protocol::{CaseResult, FailureKind};
-use crate::run::CoverageSummary;
+use crate::run::{CoverageSummary, FileCoverage};
 use crate::store;
 use ptest_core::affected::version::{Version, stored_path};
 
@@ -314,13 +314,38 @@ impl<'a> Saving<'a> {
         store::forget_unused_versions(&self.dir)
     }
 
-    /// 集計に出す行カバレッジ。
+    /// 集計に出す行と分岐のカバレッジと、通っていない所が残るファイルの分。
     pub fn summary(&self) -> CoverageSummary {
+        let mut files: Vec<FileCoverage> = self
+            .keys
+            .per_file(&self.covered, &self.sides)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, ((lines, lines_total), (sides, sides_total)))| {
+                lines < lines_total || sides < sides_total
+            })
+            .map(
+                |(index, ((lines, lines_total), (sides, sides_total)))| FileCoverage {
+                    path: self.stored(index),
+                    lines_total,
+                    lines_covered: lines,
+                    branches_total: sides_total,
+                    branches_covered: sides,
+                },
+            )
+            .collect();
+        files.sort_by(|a, b| {
+            a.path
+                .as_os_str()
+                .as_encoded_bytes()
+                .cmp(b.path.as_os_str().as_encoded_bytes())
+        });
         CoverageSummary {
             lines_total: self.keys.lines_total(),
             lines_covered: self.covered.iter().map(|w| u64::from(w.count_ones())).sum(),
             branches_total: self.keys.branches_total(),
             branches_covered: self.sides.iter().map(|w| u64::from(w.count_ones())).sum(),
+            files,
         }
     }
 

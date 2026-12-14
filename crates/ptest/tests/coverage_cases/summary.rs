@@ -227,11 +227,13 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
             .iter()
             .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
             .unwrap_or_else(|| panic!("{stdout}"));
-        assert_eq!(
-            lines.get(counts + 1).map(|l| l.trim()),
-            Some(line),
-            "{stdout}"
-        );
+        // 件数の行とカバレッジの行の間には、通っていない所が残るファイルの行だけがある
+        let coverage = lines
+            .iter()
+            .position(|l| l.trim().starts_with("カバレッジ:"))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(counts < coverage, "{stdout}");
+        assert_eq!(lines[coverage].trim(), line, "{stdout}");
         assert!(
             !text(project, &[]).contains("カバレッジ"),
             "--coverage なしには出ない"
