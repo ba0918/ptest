@@ -71,10 +71,16 @@ pub(crate) fn shape(
         .map(|(i, _)| i)
         .collect();
     let line_of = |offset: u32| newlines.partition_point(|&n| n < offset as usize) as u32 + 1;
-    // 分岐の番号を位置の順に並べたもの
+    // 分岐の番号を位置の順に並べたものと、その位置
     let mut by_position: Vec<u32> = (0..branches.len() as u32).collect();
     by_position.sort_by_key(|&number| branches[number as usize]);
-    let in_body = |at: u32, body: &(u32, u32)| body.0 <= at && at < body.1;
+    let positions: Vec<u32> = by_position
+        .iter()
+        .map(|&number| branches[number as usize])
+        .collect();
+    let within = |sorted: &[u32], (start, end): (u32, u32)| {
+        sorted.partition_point(|&at| at < start)..sorted.partition_point(|&at| at < end)
+    };
     let all_units = units;
     let units: Vec<(&Unit, (u32, u32))> = units
         .iter()
@@ -114,24 +120,19 @@ pub(crate) fn shape(
         let first_line = line_of(unit.start);
         let last_line = line_of(unit.end.saturating_sub(1).max(unit.start));
         // 行でなく位置で見る(同じ行の別の関数の記録を、この関数のものと見なさない)
-        let from = records.partition_point(|&at| at < *body_start);
-        let to = records.partition_point(|&at| at < *body_end);
         let body = (*body_start, *body_end);
+        let statements = &records[within(records, body)];
         functions.push(FunctionShape {
             name,
             first: first_line,
             last: last_line,
             body: xxh64(&joined),
-            recorded: from < to,
-            statements: records[from..to]
+            recorded: !statements.is_empty(),
+            statements: statements
                 .iter()
                 .map(|&at| line_of(at) - first_line)
                 .collect(),
-            branches: by_position
-                .iter()
-                .copied()
-                .filter(|&number| in_body(branches[number as usize], &body))
-                .collect(),
+            branches: by_position[within(&positions, body)].to_vec(),
         });
     }
     let mut outside = Vec::new();
@@ -148,7 +149,20 @@ pub(crate) fn shape(
         }
     }
     let bodies: Vec<(u32, u32)> = units.iter().map(|(_, body)| *body).collect();
-    let outside_of = |at: u32| !bodies.iter().any(|body| in_body(at, body));
+    // 本体は入れ子になりうるので、始まりの順に並べ、そこまでの終わりの最大を持つ
+    let mut starts = bodies.clone();
+    starts.sort_unstable();
+    let ends: Vec<u32> = starts
+        .iter()
+        .scan(0, |end, body| {
+            *end = body.1.max(*end);
+            Some(*end)
+        })
+        .collect();
+    let outside_of = |at: u32| match starts.partition_point(|body| body.0 <= at) {
+        0 => true,
+        count => ends[count - 1] <= at,
+    };
     Shape {
         outside: xxh64(&outside),
         functions,
