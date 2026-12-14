@@ -221,6 +221,7 @@ impl Walker<'_> {
 
     /// 位置 `start` から `end` までを、状態の番号が `state` の分岐の記録 `probe` の呼び出しで包む。
     fn wrap_range(&mut self, start: u32, end: u32, kind: WrapKind, probe: u32, state: u32) {
+        let end = self.after_bare_yield(end);
         let length = end - start;
         let seq = self.wraps;
         self.wraps += 1;
@@ -397,6 +398,21 @@ impl Walker<'_> {
             Some(b':' | b';') => u32::try_from(at + 1).ok(),
             _ => None,
         }
+    }
+
+    /// 位置 `end` で終わる式の後ろに埋め込む位置。式が引数の無い `yield` で終われば、php はその `yield` の行を
+    /// 次の字句の行にするので、後ろの空白とコメントの後ろにする(警告の行や、止まったジェネレータの実行中の行を
+    /// 変えない)。
+    fn after_bare_yield(&self, end: u32) -> u32 {
+        let before = &self.text.as_bytes()[..end as usize];
+        let Some(start) = before.len().checked_sub("yield".len()) else {
+            return end;
+        };
+        let bare = before[start..].eq_ignore_ascii_case(b"yield")
+            && !before[..start]
+                .last()
+                .is_some_and(|&b| is_name_byte(b) || matches!(b, b'$' | b'>' | b':' | b'\\'));
+        if bare { self.next_token(end) } else { end }
     }
 
     /// 位置 `from` の後ろの、空白とコメントを飛ばした位置。
@@ -1062,7 +1078,8 @@ impl Walker<'_> {
             }
         }
         let comma = self.text.as_bytes()[..last.span.end as usize].last() != Some(&b',');
-        self.probe_text(last.span.end, ProbeText::Miss { comma }, miss, miss);
+        let at = self.after_bare_yield(last.span.end);
+        self.probe_text(at, ProbeText::Miss { comma }, miss, miss);
     }
 
     /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`catch` ごとに、`try` の初めに状態を置き、`catch` の
@@ -1506,6 +1523,11 @@ fn line_end(bytes: &[u8], at: usize) -> usize {
         .iter()
         .position(|&b| b == b'\n')
         .map_or(bytes.len(), |n| at + n)
+}
+
+/// PHP の名前に使われるバイトか。
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 /// 属性があれば、その先頭。無ければ `start`。
