@@ -437,15 +437,20 @@ impl Walker<'_> {
         if bare { self.next_token(end) } else { end }
     }
 
-    /// 位置 `from` の後ろの、空白とコメントを飛ばした位置。
+    /// 位置 `from` の後ろの、空白とコメントを飛ばした位置。`?>` で終わる1行のコメントは飛ばさず、その初めにする
+    /// (php はそのコメントを `?>` で終えるので、その前はコメントの中で、後ろはコードの外)。
     fn next_token(&self, from: u32) -> u32 {
         let bytes = self.text.as_bytes();
         let mut at = from as usize;
         while at < bytes.len() {
             match bytes[at] {
                 b if b.is_ascii_whitespace() => at += 1,
-                b'#' => at = line_end(bytes, at),
-                b'/' if bytes.get(at + 1) == Some(&b'/') => at = line_end(bytes, at),
+                _ if bytes[at..].starts_with(b"#") || bytes[at..].starts_with(b"//") => {
+                    match line_comment_end(bytes, at) {
+                        Some(end) => at = end,
+                        None => break,
+                    }
+                }
                 b'/' if bytes.get(at + 1) == Some(&b'*') => {
                     at = self.text[at + 2..]
                         .find("*/")
@@ -1641,12 +1646,12 @@ fn keyword_positions(text: &str, word: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// 位置 `at` の行の終わり(改行の位置か、テキストの終わり)。
-fn line_end(bytes: &[u8], at: usize) -> usize {
-    bytes[at..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(bytes.len(), |n| at + n)
+/// 位置 `at` で始まる1行のコメントの終わり(改行の位置か、テキストの終わり)。コメントが `?>` で終わるなら無し。
+fn line_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let rest = &bytes[at..];
+    let newline = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let closed = rest[..newline].windows(2).any(|pair| pair == b"?>");
+    (!closed).then_some(at + newline)
 }
 
 /// PHP の名前に使われるバイトか。

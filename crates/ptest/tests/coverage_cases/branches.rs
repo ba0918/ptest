@@ -420,6 +420,40 @@ fn bodies_that_are_only_a_closing_tag_run_the_same_with_and_without_coverage() {
 }
 
 #[test]
+fn line_comments_ended_by_a_closing_tag_after_a_bare_yield_run_the_same_with_and_without_coverage()
+{
+    // 1行のコメントは `?>` で終わり、その後ろはコードの外
+    let project = Project::new()
+        .file(
+            "src/comments.php",
+            "<?php\n\
+             function slashes() { $x = null; $x ??= yield // c ?>\n<?php return $x; }\n\
+             function hashes($a) { $r = $a ?: yield # c ?>\n<?php return $r; }\n\
+             function both() { $r = (yield) ?? yield // c ?>\n<?php return $r; }\n\
+             function in_case($a) { switch ($a) { case 1 // c ?>\n<?php return 'one'; default: return 'other'; } }\n\
+             function comments(): array\n\
+             {\n\
+                 $r = [in_case(1), in_case(2)];\n\
+                 foreach (['slashes', 'hashes', 'both'] as $f) {\n\
+                     $g = $f === 'hashes' ? $f(0) : $f();\n\
+                     $g->current();\n\
+                     $g->send(5);\n\
+                     if ($g->valid()) { $g->send(6); }\n\
+                     $r[] = $g->getReturn();\n\
+                 }\n\
+                 return $r;\n\
+             }\n",
+        )
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/comments.php';\n\
+             #[Test] function shows(): void { assert_eq([], \\comments()); }\n",
+        );
+
+    same_with_and_without_coverage(&project, 1);
+}
+
+#[test]
 fn switch_in_a_function_with_labels_named_like_the_added_ones_runs_the_same_with_and_without_coverage()
  {
     // 計装が case に足すラベルと同じ形の名前のラベルを、記録のキーになりうる番号の分だけ置く
