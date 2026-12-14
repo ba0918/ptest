@@ -267,32 +267,38 @@ fn records(root: &Path, plan: &ReportPlan, selected: &[(&Target, bool)]) -> Reco
 
 /// 記録を1件ずつ、対象のファイルごとに今の位置に移して足すもの。
 struct Collect<'a> {
-    root: &'a Path,
-    selected: &'a [(&'a Target, bool)],
+    /// 対象のファイルの保存する形のパス(`selected` の順)。
+    stored: Vec<PathBuf>,
     /// 対象のファイルの保存する形のパスから、`selected` の位置へ。
     index: HashMap<PathBuf, usize>,
     /// 対象のファイルの、今の形。
     shapes: Vec<&'a Shape>,
+    /// 版の名前と対象のファイルの位置の組ごとの、位置の移し方(その版にファイルが無ければ `None`)。
+    relocations: HashMap<(String, usize), Option<Relocation>>,
     /// 足した記録の件数。
     used: usize,
     moved: Vec<Moved>,
 }
 
 impl<'a> Collect<'a> {
-    fn new(root: &'a Path, plan: &'a ReportPlan, selected: &'a [(&'a Target, bool)]) -> Self {
+    fn new(root: &Path, plan: &'a ReportPlan, selected: &[(&Target, bool)]) -> Self {
         let shapes = now_shapes(plan);
+        let stored: Vec<PathBuf> = selected
+            .iter()
+            .map(|(target, _)| stored_path(root, &target.path))
+            .collect();
         Collect {
-            root,
-            selected,
-            index: selected
+            index: stored
                 .iter()
                 .enumerate()
-                .map(|(i, (target, _))| (stored_path(root, &target.path), i))
+                .map(|(i, path)| (path.clone(), i))
                 .collect(),
+            stored,
             shapes: selected
                 .iter()
                 .map(|(target, _)| shapes.get(target.path.as_path()).copied().unwrap_or(&EMPTY))
                 .collect(),
+            relocations: HashMap::new(),
             used: 0,
             moved: selected.iter().map(|_| Moved::default()).collect(),
         }
@@ -300,36 +306,39 @@ impl<'a> Collect<'a> {
 
     /// テスト `id` の記録 `record`(記録を取ったときの版 `version`)を足す。
     fn add(&mut self, id: &str, record: &StoredTest, version: &Version) {
-        let ordinal = self.used;
+        let test = (self.used, id);
         self.used += 1;
         let places = record.places();
-        // ファイルごとの、記録のときの通った行と側
-        let mut by_file: BTreeMap<usize, (BTreeSet<u32>, BTreeSet<u32>)> = BTreeMap::new();
         for (path, lines) in &places.lines {
-            if let Some(&file) = self.index.get(path.as_ref()) {
-                by_file.entry(file).or_default().0.extend(lines.iter());
+            if let Some((relocation, moved)) = self.relocation(path, &record.version, version) {
+                relocation.add_lines(moved, lines);
             }
         }
         for (path, sides) in &places.sides {
-            if let Some(&file) = self.index.get(path.as_ref()) {
-                by_file.entry(file).or_default().1.extend(sides.iter());
+            if let Some((relocation, moved)) = self.relocation(path, &record.version, version) {
+                relocation.add_sides(moved, test, sides);
             }
         }
-        for (file, (lines, sides)) in &by_file {
-            let target = self.selected[*file].0;
-            let Some(before) = version.sources.get(&stored_path(self.root, &target.path)) else {
-                continue;
-            };
-            let test = (ordinal, id);
-            add_record(
-                &mut self.moved[*file],
-                test,
-                before,
-                self.shapes[*file],
-                lines,
-                sides,
-            );
-        }
+    }
+
+    /// 版 `version`(名前 `name`)で記録したファイル `path` の位置の移し方と、そのファイルの今の位置に移した
+    /// 記録。対象のファイルでないか、その版にファイルが無ければ `None`。
+    fn relocation(
+        &mut self,
+        path: &Path,
+        name: &str,
+        version: &Version,
+    ) -> Option<(&Relocation, &mut Moved)> {
+        let file = *self.index.get(path)?;
+        let relocation = self
+            .relocations
+            .entry((name.to_owned(), file))
+            .or_insert_with(|| {
+                let before = version.sources.get(&self.stored[file])?;
+                Some(Relocation::new(before, self.shapes[file]))
+            })
+            .as_ref()?;
+        Some((relocation, &mut self.moved[file]))
     }
 }
 
@@ -405,98 +414,139 @@ impl Part<'_> {
     }
 }
 
+/// 中身の変わった部分。
+#[derive(Clone, Copy)]
+enum Changed {
+    /// 名前のある関数(今の形の `functions` の位置)。
+    Function(usize),
+    /// 名前のある関数の外の所。
+    Outside,
+}
+
 impl Moved {
-    /// テスト `test`(何件目の記録かと ID)の、記録のときの部分 `before` の通った行 `lines` と側 `sides` を、中身が同じ今の部分
-    /// `now` の位置に移して足す。文は何番目かで対応させ、記録のときにその文の行を通っていれば、今のその文の
-    /// 行を通ったとする。
-    fn add(
-        &mut self,
-        (ordinal, id): (usize, &str),
-        before: &Part,
-        now: &Part,
-        lines: &BTreeSet<u32>,
-        sides: &BTreeSet<u32>,
-    ) {
-        for (old, new) in before.lines().zip(now.lines()) {
-            if lines.contains(&old) {
-                self.lines.insert(new);
+    fn mark(&mut self, changed: Changed) {
+        match changed {
+            Changed::Function(index) => {
+                self.stale.insert(index);
             }
-        }
-        for (old, new) in before.branches.iter().zip(now.branches) {
-            for side in 0..2 {
-                if sides.contains(&(old * 2 + side)) {
-                    self.sides
-                        .entry(new * 2 + side)
-                        .or_default()
-                        .add(ordinal, id);
-                }
-            }
+            Changed::Outside => self.stale_outside = true,
         }
     }
 }
 
-/// 記録のときの部分 `before` の行か側を、テストが通ったか。
-fn touched(before: &Part, lines: &BTreeSet<u32>, sides: &BTreeSet<u32>) -> bool {
-    before.lines().any(|line| lines.contains(&line))
-        || before
-            .branches
-            .iter()
-            .any(|branch| sides.contains(&(branch * 2)) || sides.contains(&(branch * 2 + 1)))
+/// 版1つで記録したファイル1つの位置を、今の位置に移すもの。版とファイルの組ごとに1度だけ作る。
+///
+/// 関数は名前で対応させ、本体のハッシュが同じで文と分岐が対応すれば位置を移す。文は何番目かで対応させ、
+/// 記録のときにその文の行を通っていれば、今のその文の行を通ったとする。そうでなければ、記録のときの関数を
+/// 通っていたときだけ、記録の後に変わったものとする。記録の後に足した関数には、何も足さない。
+#[derive(Default)]
+struct Relocation {
+    /// 中身が同じ部分の、記録のときの行から今の行へ(行1つに文がいくつもあれば、今の行もいくつもある)。
+    lines: HashMap<u32, Vec<u32>>,
+    /// 中身が同じ部分の、記録のときの分岐の番号から今の分岐の番号へ。
+    branches: HashMap<u32, Vec<u32>>,
+    /// 中身の変わった部分の、記録のときの行から、その部分へ。
+    changed_lines: HashMap<u32, Vec<Changed>>,
+    /// 中身の変わった部分の、記録のときの分岐の番号から、その部分へ。
+    changed_branches: HashMap<u32, Vec<Changed>>,
 }
 
-/// テスト `test`(何件目の記録かと ID)のファイル1つの記録(記録のときの形 `before`、通った行 `lines` と側 `sides`)を、今の形 `now`
-/// に合わせて `moved` に足す。関数は名前で対応させ、本体のハッシュが同じで文と分岐が対応すれば位置を移す。
-/// そうでなければ、記録のときの関数を通っていたときだけ、記録の後に変わったものとする。
-fn add_record(
-    moved: &mut Moved,
-    test: (usize, &str),
-    before: &SourceEntry,
-    now: &Shape,
-    lines: &BTreeSet<u32>,
-    sides: &BTreeSet<u32>,
-) {
-    let by_name: HashMap<&str, usize> = before
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.name.as_str(), i))
-        .collect();
-    for (index, function) in now.functions.iter().enumerate() {
-        // 記録の後に足した関数には、このテストは何も足さない
-        let Some(&old) = by_name.get(function.name.as_str()) else {
-            continue;
-        };
-        let old = &before.functions[old];
+impl Relocation {
+    /// 記録のときの形 `before` を、今の形 `now` に移すもの。
+    fn new(before: &SourceEntry, now: &Shape) -> Self {
+        let mut relocation = Relocation::default();
+        let by_name: HashMap<&str, usize> = before
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.as_str(), i))
+            .collect();
+        for (index, function) in now.functions.iter().enumerate() {
+            let Some(&old) = by_name.get(function.name.as_str()) else {
+                continue;
+            };
+            let old = &before.functions[old];
+            let old_part = Part {
+                first: old.first,
+                statements: &old.statements,
+                branches: &old.branches,
+            };
+            let new_part = Part {
+                first: function.first,
+                statements: &function.statements,
+                branches: &function.branches,
+            };
+            if old.body == function.body && new_part.corresponds(&old_part) {
+                relocation.keep(&old_part, &new_part);
+            } else {
+                relocation.watch(&old_part, Changed::Function(index));
+            }
+        }
         let old_part = Part {
-            first: old.first,
-            statements: &old.statements,
-            branches: &old.branches,
+            first: 0,
+            statements: &before.outside_statements,
+            branches: &before.outside_branches,
         };
         let new_part = Part {
-            first: function.first,
-            statements: &function.statements,
-            branches: &function.branches,
+            first: 0,
+            statements: &now.outside_statements,
+            branches: &now.outside_branches,
         };
-        if old.body == function.body && new_part.corresponds(&old_part) {
-            moved.add(test, &old_part, &new_part, lines, sides);
-        } else if touched(&old_part, lines, sides) {
-            moved.stale.insert(index);
+        if before.outside == now.outside && new_part.corresponds(&old_part) {
+            relocation.keep(&old_part, &new_part);
+        } else {
+            relocation.watch(&old_part, Changed::Outside);
+        }
+        relocation
+    }
+
+    /// 中身が同じ部分の、記録のときの `before` の行と分岐を、今の `now` の行と分岐に移す。
+    fn keep(&mut self, before: &Part, now: &Part) {
+        for (old, new) in before.lines().zip(now.lines()) {
+            self.lines.entry(old).or_default().push(new);
+        }
+        for (old, new) in before.branches.iter().zip(now.branches) {
+            self.branches.entry(*old).or_default().push(*new);
         }
     }
-    let old_part = Part {
-        first: 0,
-        statements: &before.outside_statements,
-        branches: &before.outside_branches,
-    };
-    let new_part = Part {
-        first: 0,
-        statements: &now.outside_statements,
-        branches: &now.outside_branches,
-    };
-    if before.outside == now.outside && new_part.corresponds(&old_part) {
-        moved.add(test, &old_part, &new_part, lines, sides);
-    } else if touched(&old_part, lines, sides) {
-        moved.stale_outside = true;
+
+    /// 中身の変わった部分 `changed` の、記録のときの `before` の行と分岐を通ったら、変わったものとする。
+    fn watch(&mut self, before: &Part, changed: Changed) {
+        for old in before.lines() {
+            self.changed_lines.entry(old).or_default().push(changed);
+        }
+        for old in before.branches {
+            self.changed_branches.entry(*old).or_default().push(changed);
+        }
+    }
+
+    /// 記録のときに通った行 `lines` を、`moved` に足す。
+    fn add_lines(&self, moved: &mut Moved, lines: &[u32]) {
+        for line in lines {
+            if let Some(news) = self.lines.get(line) {
+                moved.lines.extend(news);
+            }
+            for &changed in self.changed_lines.get(line).into_iter().flatten() {
+                moved.mark(changed);
+            }
+        }
+    }
+
+    /// テスト `test`(何件目の記録かと ID)が記録のときに進んだ側 `sides` を、`moved` に足す。
+    fn add_sides(&self, moved: &mut Moved, (ordinal, id): (usize, &str), sides: &[u32]) {
+        for side in sides {
+            let (branch, which) = (side / 2, side % 2);
+            for new in self.branches.get(&branch).into_iter().flatten() {
+                moved
+                    .sides
+                    .entry(new * 2 + which)
+                    .or_default()
+                    .add(ordinal, id);
+            }
+            for &changed in self.changed_branches.get(&branch).into_iter().flatten() {
+                moved.mark(changed);
+            }
+        }
     }
 }
 
