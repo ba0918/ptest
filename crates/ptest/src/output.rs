@@ -557,7 +557,7 @@ pub fn summary_text(paint: Paint, summary: &Summary, sources: &[std::path::PathB
             let mut command = String::from("ptest coverage");
             for source in sources {
                 command.push(' ');
-                command.push_str(&path_text(source));
+                command.push_str(&shell_word(&path_argument(&path_text(source))));
             }
             text.push_str(&format!(" 通っていない位置: {command}\n"));
         }

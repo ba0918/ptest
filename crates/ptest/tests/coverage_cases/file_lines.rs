@@ -190,6 +190,34 @@ fn text_with_two_sources_names_both_in_the_command() {
 }
 
 #[test]
+fn command_to_see_the_holes_runs_in_a_shell_with_a_source_path_that_has_a_space() {
+    let project = Project::new()
+        .file("ptest.toml", "sources = [\"src\", \"my lib\"]\n")
+        .file("my lib/hole.php", &holed("hole"))
+        .tests(
+            "A",
+            "require __DIR__ . '/../my lib/hole.php';\n\
+             #[Test] function calls(): void { assert_eq(1, \\hole(true)); }\n",
+        );
+
+    let stdout = coverage_text(&project);
+
+    let command = stdout
+        .lines()
+        .find_map(|l| l.split_once("通っていない位置: ").map(|(_, c)| c))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let arguments = command
+        .strip_prefix("ptest ")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(format!("\"$0\" {arguments}"));
+    shell.arg(env!("CARGO_BIN_EXE_ptest"));
+    let (code, holes, stderr) = project.execute(shell, &[]);
+    assert_eq!(code, Some(0), "{command}\n{holes}{stderr}");
+    assert!(holes.contains("my lib/hole.php"), "{command}\n{holes}");
+}
+
+#[test]
 fn jsonl_has_no_line_for_files_without_holes_or_for_the_command() {
     let run = project().coverage();
 
