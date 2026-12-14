@@ -473,18 +473,15 @@ final class TestFunction
 
     /**
      * `--coverage` の実行なら、前に結果を送ったテストの中で始まり、後で決まった分岐の側を、結果 `$result` に
-     * 添える。
+     * 添えるよう印を付ける(送るときに、拡張の置き場から少しずつ取り出して、通過記録の後ろに続ける)。
      *
      * @param array<string, mixed> $result
      */
     private static function addLate(array &$result): void
     {
-        if (!Worker::$coverage) {
-            return;
-        }
-        $late = Coverage::late();
-        if ($late !== []) {
-            $result['late'] = $late;
+        if (Worker::$coverage) {
+            // 送るときに、通過記録の後ろに続ける
+            $result['late'] = true;
         }
     }
 

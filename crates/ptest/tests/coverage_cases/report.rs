@@ -304,6 +304,54 @@ fn side_decided_after_a_later_test_resumed_the_generator_belongs_to_the_starting
 }
 
 #[test]
+fn memory_that_ptest_uses_to_send_many_sides_decided_after_a_later_test_does_not_grow_with_their_number()
+ {
+    // 2000 個の関数が、それぞれの `if (yield)` で止まり、次のテストで再開される
+    const COUNT: usize = 2000;
+    let functions: String = (0..COUNT)
+        .map(|i| format!("function p{i}()\n{{\n    if (yield) {{\n        yield 1;\n    }}\n}}\n"))
+        .collect();
+    let project = Project::new()
+        .file("src/paused.php", &format!("<?php\n{functions}"))
+        .tests(
+            "A",
+            &format!(
+                "require __DIR__ . '/../src/paused.php';\n\
+                 final class Holder {{ public static array $g = []; }}\n\
+                 #[Test] function a_starts(): void {{ for ($i = 0; $i < {COUNT}; $i++) {{ $g = (\"\\\\p$i\")(); $g->current(); Holder::$g[] = $g; }} assert_true(true); }}\n\
+                 #[Test] function b_resumes(): void {{ foreach (Holder::$g as $g) {{ $g->send(true); }} assert_true(true); memory_reset_peak_usage(); }}\n\
+                 #[Test] function c_peak(): void {{ fail('peak: ' . (memory_get_peak_usage() - memory_get_usage())); }}\n"
+            ),
+        );
+    let message = |run: &Run, id: &str| -> String {
+        run.failures()[id]["failures"][0]["message"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}{}", run.stdout, run.stderr))
+            .to_owned()
+    };
+    let peak = |run: &Run| -> i64 {
+        message(run, "T\\A\\c_peak")
+            .strip_prefix("peak: ")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{}", run.stdout))
+    };
+
+    let plain = project.run(&["--workers", "1"], &[]);
+    let covered = project.run(&["--coverage", "--workers", "1"], &[]);
+
+    let extra = peak(&covered) - peak(&plain);
+    // 通過記録と同じく、送るのに使うメモリは、側の数に関わらず一定の範囲に収まる
+    assert!(extra <= 160 * 1024, "{extra} バイト");
+    let run = report(&project, &["src/paused.php"]);
+    let branches = of_type(&run, "branch");
+    assert_eq!(branches.len(), COUNT, "{}", run.stdout);
+    for branch in branches {
+        assert_eq!(branch["side"], "false", "{}", run.stdout);
+        assert_eq!(branch["tests"], serde_json::json!(["T\\A\\a_starts"]));
+    }
+}
+
+#[test]
 fn tests_are_those_that_took_either_side_and_not_those_stopped_by_an_earlier_case() {
     let project = Project::new()
         .file(

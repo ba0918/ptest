@@ -1284,26 +1284,41 @@ static void ptest_remove_operators(void)
  * callers pass the test number they read from `Coverage::$t` when the decision started, and a side whose number is
  * not the current one is kept aside as late, for ptest's PHP library to send with the next result (late()).
  */
+/* The late sides are 12 bytes each in late(): the test number (8 bytes) and the key (4 bytes), little-endian. */
+#define PTEST_LATE_SIZE 12
 static zend_string *ptest_shared_hits;
 /* The slots of Coverage::$hits and Coverage::$t, found again for every request. */
 static zval *ptest_hits_slot;
 static zval *ptest_epoch_slot;
-/* Late sides: (test number, key) pairs, each once. */
-static HashTable ptest_late;
-static bool ptest_late_ready;
 /*
- * Above this, the late sides are not kept: they must not grow memory with the number of decisions. Dropping can only
- * lose sides, never invent them.
+ * Late sides: (test number, key) pairs, each once, in static memory like the states below (php's memory use must not
+ * change with them). An open-addressing set with linear probing; late() takes them out by scanning it. Above
+ * PTEST_LATE_MAX sides, new ones are not kept: dropping can only lose sides, never invent them.
  */
-#define PTEST_LATE_MAX 65536
+#define PTEST_LATE_MAX 16384
+#define PTEST_LATE_BITS 15
+#define PTEST_LATE_SLOTS ((size_t) 1 << PTEST_LATE_BITS)
+/* The sides late() returns at most at once: its string stays within 16 KiB. */
+#define PTEST_LATE_PIECE 1365
 
-static HashTable *ptest_table(HashTable *table, bool *ready)
+typedef struct {
+	/* The test number; 0 for an empty slot (a decision started outside the tests belongs to no test). */
+	uint64_t epoch;
+	uint32_t key;
+} ptest_late_side;
+
+static ptest_late_side ptest_late[PTEST_LATE_SLOTS];
+static size_t ptest_late_count;
+/* Where late() goes on scanning. */
+static size_t ptest_late_next;
+
+static void ptest_late_clear(void)
 {
-	if (!*ready) {
-		zend_hash_init(table, 8, NULL, NULL, 0);
-		*ready = true;
+	if (ptest_late_count) {
+		memset(ptest_late, 0, sizeof(ptest_late));
+		ptest_late_count = 0;
 	}
-	return table;
+	ptest_late_next = 0;
 }
 
 static zend_long ptest_epoch(void)
@@ -1348,20 +1363,30 @@ static void ptest_hit(zend_long key)
 /* Records `key` for the test numbered `epoch`. */
 static void ptest_hit_for(zend_long key, zend_long epoch)
 {
-	HashTable *late;
-	zend_ulong pair[2];
+	uint64_t mixed;
+	size_t at;
 
 	if (epoch == ptest_epoch()) {
 		ptest_hit(key);
 		return;
 	}
-	late = ptest_table(&ptest_late, &ptest_late_ready);
-	if (zend_hash_num_elements(late) >= PTEST_LATE_MAX) {
+	if (epoch <= 0 || key < 0 || key >= ptest_records || (zend_ulong) key > UINT32_MAX) {
 		return;
 	}
-	pair[0] = (zend_ulong) epoch;
-	pair[1] = (zend_ulong) key;
-	zend_hash_str_add_empty_element(late, (const char *) pair, sizeof(pair));
+	mixed = (uint64_t) epoch * UINT64_C(0x9E3779B97F4A7C15) ^ (uint64_t) key;
+	at = (size_t) ((mixed * UINT64_C(0x9E3779B97F4A7C15)) >> (64 - PTEST_LATE_BITS));
+	while (ptest_late[at].epoch) {
+		if (ptest_late[at].epoch == (uint64_t) epoch && ptest_late[at].key == (uint32_t) key) {
+			return;
+		}
+		at = (at + 1) & (PTEST_LATE_SLOTS - 1);
+	}
+	if (ptest_late_count >= PTEST_LATE_MAX) {
+		return;
+	}
+	ptest_late[at].epoch = (uint64_t) epoch;
+	ptest_late[at].key = (uint32_t) key;
+	ptest_late_count++;
 }
 
 /*
@@ -1754,38 +1779,58 @@ static ZEND_METHOD(Ptest_Internal_Coverage, fa)
 	ptest_state_end(execute_data, state);
 }
 
-ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_late, 0, 0, IS_ARRAY, 0)
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_late, 0, 0, IS_STRING, 0)
 ZEND_END_ARG_INFO()
 
-/* The late sides since the last call, as [test number, key] pairs; they are then cleared. */
+/*
+ * Takes out up to PTEST_LATE_PIECE of the late sides kept since they were last taken out, as PTEST_LATE_SIZE bytes
+ * each; "" when none is left. The caller calls it until "", so that the memory it uses stays within one piece
+ * whatever the number of sides. A side kept while they are taken out is taken out in this round or the next.
+ */
 static ZEND_METHOD(Ptest_Internal_Coverage, late)
 {
-	zend_string *name;
+	zend_string *piece;
+	size_t wanted;
+	size_t taken = 0;
+	size_t scanned = 0;
 
 	ZEND_PARSE_PARAMETERS_NONE();
-	array_init(return_value);
-	if (!ptest_late_ready) {
-		return;
+	if (!ptest_late_count) {
+		ptest_late_next = 0;
+		RETURN_EMPTY_STRING();
 	}
-	ZEND_HASH_FOREACH_STR_KEY(&ptest_late, name) {
-		zend_ulong pair[2];
-		zval entry;
+	wanted = ptest_late_count < PTEST_LATE_PIECE ? ptest_late_count : PTEST_LATE_PIECE;
+	piece = zend_string_alloc(wanted * PTEST_LATE_SIZE, 0);
+	while (taken < wanted && scanned < 2 * PTEST_LATE_SLOTS) {
+		ptest_late_side *side = &ptest_late[ptest_late_next];
 
-		memcpy(pair, ZSTR_VAL(name), sizeof(pair));
-		array_init_size(&entry, 2);
-		add_next_index_long(&entry, (zend_long) pair[0]);
-		add_next_index_long(&entry, (zend_long) pair[1]);
-		add_next_index_zval(return_value, &entry);
-	} ZEND_HASH_FOREACH_END();
-	zend_hash_clean(&ptest_late);
+		if (side->epoch) {
+			unsigned char *to = (unsigned char *) ZSTR_VAL(piece) + taken * PTEST_LATE_SIZE;
+
+			for (int byte = 0; byte < 8; byte++) {
+				to[byte] = (unsigned char) (side->epoch >> (8 * byte));
+			}
+			for (int byte = 0; byte < 4; byte++) {
+				to[8 + byte] = (unsigned char) (side->key >> (8 * byte));
+			}
+			side->epoch = 0;
+			ptest_late_count--;
+			taken++;
+		}
+		ptest_late_next = (ptest_late_next + 1) & (PTEST_LATE_SLOTS - 1);
+		scanned++;
+	}
+	if (!ptest_late_count) {
+		ptest_late_next = 0;
+	}
+	ZSTR_LEN(piece) = taken * PTEST_LATE_SIZE;
+	ZSTR_VAL(piece)[ZSTR_LEN(piece)] = '\0';
+	RETURN_NEW_STR(piece);
 }
 
 static void ptest_branches_shutdown(void)
 {
-	if (ptest_late_ready) {
-		zend_hash_destroy(&ptest_late);
-		ptest_late_ready = false;
-	}
+	ptest_late_clear();
 	ptest_states_clear();
 	ptest_hits_slot = NULL;
 	ptest_epoch_slot = NULL;
