@@ -40,7 +40,7 @@ pub const WRITING: &str = "テストの書き方(全部の引数は .ptest/lib/<
   検証の関数の最後の引数に、失敗したときのメッセージを渡せる(assert_no_exception と fail を除く)";
 
 /// `ptest --help` で、テストの書き方の後に出す `--affected` の限界。
-pub const AFFECTED: &str = "--affected は、別のプロセスで動くコード(proc_open や exec で起動した php)の変更を追えません。注意が出なくても、そのコードを使うテストは選ばれないことがあります。";
+pub const AFFECTED: &str = "--affected は、php_args() や process_headers() を付けずに動かした別のプロセスのコードと、常駐の CLI ワーカーで動くコードの変更を追えません。注意が出なくても、そのコードを使うテストは選ばれないことがあります。";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

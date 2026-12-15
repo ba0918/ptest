@@ -184,7 +184,7 @@ pub fn text_line(affected: &Affected) -> String {
             String::new()
         };
         text.push_str(&format!(
-            " 注意: どのテストも通っていない関数が変わりました({} 個): {}{more}\n       別のプロセスで動くコードや、テストの無いコードは、全件を実行するまで確かめられません。\n",
+            " 注意: どのテストも通っていない関数が変わりました({} 個): {}{more}\n       php_args() や process_headers() を付けずに動かした別のプロセスのコード、常駐の CLI ワーカーのコード、テストの無いコードは、全件を実行するまで確かめられません。\n",
             affected.unreached.len(),
             shown.join(", ")
         ));
@@ -205,5 +205,28 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1204), "1,204");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn the_notice_names_what_the_selection_cannot_follow() {
+        let affected = Affected {
+            candidates: 7,
+            selected: 0,
+            full_reason: None,
+            changed_functions: 1,
+            changed_files: 0,
+            unreached: vec!["Shop\\Invoice::tax".to_owned()],
+        };
+
+        let text = text_line(&affected);
+
+        for name in [
+            "Shop\\Invoice::tax",
+            "php_args()",
+            "process_headers()",
+            "常駐の CLI ワーカー",
+        ] {
+            assert!(text.contains(name), "{name}: {text}");
+        }
     }
 }
