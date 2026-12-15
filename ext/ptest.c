@@ -2278,34 +2278,70 @@ static void ptest_add_originals(HashTable *originals)
 }
 
 /*
- * At the start of a request of php -S: reads the map again when it changed (or appeared or went away), and removes
- * from OPcache every file of the old and the new map, so that no compiled code of another instrumentation stays.
+ * What OPcache holds, shared by the processes of php -S. OPcache is shared by them, so a process that served no request
+ * while a map came and went must still know which files another process compiled with which instrumentation: the map
+ * OPcache was last brought in line with (by stat), its identifier, and its originals (paths, each ending in NUL).
+ * Allocated before php -S starts its processes, so that they all see the same memory. Pages are taken as written.
  */
-static void ptest_server_refresh(const char *share)
-{
-	char path[PATH_MAX];
-	struct stat now;
-	bool exists;
-	HashTable originals;
-	XXH64_hash_t before = ptest_share_identifier;
-	bool was_active = ptest_share_active;
+#define PTEST_SERVER_STATE_SIZE ((size_t) 64 << 20)
 
-	if ((size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
+typedef struct {
+	pthread_mutex_t lock;
+	bool any;
+	struct stat seen;
+	bool active;
+	XXH64_hash_t identifier;
+	/* The originals did not fit (or a process died while writing them): they are not known. */
+	bool unknown;
+	size_t length;
+	char originals[];
+} ptest_server_state;
+
+static ptest_server_state *ptest_server_shared;
+
+static void ptest_server_share_state(void)
+{
+	pthread_mutexattr_t attributes;
+	void *memory = mmap(NULL, PTEST_SERVER_STATE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+
+	if (memory == MAP_FAILED) {
 		return;
 	}
-	exists = stat(path, &now) == 0;
-	if (exists && ptest_server_seen_any && now.st_dev == ptest_server_seen.st_dev && now.st_ino == ptest_server_seen.st_ino
-		&& now.st_size == ptest_server_seen.st_size && now.st_mtim.tv_sec == ptest_server_seen.st_mtim.tv_sec
-		&& now.st_mtim.tv_nsec == ptest_server_seen.st_mtim.tv_nsec) {
+	ptest_server_shared = memory;
+	pthread_mutexattr_init(&attributes);
+	pthread_mutexattr_setpshared(&attributes, PTHREAD_PROCESS_SHARED);
+	pthread_mutexattr_setrobust(&attributes, PTHREAD_MUTEX_ROBUST);
+	pthread_mutex_init(&ptest_server_shared->lock, &attributes);
+	pthread_mutexattr_destroy(&attributes);
+}
+
+/* Whether the map seen now (exists, now) is the one recorded as (any, seen). */
+static bool ptest_same_map(bool exists, const struct stat *now, bool any, const struct stat *seen)
+{
+	if (!exists || !any) {
+		return !exists && !any;
+	}
+	return now->st_dev == seen->st_dev && now->st_ino == seen->st_ino && now->st_size == seen->st_size
+		&& now->st_mtim.tv_sec == seen->st_mtim.tv_sec && now->st_mtim.tv_nsec == seen->st_mtim.tv_nsec;
+}
+
+/* Calls opcache_reset() when OPcache is there: for originals that are not known. */
+static void ptest_opcache_reset(void)
+{
+	zend_function *reset = zend_hash_str_find_ptr(CG(function_table), "opcache_reset", sizeof("opcache_reset") - 1);
+	zval result;
+
+	if (!reset) {
 		return;
 	}
-	if (!exists && !ptest_server_seen_any && !ptest_share_active) {
-		return;
-	}
-	ptest_server_seen = now;
-	ptest_server_seen_any = exists;
-	zend_hash_init(&originals, 64, NULL, NULL, 0);
-	ptest_add_originals(&originals);
+	ZVAL_UNDEF(&result);
+	zend_call_known_function(reset, NULL, NULL, &result, 0, NULL, NULL);
+	zval_ptr_dtor(&result);
+}
+
+/* This process reads the map again (exists, now): only its own state changes. */
+static void ptest_server_load(const char *share, bool exists, const struct stat *now)
+{
 	zend_hash_clean(&ptest_map);
 	ptest_substituted = 0;
 	memset(ptest_skipped, 0, sizeof(ptest_skipped));
@@ -2316,20 +2352,105 @@ static void ptest_server_refresh(const char *share)
 		zend_hash_clean(&ptest_map);
 		ptest_server_seen_any = false;
 		ptest_share_identifier = 0;
-	} else {
+		return;
+	}
+	ptest_server_seen = *now;
+	ptest_server_seen_any = true;
+	if (ptest_share_mutate && !ptest_operators_installed) {
+		/*
+		 * Installed once and kept until the server ends: code compiled while they were installed calls them. Every
+		 * file of the map is compiled again after the map changed (it is removed from OPcache).
+		 */
+		ptest_install_operators();
+	}
+}
+
+/*
+ * The map changed since OPcache was last brought in line with it (by this or another process): reads it, removes from
+ * OPcache every file of the old and the new map, and records the new one as what OPcache holds.
+ */
+static void ptest_server_sync(const char *share, bool exists, const struct stat *now)
+{
+	ptest_server_state *state = ptest_server_shared;
+	HashTable originals;
+	size_t capacity = PTEST_SERVER_STATE_SIZE - offsetof(ptest_server_state, originals);
+	bool unknown = state->unknown;
+	zend_string *original;
+
+	zend_hash_init(&originals, 64, NULL, NULL, 0);
+	for (size_t at = 0; at < state->length; at += strlen(state->originals + at) + 1) {
+		zend_hash_str_add_empty_element(&originals, state->originals + at, strlen(state->originals + at));
+	}
+	ptest_add_originals(&originals);
+	ptest_server_load(share, exists, now);
+	if (ptest_share_active) {
 		ptest_add_originals(&originals);
-		if (ptest_share_mutate && !ptest_operators_installed) {
-			/*
-			 * Installed once and kept until the server ends: code compiled while they were installed calls them. Every
-			 * file of the map is compiled again after this (it is removed from OPcache below).
-			 */
-			ptest_install_operators();
+	}
+	if (state->active != ptest_share_active || state->identifier != ptest_share_identifier || unknown) {
+		ptest_invalidate(&originals);
+		if (unknown) {
+			ptest_opcache_reset();
 		}
 	}
-	if (was_active != ptest_share_active || before != ptest_share_identifier) {
-		ptest_invalidate(&originals);
-	}
 	zend_hash_destroy(&originals);
+	state->any = ptest_server_seen_any;
+	state->seen = *now;
+	state->active = ptest_share_active;
+	state->identifier = ptest_share_identifier;
+	state->unknown = false;
+	state->length = 0;
+	ZEND_HASH_FOREACH_STR_KEY(&ptest_map, original) {
+		if (ZSTR_LEN(original) + 1 > capacity - state->length) {
+			state->unknown = true;
+			state->length = 0;
+			break;
+		}
+		memcpy(state->originals + state->length, ZSTR_VAL(original), ZSTR_LEN(original) + 1);
+		state->length += ZSTR_LEN(original) + 1;
+	} ZEND_HASH_FOREACH_END();
+}
+
+/*
+ * At the start of a request of php -S: reads the map again when it changed (or appeared or went away). When OPcache was
+ * not yet brought in line with that change by any process, removes from OPcache every file of the old and the new map,
+ * so that no compiled code of another instrumentation stays.
+ */
+static void ptest_server_refresh(const char *share)
+{
+	ptest_server_state *state = ptest_server_shared;
+	char path[PATH_MAX];
+	struct stat now;
+	bool exists;
+	int locked;
+
+	if (!state || (size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
+		return;
+	}
+	exists = stat(path, &now) == 0;
+	if (!exists) {
+		memset(&now, 0, sizeof(now));
+	}
+	locked = pthread_mutex_lock(&state->lock);
+	if (locked == EOWNERDEAD) {
+		/* A process died while it held the lock: what it was writing is not known, so OPcache is brought in line. */
+		state->unknown = true;
+		state->any = true;
+		memset(&state->seen, 0, sizeof(state->seen));
+		pthread_mutex_consistent(&state->lock);
+		locked = 0;
+	}
+	if (!ptest_same_map(exists, &now, state->any, &state->seen)) {
+		ptest_server_sync(share, exists, &now);
+	} else if (!ptest_same_map(exists, &now, ptest_server_seen_any, &ptest_server_seen)) {
+		ptest_server_load(share, exists, &now);
+		if (ptest_share_active != state->active || ptest_share_identifier != state->identifier) {
+			/* The map was replaced between the stat and the read. */
+			ptest_server_sync(share, exists, &now);
+		}
+	}
+	if (locked == 0) {
+		pthread_mutex_unlock(&state->lock);
+	}
 }
 
 /* The value of the test of a request of php -S, in the X-Ptest header. */
@@ -2368,6 +2489,7 @@ static void ptest_share_startup_server(void)
 	ptest_map_ready = true;
 	ptest_server = true;
 	ptest_server_workers = ptest_read_server_workers();
+	ptest_server_share_state();
 	ptest_register_coverage_class();
 	ptest_next_compile_file = zend_compile_file;
 	zend_compile_file = ptest_compile_file;
