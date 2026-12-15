@@ -524,6 +524,9 @@ final class TestFunction
         $counted = $choices === null;
         if ($counted) {
             $this->beginCounting();
+        } else {
+            // 別のプロセスの記録は、試行ごとに集めて確かめる(fuzz の新しい行の判定は試行ごと)
+            Processes::begin();
         }
         Output::begin();
         $start = hrtime(true);
@@ -589,6 +592,8 @@ final class TestFunction
         ];
         if ($counted) {
             $this->endCounting($outcome);
+        } else {
+            Worker::processAbort(Processes::end());
         }
         return $outcome;
     }
