@@ -193,6 +193,9 @@ pub enum Reply {
     /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
     /// 通過記録の置き場が無い)。ワーカーは、この後にテストの結果を返さない。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
+    /// 計装する実行で、テスト(か試行)の間かテストの外で、別のプロセスの記録が今回の計装と食い違ったか、
+    /// テストの間に発行した ID の記録が返ってこなかった。ワーカーは、この後に結果を返さない。
+    Process(ProcessProblem),
     /// `ptest mutate` の親が、読み込みの間に通った行の通過記録のキーと、今開いているソケットの数(調べられ
     /// なければ `None`)。
     LoadHits {
@@ -452,4 +455,14 @@ pub struct ProtocolError {
 /// 止まらないように)。本体は、待たずに読めるだけ読み、元の返事を待ち続ける。
 pub(crate) fn asks_to_read_stdout(value: &Value) -> bool {
     value.get("type").and_then(Value::as_bytes) == Some(b"read_stdout".as_slice())
+}
+
+/// 別のプロセスの記録の問題。食い違いと返ってこないことが両方あれば、食い違いだけを知らせる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProblem {
+    /// 今回の計装と違う計装で書かれた記録の、`[[containers]]` の名前(同じマシンなら `_local`)。
+    Mismatch(Vec<String>),
+    /// 記録が返ってこなかった値を渡した先。`php_args()` の名前(引数なしなら `_local`)か、
+    /// `process_headers()` なら空文字列。
+    Missing(Vec<String>),
 }

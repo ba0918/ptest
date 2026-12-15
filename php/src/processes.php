@@ -61,11 +61,19 @@ namespace Ptest\Internal {
         /** テスト(PBT では試行)の中か。 */
         private static bool $inTest = false;
 
-        /** @var list<string> テストの中で発行した ID。 */
+        /**
+         * テストの中で発行した ID と、値を渡した先(`php_args()` の名前、引数なしなら `_local`、`process_headers()`
+         * なら空文字列)。
+         *
+         * @var array<string, string>
+         */
         private static array $testIds = [];
 
-        /** @var list<string> テストの外で発行した ID。 */
+        /** @var array<string, string> テストの外で発行した ID と、値を渡した先。 */
         private static array $outsideIds = [];
+
+        /** 書き出しの無い ID を待つ時間の上限(秒)。 */
+        private const WAIT = 1.0;
 
         /** 子の中の有効な mutant と、そのテスト1件の上限時間(秒)。無ければ 0。 */
         public static int $mutant = 0;
@@ -101,7 +109,7 @@ namespace Ptest\Internal {
                 $args = ['-d', "extension={$base}/ptest.so"];
                 $share = "{$base}/{$container}";
             }
-            return [...$args, '-d', "ptest.share={$share}", '-d', 'ptest.tag=' . self::tag()];
+            return [...$args, '-d', "ptest.share={$share}", '-d', 'ptest.tag=' . self::tag($container ?? '_local')];
         }
 
         /** @return array<string, string> */
@@ -110,18 +118,18 @@ namespace Ptest\Internal {
             if (!isset(self::$settings['run'])) {
                 return [];
             }
-            return [self::HEADER => self::tag()];
+            return [self::HEADER => self::tag('')];
         }
 
         /** 新しい ID を発行し、別のプロセスに渡す値(ID と、子の中なら有効な mutant と上限時間)にする。 */
-        private static function tag(): string
+        private static function tag(string $target): string
         {
             // fork した子は番号を受け継ぐが、プロセスの ID で分かれる
             $id = self::$settings['run'] . '-' . getmypid() . '-' . ++self::$issued;
             if (self::$inTest) {
-                self::$testIds[] = $id;
+                self::$testIds[$id] = $target;
             } else {
-                self::$outsideIds[] = $id;
+                self::$outsideIds[$id] = $target;
             }
             return self::$mutant > 0 ? "{$id}," . self::$mutant . ',' . self::$limit : $id;
         }
@@ -134,34 +142,65 @@ namespace Ptest\Internal {
         }
 
         /**
-         * テスト(PBT では試行)の終わり。その間に発行した ID の記録を読んで、このプロセスの記録に足す。
+         * テスト(PBT では試行)の終わり。その間に発行した ID の記録を読んで、このプロセスの記録に足す。書き出しの
+         * 無い ID があれば、揃うか `WAIT` 秒たつまで読み直す(`php -S` は、応答を送った後に書き出す)。
          *
-         * @return array{missing: list<string>, mismatched: list<string>} 書き出しの無い ID と、今回の計装と
-         *         食い違った記録の名前
+         * @return array<string, mixed>|null 記録が食い違ったか返ってこなかったときの、本体に送る返事
          */
-        public static function end(): array
+        public static function end(): ?array
         {
             self::$inTest = false;
             $ids = self::$testIds;
             self::$testIds = [];
-            return self::collect($ids);
+            $found = self::collect($ids);
+            if ($found['missing'] !== []) {
+                $until = microtime(true) + self::WAIT;
+                do {
+                    usleep(10000);
+                    $again = self::collect($found['missing']);
+                    $found['missing'] = $again['missing'];
+                    $found['mismatched'] = [...$found['mismatched'], ...$again['mismatched']];
+                } while ($found['missing'] !== [] && microtime(true) < $until);
+            }
+            return self::problem($found);
         }
 
         /**
-         * テストの外で発行した ID の記録を読んで、このプロセスの記録に足す(返ってこなくても確かめない)。
+         * テストの外で発行した ID の記録を読んで、このプロセスの記録に足す。返ってこなくても確かめないが、食い違った
+         * 記録があれば、本体に送る返事を返す。
          *
-         * @return list<string> 今回の計装と食い違った記録の名前
+         * @return array<string, mixed>|null
          */
-        public static function outside(): array
+        public static function outside(): ?array
         {
             $ids = self::$outsideIds;
             self::$outsideIds = [];
-            return self::collect($ids)['mismatched'];
+            $found = self::collect($ids);
+            $found['missing'] = [];
+            return self::problem($found);
         }
 
         /**
-         * @param list<string> $ids
-         * @return array{missing: list<string>, mismatched: list<string>}
+         * 食い違い(先に報告する。直し方で、返ってこない方も直ることが多い)か、返ってこなかった ID の、本体に送る
+         * 返事。どちらも無ければ null。
+         *
+         * @param array{missing: array<string, string>, mismatched: list<string>} $found
+         * @return array<string, mixed>|null
+         */
+        private static function problem(array $found): ?array
+        {
+            if ($found['mismatched'] !== []) {
+                return ['type' => 'process_problem', 'problem' => 'mismatch', 'names' => array_values(array_unique($found['mismatched']))];
+            }
+            if ($found['missing'] !== []) {
+                return ['type' => 'process_problem', 'problem' => 'missing', 'names' => array_values(array_unique($found['missing']))];
+            }
+            return null;
+        }
+
+        /**
+         * @param array<string, string> $ids ID と、値を渡した先
+         * @return array{missing: array<string, string>, mismatched: list<string>}
          */
         private static function collect(array $ids): array
         {
@@ -172,7 +211,7 @@ namespace Ptest\Internal {
                 return ['missing' => $missing, 'mismatched' => $mismatched];
             }
             $settings = self::$settings;
-            foreach ($ids as $id) {
+            foreach ($ids as $id => $target) {
                 $found = false;
                 foreach ($settings['identifiers'] as $name => $identifier) {
                     $files = glob("{$settings['host']}/{$name}/{$id}.*.out", GLOB_NOSORT);
@@ -191,10 +230,10 @@ namespace Ptest\Internal {
                     }
                 }
                 if (!$found) {
-                    $missing[] = $id;
+                    $missing[$id] = $target;
                 }
             }
-            return ['missing' => $missing, 'mismatched' => array_values(array_unique($mismatched))];
+            return ['missing' => $missing, 'mismatched' => $mismatched];
         }
 
         /**

@@ -148,12 +148,12 @@ final class Worker
                 case 'load_hits':
                     // 準備ファイルとテストファイルの読み込みの間に通った行と、読み込みの前後の開いたソケットの
                     // 数(`ptest mutate` の親)
-                    Processes::outside();
+                    self::processAbort(Processes::outside());
                     self::$channel->send(['type' => 'load_hits', 'sockets' => self::sockets(), 'hits' => true]);
                     break;
                 case 'outside_hits':
                     // 準備ファイルかテストファイルの読み込みの間に通った行(計装した `ptest run`)
-                    Processes::outside();
+                    self::processAbort(Processes::outside());
                     self::$channel->send(['type' => 'load_hits', 'sockets' => null, 'hits' => true]);
                     break;
                 case 'sockets':
@@ -306,6 +306,23 @@ final class Worker
         }
         self::$channel->send(['type' => 'done']);
         exit_now(0);
+    }
+
+    /**
+     * 別のプロセスの記録が食い違ったか返ってこなかったことを本体に知らせ、何も実行せずに終了の指示を待つ。
+     * `$problem` が null なら何もしない。
+     *
+     * @param array<string, mixed>|null $problem
+     */
+    public static function processAbort(?array $problem): void
+    {
+        if ($problem === null) {
+            return;
+        }
+        self::$channel->send($problem);
+        while (self::$channel->receive()['type'] !== 'quit') {
+        }
+        exit(0);
     }
 
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */

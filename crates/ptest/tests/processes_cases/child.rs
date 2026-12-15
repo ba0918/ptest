@@ -1,6 +1,7 @@
 //! テストが `php_args()` の値を付けて起動した、同じマシンの子プロセスの記録。
 
 use crate::project::Project;
+use crate::records::FORGE;
 
 /// `twice()` は、子プロセスの中でだけ呼ばれる。
 const TOOL: &str = "<?php\nnamespace App;\n\nfunction twice(int $n): int\n{\n    if ($n > 0) {\n        return $n * 2;\n    }\n    return 0;\n}\n";
@@ -116,7 +117,9 @@ fn children_of_tests_running_at_once_go_to_their_own_tests() {
 fn a_plain_run_gives_empty_values_and_the_child_answers_the_same() {
     let project = project("\\Ptest\\php_args()").tests(
         "values",
-        "#[Test]\nfunction writes(): void {\n    file_put_contents(getcwd() . '/values.json', json_encode([\\Ptest\\php_args(), \\Ptest\\process_headers()]));\n    assert_true(true);\n}\n",
+        &format!(
+            "{FORGE}#[Test]\nfunction writes(): void {{\n    $values = [\\Ptest\\php_args(), \\Ptest\\process_headers()];\n    file_put_contents(getcwd() . '/values.json', json_encode($values));\n    if ($values[0] !== []) {{\n        forge_record('_local', end($values[0]));\n        forge_record('_local', $values[1]['X-Ptest']);\n    }}\n    assert_true(true);\n}}\n"
+        ),
     );
     let values = || std::fs::read_to_string(project.root().join("values.json")).expect("読める");
 
@@ -131,7 +134,9 @@ fn a_plain_run_gives_empty_values_and_the_child_answers_the_same() {
 fn a_name_not_in_containers_fails_the_test_whether_instrumented_or_not() {
     let project = Project::new("[[containers]]\nname = \"api\"\nshare = \"/ptest\"\n").tests(
         "names",
-        "#[Test]\nfunction unknown(): void { \\Ptest\\php_args('web'); assert_true(true); }\n#[Test]\nfunction known(): void { \\Ptest\\php_args('api'); assert_true(true); }\n",
+        &format!(
+            "{FORGE}#[Test]\nfunction unknown(): void {{ \\Ptest\\php_args('web'); assert_true(true); }}\n#[Test]\nfunction known(): void {{\n    $args = \\Ptest\\php_args('api');\n    if ($args !== []) {{\n        forge_record('api', end($args));\n    }}\n    assert_true(true);\n}}\n"
+        ),
     );
 
     for args in [&["run"][..], &["run", "--coverage"]] {

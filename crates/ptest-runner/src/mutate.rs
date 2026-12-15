@@ -1256,6 +1256,7 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
             bootstrap_problem(shared, detail, place.as_ref())
         }
         StopReason::Coverage(message) => unavailable_problem(&shared.paths, message),
+        StopReason::Process(problem) => crate::share::process_problem(problem, ""),
         StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => {
             internal(format!("{}。{during}", bytes_text(message)))
         }

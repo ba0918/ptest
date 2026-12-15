@@ -933,6 +933,10 @@ impl State<'_> {
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
                 stopped.output.clone().unwrap_or_default(),
             ),
+            StopReason::Process(problem) => {
+                kind = ProblemKind::Process;
+                (crate::share::process_reason(problem, &during), Vec::new())
+            }
             StopReason::Coverage(message) => (
                 format!(
                     "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",

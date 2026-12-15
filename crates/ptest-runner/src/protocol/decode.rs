@@ -1,7 +1,7 @@
 //! ワーカーの返事の型と必須項目を検査し、本体で扱う型に変換する。
 use super::{
     CaseResult, Counterexample, Difference, Differences, Drawn, Failure, FailureKind, Frame,
-    Notice, NoticeKind, Place, ProtocolError, Reply, parse_seed,
+    Notice, NoticeKind, Place, ProcessProblem, ProtocolError, Reply, parse_seed,
 };
 use crate::wire::{self, Value};
 
@@ -407,6 +407,17 @@ impl Reply {
             b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {
                 message: bytes(value, "message")?,
             }),
+            b"process_problem" => {
+                let names = texts(value, "names")?
+                    .into_iter()
+                    .map(|name| String::from_utf8_lossy(&name).into_owned())
+                    .collect();
+                match bytes(value, "problem")?.as_slice() {
+                    b"mismatch" => Ok(Reply::Process(ProcessProblem::Mismatch(names))),
+                    b"missing" => Ok(Reply::Process(ProcessProblem::Missing(names))),
+                    _ => Err(invalid("problem")),
+                }
+            }
             b"notice" => {
                 let kind = match bytes(value, "kind")?.as_slice() {
                     b"deprecation" => NoticeKind::Deprecation,

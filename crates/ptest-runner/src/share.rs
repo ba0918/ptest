@@ -26,6 +26,7 @@ use ptest_core::xxh64;
 use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
 use crate::library::{PTEST_DIR, reject_link};
+use crate::protocol::ProcessProblem;
 
 /// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
 pub const SHARE_DIR: &str = "share";
@@ -268,4 +269,52 @@ fn unwritable(root: &Path, path: &Path, error: &io::Error) -> Problem {
 /// 出力に使う形のパス(`root` の中なら相対パス)。
 fn display(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
+
+/// 別のプロセスの記録の問題で実行を止めるときの説明(`during` は、実行中のテストなど、末尾に足す文)。
+pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
+    match problem {
+        ProcessProblem::Mismatch(names) => {
+            let who = names
+                .iter()
+                .map(|name| match name.as_str() {
+                    LOCAL_SHARE => "同じマシンの php".to_owned(),
+                    name => format!("コンテナ {name} の php"),
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            format!(
+                "{who}の記録が、今回の計装と違います。その php に今の ptest の拡張と ptest.share を付けて起動し直してください。\
+                 拡張のバージョンが本体と違うなら、その php で拡張をビルドし直してください。{during}"
+            )
+        }
+        ProcessProblem::Missing(targets) => {
+            let who = targets
+                .iter()
+                .map(|target| match target.as_str() {
+                    "" => "process_headers() の値を付けたリクエストを受けたサーバー".to_owned(),
+                    LOCAL_SHARE => "php_args() の値を付けて起動した同じマシンの php".to_owned(),
+                    name => {
+                        format!("php_args('{name}') の値を付けて起動したコンテナ {name} の php")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("、");
+            format!(
+                "{who}から、記録が返ってきませんでした。そのサーバーかプロセスが ptest の拡張と ptest.share を付けて動いているか\
+                 (サーバーは php -S で動いているか。php-fpm などは対象外です)を確かめ、起動し直してから、もう一度実行して\
+                 ください。php_args() と process_headers() は、値を送るプロセスかリクエスト1つにつき、送る直前に1回だけ\
+                 呼んでください。{during}"
+            )
+        }
+    }
+}
+
+/// 別のプロセスの記録の問題で実行を止めるときの問題。
+pub fn process_problem(problem: &ProcessProblem, during: &str) -> Problem {
+    Problem::new(
+        ProblemKind::Process,
+        process_reason(problem, during),
+        Vec::new(),
+    )
 }
