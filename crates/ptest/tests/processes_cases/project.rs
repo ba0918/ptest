@@ -31,8 +31,13 @@ impl Project {
     /// `src/` と `tests/` があり、設定の `extension` に検査でビルドした拡張を書いたプロジェクト。
     /// `config` は `ptest.toml` に足す行。
     pub fn new(config: &str) -> Self {
+        Self::named("project", config)
+    }
+
+    /// [`Project::new`] の、ルートのディレクトリの名前を `name` にしたもの。
+    pub fn named(name: &str, config: &str) -> Self {
         let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
-        let root = dir.path().join("project");
+        let root = dir.path().join(name);
         fs::create_dir_all(root.join("tests")).expect("tests を作れる");
         fs::create_dir(root.join("src")).expect("src を作れる");
         let project = Project {

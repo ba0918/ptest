@@ -119,3 +119,28 @@ fn after_an_instrumented_run_the_server_runs_the_original_code_and_writes_nothin
     assert_eq!(seen(), "hiddenleft");
     assert_eq!(records(&project), Vec::<String>::new());
 }
+
+#[test]
+fn records_come_back_to_a_project_whose_path_has_pattern_characters() {
+    let project = Project::named("pro[1]*?ject", CONTAINER)
+        .file("src/routes.php", ROUTES)
+        .file("public/index.php", ROUTER)
+        .file(
+            "bin/left.php",
+            "<?php\nrequire __DIR__ . '/../src/routes.php';\necho \\App\\left();\n",
+        )
+        .tests(
+            "both",
+            &format!(
+                "{CALL}#[Test]\nfunction calls(): void {{\n    exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, ...\\Ptest\\php_args(), __DIR__ . '/../bin/left.php'])), $output);\n    assert_eq(['left'], $output);\n    assert_eq('right', call('/right', \\Ptest\\process_headers()));\n}}\n"
+            ),
+        );
+    let _server = start(&project, Some(2));
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+
+    assert_eq!(
+        project.saved_lines("T\\both\\calls", "src/routes.php"),
+        vec![6, 7, 12, 13, 18, 19]
+    );
+}

@@ -248,11 +248,21 @@ namespace Ptest\Internal {
                 return ['missing' => $missing, 'mismatched' => $mismatched];
             }
             $settings = self::$settings;
+            // パスと名前は、パターンにせずにそのまま使う([ や * を含むプロジェクトのパスでも見つける)
+            $entries = [];
+            foreach ($settings['identifiers'] as $name => $identifier) {
+                $listed = @scandir("{$settings['host']}/{$name}", SCANDIR_SORT_NONE);
+                $entries[$name] = $listed === false ? [] : $listed;
+            }
             foreach ($ids as $id => $target) {
                 $found = false;
                 foreach ($settings['identifiers'] as $name => $identifier) {
-                    $files = glob("{$settings['host']}/{$name}/{$id}.*.out", GLOB_NOSORT);
-                    foreach ($files === false ? [] : $files as $file) {
+                    foreach ($entries[$name] as $entry) {
+                        // 書き出しの名前は `<ID>.<pid>.<番号>.out`(ID は . を含まない)
+                        if (!str_starts_with($entry, "{$id}.") || !str_ends_with($entry, '.out')) {
+                            continue;
+                        }
+                        $file = "{$settings['host']}/{$name}/{$entry}";
                         $record = self::read($file);
                         @unlink($file);
                         if ($record === null) {
