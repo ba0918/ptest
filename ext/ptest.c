@@ -2227,17 +2227,19 @@ static void ptest_write_out(void)
 /*
  * The names of the class's entry in the class table, kept for the life of the process: the one php gave it, and the
  * one it has while hidden. The hidden name begins with a NUL byte, which no class name has and which
- * get_declared_classes() leaves out.
+ * get_declared_classes() leaves out. While hidden, the class also names no module, so that the list of the extension's
+ * classes (ReflectionExtension::getClassNames()) leaves it out; the module is kept here.
  */
 static zend_string *ptest_class_key;
 static zend_string *ptest_class_hidden_key;
+static zend_module_entry *ptest_class_module;
 
 /*
  * php -S hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
  * テストから見える違い) and shows it again when the map comes. The entry is renamed in place, not taken out and put
- * back: php ends a request by dropping the entries after the ones there at startup, so an entry that left its place
- * would move that boundary, and the classes a request declared would stay into the next request. It is shown again at
- * the end of every request.
+ * back: when it was taken out and put back at the end of the table, the classes a request declared stayed into the
+ * next request of the process, which then failed with "Cannot redeclare class". It is shown again at the end of every
+ * request.
  */
 static void ptest_class_visible(bool visible)
 {
@@ -2250,15 +2252,22 @@ static void ptest_class_visible(bool visible)
 		return;
 	}
 	entry = zend_hash_find(classes, from);
-	if (entry) {
-		/* The value of a hash table's entry is the first member of its bucket. */
-		zend_hash_set_bucket_key(classes, (Bucket *) entry, to);
+	if (!entry) {
+		return;
+	}
+	/* The value of a hash table's entry is the first member of its bucket. */
+	zend_hash_set_bucket_key(classes, (Bucket *) entry, to);
+	if (visible) {
+		ptest_coverage_ce->info.internal.module = ptest_class_module;
+	} else {
+		ptest_class_module = ptest_coverage_ce->info.internal.module;
+		ptest_coverage_ce->info.internal.module = NULL;
 	}
 }
 
 /*
- * The two names of ptest_class_visible(), at the startup of php -S. Not interned: OPcache moves the interned strings
- * of the startup into its shared memory after the modules started, and the ones made here must stay where they are.
+ * The two names of ptest_class_visible(), at the startup of php -S. Not interned: the strings must stay valid and in
+ * place for the life of the process, whatever OPcache does with the interned strings of the startup.
  */
 static void ptest_class_keys(void)
 {
