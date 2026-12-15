@@ -2449,10 +2449,6 @@ static void ptest_server_refresh(const char *share)
 	if (!state || (size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
 		return;
 	}
-	exists = stat(path, &now) == 0;
-	if (!exists) {
-		memset(&now, 0, sizeof(now));
-	}
 	locked = pthread_mutex_lock(&state->lock);
 	if (locked == EOWNERDEAD) {
 		/* A process died while it held the lock: what it was writing is not known, so OPcache is brought in line. */
@@ -2461,6 +2457,14 @@ static void ptest_server_refresh(const char *share)
 		memset(&state->seen, 0, sizeof(state->seen));
 		pthread_mutex_consistent(&state->lock);
 		locked = 0;
+	}
+	/*
+	 * Looked at under the lock: a map seen before it could be older than the one another process recorded while this
+	 * one waited, and recording it would take the state back.
+	 */
+	exists = stat(path, &now) == 0;
+	if (!exists) {
+		memset(&now, 0, sizeof(now));
 	}
 	if (!ptest_same_map(exists, &now, state->any, &state->seen)) {
 		ptest_server_sync(share, exists, &now);
