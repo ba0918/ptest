@@ -2503,7 +2503,11 @@ static void ptest_server_settle(void)
  */
 static zend_op_array *(*ptest_server_next_compile_file)(zend_file_handle *file_handle, int type);
 
-/* Whether the file of a handle about to be compiled is one of the map, found as ptest_adopt() finds it. */
+/*
+ * Whether the file of a handle about to be compiled is one of the map, found as ptest_adopt() finds it. Nothing is
+ * opened or reported: the path php opens it by is resolved without opening it, and without a warning, also for a file
+ * outside open_basedir.
+ */
 static bool ptest_server_in_map(zend_file_handle *handle)
 {
 	if (handle->opened_path) {
@@ -2527,32 +2531,34 @@ static bool ptest_server_in_map(zend_file_handle *handle)
 	return ptest_find_by_name(ZSTR_VAL(handle->filename)) != NULL;
 }
 
+/*
+ * A file of the map is compiled by php's own compiler (the one under OPcache's), so that OPcache never receives
+ * instrumented code. ptest does not open it: php's compiler opens it through php's opener, as without OPcache, and
+ * reports a file that cannot be opened (missing, not readable, outside open_basedir) once. OPcache's opener is left
+ * out meanwhile: it answers the open of a file it holds (include_once, require_once) without opening it, for its own
+ * compiler to use what it holds, and that answer, a name with nothing opened, is dropped here for php to open.
+ */
 static zend_op_array *ptest_server_compile_file(zend_file_handle *handle, int type)
 {
+	zend_result (*const outer_open)(zend_file_handle *handle) = zend_stream_open_function;
+	zend_op_array *volatile op_array = NULL;
+
 	if (!ptest_share_active || handle->buf || !ptest_server_in_map(handle)) {
 		return ptest_server_next_compile_file(handle, type);
 	}
-	if (handle->type == ZEND_HANDLE_FILENAME) {
-		/*
-		 * Opened here with php's own opener: OPcache answers the open of a file it holds (include_once, require_once)
-		 * without opening it, for its compiler to use what it holds. Opened without reporting: a file that cannot be
-		 * opened goes on to the compiler it went around, which opens and warns once, as without the extension, or
-		 * uses what OPcache holds.
-		 */
-		zend_string *opened = handle->opened_path;
-		bool primary = handle->primary_script;
-
+	if (handle->type == ZEND_HANDLE_FILENAME && handle->opened_path) {
+		zend_string_release(handle->opened_path);
 		handle->opened_path = NULL;
-		if (php_stream_open_for_zend_ex(handle, USE_PATH | STREAM_OPEN_FOR_INCLUDE) != SUCCESS) {
-			handle->opened_path = opened;
-			return ptest_server_next_compile_file(handle, type);
-		}
-		if (opened) {
-			zend_string_release(opened);
-		}
-		handle->primary_script = primary;
 	}
-	return ptest_compile_file(handle, type);
+	zend_stream_open_function = ptest_stream_open;
+	zend_try {
+		op_array = ptest_compile_file(handle, type);
+	} zend_catch {
+		zend_stream_open_function = outer_open;
+		zend_bailout();
+	} zend_end_try();
+	zend_stream_open_function = outer_open;
+	return op_array;
 }
 
 /* The value of the test of a request of php -S, in the X-Ptest header. */
