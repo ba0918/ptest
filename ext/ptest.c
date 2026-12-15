@@ -2517,20 +2517,22 @@ static void ptest_server_settle(void)
 }
 
 /*
- * php -S compiles the files of the map outside OPcache while the request's map is active, so that OPcache only ever
- * holds original code: a request of another process, whatever map it started under and whenever it ends, never picks
+ * Another process (php -S, and a process run with the cli SAPI) compiles the files of the map outside OPcache while
+ * its map is active, so that OPcache, its file cache included, only ever holds original code: a request of another
+ * process, whatever map it started under and whenever it ends, and a later process run under another map, never pick
  * up code of another map from OPcache. OPcache puts its compiler around the others once the modules started and
  * answers from its cache without calling them, so this one goes around OPcache's, at the first request of each process.
  * The compiler it went around (OPcache's, or php's own when OPcache is not there); NULL until then.
  */
-static zend_op_array *(*ptest_server_next_compile_file)(zend_file_handle *file_handle, int type);
+static bool ptest_outside_opcache;
+static zend_op_array *(*ptest_outside_next_compile_file)(zend_file_handle *file_handle, int type);
 
 /*
  * Whether the file of a handle about to be compiled is one of the map, found as ptest_adopt() finds it. Nothing is
  * opened or reported: the path php opens it by is resolved without opening it, and without a warning, also for a file
  * outside open_basedir.
  */
-static bool ptest_server_in_map(zend_file_handle *handle)
+static bool ptest_in_map(zend_file_handle *handle)
 {
 	if (handle->opened_path) {
 		return zend_hash_exists(&ptest_map, handle->opened_path);
@@ -2560,13 +2562,13 @@ static bool ptest_server_in_map(zend_file_handle *handle)
  * out meanwhile: it answers the open of a file it holds (include_once, require_once) without opening it, for its own
  * compiler to use what it holds, and that answer, a name with nothing opened, is dropped here for php to open.
  */
-static zend_op_array *ptest_server_compile_file(zend_file_handle *handle, int type)
+static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int type)
 {
 	zend_result (*const outer_open)(zend_file_handle *handle) = zend_stream_open_function;
 	zend_op_array *volatile op_array = NULL;
 
-	if (!ptest_share_active || handle->buf || !ptest_server_in_map(handle)) {
-		return ptest_server_next_compile_file(handle, type);
+	if (!ptest_share_active || handle->buf || !ptest_in_map(handle)) {
+		return ptest_outside_next_compile_file(handle, type);
 	}
 	if (handle->type == ZEND_HANDLE_FILENAME && handle->opened_path) {
 		zend_string_release(handle->opened_path);
@@ -2618,11 +2620,12 @@ static void ptest_share_startup_server(void)
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
 	ptest_map_ready = true;
 	ptest_server = true;
+	ptest_outside_opcache = true;
 	ptest_server_workers = ptest_read_server_workers();
 	ptest_server_share_state();
 	ptest_register_coverage_class();
 	ptest_class_keys();
-	/* The compiler of the files of the map; ptest_server_compile_file() goes around OPcache's at the first request. */
+	/* The compiler of the files of the map; ptest_outside_compile_file() goes around OPcache's at the first request. */
 	ptest_next_compile_file = zend_compile_file;
 	ptest_next_stream_open = zend_stream_open_function;
 	zend_stream_open_function = ptest_stream_open;
@@ -2648,8 +2651,9 @@ static void ptest_share_startup_cli(const char *share)
 	if (ptest_share_mutate) {
 		ptest_install_operators();
 	}
+	/* As for php -S: the files of the map are compiled by this compiler, outside OPcache (see ptest_outside_compile_file()). */
+	ptest_outside_opcache = true;
 	ptest_next_compile_file = zend_compile_file;
-	zend_compile_file = ptest_compile_file;
 	ptest_next_stream_open = zend_stream_open_function;
 	zend_stream_open_function = ptest_stream_open;
 }
@@ -2726,8 +2730,8 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 	if (ptest_next_compile_file && zend_compile_file == ptest_compile_file) {
 		zend_compile_file = ptest_next_compile_file;
 	}
-	if (ptest_server_next_compile_file && zend_compile_file == ptest_server_compile_file) {
-		zend_compile_file = ptest_server_next_compile_file;
+	if (ptest_outside_next_compile_file && zend_compile_file == ptest_outside_compile_file) {
+		zend_compile_file = ptest_outside_next_compile_file;
 	}
 	if (ptest_next_stream_open && zend_stream_open_function == ptest_stream_open) {
 		zend_stream_open_function = ptest_next_stream_open;
@@ -2912,11 +2916,11 @@ static PHP_RINIT_FUNCTION(ptest)
 		return SUCCESS;
 	}
 	ptest_compiling = NULL;
+	if (ptest_outside_opcache && !ptest_outside_next_compile_file) {
+		ptest_outside_next_compile_file = zend_compile_file;
+		zend_compile_file = ptest_outside_compile_file;
+	}
 	if (ptest_server) {
-		if (!ptest_server_next_compile_file) {
-			ptest_server_next_compile_file = zend_compile_file;
-			zend_compile_file = ptest_server_compile_file;
-		}
 		/* Nothing of the previous request stays: its records and mutant were in its own memory. */
 		ptest_hits_slot = NULL;
 		ptest_epoch_slot = NULL;

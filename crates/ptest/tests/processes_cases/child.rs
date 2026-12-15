@@ -169,3 +169,46 @@ fn a_child_started_while_a_test_file_loads_counts_for_that_file() {
 
     assert_eq!(run.ran(), vec!["T\\loading\\answered".to_owned()]);
 }
+
+/// 子プロセスの php が、CLI で OPcache を有効にしてファイルのキャッシュを使う。ソースのファイルを足して計装が変わった後の
+/// 実行で、キャッシュを空にした実行と同じ行が入る。
+#[test]
+fn a_child_with_the_opcache_file_cache_records_as_with_an_empty_cache() {
+    let staged = Project::new("");
+    let cache = staged.root().parent().expect("親がある").join("file-cache");
+    let args = format!(
+        "['-d', 'opcache.enable=1', '-d', 'opcache.enable_cli=1', '-d', 'opcache.file_cache={}', '-d', 'opcache.file_update_protection=0', ...\\Ptest\\php_args()]",
+        cache.display()
+    );
+    let project = project(&args);
+    let empty_cache = || {
+        let _ = std::fs::remove_dir_all(&cache);
+        std::fs::create_dir_all(&cache).expect("作れる");
+    };
+    empty_cache();
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+    // 名前の順で前に来るファイルを足して、src/tool.php の記録の番号をずらす
+    std::fs::write(
+        project.root().join("src/added.php"),
+        "<?php\nnamespace App;\n\nfunction added(): int\n{\n    $x = 1;\n    return $x;\n}\n",
+    )
+    .expect("書ける");
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+    let warm = project.saved_lines("T\\tool\\doubles", "src/tool.php");
+    let warm_added = project.saved_lines("T\\tool\\doubles", "src/added.php");
+    empty_cache();
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+
+    assert_eq!(
+        (warm, warm_added),
+        (
+            project.saved_lines("T\\tool\\doubles", "src/tool.php"),
+            project.saved_lines("T\\tool\\doubles", "src/added.php")
+        )
+    );
+    assert_eq!(
+        project.saved_lines("T\\tool\\doubles", "src/tool.php"),
+        vec![6, 7]
+    );
+}
