@@ -285,8 +285,9 @@ api:
 - `-d extension=` には `<share>/ptest.so`、`-d ptest.share=` には `<share>/<名前>` を渡す。
 - `.ptest/share` を、`[[containers]]` の `share` のパスにマウントする。`docker compose exec` で1回だけ php を
   起動するコンテナにも、同じマウントが要る(拡張は `php_args('<名前>')` が付ける)。
-- `ptest mutate` を使うなら、`PHP_CLI_SERVER_WORKERS` を 2 以上にする。1つだと、`ptest mutate` は
-  mutant を実行せずに止まる。
+- `ptest mutate` を使うなら、`PHP_CLI_SERVER_WORKERS` を 2 以上にする。1つだと、mutate の対象の
+  mutant のある演算子をそのサーバーが実行したとき(テストのリクエストが、そのコードを通ったとき)に、
+  `ptest mutate` は mutant を実行せずに止まる。
 - サーバーは一度起動し直せば、その後は `ptest run --coverage` と `ptest mutate` を交互に実行しても、
   ソースを変えても、起動し直さなくてよい。
 
