@@ -370,3 +370,45 @@ fn inside(paths: &[(PathBuf, PathBuf)], real: &Path) -> Option<PathBuf> {
         .max_by_key(|(length, _)| *length)
         .map(|(_, path)| path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
+        list.iter()
+            .map(|(host, inside)| (PathBuf::from(host), PathBuf::from(inside)))
+            .collect()
+    }
+
+    #[test]
+    fn the_longest_matching_host_prefix_decides_the_path_inside() {
+        let paths = pairs(&[("/p/src", "/app/src"), ("/p/src/lib", "/opt/lib")]);
+
+        assert_eq!(
+            inside(&paths, Path::new("/p/src/lib/a.php")),
+            Some(PathBuf::from("/opt/lib/a.php"))
+        );
+        assert_eq!(
+            inside(&paths, Path::new("/p/src/b.php")),
+            Some(PathBuf::from("/app/src/b.php"))
+        );
+    }
+
+    #[test]
+    fn a_file_no_pair_matches_has_no_path_inside() {
+        let paths = pairs(&[("/p/src/lib", "/app/lib")]);
+
+        assert_eq!(inside(&paths, Path::new("/p/src/extra/b.php")), None);
+        // 名前の先頭が同じだけのディレクトリは、当たらない
+        assert_eq!(inside(&paths, Path::new("/p/src/library/c.php")), None);
+    }
+
+    #[test]
+    fn without_pairs_the_path_is_kept() {
+        assert_eq!(
+            inside(&[], Path::new("/p/src/a.php")),
+            Some(PathBuf::from("/p/src/a.php"))
+        );
+    }
+}
