@@ -39,6 +39,9 @@ pub const WRITING: &str = "テストの書き方(全部の引数は .ptest/lib/<
   context(クラス::class)        テスト1件の間だけ有効なインスタンスを返す
   検証の関数の最後の引数に、失敗したときのメッセージを渡せる(assert_no_exception と fail を除く)";
 
+/// `ptest --help` で、テストの書き方の後に出す `--affected` の限界。
+pub const AFFECTED: &str = "--affected は、別のプロセスで動くコード(proc_open や exec で起動した php)の変更を追えません。注意が出なくても、そのコードを使うテストは選ばれないことがあります。";
+
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {

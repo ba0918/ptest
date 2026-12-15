@@ -45,7 +45,12 @@ fn main() -> ExitCode {
         Ok(Command::Help) => {
             write_all(
                 &mut std::io::stdout().lock(),
-                &format!("{}\n\n{}\n", args::USAGE, args::WRITING),
+                &format!(
+                    "{}\n\n{}\n\n{}\n",
+                    args::USAGE,
+                    args::WRITING,
+                    args::AFFECTED
+                ),
             );
             ExitCode::SUCCESS
         }
