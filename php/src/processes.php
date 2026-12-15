@@ -189,6 +189,8 @@ namespace Ptest\Internal {
             self::$sent = self::$sent || $ids !== [];
             $found = self::collect($ids);
             if ($found['missing'] !== []) {
+                // 本体は、待つ間をテストの上限時間に数えない
+                Worker::recordWait();
                 $until = microtime(true) + self::$settings['wait_ms'] / 1000;
                 do {
                     usleep(10000);

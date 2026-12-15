@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
-use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
+use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout, waits_for_records};
 use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
@@ -393,6 +393,12 @@ impl Worker {
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             self.process.stdout.active();
+            if waits_for_records(&value) {
+                self.deadline = self
+                    .deadline
+                    .map(|deadline| crate::share::after_record_wait(deadline, Instant::now()));
+                continue;
+            }
             if !asks_to_read_stdout(&value) {
                 break value;
             }

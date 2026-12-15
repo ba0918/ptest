@@ -67,6 +67,16 @@ pub struct ProcessSettings {
 /// ので、クライアントが先に受け取り終え得る。待つのは ID が欠けたときだけ。
 pub const RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// ワーカーが `now` に記録を待ち始めたと知らせたときの、返事を待つ上限(`deadline` はそれまでの上限)。テストは
+/// 終わっているので、待つ間と、その後に読み直して結果を送る間(`RECORD_WAIT` と同じだけ見込む)は、テストの
+/// 上限時間に数えない。
+pub fn after_record_wait(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> std::time::Instant {
+    deadline.max(now + RECORD_WAIT * 2)
+}
+
 /// 計装する実行で、別のプロセスに渡す値と、返ってきた記録を確かめるもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instrumented {

@@ -113,6 +113,26 @@ fn a_child_started_without_the_values_of_php_args_stops_the_run() {
 }
 
 #[test]
+fn waiting_for_a_missing_record_does_not_make_a_finished_test_a_timeout() {
+    let project = Project::new("timeout = 1\n").tests(
+        "unpassed",
+        "#[Test]\nfunction runs(): void {\n    usleep(300000);\n    \\Ptest\\php_args();\n    assert_true(true);\n}\n",
+    );
+
+    // テストは上限時間の中で終わるが、その後に記録を待つ時間を足すと上限を超える
+    let run = project.ptest(&["run", "--coverage"]);
+
+    run.assert_stopped("process");
+    assert!(
+        run.lines
+            .iter()
+            .all(|l| l["type"] != "test" && l["type"] != "summary"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_request_running_no_instrumented_line_and_a_redirect_do_not_stop_the_run() {
     let router = ROUTER.replace(
         "    default => 'none',\n",

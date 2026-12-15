@@ -358,6 +358,12 @@ final class Worker
         self::processAbort($problem);
     }
 
+    /** 終わったテストの、別のプロセスの記録を待ち始めることを本体に知らせる(`record_wait`)。 */
+    public static function recordWait(): void
+    {
+        self::$channel->send(['type' => 'record_wait']);
+    }
+
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
     private static function coverageAbort(string $message): never
     {

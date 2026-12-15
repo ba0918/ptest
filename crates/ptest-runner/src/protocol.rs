@@ -462,6 +462,12 @@ pub(crate) fn asks_to_read_stdout(value: &Value) -> bool {
     value.get("type").and_then(Value::as_bytes) == Some(b"read_stdout".as_slice())
 }
 
+/// ワーカーが、終わったテストの別のプロセスの記録を待ち始めたと知らせるメッセージ(`record_wait`)か。返事
+/// ではない。
+pub(crate) fn waits_for_records(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_bytes) == Some(b"record_wait".as_slice())
+}
+
 /// 別のプロセスの記録の問題。食い違いと返ってこないことが両方あれば、食い違いだけを知らせる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessProblem {
