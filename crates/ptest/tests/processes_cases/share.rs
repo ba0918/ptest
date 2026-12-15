@@ -177,7 +177,7 @@ fn a_name_directory_that_is_a_link_stops_the_run_and_its_target_is_kept() {
 
     let run = project.ptest(&["run", "--coverage"]);
 
-    run.assert_stopped("internal");
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
     assert!(
         !run.lines.iter().any(|l| l["type"] == "test"),
         "{}",
