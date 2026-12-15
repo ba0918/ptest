@@ -33,7 +33,13 @@ $process = proc_open(['docker', 'compose', 'exec', '-T', 'api', 'php', ...\Ptest
 
 // 常駐のサーバーへのリクエスト
 $response = $client->get('/orders', ['headers' => \Ptest\process_headers()]);
+
+// 引数を可変長で受け取る自前の関数に渡すときは、配列を作ってからまとめて展開する
+$args = ['exec', '-T', 'api', 'php', ...\Ptest\php_args('api'), 'bin/app', 'import'];
+compose(...$args);
 ```
+
+- 関数呼び出しの引数に直接 `compose('exec', ...\Ptest\php_args('api'), 'bin/app')` と書くと、展開の後ろに引数を続けられないため、php が `Cannot use positional argument after argument unpacking` で止まる。配列の中での展開(上の `proc_open` の例)は問題ない。
 
 - 関数は、リクエスト1つ(起動するプロセス1つ)ごとに、送る直前に1回だけ呼ぶ。呼ぶたびに新しい値ができ、ptest はその値の記録が返ってくることを確かめる。呼んだのに送らなかった値があると、記録が返ってこなかったとして実行が止まる(下の `エラー[process]`)。まとめて呼んでおく、使わないかもしれない値を作っておく、という書き方をしない。
 - `--coverage` も `--affected` も付けない `ptest run` では、どちらも空の配列を返す。実行の種類でテストの書き方を分けなくてよい。
