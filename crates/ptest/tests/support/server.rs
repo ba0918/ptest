@@ -45,6 +45,9 @@ impl Server {
             "ptest.share={}",
             root.join(".ptest/share").join(options.name).display()
         ));
+        // OPcache は、変えてから 2 秒たたないファイルを覚えない(opcache.file_update_protection)。検査が書いた
+        // ばかりのソースも覚えさせて、OPcache が効いた状態で動かす
+        command.args(["-d", "opcache.file_update_protection=0"]);
         for setting in options.settings {
             command.args(["-d", setting]);
         }

@@ -8,7 +8,7 @@ pub const CONTAINER: &str = "[[containers]]\nname = \"web\"\nshare = \".ptest/sh
 /// `left()` と `right()` は、サーバーの中でだけ呼ばれる。`wait()` は、自分の印を置いてから相手の印を待つ。
 pub const ROUTES: &str = "<?php\nnamespace App;\n\nfunction left(): string\n{\n    wait('l', 'r');\n    return 'left';\n}\n\nfunction right(): string\n{\n    wait('r', 'l');\n    return 'right';\n}\n\nfunction wait(string $mine, string $theirs): void\n{\n    if (!isset($_GET['wait'])) {\n        return;\n    }\n    touch(getcwd() . '/' . $mine);\n    $until = microtime(true) + 30;\n    while (!is_file(getcwd() . '/' . $theirs) && microtime(true) < $until) {\n        usleep(5000);\n    }\n}\n";
 
-pub const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/routes.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\necho match ($path) {\n    '/left' => \\App\\left(),\n    '/right' => \\App\\right(),\n    '/visible' => class_exists('Ptest\\\\Internal\\\\Coverage', false) ? 'visible' : 'hidden',\n    default => 'none',\n};\n";
+pub const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/routes.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\necho match ($path) {\n    '/left' => \\App\\left(),\n    '/right' => \\App\\right(),\n    '/visible' => class_exists('Ptest\\\\Internal\\\\Coverage', false) ? 'visible' : 'hidden',\n    '/extra' => is_file(__DIR__ . '/../src/extra.php') ? (require_once __DIR__ . '/../src/extra.php') && \\App\\extra() : 'none',\n    default => 'none',\n};\n";
 
 /// テストから、`server-url` に書いたサーバーにリクエストを送る関数 `call()`。
 pub const CALL: &str = "function call(string $path, array $headers): string {\n    $lines = [];\n    foreach ($headers as $name => $value) {\n        $lines[] = \"{$name}: {$value}\";\n    }\n    $context = stream_context_create(['http' => ['header' => implode(\"\\r\\n\", $lines), 'ignore_errors' => true]]);\n    return (string) file_get_contents(trim((string) file_get_contents(getcwd() . '/server-url')) . $path, false, $context);\n}\n";
@@ -24,6 +24,11 @@ pub fn project(tests: &[(&str, &str)]) -> Project {
 }
 
 pub fn start(project: &Project, workers: Option<u32>) -> Server {
+    start_with(project, workers, &[])
+}
+
+/// `settings` を `-d` で足して起動する。
+pub fn start_with(project: &Project, workers: Option<u32>, settings: &[&str]) -> Server {
     let server = Server::start(
         project.root(),
         "public/index.php",
@@ -31,7 +36,7 @@ pub fn start(project: &Project, workers: Option<u32>) -> Server {
             name: "web",
             workers,
             extension: true,
-            settings: &[],
+            settings,
         },
     );
     std::fs::write(project.root().join("server-url"), &server.url).expect("書ける");
@@ -102,13 +107,11 @@ fn after_an_instrumented_run_the_server_runs_the_original_code_and_writes_nothin
         "visible",
         "#[Test]\nfunction sees(): void {\n    file_put_contents(getcwd() . '/seen', call('/visible', ['X-Ptest' => 'manual-1-1']) . call('/left', ['X-Ptest' => 'manual-1-2']));\n    assert_true(true);\n}\n",
     )]);
-    let _server = start(&project, Some(2));
+    // プロセス1つのサーバーで、計装済みコードをコンパイルしたプロセスに、計装しない実行のリクエストも届ける
+    let _server = start(&project, None);
     let seen = || std::fs::read_to_string(project.root().join("seen")).expect("読める");
 
-    project.ptest(&["run"]).assert_passed(1);
-    assert_eq!(seen(), "hiddenleft");
-    assert_eq!(records(&project), Vec::<String>::new());
-
+    // 計装済みコードを先にコンパイルさせる(元のコードが先に OPcache に入ると、古い計装が残ることを確かめられない)
     project.ptest(&["run", "--coverage"]).assert_passed(1);
     assert_eq!(seen(), "visibleleft");
 
