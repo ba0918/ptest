@@ -46,11 +46,11 @@
 - 試作の読み直しは、対応表が見つからないとき、それまでの表を持ち続けた。仕様([別のプロセスでの動き](../spec/extension.md#別のプロセスでの動き)、[計装しない実行](../spec/processes.md#計装しない実行))はその逆で、対応表が消えたら差し替えをやめ、差し替えていたファイルを OPcache から消す。試作のとおりにしないこと。
 - 置き場の長さ(`ptest.records`)を起動時に固定すると、後で計装の対象のファイルが増えたとき、長さを超えるキーが捨てられた(決定(124行))。
 - 前のリクエストの mutant は、値の無い次のリクエストに残った(決定(128行))。`cli-server` では、リクエストの始めに、有効な mutant と演算子の記録の状態を必ず初期化する必要がある(演算子の記録の表は前のリクエストの php のメモリにあり、リクエストの終わりで解放されている)。
-- 演算子のハンドラは、試作ではサーバーの起動時に入れた。php は演算子の命令にハンドラを使うかをコンパイルの時に決めるので、後から入れても、OPcache に残ったコンパイル結果には効かない。サーバーは起動の時点では、後でどの計装(カバレッジか mutate か)の対応表が来るか分からない。
+- 演算子のハンドラは、試作ではサーバーの起動時に入れた。php は演算子の命令にハンドラを使うかをコンパイルの時に決めるので、後から入れても、それより前のコンパイル結果(OPcache に残ったものを含む)には効かない。ただし読み直しのときは、新しい対応表の元のファイルを全て OPcache から消すので、mutant のあるファイルは入れた後にコンパイルし直される。一度入れたハンドラは外せない(外すと、入れていた間にコンパイルされて OPcache に残ったコードが、無いハンドラを呼ぶ)。仮9 はこれに基づく。
 - 試作は、リクエストの終わり(RSHUTDOWN)に記録を書き出した。1つの ID の記録を `O_APPEND` で1つのファイルに追記したが、これは読む側が書きかけの内容を読み得る形で、計画では使わない(下の「本体と別のプロセスの間で決めておくこと」)。
 - プロセスが1つの `php -S` で止まらなくなる mutant 1件のために、以後の 10 件が誤って survived になった。止まらなくなる mutant のリクエストは `max_execution_time`(30 秒)まで回り続け、実行が 3.4 秒から 12.4 秒に延びた。
 - あるプロジェクトのイメージの中で、`phpize`、`./configure`、`make` により、ネットワークなしで拡張をビルドできた。
-- この環境の php(8.5)は OPcache を組み込みで持つ。`-d zend_extension=opcache` で読み込ませると warning が出るので、テストでは `-d opcache.enable=1` だけで有効にする。`posix`、`pcntl`、`sockets`、`curl` の拡張がある。Xdebug と PCOV が既定で読み込まれる。
+- この環境の php(8.5)は OPcache を組み込みで持つ。`-d zend_extension=opcache` で読み込ませると warning が出るので使わない。`php -S` は、何も付けなければ OPcache が有効(`opcache.enable` の既定が 1 で、`cli-server` には `opcache.enable_cli` が効かない)。無効にするには `-d opcache.enable=0` を付ける。`posix`、`pcntl`、`sockets`、`curl` の拡張がある。Xdebug と PCOV が既定で読み込まれる。
 
 ### 本体と別のプロセスの間で決めておくこと
 
@@ -58,7 +58,7 @@
 
 1. 置き場: 本体は、計装する実行の始めに `.ptest/share/<名前>/`(`[[containers]]` の名前ごとと `_local`)に、そのプロセス用の対応表、置き場の長さ、計装済みコード(そのプロセスから見えるパスで対応表に書く)を置く。対応表と置き場の長さは1つのファイルにまとめるか、拡張が同時に読める形にし、識別子(XXH64)はその全体から作る。対応表のファイルは、別の名前で書き終えてから `rename` で置き換える(サーバーが書きかけを読まないように)。計装済みコードは、対応表より先に置く。
 2. 書き出し: 別のプロセスの拡張は、値の付いたリクエスト(またはプロセス)1つにつき1つの書き出しを、一時的な名前で書き終えてから `rename` で置く。同じ ID の書き出しが複数あってよい(リダイレクト、fork。名前に pid などを入れて重ならないようにする)。読む側が書きかけの書き出しを見ることがあってはならない。書き出しには、ID、通った置き場のキー、対応表の識別子、拡張のバージョン(`PHP_PTEST_VERSION`)、`cli-server` ではプロセスの数、`ptest mutate` の対応表のときは実行した演算子と有効な mutant の演算子の実行回数を入れる。
-3. 集めるのはワーカー: テストを実行したプロセス(php ワーカー、`#[Isolated]` のプロセス、`ptest mutate` の子)が、テスト1件(PBT と fuzz では試行1つと縮小の候補1つ)の終わりに、その間に発行した ID の書き出しを読み、キーを `Coverage::$hits` に足し、演算子と実行回数を拡張の新しいメソッドでワーカーの記録に足してから、今までどおり結果を送る。読んだ書き出しは、その場で消す(長い fuzz で `.ptest/share/` が膨らまないように)。本体は書き出しを読まない。
+3. 集めるのはワーカー: テストを実行したプロセス(php ワーカー、`#[Isolated]` のプロセス、`ptest mutate` の子)が、テスト1件(PBT と fuzz では試行1つと縮小の候補1つ)の終わりに、その間に発行した ID の書き出しを読み、キーを `Coverage::$hits` に足し、演算子と実行回数を拡張の新しいメソッドでワーカーの記録に足してから、今までどおり結果を送る。読んだ書き出しは、その場で消す(長い fuzz で `.ptest/share/` が膨らまないように)。本体は書き出しを読まない。キーは、`Coverage::$hits[$key] = '1'` のようにプロパティを直接1つずつ書いて足す。置き場の文字列を変数に写したり、作り直した文字列を代入したりしない(`ptest mutate` の置き場はファイルに対応付けた領域で、拡張がその場に書く。写すと対応が切れ、ワーカーが止まったときに記録が失われる。`php/src/channel.php` 170〜176行の説明)。
 4. 確かめるのもワーカー: 本体は、初期化の指示で、名前ごとの対応表の識別子と、求める拡張のバージョンを渡す。ワーカーは書き出しをそれと比べる。食い違い、記録が返ってこないこと、(`ptest mutate` の通過記録を取る実行での)プロセスの数は、ワーカーが新しい返事で本体に知らせ、本体が `ProblemKind::Process` の問題にする。テストの外で発行した ID の記録は、確かめずに、その時に送る読み込み中の記録(`load_hits`、`outside_hits`、`cases`)に足す。ただし食い違いは、テストの外の記録でも中止にする(仮6)。
 5. 初期化の指示に足すもの: `[[containers]]` の名前の一覧(計装しない実行にも。知らない名前で `php_args()` が例外を投げるため)、計装する実行かどうか、各名前の `share`(そのプロセスから見えるパス)、`_local` の書き出し先、子プロセスに付ける `-d extension=` の値(本体がワーカーに付けたときだけ)、実行の ID、上の識別子と版。`ptest mutate` の子への fork の指示には、テストごとの上限時間を足す(別のプロセスに実行時間の上限として渡すため)。
 6. ID は、実行の ID、ワーカーのプロセスの ID、プロセスの中の番号を組み合わせ、実行、プロセス、fork をまたいで重ならないようにする(決定(150行))。
@@ -80,7 +80,7 @@
 
 | 番号 | 仮の答え | 理由 | 根拠 | 覆す条件 |
 |---|---|---|---|---|
-| 仮1 | `.ptest/share/` のロックは、`.ptest/share` のディレクトリそのものを開いて OS のアドバイザリロック(`flock` の排他、待たない)で取る。ロック用のファイルは作らない。プロセスが終われば(異常終了でも)外れる | [ptest が作るファイル](../spec/config.md#ptest-が作るファイル)は、本体が `.ptest/share/` の下に作るものを名前のディレクトリと `_local/` に限る。pid を書くファイルの形にすると、異常終了の後に残ったロックで、次の計装する実行がずっと `"locked"` になる | `docs/spec/config.md` 107行、`docs/spec/processes.md` 134〜135行 | ロックのファイルを置きたい、またはロックを持つ実行を示したい、と言われたとき |
+| 仮1 | `.ptest/share/` のロックは、`.ptest/share` のディレクトリそのものを開いて OS のアドバイザリロック(`flock` の排他、待たない)で取る。ロック用のファイルは作らない。ディレクトリは close-on-exec で開き、ワーカーやテストが起動するプロセス(サーバーを含む)に引き継がせない。そうすれば、本体のプロセスが終われば(異常終了でも)外れる | [ptest が作るファイル](../spec/config.md#ptest-が作るファイル)は、本体が `.ptest/share/` の下に作るものを名前のディレクトリと `_local/` に限る。pid を書くファイルの形にすると、異常終了の後に残ったロックで、次の計装する実行がずっと `"locked"` になる | `docs/spec/config.md` 107行、`docs/spec/processes.md` 134〜135行 | ロックのファイルを置きたい、またはロックを持つ実行を示したい、と言われたとき |
 | 仮2 | 計装する実行の終わり(実行の中止を含む)には、`.ptest/share/<名前>/` の中身(対応表、計装済みコード、残った書き出し)を消し、ディレクトリそのものは残す。始めには、無ければ作り、あれば中身を消してから置く | 決定(159行)で、コンテナの中のユーザーが書き込めるようにするのは利用者とスキルの役目になった。ディレクトリごと消すと、利用者が付けた権限が毎回失われる。仕様が消すと決めているのは対応表と書き出しで、ディレクトリではない | `docs/spec/processes.md` 134行、`docs/changes/xproc-coverage.md` 139行、159行 | 実行の終わりにディレクトリごと消したい、と言われたとき |
 | 仮3 | ワーカーは、記録を集めるときに書き出しの無い ID があれば、その ID が揃うか 1 秒が過ぎるまで、短い間隔で読み直してから、返ってこなかったと決める。全ての ID が揃っていれば待たない | `php -S` は、利用者のコードの出力を送った後に、リクエストの終わりの処理(拡張の書き出し)を行う。応答に `Content-Length` が付いていると、HTTP のクライアントは書き出しの前に応答を受け取り終え、テストが先に終わり得る。試作では数千の試行で書き出しの抜けは0件だったが、試作の応答は `Content-Length` を持たなかった。待つのは ID が欠けたときだけなので、正しく動くテストは遅くならない | `docs/spec/processes.md` 79行、98行 | 待たずに決めたい、または待つ時間を変えたい、と言われたとき。待っても抜けが出ると分かったとき |
 | 仮4 | `php_args()` が返す `-d ptest.share=` と `-d extension=` の値は、絶対パスにする(ワーカーの `ptest.map` のようにルートからの相対パスにしない)。プロジェクトのルートのパスに、php が `-d` の値で変える文字(`"`、`${`)があると、子プロセスは対応表を見つけられず、記録が返ってこないエラーで止まる。そのための別のエラーは設けない | テストが起動する php は、テストが `chdir` した先で動き得るので、相対パスでは届かない。特別な文字のあるルートは、既に定義された「記録が返ってこない」の中止に入り、黙って誤った結果にはならない | `crates/ptest-runner/src/coverage.rs` 140〜143行、`docs/spec/processes.md` 31行 | 相対パスで渡したい、または特別な文字を別のエラーにしたい、と言われたとき |
@@ -88,6 +88,7 @@
 | 仮6 | テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で発行した ID の記録でも、食い違っていれば実行の中止(`kind` `"process"`)にする。どのテストも結果を出さないことにはならない(中止の前に結果が出たテストはそのまま) | 仕様は、テストの外の ID を「確かめない」と書くが、それは記録が返ってこないことについてである([記録が返ってこないとき](../spec/processes.md#記録が返ってこないとき))。食い違った記録をそのまま保存することは、変更の合意の反例である | `docs/spec/processes.md` 103行、`docs/changes/xproc-coverage.md` 34行 | テストの外の食い違った記録は捨てて続けたい、と言われたとき |
 | 仮7 | 1つのテストで、食い違いと記録が返ってこないことが両方あれば、食い違いを報告する | どちらも同じ中止だが、食い違いの直し方(起動し直す、ビルドし直す)をすれば、返ってこない方も直ることが多い | `docs/spec/processes.md` 84〜107行 | 両方を報告したい、と言われたとき |
 | 仮8 | プロセスの数は、`cli-server` の拡張が起動時に環境変数 `PHP_CLI_SERVER_WORKERS` を php の `cli-server` と同じ読み方で読んだもの(無い、数でない、2 未満なら 1)とする | php は、プロセスの数を、この環境変数でだけ決める。拡張から他に知る方法が無い | `docs/spec/processes.md` 118行 | php が別の決め方をすると分かったとき |
+| 仮9 | 演算子のハンドラは、別のプロセスでは、mutate の対応表を初めて読んだときに入れる。CLI では起動時に読んだ対応表が mutate のものなら入れ、そうでなければ入れない。`cli-server` では、起動時か読み直しで初めて mutate の対応表を読んだときに入れ、その後はサーバーが終わるまで入れたままにする。mutant が有効でない間、ハンドラは演算子の結果とエラーを変えずに元の処理に渡す(今の `ptest mutate` の mutant が無効なときと同じ)。そのため、一度 `ptest mutate` に使ったサーバーでは、後の `--coverage` などの実行で、演算子の多い処理が遅くなる(結果は変わらない) | [役割](../spec/extension.md#役割)は、演算子の置き換えを mutate のワーカーと mutant を伝えた別のプロセスでだけ「有効にする」とし、`--coverage` では演算子の実行に関わらないとする。一方、決定(130行)と [サーバーの起動](../spec/processes.md#サーバーの起動)は、起動し直さずにカバレッジと mutate を交互に実行できることを求める。ハンドラは外せない(試作で分かったこと)ので、両方を満たすには、mutate の後のサーバーにハンドラが残ることを、結果を変えない限り「関わらない」と読むしかない。mutate に一度も使わないサーバーと、mutate でない CLI には入らない | `docs/spec/extension.md` 16〜17行、`docs/spec/processes.md` 61行、`docs/changes/xproc-coverage.md` 130行、`ext/ptest.c` 1255〜1290行付近 | ハンドラが残ることも「関わる」に当たる、と言われたとき(その場合は、mutate の後にサーバーを起動し直す決まりが要り、決定(130行)と食い違うので、変更の合意に戻す) |
 
 ## 変えてよい範囲
 
@@ -96,6 +97,7 @@
 - `ext/ptest.c`、`ext/php_ptest.h`(`ext/config.m4` は、新しいソースファイルを足すときだけ)
 - `php/` の全て(新しいファイルを含む。新しいファイルは `crates/ptest-runner/src/library.rs` の埋め込みの一覧に足す)
 - `crates/ptest-core/src/`、`crates/ptest-runner/src/`、`crates/ptest/src/` の全て(新しいモジュールを含む)
+- 手順2のロックのために、`crates/ptest-runner/Cargo.toml`(と必要なら `crates/ptest/Cargo.toml`)の `rustix` の features に `fs` を足すこと。新しい crate は足さない。
 - テスト: `crates/ptest/tests/`(新しいテストのファイル、`crates/ptest/tests/fixtures/` の新しいスクリプト、`support/` を含む)、`crates/ptest-runner/tests/`、`crates/ptest-core/tests/`、各ファイルの中の単体テスト
 - 手順11だけ: `CONTEXT.md`、`.agents/skills/ptest/` と `.agents/skills/ptest-install/` の全て
 - 仕様(`docs/spec/`)と変更の合意は変えない。
@@ -132,16 +134,16 @@
 目的: 計装する実行の始めに `.ptest/share/` のロックを取り、名前ごとと `_local` のディレクトリに、そのプロセス用の対応表と計装済みコードを置き、終わりに片付ける。計装しない実行は `.ptest/share/` に触らない。仕様: [サーバーの起動](../spec/processes.md#サーバーの起動)、[パスの対応](../spec/processes.md#パスの対応)(この手順では `paths` の書き換えをしない。手順9)、[計装しない実行](../spec/processes.md#計装しない実行)、[ptest が作るファイル](../spec/config.md#ptest-が作るファイル)、[実行前のエラー](../spec/test-run.md#実行前のエラー)(同時の実行)、[error の行](../spec/output.md#error-の行)、変更の合意の [同時の実行](../changes/xproc-coverage.md#同時の実行)、[計装しない実行](../changes/xproc-coverage.md#計装しない実行)、決定(138行)、決定(139行)、決定(150行)、決定(158行)、決定(159行)、決定(162行)、仮1、仮2。
 
 - `ProblemKind::Locked`(`"locked"`)を足す。ロックが取れなければ、テストを1件も実行せずに実行前のエラーで終わる。text 形式の見出しは他の実行前のエラーと同じ形。
-- 計装する実行は、`ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` の4つ。それぞれの準備(`coverage.rs` の `prepare` を呼ぶところ)の前でロックを取り、実行の終わり(実行の中止と、準備の失敗を含む)まで持つ。
+- 計装する実行は、`ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` の4つ。それぞれの実行の流れの中で、計装の準備の前にロックを取り、実行の終わり(実行の中止と、準備の失敗を含む)まで持つ。ロックと `.ptest/share/` への配置は、`coverage::prepare` や `prepare_selection` の中に置かない。`ptest accept` もそれらを呼ぶ(`crates/ptest/src/mutation.rs` 31行、72行付近)が、計装する実行ではないので、ロックも取らず、`.ptest/share/` にも触らない。
 - 置くものは「本体と別のプロセスの間で決めておくこと」の1のとおり。`[[containers]]` の各名前と `_local` に置く。この手順では、対応表の元のファイルのパスはホストの実体のパスのまま、計装済みコードのパスは `.ptest/share/<名前>/` の下の絶対パスにする。`share` が相対パスの名前は、ルートからのパスにして書く。`share` が絶対パスの名前(コンテナ)は、`share` の下のパスで書く。
 - 識別子(対応表のファイル全体の XXH64)を名前ごとに覚えておく(手順3でワーカーに渡す)。
 - 始めに、前の実行で残った中身を消す。`.ptest/share/ptest.so` と、`[[containers]]` に無い名前のディレクトリには触らない。
 - `--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage` は、`.ptest/share/` を作りも読みもしない。
 
 前提: 手順1。
-変えてよい: `crates/ptest-runner/src/coverage.rs`(または新しいモジュール)、`crates/ptest-runner/src/run.rs`、`crates/ptest-runner/src/mutate.rs`、`crates/ptest-runner/src/fuzz.rs`、`crates/ptest-core/src/problem.rs`、`crates/ptest/src/`(出力と呼び出し)、テスト。
+変えてよい: `crates/ptest-runner/Cargo.toml`(`rustix` の `fs`)、`crates/ptest-runner/src/coverage.rs`(または新しいモジュール)、`crates/ptest-runner/src/run.rs`、`crates/ptest-runner/src/mutate.rs`、`crates/ptest-runner/src/fuzz.rs`、`crates/ptest-core/src/problem.rs`、`crates/ptest/src/`(出力と呼び出し)、テスト。
 完了の条件: 2つ目の計装する実行が `"locked"` の実行前のエラーで終わり、計装しない実行は同じ間に動いて `.ptest/share/` を変えない。計装する実行の後(中止を含む)に対応表が残らない。
-示し方: テスト — `crates/ptest/tests/processes.rs` に次を書く。(a) `ptest run --coverage` の1つ目を、テストがファイルの出現を待つことで止めておき、その間に `ptest run --coverage`、`ptest mutate`、`ptest fuzz` を実行すると、どれも終了コード 2、`kind` `"locked"`。同じ間に計装しない `ptest run` は成功し、その前後で `.ptest/share/` の中身(ファイルの一覧と内容)が変わらない。1つ目の実行がその間に `.ptest/share/<名前>/` に対応表を持っていること。(b) `[[containers]]` を1つ書いたプロジェクトで `ptest run --coverage` の後(成功と、準備ファイルの例外による実行の中止の両方)、`.ptest/share/` のどこにも対応表が無く、利用者が置いた `.ptest/share/ptest.so` が残っている。(c) 前の実行が残した対応表(手で置く)が、次の計装する実行の後に無い。
+示し方: テスト — `crates/ptest/tests/processes.rs` に次を書く。(a) `ptest run --coverage` の1つ目を、テストがファイルの出現を待つことで止めておき、その間に `ptest run --coverage`、`ptest mutate`、`ptest fuzz` を実行すると、どれも終了コード 2、`kind` `"locked"`。同じ間に計装しない `ptest run` は成功し、その前後で `.ptest/share/` の中身(ファイルの一覧と内容)が変わらない。1つ目の実行がその間に `.ptest/share/<名前>/` に対応表を持っていること。(b) `[[containers]]` を1つ書いたプロジェクトで `ptest run --coverage`、`ptest mutate`、`ptest fuzz` のそれぞれの後(`ptest run --coverage` は成功と、準備ファイルの例外による実行の中止の両方)、`.ptest/share/` のどこにも対応表が無く、利用者が置いた `.ptest/share/ptest.so` が残っている。(c) 前の実行が残した対応表(手で置く)が、次の計装する実行の後に無い。(d) 1つ目の計装する実行がロックを持つ間に `ptest accept` を実行すると、`"locked"` にならず今までどおりに終わり、`.ptest/share/` の中身が変わらない。
 実装者に任せること: 計装済みコードを写すか、ハードリンクにするか(拡張は内容のハッシュを確かめるので、どちらでもよい)。対応表のファイルの名前と形。ロックを取るモジュールの置き場所。
 止めて戻す条件: `.ptest/share` に対する `flock` が、この環境(WSL2 の Linux)のファイルシステムで効かないと分かったとき(仮1を変える判断が要る)。
 
@@ -152,8 +154,10 @@
 拡張(`ext/ptest.c`):
 
 - 新しい設定 `ptest.share`(名前は利用者が書くので、この名前に固定)と、ID と mutant を受け取る設定(名前は任せる)を足す。`ptest.map` の働き(php ワーカー)は変えない。`ptest.map` と `ptest.share` の両方が渡されたら、`ptest.map` だけを使う。
-- `ptest.share` のとき、起動時の確かめは `ptest.map` と違う: SAPI は `cli` と `cli-server` で働き、それ以外では何もしない(起動を失敗させない)。`opcache.enable_cli` の確かめはしない。対応表が無くても起動を失敗させない。起動時に、通過記録の置き場のクラスを登録し、演算子のハンドラを入れる(後で来る対応表が mutate のものでも働くように。「試作で分かったこと」の演算子のハンドラの項)。
-- 対応表が無いあいだは、置き場のクラスが見えないようにし(仕様 [テストから見える違い](../spec/extension.md#テストから見える違い))、ファイルを差し替えず、何も書き出さない。
+- `ptest.share` のとき、起動時の確かめは `ptest.map` と違う: SAPI は `cli` と `cli-server` で働き、それ以外では何もしない(起動を失敗させない)。`opcache.enable_cli` の確かめはしない。対応表が無くても起動を失敗させない。
+- 置き場のクラス: CLI では、起動時に対応表を読めたときだけ登録する。`cli-server` では起動時に登録し、リクエストごとに、対応表があるときだけ見えるようにする(仕様 [テストから見える違い](../spec/extension.md#テストから見える違い))。
+- 演算子のハンドラは仮9のとおり(この手順では CLI の分。`cli-server` の分は手順8)。
+- 対応表が無いあいだは、ファイルを差し替えず、何も書き出さない。
 - CLI では、起動時に `<ptest.share>/` の対応表と置き場の長さを読む。プロセスの終わりに、ID が渡されていれば書き出す(計装の対象の行を1行も通らなくても書き出す。決定(146行))。
 - 識別子は、読んだ対応表のファイルの XXH64。
 - Coverage クラスに、他のプロセスの演算子の一覧と実行回数を、ワーカーの記録に足すメソッドを足す(手順8で使う)。
@@ -174,7 +178,7 @@ PHP のライブラリ:
 完了の条件: 変更の合意の [子プロセス](../changes/xproc-coverage.md#子プロセス) の成功条件が成り立ち、反例が起きない。計装しない実行で2つの関数が空の配列を返す。
 示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/child.rs`)に次を書く。(a) テストが `proc_open([PHP_BINARY, ...\Ptest\php_args(), 'bin/tool.php'], …)` で起動した php でだけ通る関数の行と分岐の側が、`ptest run --coverage` の後、保存したそのテストのカバレッジにあり、`ptest coverage` の行と割合に入る。値を付けずに起動した版では保存されない。(b) その関数を変えた `ptest run --affected` がそのテストを選び、JSONL の summary の `affected` の `unreached` にその関数が無い。(c) 2つのテストファイルのテストが、2つのワーカーで同時に(互いの子が起動したことをファイルで待ち合わせて)子プロセスを起動し、それぞれ別の関数を通すと、それぞれのテストのカバレッジに自分の子の関数だけが入る。(d) `--coverage` も `--affected` も付けない `ptest run` で、2つの関数が空の配列を返し、子プロセスの出力が `--coverage` のときと同じ([別のプロセスに渡す値](../spec/test-writing.md#別のプロセスに渡す値)の確認)。(e) `[[containers]]` に無い名前を `php_args()` に渡したテストは、計装する実行と計装しない実行のどちらでも失敗する。(f) テストファイルの読み込みの中で `php_args()` を付けて起動した子でだけ通る関数を変えると、`ptest run --affected` がそのテストファイルのテストを選ぶ([保存](../spec/coverage.md#保存)の、テストの外で付けた値の記録)。各テストの RED を見てから実装する。加えて、今の `crates/ptest/tests/extension.rs` と `coverage.rs` の全てが通る(`ptest.map` の働きを変えていない)。
 実装者に任せること: 設定の名前(`ptest.share` を除く)、ID と値の形、書き出しの形と置き方(「本体と別のプロセスの間で決めておくこと」の性質を守る範囲で)、新しい PHP のファイルとクラスの名前、`(c)` の待ち合わせの作り方。
-止めて戻す条件: 対応表の無いあいだ置き場のクラスを見えなくする方法が `cli-server` で見つからないとき([テストから見える違い](../spec/extension.md#テストから見える違い)と食い違うので、変更の合意に戻す必要がある)。演算子のハンドラを起動時に入れると、mutate でない対応表のサーバーの動き(演算子の結果)が変わると分かったとき。
+止めて戻す条件: 対応表の無いあいだ置き場のクラスを見えなくする方法が `cli-server` で見つからないとき([テストから見える違い](../spec/extension.md#テストから見える違い)と食い違うので、変更の合意に戻す必要がある)。仮9 のハンドラを読み直しのときに入れても、新しくコンパイルされた mutant のあるファイルで働かないと分かったとき(手順8で分かる場合は手順8で止める)。
 
 ## 手順4 — `php -S` のサーバーで、リクエストの記録をそのテストに振り分ける
 
@@ -188,7 +192,7 @@ PHP のライブラリ:
 前提: 手順3。
 変えてよい: `ext/ptest.c`、`php/src/`、テスト、`crates/ptest/tests/support/`、`crates/ptest/tests/fixtures/`。
 完了の条件: 変更の合意の [php -S のサーバー](../changes/xproc-coverage.md#php--s-のサーバー) と [対応表の無い拡張](../changes/xproc-coverage.md#対応表の無い拡張) の成功条件が成り立ち、反例が起きない。
-示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/server.rs`)に次を書く。サーバーは同じマシンの `php -S` を `PHP_CLI_SERVER_WORKERS=2` 以上で、`[[containers]]` に `paths` なしで書く(`share` はルートからの相対パス)。(a) `process_headers()` の値を付けたリクエストでだけ通るルートの行と分岐の側が、`ptest run --coverage` でそのテストのカバレッジに入る。値を付けない版では、どのテストにも入らない。(b) 2つのワーカーの複数のテストが同時に別々のルートにリクエストを送ると、それぞれのテストに自分のルートだけが入る。(c) OPcache を有効にした(`-d opcache.enable=1`)サーバーを起動したまま、`ptest run --coverage` の後に計装しない `ptest run` を実行すると、その間のリクエストは元のコードで動き(計装済みコードでだけ変わる値、たとえば置き場のクラスが見えるかどうかと、その内容が増えないこと)、`.ptest/share/` に書き出しが増えない。(d) 対応表の無いサーバーに値を付けたリクエストを送っても、何も書き出されない。RED を見てから実装する。
+示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/server.rs`)に次を書く。サーバーは同じマシンの `php -S` を `PHP_CLI_SERVER_WORKERS=2` 以上で、`[[containers]]` に `paths` なしで書く(`share` はルートからの相対パス)。(a) `process_headers()` の値を付けたリクエストでだけ通るルートの行と分岐の側が、`ptest run --coverage` でそのテストのカバレッジに入る。値を付けない版では、どのテストにも入らない。(b) 2つのワーカーの複数のテストが同時に別々のルートにリクエストを送ると、それぞれのテストに自分のルートだけが入る。(c) サーバー(`php -S` は既定で OPcache が有効なので、この手順のテストは全て OPcache が効いた状態で動く)を起動したまま、`ptest run --coverage` の後に計装しない `ptest run` を実行すると、その間のリクエストは元のコードで動き(計装済みコードでだけ変わる値、たとえば置き場のクラスが見えるかどうかと、その内容が増えないこと)、`.ptest/share/` に書き出しが増えない。(d) 対応表の無いサーバーに値を付けたリクエストを送っても、何も書き出されない。RED を見てから実装する。
 実装者に任せること: ヘッダーの名前と値の形、サーバーの起動と停止の補助の作り。
 止めて戻す条件: `cli-server` で、リクエストの終わりの書き出しの後でしか応答が終わらない、という前提が崩れて(仮3の待ちを入れても)記録の抜けが出るとき。
 
@@ -202,7 +206,7 @@ PHP のライブラリ:
 前提: 手順4。
 変えてよい: `ext/ptest.c`、テスト。
 完了の条件: 変更の合意の [サーバーの読み直し](../changes/xproc-coverage.md#サーバーの読み直し) の成功条件が成り立つ。
-示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/reload.rs`)に、OPcache を有効にしたサーバーで、(a) ソースのファイルを書き換えた場合、(b) ファイルを足した場合、(c) その両方、のそれぞれで、起動したままのサーバーでの次の `ptest run --coverage` の割合と保存したカバレッジが、サーバーを起動し直して実行した結果と同じになること。RED を見てから実装する。
+示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/reload.rs`)に、OPcache を無効にした(`-d opcache.enable=0`)サーバーと、既定のまま(OPcache が有効)のサーバーのそれぞれで、(a) ソースのファイルを書き換えた場合、(b) ファイルを足した場合、(c) その両方、のそれぞれで、起動したままのサーバーでの次の `ptest run --coverage` の割合と保存したカバレッジが、サーバーを起動し直して実行した結果と同じになること。RED を見てから実装する。
 実装者に任せること: 変化の見方の細部(`stat` の欄)、OPcache が読み込まれていないときの扱い(呼ばない)。
 止めて戻す条件: `opcache_invalidate` をリクエストの始めに呼んでも、足したファイルで古いコンパイル結果が使われ続けるとき。
 
@@ -232,7 +236,7 @@ PHP のライブラリ:
 前提: 手順6。
 変えてよい: `php/src/`、`crates/ptest-runner/src/fuzz.rs` と関わるところ、`crates/ptest/src/fuzz.rs`、テスト。
 完了の条件: 変更の合意の [fuzz](../changes/xproc-coverage.md#fuzz) の成功条件が成り立ち、`ptest fuzz` で食い違いと返ってこないことが `"process"` の中止になる。
-示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/fuzz.rs`)に次を書く。(a) 入力の値で分かれる分岐を持つ関数をサーバーの中にだけ置き、それを `process_headers()` の値を付けて呼ぶ PBT のテストで、`ptest fuzz` を短い `--duration` で実行すると、集計の保存した入力の数が1より多く、`.ptest/fuzz/` の下にそのテストの入力が残る。`process_headers()` を外した版では、新しい行を通ったとして残る入力が無い。失敗を見つける速さと試行の数は比べない。(b) 手順6の(a)と(b)の題材で `ptest fuzz` が終了コード 2、`kind` `"process"` で止まる。RED を見てから実装する。
+示し方: テスト — `crates/ptest/tests/processes.rs`(または `processes_cases/fuzz.rs`)に次を書く。(a) 入力の値で分かれる分岐を持つ関数をサーバーの中にだけ置き、それを `process_headers()` の値を付けて呼ぶ PBT のテストで、`ptest fuzz` を短い `--duration` で実行すると、集計の保存した入力の数が1より多く、`.ptest/fuzz/` の下にそのテストの入力が残る。`process_headers()` を外した版では、新しい行を通ったとして残る入力が無い。失敗を見つける速さと試行の数は比べない。(b) 手順6の(a)、(b)、(c)の題材を PBT のテスト(`Draw` を受け取る)にした版で、`ptest fuzz` が終了コード 2、`kind` `"process"` で止まる(`ptest fuzz` は `Draw` を受け取るテストだけを選ぶ)。RED を見てから実装する。
 実装者に任せること: 試行の中で集める関数の呼び方。
 止めて戻す条件: なし。
 
@@ -246,13 +250,15 @@ PHP のライブラリ:
 - 通過記録を取る実行: ワーカーは、テストごとに、書き出しの来た名前と、そのプロセスの数と、その名前の書き出しにあった演算子を本体に渡す。本体は、通過記録を取る実行が終わった後、mutant を始める前に、対象の mutant の演算子を実行したサーバーでプロセスの数が 2 未満のものがあれば、mutant を1件も実行せずに `"process"` で止める(集計を出さない)。返ってこない記録と食い違いは、そこで `"process"` で止める。
 - mutant の実行: 子のワーカーは、返ってこない ID を、異常終了(`crash`)の失敗として返す(本体が見分けられる印を付ける)。本体は、今の「子の中で失敗したら mutant なしで実行」の流れ(`mutate.rs` 760〜790行付近)に乗せる。mutant なしの実行で記録が返り、テストが成功したら killed(`killed_kind` `crash`)。mutant なしでも返ってこなければ、`"process"` で止め、その mutant を killed にも survived にもしない。食い違いは、どちらの実行でも止める。止めたときは集計を出さず、それまでに出した mutant の行は取り消さない(決定(136行))。
 
+- `cli-server` の演算子のハンドラは仮9のとおり、初めて mutate の対応表を読んだときに入れる。
+
 前提: 手順7。
 変えてよい: `ext/ptest.c`、`php/src/`、`crates/ptest-runner/src/mutate.rs` と `mutate/`、`crates/ptest-runner/src/worker/fork.rs`、`crates/ptest-runner/src/protocol*`、`crates/ptest/src/mutation.rs`、テスト。
 完了の条件: 変更の合意の [mutate](../changes/xproc-coverage.md#mutate) と [mutate のプロセスの数](../changes/xproc-coverage.md#mutate-のプロセスの数) の成功条件、[記録が返ってこないとき](../changes/xproc-coverage.md#記録が返ってこないとき) と [計装の食い違い](../changes/xproc-coverage.md#計装の食い違い) の mutate についての成功条件が成り立ち、反例が起きない。
-示し方: テスト — `crates/ptest/tests/mutate/processes.rs`(`mutate/main.rs` に登録)に次を書く。(a) テストが互いに状態を残さない題材(static な状態もキャッシュも持たない)で、同じ mutant の集まりを、同じプロセスで呼ぶ版、子プロセス越しの版、`php -S` 越しの版(`PHP_CLI_SERVER_WORKERS` 2 以上)の3つのプロジェクトで `ptest mutate` を実行し、killed、survived、`no_tests` の件数と、どの mutant がどれになったかが3つで同じ。題材には止まらなくなる mutant を含め、`php -S` 越しの版でもそれが killed(`timeout`)になる。(b) 同じ `php -S` を起動したまま、`ptest run --coverage`、`ptest mutate`、`ptest run --coverage` の順に実行すると、後の `--coverage` の割合と保存したカバレッジが、起動し直したサーバーでの結果と同じで、`ptest mutate` の判定が(a)の `php -S` 越しの版と同じ([サーバーの起動](../spec/processes.md#サーバーの起動) の交互の実行、決定(130行))。(c) プロセス1つ(`PHP_CLI_SERVER_WORKERS` なし)の `php -S` で、mutant を作る演算子のあるコードをサーバーで実行するテストでは、`ptest mutate` が mutant を1件も実行せずに終了コード 2、`kind` `"process"` で止まり、集計が出ない。サーバーで実行するコードに対象の mutant が無い(パスの絞り込みで外す、または演算子の無いコードだけを実行する)テストでは、止まらず集計が出る。(d) mutant の実行の途中で、テストがサーバーに自分を止めさせるリクエストを送り、サーバーが止まったままになると、`ptest mutate` が集計を出さずに終了コード 2、`kind` `"process"` で止まる。(e) mutant が有効なときだけそのリクエストのプロセスを終わらせるコードを、プロセス2つ以上のサーバーで動かすと、その mutant は killed(`crash`)になり、`ptest mutate` は最後まで実行して集計を出す。プロセスを終わらせるには、プロセスを強制的に終わらせる(`posix_kill(getmypid(), SIGKILL)` など)。`cli-server` の `exit()` はリクエストの終わりの処理を通るので書き出しが残り、記録が返ってこない場合にならないことを、先に確かめておく。(f) 手順6の(a)と(b)の題材で、`ptest mutate` が終了コード 2、`kind` `"process"` で止まる。RED を見てから実装する。
+示し方: テスト — `crates/ptest/tests/mutate/processes.rs`(`mutate/main.rs` に登録)に次を書く。(a) テストが互いに状態を残さない題材(static な状態もキャッシュも持たない)で、同じ mutant の集まりを、同じプロセスで呼ぶ版、子プロセス越しの版、`php -S` 越しの版(`PHP_CLI_SERVER_WORKERS` 2 以上)の3つのプロジェクトで `ptest mutate` を実行し、killed、survived、`no_tests` の件数と、どの mutant がどれになったかが3つで同じ。題材には止まらなくなる mutant を含め、`php -S` 越しの版でもそれが killed(`timeout`)になる。(b) 同じ `php -S` を起動したまま、`ptest run --coverage`、`ptest mutate`、`ptest run --coverage` の順に実行すると、後の `--coverage` の割合と保存したカバレッジが、起動し直したサーバーでの結果と同じで、`ptest mutate` の判定が(a)の `php -S` 越しの版と同じ([サーバーの起動](../spec/processes.md#サーバーの起動) の交互の実行、決定(130行))。(c) プロセス1つ(`PHP_CLI_SERVER_WORKERS` なし)の `php -S` で、mutant を作る演算子のあるコードをサーバーで実行するテストでは、`ptest mutate` が mutant を1件も実行せずに終了コード 2、`kind` `"process"` で止まり、集計が出ない。サーバーで実行するコードに対象の mutant が無い(パスの絞り込みで外す、または演算子の無いコードだけを実行する)テストでは、止まらず集計が出る。(d) mutant の実行の途中で、テストがサーバーに自分を止めさせるリクエストを送り、サーバーが止まったままになると、`ptest mutate` が集計を出さずに終了コード 2、`kind` `"process"` で止まる。(e) mutant が有効なときだけそのリクエストのプロセスを終わらせるコードを、プロセス2つ以上のサーバーで動かすと、その mutant は killed(`crash`)になり、`ptest mutate` は最後まで実行して集計を出す。プロセスを終わらせるには、プロセスを強制的に終わらせる(`posix_kill(getmypid(), SIGKILL)` など)。`cli-server` の `exit()` はリクエストの終わりの処理を通るので書き出しが残り、記録が返ってこない場合にならないことを、先に確かめておく。(f) 手順6の(a)、(b)、(c)の題材を、サーバーか子プロセスで実行するコードに対象の mutant が1つ以上ある形にした版で、`ptest mutate` が終了コード 2、`kind` `"process"` で止まる。(g) 同じサーバーのプロセス(`PHP_CLI_SERVER_WORKERS` なしのプロセス1つのサーバーを、この確かめのためだけに検査のコードから直接使う)に、mutant の値を付けたリクエストを送った後、値を付けないリクエストを送ると、後のリクエストは元の演算子で計算する(決定(128行)、変更の合意の [mutate](../changes/xproc-coverage.md#mutate) の反例)。(h) サーバーの中でだけ演算子を実行するテストの mutant で、そのテストが行を通るが演算子を実行しない場合と実行する場合が、同じプロセスで呼ぶ版と同じく `tests_not_reaching` と mutant のテストの決め方に表れる(変更の合意の [mutate](../changes/xproc-coverage.md#mutate) の成功条件)。RED を見てから実装する。
 加えて、計測(テストではない): (a)の `php -S` 越しの版で、止まらなくなる mutant を含むときの `ptest mutate` の全体の時間を、実行時間の上限を掛ける前と後で、それぞれ 5 回測り、最小値を、この手順のコミットのメッセージに書く(決定(129行)が「実装で確かめる」とした見込み)。
 実装者に任せること: 値の中での mutant と上限時間の表し方、本体へ渡すプロセスの数と演算子の形、返ってこない ID の印の形。
-止めて戻す条件: 1つのサーバーで、カバレッジの対応表と mutate の対応表を読み直しで切り替えると、(b)が通らないとき(決定(130行)の前提が崩れる)。`php_args()` の値だけで子プロセスに mutant を伝えると、`docker compose exec` 越しに届かない形しか作れないとき(決定(142行))。
+止めて戻す条件: 1つのサーバーで、カバレッジの対応表と mutate の対応表を読み直しで切り替えると、(b)が通らないとき(決定(130行)の前提が崩れる)。仮9 のとおり読み直しのときにハンドラを入れても、mutant のあるファイルで働かないとき。`php_args()` の値だけで子プロセスに mutant を伝えると、`docker compose exec` 越しに届かない形しか作れないとき(決定(142行))。
 
 ## 手順9 — コンテナの中のパスで動く php の記録を、ホストのパスで入れる
 
@@ -318,7 +324,7 @@ PHP のライブラリ:
 | 変更の合意 [計装の食い違い](../changes/xproc-coverage.md#計装の食い違い) | 6(run)、7(fuzz)、8(mutate) |
 | 変更の合意 [mutate](../changes/xproc-coverage.md#mutate) | 8、12(人) |
 | 変更の合意 [mutate のプロセスの数](../changes/xproc-coverage.md#mutate-のプロセスの数) | 8 |
-| 変更の合意 [記録が返ってこないとき](../changes/xproc-coverage.md#記録が返ってこないとき) | 6(1、2、4、5 の run)、7(fuzz)、8(1 の mutate、3、3b) |
+| 変更の合意 [記録が返ってこないとき](../changes/xproc-coverage.md#記録が返ってこないとき) | 6(1、2、4、5 の run)、7(1、2 の fuzz)、8(1、2 の mutate、3、3b) |
 | 変更の合意 [fuzz](../changes/xproc-coverage.md#fuzz) | 7 |
 | 変更の合意 [--affected の注意と --help](../changes/xproc-coverage.md#--affected-の注意と---help) | 10 |
 | 変更の合意 [同時の実行](../changes/xproc-coverage.md#同時の実行) | 2 |
