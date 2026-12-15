@@ -231,7 +231,7 @@ fn a_mismatched_record_from_a_cases_from_function_that_throws_stops_the_run() {
     let project = Project::new(CONTAINER).tests(
         "provider",
         &format!(
-            "{FORGE}\nfunction rows(): array\n{{\n    forge_record('web', \\Ptest\\process_headers()['X-Ptest'] ?? 'none', '0000000000000000');\n    throw new \\RuntimeException('no rows');\n}}\n#[Test]\n#[CasesFrom('rows')]\nfunction uses(int $n): void {{ assert_true(true); }}\n"
+            "{FORGE}\nfunction rows(): array\n{{\n    forge_record('web', array_values(\\Ptest\\process_headers())[0] ?? 'none', '0000000000000000');\n    throw new \\RuntimeException('no rows');\n}}\n#[Test]\n#[CasesFrom('rows')]\nfunction uses(int $n): void {{ assert_true(true); }}\n"
         ),
     );
 

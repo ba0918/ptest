@@ -185,12 +185,7 @@ final class TestFunction
 
     private function provide(Channel $channel): ?array
     {
-        $cases = CaseProvider::collect($channel, $this->function, (string) $this->cases['function']);
-        if ($cases !== null && isset($cases['failure'])) {
-            // 失敗した関数が別のプロセスを呼んでいれば、その記録も確かめる(組を返したときは sendCases() で確かめる)
-            Worker::processAbort(Processes::outside());
-        }
-        return $cases;
+        return CaseProvider::collect($channel, $this->function, (string) $this->cases['function']);
     }
 
     /** @param list<string> $labels */
@@ -210,7 +205,9 @@ final class TestFunction
             return true;
         }
         if (isset($cases['failure'])) {
-            // 計装した実行なら、失敗するまでに #[CasesFrom] の関数で通った行も送る
+            // 計装した実行なら、失敗するまでに #[CasesFrom] の関数で通った行も送る。関数が別のプロセスを呼んで
+            // いれば、その記録も、組を返したとき(sendCases())と同じく確かめる
+            Worker::processAbort(Processes::outside());
             $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start, true);
             return true;
         }
@@ -247,6 +244,8 @@ final class TestFunction
             $failure = null;
         }
         if ($failure !== null) {
+            // 呼び直した関数が別のプロセスを呼んでいれば、その記録も、組を実行するとき(sendCases())と同じく確かめる
+            Worker::processAbort(Processes::outside());
             Cleanup::discardValue($cases);
             foreach ($remaining as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
