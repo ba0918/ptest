@@ -307,7 +307,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("、");
             format!(
-                "{who}の記録が、今回の計装と違います。その php に今の ptest の拡張と ptest.share を付けて起動し直してください。\
+                "{who} の記録が、今回の計装と違います。その php に今の ptest の拡張と ptest.share を付けて起動し直してください。\
                  拡張のバージョンが本体と違うなら、その php で拡張をビルドし直してください。{during}"
             )
         }
@@ -324,7 +324,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("、");
             format!(
-                "{who}から、記録が返ってきませんでした。そのサーバーかプロセスが ptest の拡張と ptest.share を付けて動いているか\
+                "{who} から、記録が返ってきませんでした。そのサーバーかプロセスが ptest の拡張と ptest.share を付けて動いているか\
                  (サーバーは php -S で動いているか。php-fpm などは対象外です)を確かめ、起動し直してから、もう一度実行して\
                  ください。php_args() と process_headers() は、値を送るプロセスかリクエスト1つにつき、送る直前に1回だけ\
                  呼んでください。{during}"
@@ -337,7 +337,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("、");
             format!(
-                "{who}がプロセス 1 つで動いています。止まらなくなった mutant がそのプロセスを使い続けると、以後の mutant を\
+                "{who} がプロセス 1 つで動いています。止まらなくなった mutant がそのプロセスを使い続けると、以後の mutant を\
                  正しく判定できないので、mutant を実行せずに止めました。PHP_CLI_SERVER_WORKERS を 2 以上にして起動し直して\
                  ください。{during}"
             )
