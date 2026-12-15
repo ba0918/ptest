@@ -6,60 +6,66 @@
 
 | コマンド | 出すもの | 拡張 | テストの実行 |
 |---|---|---|---|
-| `ptest run --coverage` | 全体の割合と、穴のあるファイルごとの割合だけ。どの行と分岐かは出さない | 要る | する。テストごとのカバレッジを保存する |
+| `ptest run --coverage` | 全体の割合、穴のあるファイルごとの割合、穴の無いファイルの数、通っていない位置を見る `ptest coverage` のコマンド。どの行と分岐かは出さない | 要る | する。テストごとのカバレッジを保存する |
 | `ptest coverage <ファイルかディレクトリ>...` | 通っていない行と分岐の側の一覧 | 要らない | しない。保存したカバレッジを読むだけ |
 
-通っていない所を辿るときは、`ptest run --coverage` で記録してから `ptest coverage src` を実行する。テストを足した後は、`ptest run --coverage`(または `--affected`)で記録を新しくしてから、もう一度 `ptest coverage` を見る。
+通っていない所を辿るときは、`ptest run --coverage` で記録してから、集計の `通っていない位置:` の行のコマンド(`ptest coverage src` など)を実行する。テストを足した後は、`ptest run --coverage`(または `--affected`)で記録を新しくしてから、もう一度 `ptest coverage` を見る。
 
 ## `ptest run --coverage` の集計
 
 ```text
- 5 件  5 成功  0 失敗  0 スキップ  0 未実行   71.3 ms  ワーカー 1
+ 6 件  6 成功  0 失敗  0 スキップ  0 未実行   57.3 ms  ワーカー 1
  src/Pricing.php  行 76.9% (10/13)  分岐 64.3% (18/28)
  src/Slug.php  行 75.0% (6/8)  分岐 50.0% (3/6)
- カバレッジ: 行 76.2% (16/21)  分岐 61.8% (21/34)
+ 穴の無いファイル 1 個(通っていない行も分岐の側も無い)
+ カバレッジ: 行 77.3% (17/22)  分岐 61.8% (21/34)
+ 通っていない位置: ptest coverage src
+ deprecation 0  失敗にしなかった warning と notice 0
 ```
 
 - 行は「実行可能な文」の単位、分岐は「分岐の側」の単位で数える(`if` 1つは真と偽の2つの側)。
-- ファイルごとの行に出るのは、通っていない行か分岐の側が残るファイル(穴のあるファイル)だけである。`sources` の中で、ここに出ないファイルは、その実行で行も分岐も全て通った(100%)ファイルか、数える行も分岐も無いファイル(ファイルの最上位の文だけのスクリプトなど)である。
+- ファイルごとの行に出るのは、通っていない行か分岐の側が残るファイル(穴のあるファイル)だけである。`sources` の中の計装したファイルで、ここに出ないファイルは、その実行で行も分岐も全て通った(100%)ファイルか、数える行も分岐も無いファイル(ファイルの最上位の文だけのスクリプトなど)である。その数が `穴の無いファイル N 個` の行に出る(0 個なら行が出ない)。
+- 計装しなかったファイル(`declare(ticks=...)` か `__halt_compiler()` があるもの、PHP のコードの外に短い開始タグ `<?` があるもの、php がコンパイルできないもの)は、ファイルごとの行にも、`穴の無いファイル N 個` の数にも、割合の分母にも入らない。短い開始タグで外したファイルがあれば、実行前に標準エラー出力に `ptest: PHP のコードの外に短い開始タグ <? があるファイル N 件を計装しませんでした(最初のファイル: ...)` が出る。
+- `通っていない位置:` の行は、`ptest.toml` の `sources` のパスを全て並べた `ptest coverage` のコマンドである。穴のあるファイルが無ければ出ない。
 - 数は、その実行で通った分である。パスや `--filter` で絞った実行では、実行したテストの分だけになる。保存した全てのテストの記録を合わせた割合は `ptest coverage` で見る。
 - 分母には、テストが1回も読み込まなかった `sources` のファイルも入る。
-- `--affected` の実行では、割合を出さない。
+- `--affected` の実行では、割合も、穴の無いファイルの数と `通っていない位置:` の行も出さない。
 - 割合が何%未満なら失敗、という判定は ptest にはない。終了コードはテストの結果だけで決まる。
 
 ## `ptest coverage` の読み方
 
 ```text
 src/Slug.php  行 75.0% (6/8)  分岐 50.0% (3/6)
-     12  coalesce の null の側を通っていない(桁 14)  通ったテスト 1 件: Tests\slug_basic
-     14  if の真の側を通っていない(桁 13)  通ったテスト 1 件: Tests\slug_basic
+     12  coalesce の null の側を通っていない(桁 14)  preg_replace('/[^a-z0-9]+/', '-', $s)  反対の側に進んだテスト 1 件: Tests\slug_basic
+     14  if の真の側を通っていない(桁 13)  $s === ''  反対の側に進んだテスト 1 件: Tests\slug_basic
      15  行を通っていない
-     17  if の真の側を通っていない(桁 13)  通ったテスト 1 件: Tests\slug_basic
+     17  if の真の側を通っていない(桁 13)  strlen($s) > $max  反対の側に進んだテスト 1 件: Tests\slug_basic
      18  行を通っていない
 ```
 
-両方の側とも通っていない分岐には、「通ったテスト」が付かない(例: `37  ternary の真の側を通っていない(桁 16)`)。
+両方の側とも通っていない分岐には、「反対の側に進んだテスト」が付かない(例: `37  ternary の真の側を通っていない(桁 16)  $region === 'island'`)。
 
 - 1行目はファイルの割合である。数え方は、今見つかる全てのテストの、保存した最新の記録を合わせたものである。
 - 続く行は、行番号の順に、通っていない行(`行を通っていない`)と、通っていない分岐の側である。桁は行の中の文字の位置(1 から)である。
 - 「<種類> の<側>の側を通っていない」の<側>は、**まだどのテストも進んでいない側**である。例: `if の真の側を通っていない` は、条件が真になるテストが無い。
-- 「通ったテスト N 件: ...」は、その分岐の判定まで来たテスト(ID の順に最大 10 件)である。これらのテストは、もう片方の側に進んでいる。足すテストは、このどれかを写して、入力を変え、通っていない側に進むようにすればよい。
-- 「通ったテスト」が無い分岐は、両方の側とも通っていない(判定まで来たテストが無い)。まずその行まで届くテストが要る。
+- 側の後ろの文字列は、その分岐を決めるソースである(`if` なら条件の式、`&&` なら右側の式。種類ごとの切り出し方は下の表)。同じ行に分岐がいくつもあっても、どの条件や項かが分かる。空白と改行は1つの空白にまとめ、60 文字を超えると切って `…` を付ける。
+- 「反対の側に進んだテスト N 件: ...」は、その分岐の判定まで来て、通っていない側の反対の側に進んだテスト(ID の順に最大 10 件)である。通っていない側を通ったテストではない。足すテストは、このどれかを写して、入力を変え、通っていない側に進むようにすればよい。
+- 「反対の側に進んだテスト」が無い分岐は、両方の側とも通っていない(判定まで来たテストが無い)。まずその行まで届くテストが要る。
 - ファイルを渡すと、穴が無くても割合の1行を出す。ディレクトリを渡すと、穴のあるファイルだけを出す。何も出なければ、その下に穴は無い。
 - 終了コードは、出力できれば、穴があっても 0 である。使える保存したカバレッジが1件も無いと、`エラー[no_coverage]` を出して 2 で終わる(先に `ptest run --coverage` を実行する)。
 
 ### 種類と側
 
-| 種類 | 構文 | 側(text) | 側(JSONL の `side`) |
-|---|---|---|---|
-| `if`、`elseif`、`while`、`for`、`do` | `if` などの条件 | 真の / 偽の | `true` / `false` |
-| `foreach` | `foreach` | 入った(1回以上回った)/ 入らなかった(1回も回らなかった) | `entered` / `not_entered` |
-| `case`、`default` | `switch` の `case` と `default` | 一致した / 一致しなかった | `matched` / `not_matched` |
-| `match_arm`、`match_default` | `match` の腕と `default` | 一致した / 一致しなかった | `matched` / `not_matched` |
-| `catch` | `catch` 1つ | 入った / 入らなかった | `entered` / `not_entered` |
-| `ternary`、`short_ternary` | `$c ? $a : $b`、`$a ?: $b` | 真の / 偽の | `true` / `false` |
-| `coalesce` | `??`、`??=` の左側 | null 以外の / null の | `not_null` / `null` |
-| `&&`、`\|\|` | `&&`、`and`、`\|\|`、`or` の右側 | 右側を評価した / 右側を評価しない(短絡した) | `evaluated` / `short_circuit` |
+| 種類 | 構文 | 側(text) | 側(JSONL の `side`) | 添えるソース(JSONL の `code`) |
+|---|---|---|---|---|
+| `if`、`elseif`、`while`、`for`、`do` | `if` などの条件 | 真の / 偽の | `true` / `false` | 条件の式 |
+| `foreach` | `foreach` | 入った(1回以上回った)/ 入らなかった(1回も回らなかった) | `entered` / `not_entered` | 回す式 |
+| `case`、`default` | `switch` の `case` と `default` | 一致した / 一致しなかった | `matched` / `not_matched` | `case` の値、`default` |
+| `match_arm`、`match_default` | `match` の腕と `default` | 一致した / 一致しなかった | `matched` / `not_matched` | その腕の条件(`,` で並ぶときは全て)、`default` |
+| `catch` | `catch` 1つ | 入った / 入らなかった | `entered` / `not_entered` | 捕まえるクラス(`\|` で並ぶときは全て) |
+| `ternary`、`short_ternary` | `$c ? $a : $b`、`$a ?: $b` | 真の / 偽の | `true` / `false` | 条件の式 |
+| `coalesce` | `??`、`??=` の左側 | null 以外の / null の | `not_null` / `null` | 左側の式 |
+| `&&`、`\|\|` | `&&`、`and`、`\|\|`、`or` の右側 | 右側を評価した / 右側を評価しない(短絡した) | `evaluated` / `short_circuit` | 右側の式 |
 
 - `default` の「一致した」側は、どの `case` や腕にも一致せずに `default` が選ばれた側である。`match_default の一致した側を通っていない` は、どの腕にも当たらない値で呼ぶテストが無いということである。
 - `catch の入った側を通っていない` は、その例外が出る場合を試すテストが無いということである。
@@ -80,10 +86,10 @@ src/Slug.php  行 75.0% (6/8)  分岐 50.0% (3/6)
 
 ```json
 {"type":"file","path":"src/Slug.php","lines_total":8,"lines_covered":6,"lines_percent":75.0,"branches_total":6,"branches_covered":3,"branches_percent":50.0}
-{"column":14,"kind":"coalesce","line":12,"path":"src/Slug.php","side":"null","tests":["Tests\\slug_basic"],"tests_total":1,"type":"branch"}
+{"code":"preg_replace('/[^a-z0-9]+/', '-', $s)","column":14,"kind":"coalesce","line":12,"path":"src/Slug.php","side":"null","tests":["Tests\\slug_basic"],"tests_total":1,"type":"branch"}
 {"line":15,"path":"src/Slug.php","type":"line"}
 ```
 
-- `branch` の `side` は、通っていない側である。`tests` と `tests_total` は、片側だけ通っていないときだけ付く。
+- `branch` の `side` は、通っていない側である。`code` は、その分岐を決めるソース(text 形式の側の後ろの文字列と同じ)である。`tests` と `tests_total` は、片側だけ通っていないときだけ付き、通っていない側の反対の側に進んだテストである。
 - 記録が古い関数は `{"type":"stale",...}`、記録の無いテストがあるときは最後に `{"type":"notice","missing":N,...}` が出る。
-- `ptest run --coverage --format jsonl` では、穴のあるファイルごとに `file` の行を出し、`summary` の `coverage` に全体の数(`lines_total`、`lines_covered`、`percent`、`branches_total`、`branches_covered`、`branches_percent`)を出す。
+- `ptest run --coverage --format jsonl` では、穴のあるファイルごとに `file` の行を出し、`summary` の `coverage` に全体の数(`lines_total`、`lines_covered`、`percent`、`branches_total`、`branches_covered`、`branches_percent`)を出す。穴の無いファイルの数と `ptest coverage` のコマンドは出さない。`file` の行が無い `sources` のファイルは、計装しなかったファイルを除いて 100% と読み、通っていない位置は `ptest coverage --format jsonl` で取る。

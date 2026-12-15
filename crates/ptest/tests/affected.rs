@@ -15,6 +15,8 @@ mod names;
 mod options;
 #[path = "affected_cases/outside.rs"]
 mod outside;
+#[path = "affected_cases/unreached.rs"]
+mod unreached;
 #[path = "affected_cases/watch.rs"]
 mod watch;
 

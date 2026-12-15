@@ -123,6 +123,9 @@ pub struct Selection {
     pub changed_functions: usize,
     /// 関数の本体の外が変わったと判定したファイルの数。
     pub changed_files: usize,
+    /// 本体が変わった関数のうち、保存したどの記録も通っていない関数の名前。バイト列の昇順で重複なし。全件に
+    /// 戻ったときは空。
+    pub unreached: Vec<String>,
 }
 
 /// PHP の版 `a` と `b` が、minor 版まで同じか(どちらかが読めなければ違うものとする)。
@@ -192,11 +195,13 @@ fn incompatible(now: &Version, saved: &Saved, used: &BTreeSet<&str>) -> Option<S
     None
 }
 
-/// `candidates` から、影響を受けうるものを選ぶ。`bootstrap` は、設定に準備ファイルがあるか。
+/// `candidates` から、影響を受けうるものを選ぶ。`tests` は、今見つかる全てのテスト関数の ID(パスと
+/// `--filter` で絞る前)。`bootstrap` は、設定に準備ファイルがあるか。
 pub fn select(
     current: &Current,
     saved: &Saved,
     candidates: &[Candidate],
+    tests: &[String],
     always: &Always,
     bootstrap: bool,
 ) -> Selection {
@@ -205,6 +210,7 @@ pub fn select(
         full_reason: Some(reason),
         changed_functions: 0,
         changed_files: 0,
+        unreached: Vec::new(),
     };
     let index = coverage_index(saved);
     let covered: Vec<&[&SavedTest]> = candidates
@@ -336,7 +342,96 @@ pub fn select(
         full_reason: None,
         changed_functions: functions.len(),
         changed_files: files.len(),
+        unreached: unreached(current, saved, tests, &functions),
     }
+}
+
+/// 本体が変わった関数 `functions`(パス、名前)のうち、保存したどの記録(テスト、テストファイルの読み込み、
+/// `#[CasesFrom]` の関数、準備ファイルの読み込み)も通っていない関数の名前。記録の行は、その記録を取ったときの
+/// 版の関数の範囲で関数に当てる。今見つかるテスト `tests`(テストファイルの読み込みは今あるテストファイル)の
+/// 記録で、選び方と同じく今の ptest の版と PHP の minor 版まで同じ版で取ったものだけを数える。今の内容で計装する
+/// 行が1行も無い関数は、どのテストも通らないので数えない。
+fn unreached(
+    current: &Current,
+    saved: &Saved,
+    tests: &[String],
+    functions: &HashSet<(&PathBuf, &String)>,
+) -> Vec<String> {
+    if functions.is_empty() {
+        return Vec::new();
+    }
+    let now = &current.version;
+    let tests: HashSet<&str> = tests.iter().map(String::as_str).collect();
+    let exists = |id: &str| tests.contains(id.split_once('[').map_or(id, |(function, _)| function));
+    let test_file = |path: &Path| now.tests.get(path).is_some_and(|entry| entry.test_file);
+    let changed_paths: HashSet<&Path> = functions.iter().map(|(path, _)| path.as_path()).collect();
+    let records = saved
+        .tests
+        .iter()
+        .filter(|test| exists(&test.id))
+        .map(|test| (test.version.as_str(), &test.hits))
+        .chain(
+            saved
+                .loads
+                .iter()
+                .filter(|((path, _), _)| test_file(path))
+                .map(|((_, version), hits)| (version.as_str(), hits)),
+        )
+        .chain(
+            saved
+                .provided
+                .iter()
+                .filter(|((_, id), _)| exists(id))
+                .map(|(_, record)| (record.version.as_str(), &record.hits)),
+        )
+        .chain(
+            saved
+                .bootstrap
+                .iter()
+                .map(|(version, hits)| (version.as_str(), hits)),
+        );
+    let mut reached: HashSet<(&Path, &str)> = HashSet::new();
+    for (name, hits) in records {
+        let Some(version) = saved
+            .versions
+            .get(name)
+            .filter(|version| version.ptest == now.ptest && same_minor(&version.php, &now.php))
+        else {
+            continue;
+        };
+        for (path, lines) in hits {
+            if !changed_paths.contains(path.as_ref()) {
+                continue;
+            }
+            let Some(entry) = version.sources.get(path.as_ref()) else {
+                continue;
+            };
+            for function in &entry.functions {
+                if lines
+                    .iter()
+                    .any(|&line| function.first <= line && line <= function.last)
+                {
+                    reached.insert((path.as_ref(), function.name.as_str()));
+                }
+            }
+        }
+    }
+    let recorded_now = |path: &PathBuf, name: &String| {
+        now.sources.get(path).is_none_or(|entry| {
+            entry
+                .functions
+                .iter()
+                .find(|f| &f.name == name)
+                .is_none_or(|f| f.recorded)
+        })
+    };
+    let names: BTreeSet<&str> = functions
+        .iter()
+        .filter(|(path, name)| recorded_now(path, name))
+        .filter(|(path, name)| !reached.contains(&(path.as_path(), name.as_str())))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    names.into_iter().map(str::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -388,6 +483,7 @@ mod tests {
             &current,
             &saved(other),
             &candidates(),
+            &[],
             &Always::default(),
             false,
         )
@@ -429,7 +525,14 @@ mod tests {
             test.hits
                 .push((Arc::from(Path::new("src.php")), Box::new([line])));
         }
-        let selection = select(&current, &saved, &candidates(), &Always::default(), false);
+        let selection = select(
+            &current,
+            &saved,
+            &candidates(),
+            &[],
+            &Always::default(),
+            false,
+        );
         assert_eq!(selection.changed_functions, 1);
         assert_eq!(selection.selected, [false, true]);
     }
@@ -456,6 +559,75 @@ mod tests {
 
         assert!(selection.full_reason.is_some());
         assert_eq!(selection.selected, vec![true, true]);
+    }
+
+    /// 版 `01` の `src.php` の関数 `f`(1 行目)の本体が今は変わっていて、絞った後の候補 `tests/A.php` の
+    /// テストはどれも `f` を通らず、候補でない `tests/B.php` のテスト `T\c` だけが、版 `other` で `f` を
+    /// 通った保存での選び方。
+    fn reached_only_by_a_test_outside_the_candidates_on(other: Version) -> Selection {
+        use crate::affected::{shape::FunctionShape, version::SourceEntry};
+
+        let source = |body| SourceEntry {
+            functions: vec![FunctionShape {
+                name: "f".to_owned(),
+                first: 1,
+                last: 1,
+                body,
+                recorded: true,
+                statements: Vec::new(),
+                branches: Vec::new(),
+            }],
+            ..SourceEntry::default()
+        };
+        let mut saved = saved(version("0.1.0", "8.5.13"));
+        let mut before = other;
+        before.sources.insert("src.php".into(), source(1));
+        saved.versions.insert("02".to_owned(), before);
+        let mut first = version("0.1.0", "8.5.13");
+        first.sources.insert("src.php".into(), source(1));
+        saved.versions.insert("01".to_owned(), first);
+        for test in &mut saved.tests {
+            test.version = "01".into();
+        }
+        saved.tests.push(SavedTest {
+            test_file: PathBuf::from("tests/B.php"),
+            id: "T\\c".to_owned(),
+            version: "02".to_owned(),
+            marked: false,
+            hits: vec![(Arc::from(Path::new("src.php")), Box::new([1]))],
+        });
+        let mut current = Current {
+            version: version("0.1.0", "8.5.13"),
+            ..Current::default()
+        };
+        current.version.sources.insert("src.php".into(), source(2));
+        let tests = ["T\\a", "T\\b", "T\\c"].map(str::to_owned);
+        select(
+            &current,
+            &saved,
+            &candidates(),
+            &tests,
+            &Always::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_test_outside_the_candidates_reaches_a_function_on_a_compatible_version() {
+        let selection = reached_only_by_a_test_outside_the_candidates_on(version("0.1.0", "8.5.2"));
+
+        assert_eq!(selection.full_reason, None);
+        assert_eq!(selection.unreached, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_record_of_another_ptest_or_php_minor_version_does_not_reach_a_function() {
+        for other in [version("0.2.0", "8.5.13"), version("0.1.0", "8.4.13")] {
+            let selection = reached_only_by_a_test_outside_the_candidates_on(other.clone());
+
+            assert_eq!(selection.full_reason, None, "{other:?}");
+            assert_eq!(selection.unreached, ["f"], "{other:?}");
+        }
     }
 
     #[test]

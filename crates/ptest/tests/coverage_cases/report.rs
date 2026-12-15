@@ -240,6 +240,211 @@ function p6($n) { for ($i = 0, $j = 0; $i < $n, $j < $n; $i++) { } while ($n > 0
     assert_eq!(columns(7, "while"), expected(7, &["$n > 0", "$n < 0"]));
 }
 
+/// `branch` の行の (行, 種類, `code`)。
+fn codes(run: &Run) -> BTreeSet<(u64, String, String)> {
+    of_type(run, "branch")
+        .into_iter()
+        .map(|l| {
+            (
+                l["line"].as_u64().expect("行"),
+                l["kind"].as_str().expect("種類").to_owned(),
+                l["code"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("code が無い: {l}"))
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn branch_line_has_the_source_that_decides_the_branch_for_each_kind() {
+    let project = Project::new()
+        .file(
+            "src/each.php",
+            "<?php\n\
+function f_elseif($a, $b) { if ($a) { return 1; } elseif ($b) { return 2; } return 0; }\n\
+function f_for($n) { for ($i = 0; $i < $n; $i++) { $n--; } return $n; }\n\
+function f_do($n) { do { $n--; } while ($n > 0); return $n; }\n\
+function f_while($m) { while ($m > 0) { $m--; } return $m; }\n\
+function f_foreach($xs) { $r = 0; foreach ($xs as $x) { $r += $x; } return $r; }\n\
+function f_switch($x) { switch ($x) { case 1: return 1; default: return 2; } }\n\
+function f_match($x) { return match ($x) { 1, 2 => 'low', 3 => 'mid', default => 'other' }; }\n\
+function f_catch($f) { try { $f(); return 0; } catch (\\RuntimeException | \\LogicException $e) { return 1; } }\n\
+function f_ternary($t) { return $t ? 1 : 2; }\n\
+function f_short($s) { return $s ?: 2; }\n\
+function f_coalesce($c) { return $c ?? 2; }\n\
+function f_assign($g) { $g ??= 2; return $g; }\n\
+function f_and($left, $right) { return $left && $right; }\n\
+function f_or($p, $q) { return $p || $q; }\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/each.php';\n\
+             #[Test] function one_side(): void {\n\
+                 \\f_elseif(false, true); \\f_for(0); \\f_do(1); \\f_while(0); \\f_foreach([]);\n\
+                 \\f_switch(1); \\f_match(1); \\f_catch(fn () => null); \\f_ternary(true); \\f_short(true);\n\
+                 \\f_coalesce(null); \\f_assign(1); \\f_and(true, true); \\f_or(true, true);\n\
+                 assert_true(true);\n\
+             }\n",
+        );
+    project.coverage().assert_passed(1);
+
+    let run = report(&project, &["src/each.php"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let expected: BTreeSet<(u64, String, String)> = [
+        (2, "if", "$a"),
+        (2, "elseif", "$b"),
+        (3, "for", "$i < $n"),
+        (4, "do", "$n > 0"),
+        (5, "while", "$m > 0"),
+        (6, "foreach", "$xs"),
+        (7, "case", "1"),
+        (7, "default", "default"),
+        (8, "match_arm", "1, 2"),
+        (8, "match_arm", "3"),
+        (8, "match_default", "default"),
+        (9, "catch", "\\RuntimeException | \\LogicException"),
+        (10, "ternary", "$t"),
+        (11, "short_ternary", "$s"),
+        (12, "coalesce", "$c"),
+        (13, "coalesce", "$g"),
+        (14, "&&", "$right"),
+        (15, "||", "$q"),
+    ]
+    .into_iter()
+    .map(|(line, kind, code)| (line, kind.to_owned(), code.to_owned()))
+    .collect();
+    assert_eq!(codes(&run), expected, "{}", run.stdout);
+}
+
+#[test]
+fn branch_code_joins_spaces_and_line_breaks_and_is_cut_after_60_characters() {
+    let long = "$value === 'abcdefghijklmnopqrstuvwxyz' || $other === 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'";
+    let project = Project::new()
+        .file(
+            "src/shape.php",
+            &format!(
+                "<?php\n\
+function multi($first, $second)\n{{\n    if ($first\n        &&   $second) {{\n        return 1;\n    }}\n    return 0;\n}}\n\
+function long($value, $other)\n{{\n    if ({long}) {{\n        return 1;\n    }}\n    return 0;\n}}\n"
+            ),
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/shape.php';\n\
+             #[Test] function calls(): void { assert_eq(2, \\multi(true, true) + \\long('abcdefghijklmnopqrstuvwxyz', '')); }\n",
+        );
+    project.coverage().assert_passed(1);
+
+    let run = report(&project, &["src/shape.php"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let code_of = |line: u64, kind: &str| -> String {
+        of_type(&run, "branch")
+            .into_iter()
+            .find(|l| l["line"] == line && l["kind"] == kind)
+            .unwrap_or_else(|| panic!("{line} {kind}: {}", run.stdout))["code"]
+            .as_str()
+            .expect("code")
+            .to_owned()
+    };
+    assert_eq!(code_of(4, "if"), "$first && $second", "{}", run.stdout);
+    let cut: String = long.chars().take(60).collect();
+    assert_eq!(code_of(12, "if"), format!("{cut}…"), "{}", run.stdout);
+}
+
+/// 条件の文字列リテラルに `byte` をそのまま置いた分岐を1つ持ち、片側だけ通るプロジェクトを作って記録する。
+fn branch_with_raw_byte(byte: u8) -> Project {
+    let project = Project::new().tests(
+        "A",
+        "require __DIR__ . '/../src/raw.php';\n\
+         #[Test] function calls(): void { assert_eq(0, \\raw('')); }\n",
+    );
+    let mut source = b"<?php\nfunction raw($x)\n{\n    if ($x === 'a".to_vec();
+    source.push(byte);
+    source.extend_from_slice(b"b') {\n        return 1;\n    }\n    return 0;\n}\n");
+    fs::write(project.root().join("src/raw.php"), source).expect("書ける");
+    project.coverage().assert_passed(1);
+    project
+}
+
+/// `ptest coverage` の、JSONL 形式の `branch` の行の `code` と、text 形式の出力。
+fn codes_in_both_formats(project: &Project) -> (Vec<String>, String) {
+    let run = report(project, &["src/raw.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let codes = of_type(&run, "branch")
+        .into_iter()
+        .map(|l| l["code"].as_str().expect("code").to_owned())
+        .collect();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command.args(["coverage", "src/raw.php"]);
+    let (code, text, stderr) = project.execute(command, &[]);
+    assert_eq!(code, Some(0), "{text}{stderr}");
+    (codes, text)
+}
+
+#[test]
+fn branch_code_shows_a_byte_that_is_not_utf8_as_hex() {
+    let project = branch_with_raw_byte(0xE9);
+
+    let (codes, text) = codes_in_both_formats(&project);
+
+    assert_eq!(codes, ["$x === 'a\\xE9b'"], "{text}");
+    assert!(text.contains("$x === 'a\\xE9b'"), "{text}");
+    assert!(!text.contains('\u{FFFD}'), "{text}");
+}
+
+#[test]
+fn branch_code_shows_a_control_character_as_hex() {
+    let project = branch_with_raw_byte(0x1B);
+
+    let (codes, text) = codes_in_both_formats(&project);
+
+    assert_eq!(codes, ["$x === 'a\\x1Bb'"], "{text}");
+    assert!(text.contains("$x === 'a\\x1Bb'"), "{text}");
+    assert!(!text.contains('\u{1B}'), "{text:?}");
+}
+
+#[test]
+fn text_report_shows_the_code_and_calls_the_listed_tests_those_that_went_the_other_way() {
+    let project = Project::new()
+        .file(
+            "src/gate.php",
+            "<?php\nfunction gate($active, $verified)\n{\n    if ($active && $verified) {\n        return 1;\n    }\n    return 0;\n}\n",
+        )
+        .tests(
+            "A",
+            "require __DIR__ . '/../src/gate.php';\n\
+             #[Test] function both(): void { assert_eq(1, \\gate(true, true)); }\n",
+        );
+    project.coverage().assert_passed(1);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
+    command.args(["coverage", "src/gate.php"]);
+
+    let (code, stdout, stderr) = project.execute(command, &[]);
+
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let branch_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("T\\A\\both"))
+        .collect();
+    assert_eq!(branch_lines.len(), 2, "{stdout}");
+    assert!(
+        branch_lines[0].contains("if") && branch_lines[0].contains("$active && $verified"),
+        "{stdout}"
+    );
+    assert!(
+        branch_lines[1].contains("&&") && branch_lines[1].contains("$verified"),
+        "{stdout}"
+    );
+    for line in branch_lines {
+        assert!(line.contains("反対の側に進んだテスト"), "{stdout}");
+        assert!(!line.contains("通ったテスト"), "{stdout}");
+    }
+}
+
 #[test]
 fn side_taken_only_while_loading_is_not_saved() {
     let project = Project::new().file("src/hole.php", &holed("hole")).tests(

@@ -43,7 +43,10 @@ fn main() -> ExitCode {
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
         Ok(Command::Help) => {
-            write_all(&mut std::io::stdout().lock(), &format!("{}\n", args::USAGE));
+            write_all(
+                &mut std::io::stdout().lock(),
+                &format!("{}\n\n{}\n", args::USAGE, args::WRITING),
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -112,12 +115,18 @@ pub(crate) fn run_seed(seed: SeedOption) -> u64 {
 
 fn run_tests(args: &RunArgs) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
-    let plan = ptest_core::plan_run(
+    let operation = if args.affected {
+        "ptest run --affected"
+    } else {
+        "ptest run --coverage"
+    };
+    let plan = ptest_core::plan_run_with(
         &root,
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
-        args.coverage || args.affected,
+        (args.coverage || args.affected)
+            .then_some((ptest_core::coverage::Instrumentation::Branches, operation)),
     )?;
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);
@@ -171,6 +180,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         file_index: std::collections::HashMap::new(),
         failed: Vec::new(),
         deprecations: Vec::new(),
+        sources: plan.config.sources.clone(),
     };
     let reporter: &mut dyn Reporter = match args.format {
         Format::Jsonl => &mut jsonl,
@@ -274,6 +284,8 @@ struct TextReporter {
     file_index: std::collections::HashMap<PathBuf, usize>,
     failed: Vec<TestOutcome>,
     deprecations: Vec<Deprecation>,
+    /// 設定の `sources`(集計で、通っていない位置を見るコマンドに並べる)。
+    sources: Vec<PathBuf>,
 }
 
 impl TextReporter {
@@ -301,7 +313,7 @@ impl TextReporter {
         let mut text = String::from("\n");
         text.push_str(&output::files_text(self.paint, &self.files));
         text.push_str(&self.failures());
-        text.push_str(&output::summary_text(self.paint, summary));
+        text.push_str(&output::summary_text(self.paint, summary, &self.sources));
         text
     }
 

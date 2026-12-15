@@ -88,18 +88,20 @@ pub fn plan_run(
     filter: Option<&str>,
     coverage: bool,
 ) -> Result<RunPlan, Vec<Problem>> {
-    let instrumentation = coverage.then_some(coverage::Instrumentation::Branches);
+    let instrumentation =
+        coverage.then_some((coverage::Instrumentation::Branches, "ptest run --coverage"));
     plan_run_with(root, cpu_count, paths, filter, instrumentation)
 }
 
-/// [`plan_run`]。`instrumentation` が `Some` なら、それを埋め込む計装の実行(`--coverage` と同じ実行前のエラー)
-/// にする。`ptest fuzz` は、分岐の記録を埋め込まない([`coverage::Instrumentation::Lines`])。
+/// [`plan_run`]。`instrumentation` が `Some` なら、その計装を埋め込む実行(`--coverage` と同じ実行前のエラー)
+/// にする。組の2つ目は、実行前のエラーに書く操作の名前(`ptest run --affected` など)。`ptest fuzz` は、分岐の
+/// 記録を埋め込まない([`coverage::Instrumentation::Lines`])。
 pub fn plan_run_with(
     root: &Path,
     cpu_count: NonZeroUsize,
     paths: &[PathBuf],
     filter: Option<&str>,
-    instrumentation: Option<coverage::Instrumentation>,
+    instrumentation: Option<(coverage::Instrumentation, &str)>,
 ) -> Result<RunPlan, Vec<Problem>> {
     let coverage = instrumentation.is_some();
     let purpose = if coverage {
@@ -124,9 +126,16 @@ pub fn plan_run_with(
         &Selection { paths, filter },
     );
     let planned = instrumentation
-        .map(|mode| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, mode));
-    let extension = coverage
-        .then(|| extension::check_with(&config.php, root, config.extension.as_deref(), first));
+        .map(|(mode, _)| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, mode));
+    let extension = instrumentation.map(|(_, operation)| {
+        extension::check_with(
+            &config.php,
+            root,
+            config.extension.as_deref(),
+            first,
+            operation,
+        )
+    });
     let pbt_tests = pbt_test_ids(&discovery);
     let test_ids: Vec<String> = discovery
         .files
@@ -216,7 +225,13 @@ pub fn plan_mutate(
         cpu_count,
         coverage::Instrumentation::Mutants,
     );
-    let extension = extension::check_with(&config.php, root, config.extension.as_deref(), first);
+    let extension = extension::check_with(
+        &config.php,
+        root,
+        config.extension.as_deref(),
+        first,
+        "ptest mutate",
+    );
     let outside = mutation::check_paths(root, &config, paths);
     match (checked, planned, extension, outside) {
         (Ok(files), Ok(coverage), Ok(extension), Ok(())) => Ok(MutatePlan {

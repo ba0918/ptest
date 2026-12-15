@@ -19,7 +19,15 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 - static プロパティなどで、前のテストが作った状態を使うコード
 - `sources` とテストのディレクトリの外にあるファイルと、`sources` の中の `.php` 以外のファイル(テンプレート、fixture など)。`ptest.toml` の `affected_watch` に書けば、変わったときに全件を実行する
 
-例: テストが `proc_open` で `bin/report.php` を起動して出力を検証するプロジェクトで、`bin/report.php` からだけ呼ばれる関数を変えると、`影響のあるテスト: N 件のうち 0 件を実行` と出て終了コード 0 で終わる。それでも全件の `ptest run` では、その出力を検証するテストが失敗する。
+例: テストが `proc_open` で `bin/report.php` を起動して出力を検証するプロジェクトで、`bin/report.php` からだけ呼ばれる関数 `App\Report::header` を変えると、次のように出て終了コード 0 で終わる。それでも全件の `ptest run` では、その出力を検証するテストが失敗する。
+
+```text
+ 影響のあるテスト: 1 件のうち 0 件を実行(変わった関数 1 個、関数の外が変わったファイル 0 個)
+ 注意: どのテストも通っていない関数が変わりました(1 個): App\Report::header
+       別のプロセスで動くコードや、テストの無いコードは、全件を実行するまで確かめられません。
+```
+
+`注意:` の行は、変わった関数を、保存したどのテストも通っていないときに出る。この行が出たら、全件の `ptest run` を実行する。行が出なくても、安全とは言えない。文字列や変数で指すクラス、前のテストが作った状態、`.php` 以外のファイルの変更では、この行は出ない。
 
 変えたコードがこの形で動く可能性があるとき、または変更が安全だと結論する前には、全件の `ptest run` を実行する。全件を実行できないときは、0 件や少ない件数を根拠にせず、追えていない理由を報告する。
 
@@ -60,11 +68,17 @@ function rejects_zero_quantity_with_message(): void
 |---|---|
 | `ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` | `ptest run`、`ptest list`、`ptest coverage` |
 
-拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `エラー[extension]` を出して終了コード 2 で終わる。そのときは `ptest.toml` の `extension` を確認する。拡張がまだ無ければ、入れる作業は ptest-install スキルの手順で行い、ビルドや設定の変更は利用者に確認してから行う。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。
+拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `エラー[extension]` を出して終了コード 2 で終わる。拡張が入っていないときは、次のように、実行した操作の名前と、拡張の要らない操作が出る。
+
+```text
+エラー[extension]: ptest mutate には ptest の拡張が要りますが、設定の php に入っていません。ptest.toml の extension に ptest.so のパスを書いてください。ビルドの手順はスキル ptest-install にあります。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。
+```
+
+そのときは `ptest.toml` の `extension` を確認する。拡張がまだ無ければ、入れる作業は ptest-install スキルの手順で行い、ビルドや設定の変更は利用者に確認してから行う。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。
 
 ## 検証の関数と属性の全体
 
-このスキルには、よく使うものだけを書いている。全体は、`ptest run` を1回実行するとプロジェクトにできる `.ptest/lib/<版>/src/` の PHP のファイルを読む(`ptest list` だけでは作られない)。
+このスキルには、よく使うものだけを書いている。`ptest --help` は、サブコマンドの書式に続けて、属性と関数の名前を一言の説明付きで並べる。引数を含む全体は、`ptest run` を1回実行するとプロジェクトにできる `.ptest/lib/<版>/src/` の PHP のファイルを読む(`ptest list` だけでは作られない)。
 
 - `functions.php`: 検証の関数(名前空間 `Ptest`)、`cleanup()`、`context()`
 - `attributes.php`: 属性(`#[Test]`、`#[Throws]`、`#[Cases]` など)

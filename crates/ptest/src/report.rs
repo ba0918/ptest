@@ -9,9 +9,9 @@ use ptest_core::ReportPlan;
 use ptest_core::affected::select::same_minor;
 use ptest_core::affected::shape::Shape;
 use ptest_core::affected::version::{PTEST_VERSION, SourceEntry, Version, stored_path};
-use ptest_core::coverage::{KnownCases, Target};
+use ptest_core::coverage::{Fingerprint, KnownCases, Target};
 use ptest_core::instrument::{Branch, BranchKind};
-use ptest_core::problem::{Problem, ProblemKind};
+use ptest_core::problem::{Problem, ProblemKind, bytes_text};
 use ptest_runner::run::FileCoverage;
 use ptest_runner::store::{self, StoredFile, StoredTest};
 
@@ -39,6 +39,8 @@ pub enum Item {
         side: usize,
         /// 片側だけ通っていないときの、判定に来たテストの ID(バイト列の昇順で先頭から [`LISTED_TESTS`] 件)と件数。
         tests: Option<(Vec<String>, usize)>,
+        /// 分岐を決めるソース([`branch_code`])。
+        code: String,
     },
     /// 記録の後に中身が変わった関数。
     Stale {
@@ -607,6 +609,12 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
             .map(|&line| Item::Line(line)),
     );
     let mut sides_covered = 0;
+    // 分岐を決めるソースを切り出すための、分岐の位置を求めた時と同じファイルの内容。読めないか、その後に
+    // 書き換わっていれば切り出さない(位置が別の内容を指すため)
+    let source = std::fs::read(&target.real)
+        .ok()
+        .filter(|bytes| Fingerprint::of(bytes) == target.original)
+        .unwrap_or_default();
     for (number, branch) in target.branches.iter().enumerate() {
         let number = number as u32;
         let side_tests = |side: u32| moved.sides.get(&(number * 2 + side));
@@ -627,6 +635,7 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
                 branch: *branch,
                 side,
                 tests: listed,
+                code: branch_code(&source, branch),
             });
         }
     }
@@ -640,6 +649,35 @@ fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
             branches_covered: sides_covered,
         },
         items,
+    }
+}
+
+/// `code` に出す文字数の上限。超えた分は切って `…` を付ける。
+const CODE_CHARACTERS: usize = 60;
+
+/// ファイルの内容 `source` から切り出した、分岐 `branch` を決めるソース。UTF-8 として正しくないバイトは
+/// `\xHH` で表し、空白と改行の並びは空白1つにまとめ、残る制御文字(ESC など)は端末を操作しないよう
+/// `\x1B` の形で表す。[`CODE_CHARACTERS`] 文字を超えたら切って `…` を付ける。
+pub fn branch_code(source: &[u8], branch: &Branch) -> String {
+    let (start, end) = branch.code;
+    let bytes = source.get(start as usize..end as usize).unwrap_or_default();
+    let text = bytes_text(bytes);
+    let joined: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                format!("\\x{:02X}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    match joined.char_indices().nth(CODE_CHARACTERS) {
+        Some((cut, _)) => format!("{}…", &joined[..cut]),
+        None => joined,
     }
 }
 

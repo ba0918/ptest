@@ -217,13 +217,18 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
         project.execute(command, &[]).1
     };
 
-    // (プロジェクト、--coverage で件数の行の後に増える行(穴のあるファイルの行とカバレッジの行)が含むもの)
+    // (プロジェクト、--coverage で件数の行の後に増える行(穴のあるファイルの行、穴の無いファイルの数の行、
+    // カバレッジの行、通っていない位置を見るコマンドの行)が含むもの)
     let cases: [(&Project, &[&[&str]]); 2] = [
         (
             &counted,
-            &[&["src/three.php", "33.3", "1/3"], &["33.3", "1/3"]],
+            &[
+                &["src/three.php", "33.3", "1/3"],
+                &["33.3", "1/3"],
+                &["ptest coverage src"],
+            ],
         ),
-        (&nothing, &[&[]]),
+        (&nothing, &[&["1"], &[]]),
     ];
     for (project, added) in cases {
         let stdout = text(project, &["--coverage"]);

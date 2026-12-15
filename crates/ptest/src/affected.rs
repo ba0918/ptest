@@ -21,6 +21,8 @@ pub struct Affected {
     pub changed_functions: usize,
     /// 関数の本体の外が変わったと判定したファイルの数。
     pub changed_files: usize,
+    /// 変わった関数のうち、保存したどのテストも通っていない関数の名前(バイト列の昇順)。
+    pub unreached: Vec<String>,
 }
 
 /// 影響が無くても選ぶテスト: 前回の `ptest run` で失敗したテストと、seed を保存した PBT のテスト。
@@ -78,13 +80,25 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
             }
         }
     }
-    let test_files: std::collections::BTreeSet<&Path> =
-        candidates.iter().map(|c| c.test_file.as_path()).collect();
+    // パスで絞った実行でも、どのテストも通っていない関数を、絞る前の全てのテストの記録で決める
+    let test_files: std::collections::BTreeSet<&Path> = candidates
+        .iter()
+        .map(|c| c.test_file.as_path())
+        .chain(
+            current
+                .version
+                .tests
+                .iter()
+                .filter(|(_, entry)| entry.test_file)
+                .map(|(path, _)| path.as_path()),
+        )
+        .collect();
     let saved = ptest_runner::store::load_saved(root, test_files);
     let selection = select(
         current,
         &saved,
         &candidates,
+        &plan.test_ids,
         always,
         plan.config.bootstrap.is_some(),
     );
@@ -95,6 +109,7 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
         full_reason: selection.full_reason,
         changed_functions: selection.changed_functions,
         changed_files: selection.changed_files,
+        unreached: selection.unreached,
     };
     (files, affected)
 }
@@ -155,12 +170,30 @@ pub fn text_line(affected: &Affected) -> String {
             affected.changed_functions, affected.changed_files
         ),
     };
-    format!(
+    let mut text = format!(
         " 影響のあるテスト: {} 件のうち {} 件を実行({detail})\n",
         grouped(affected.candidates),
         grouped(affected.selected)
-    )
+    );
+    if !affected.unreached.is_empty() {
+        let shown = &affected.unreached[..affected.unreached.len().min(SHOWN_UNREACHED)];
+        let rest = affected.unreached.len() - shown.len();
+        let more = if rest > 0 {
+            format!(" ほか {rest} 個")
+        } else {
+            String::new()
+        };
+        text.push_str(&format!(
+            " 注意: どのテストも通っていない関数が変わりました({} 個): {}{more}\n       別のプロセスで動くコードや、テストの無いコードは、全件を実行するまで確かめられません。\n",
+            affected.unreached.len(),
+            shown.join(", ")
+        ));
+    }
+    text
 }
+
+/// text 形式の注意に出す、どのテストも通っていない関数の名前の数の上限。
+const SHOWN_UNREACHED: usize = 10;
 
 #[cfg(test)]
 mod tests {

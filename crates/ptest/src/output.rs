@@ -510,8 +510,9 @@ pub fn ratios_text(lines: (u64, u64), branches: (u64, u64)) -> String {
     format!("行 {}  分岐 {}", ratio(lines), ratio(branches))
 }
 
-/// 集計を text 形式にする(前に空行、末尾に改行を含む)。
-pub fn summary_text(paint: Paint, summary: &Summary) -> String {
+/// 集計を text 形式にする(前に空行、末尾に改行を含む)。`sources` は設定の `sources` で、穴のあるファイルが
+/// あるときに、通っていない位置を見る `ptest coverage` のコマンドに並べる。
+pub fn summary_text(paint: Paint, summary: &Summary, sources: &[std::path::PathBuf]) -> String {
     let duration = std::time::Duration::from_secs_f64(summary.duration_ms.max(0.0) / 1000.0);
     let mut text = format!(
         "\n {}  {}  {}  {}  {}   {}\n",
@@ -538,6 +539,12 @@ pub fn summary_text(paint: Paint, summary: &Summary) -> String {
             );
             text.push_str(&format!(" {line}\n"));
         }
+        if coverage.complete_files > 0 {
+            text.push_str(&format!(
+                " 穴の無いファイル {} 個(通っていない行も分岐の側も無い)\n",
+                coverage.complete_files
+            ));
+        }
         let line = format!(
             "カバレッジ: {}",
             ratios_text(
@@ -546,6 +553,14 @@ pub fn summary_text(paint: Paint, summary: &Summary) -> String {
             )
         );
         text.push_str(&format!(" {}\n", paint.bold(&line)));
+        if !coverage.files.is_empty() {
+            let mut command = String::from("ptest coverage");
+            for source in sources {
+                command.push(' ');
+                command.push_str(&shell_word(&path_argument(&path_text(source))));
+            }
+            text.push_str(&format!(" 通っていない位置: {command}\n"));
+        }
     }
     text.push_str(&format!(
         " {}\n",

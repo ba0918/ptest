@@ -232,6 +232,9 @@ pub struct Branch {
     pub column: u32,
     /// 位置(バイト)。
     pub at: u32,
+    /// 分岐を決めるソースの範囲(バイト。終わりは含まない)。種類ごとに、条件の式、`match` の腕の条件、`case` の
+    /// 値、`default`、`&&` と `||` の右側、`??` の左側、`foreach` の回す式、`catch` のクラス。
+    pub code: (u32, u32),
 }
 
 /// 計装の結果。
