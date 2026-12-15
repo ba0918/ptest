@@ -212,3 +212,26 @@ fn a_child_with_the_opcache_file_cache_records_as_with_an_empty_cache() {
         vec![6, 7]
     );
 }
+
+/// 設定の `extension` が相対パスでも、カレントディレクトリの違う子プロセスが拡張を読み込み、その行がテストに入る。
+#[test]
+fn a_child_in_another_directory_loads_an_extension_given_by_a_relative_path() {
+    let project = Project::new("")
+        .file("ptest.toml", "extension = \".ptest/ext/ptest.so\"\n")
+        .file("src/tool.php", TOOL)
+        .file("bin/tool.php", BIN)
+        .tests(
+            "tool",
+            "#[Test]\nfunction doubles(): void {\n    $p = proc_open([PHP_BINARY, ...\\Ptest\\php_args(), __DIR__ . '/../bin/tool.php', '3'], [1 => ['pipe', 'w']], $pipes, '/');\n    $out = stream_get_contents($pipes[1]);\n    fclose($pipes[1]);\n    proc_close($p);\n    assert_eq(\"6\\n\", $out);\n}\n",
+        );
+    let ext = project.root().join(".ptest/ext");
+    std::fs::create_dir_all(&ext).expect("作れる");
+    std::fs::copy(crate::support::extension(), ext.join("ptest.so")).expect("写せる");
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+
+    assert_eq!(
+        project.saved_lines("T\\tool\\doubles", "src/tool.php"),
+        vec![6, 7]
+    );
+}
