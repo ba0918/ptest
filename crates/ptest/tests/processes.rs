@@ -10,6 +10,8 @@
 mod child;
 #[path = "processes_cases/config.rs"]
 mod config;
+#[path = "processes_cases/containers.rs"]
+mod containers;
 #[path = "processes_cases/fuzz.rs"]
 mod fuzz;
 #[path = "processes_cases/problems.rs"]

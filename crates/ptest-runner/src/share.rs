@@ -48,6 +48,8 @@ pub struct Share {
     root: PathBuf,
     /// 書き出しを置くディレクトリの名前と、そのプロセスから見える `.ptest/share` のパス(`_local` が先頭)。
     names: Vec<(String, PathBuf)>,
+    /// `names` と同じ順の、ホストの絶対パスから、そのプロセスの中のパスへの対応。空なら書き換えない。
+    paths: Vec<Vec<(PathBuf, PathBuf)>>,
     /// 実行の ID。
     run: String,
 }
@@ -126,6 +128,7 @@ impl Share {
             Err(fs::TryLockError::Error(error)) => return Err(unwritable(&dir, error)),
         }
         let mut names = vec![(LOCAL_SHARE.to_owned(), dir.clone())];
+        let mut paths = vec![Vec::new()];
         for container in containers {
             let seen = if container.share.is_absolute() {
                 container.share.clone()
@@ -133,11 +136,23 @@ impl Share {
                 root.join(&container.share)
             };
             names.push((container.name.clone(), seen));
+            // 対応表は元のファイルの実体のパスで書くので、ホストの側も実体のパスにする
+            paths.push(
+                container
+                    .paths
+                    .iter()
+                    .map(|(host, inside)| {
+                        let host = root.join(host);
+                        (fs::canonicalize(&host).unwrap_or(host), inside.clone())
+                    })
+                    .collect(),
+            );
         }
         let share = Share {
             _lock: lock,
             root: root.to_path_buf(),
             names,
+            paths,
             run: run_id(),
         };
         for (name, _) in &share.names {
@@ -154,7 +169,7 @@ impl Share {
     pub fn place(&self, prepared: &Prepared) -> Result<Placed, Problem> {
         let dir = share_dir(&self.root);
         let mut placed = Placed::default();
-        for (name, seen) in &self.names {
+        for ((name, seen), paths) in self.names.iter().zip(&self.paths) {
             let here = dir.join(name);
             let code = here.join(CODE_DIR);
             let unwritable = |path: &Path, error: io::Error| unwritable(&self.root, path, &error);
@@ -169,6 +184,10 @@ impl Share {
                 map.push(0);
             }
             for (index, entry) in prepared.entries.iter().enumerate() {
+                // 対応に当たらないファイルは、そのプロセスでは差し替えない
+                let Some(real) = inside(paths, &entry.real) else {
+                    continue;
+                };
                 let file = format!("{index}.php");
                 let target = code.join(&file);
                 // 計装済みコードの置き場は実行ごとに作り直されるので、名前を足して残す。リンクできなければ写す
@@ -176,7 +195,7 @@ impl Share {
                     fs::copy(&entry.instrumented, &target).map_err(|e| unwritable(&target, e))?;
                 }
                 let seen_code = seen.join(name).join(CODE_DIR).join(&file);
-                map.extend(entry.fields(&entry.real, &seen_code));
+                map.extend(entry.fields(&real, &seen_code));
             }
             let map_file = here.join(MAP_FILE);
             // 別のプロセスが書きかけを読まないように、別の名前で書き終えてから置き換える
@@ -333,4 +352,21 @@ pub fn process_problem(problem: &ProcessProblem, during: &str) -> Problem {
         process_reason(problem, during),
         Vec::new(),
     )
+}
+
+/// ホストの実体のパス `real` の、そのプロセスの中のパス。`paths` が空なら書き換えず、そうでなければ最も長く
+/// 一致する対応で書き換える。どれにも当たらなければ `None`。
+fn inside(paths: &[(PathBuf, PathBuf)], real: &Path) -> Option<PathBuf> {
+    if paths.is_empty() {
+        return Some(real.to_path_buf());
+    }
+    paths
+        .iter()
+        .filter_map(|(host, inside)| {
+            real.strip_prefix(host)
+                .ok()
+                .map(|rest| (host.components().count(), inside.join(rest)))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, path)| path)
 }

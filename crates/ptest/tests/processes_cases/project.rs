@@ -55,6 +55,15 @@ impl Project {
         self
     }
 
+    /// `relative` の終わりに `text` を足す。
+    pub fn append(self, relative: &str, text: &str) -> Self {
+        let path = self.root.join(relative);
+        let mut whole = fs::read_to_string(&path).unwrap_or_default();
+        whole.push_str(text);
+        fs::write(path, whole).expect("ファイルを書ける");
+        self
+    }
+
     /// `tests/{name}.php` に、名前空間 `T\{name}` のテストを書く。
     pub fn tests(self, name: &str, body: &str) -> Self {
         let header = HEADER.replace("namespace T;", &format!("namespace T\\{name};"));
@@ -261,4 +270,25 @@ impl Run {
         assert_eq!(self.code, Some(0), "{}{}", self.stdout, self.stderr);
         assert_eq!(self.summary()["passed"], passed, "{}", self.stdout);
     }
+}
+
+/// `dir` の下の全てのファイルの中身を、パスの順につなげたもの。
+pub fn read_tree(dir: &Path) -> Vec<u8> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+        .iter()
+        .flat_map(|path| fs::read(path).unwrap_or_default())
+        .collect()
 }
