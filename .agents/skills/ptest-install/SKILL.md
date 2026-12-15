@@ -237,8 +237,8 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app "<イメ�
      cp "$build/ptest.so" "$PROJECT/.ptest/share/ptest.so"
    ```
 
-   `cc` が無く `phpize` があるイメージでは、同じ `docker run` の中で `phpize && ./configure && make` でもビルド
-   できる(`$PTEST_REPO/ext` を書き込める場所に写してから行う)。
+   `cc` が無いイメージでは、`phpize` があってもビルドできない(`phpize` の後の `configure` と `make` も
+   C のコンパイラを使う)。手順 3 に進む。
 3. コンパイラが無ければ、手順 2b と同じ `build-ext.Dockerfile` を使い、書き出し先だけを変える。イメージの
    ビルドの中で `apt-get` で gcc を取ってくるので、ネットワークに出る。実行する前に利用者に確認する。
 
