@@ -441,7 +441,13 @@ impl Reply {
                     .collect();
                 match bytes(value, "problem")?.as_slice() {
                     b"mismatch" => Ok(Reply::Process(ProcessProblem::Mismatch(names))),
-                    b"missing" => Ok(Reply::Process(ProcessProblem::Missing(names))),
+                    b"missing" => Ok(Reply::Process(ProcessProblem::Missing {
+                        targets: names,
+                        servers: texts(value, "servers")?
+                            .into_iter()
+                            .map(|name| String::from_utf8_lossy(&name).into_owned())
+                            .collect(),
+                    })),
                     _ => Err(invalid("problem")),
                 }
             }

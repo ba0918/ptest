@@ -321,11 +321,17 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                  拡張のバージョンが本体と違うなら、その php で拡張をビルドし直してください。{during}"
             )
         }
-        ProcessProblem::Missing(targets) => {
+        ProcessProblem::Missing { targets, servers } => {
             let who = targets
                 .iter()
                 .map(|target| match target.as_str() {
-                    "" => "process_headers() の値を付けたリクエストを受けたサーバー".to_owned(),
+                    "" if servers.is_empty() => {
+                        "process_headers() の値を付けたリクエストを受けたサーバー".to_owned()
+                    }
+                    "" => format!(
+                        "process_headers() の値を付けたリクエストを受けた {} のサーバー",
+                        servers.join(" か ")
+                    ),
                     LOCAL_SHARE => "php_args() の値を付けて起動した同じマシンの php".to_owned(),
                     name => {
                         format!("php_args('{name}') の値を付けて起動したコンテナ {name} の php")

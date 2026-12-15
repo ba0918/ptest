@@ -242,7 +242,13 @@ namespace Ptest\Internal {
                 return ['type' => 'process_problem', 'problem' => 'mismatch', 'names' => array_values(array_unique($found['mismatched']))];
             }
             if ($found['missing'] !== []) {
-                return ['type' => 'process_problem', 'problem' => 'missing', 'names' => array_values(array_unique($found['missing']))];
+                // ヘッダーからは送った先が分からないので、process_headers() の分は、受け得たサーバーを全て示す
+                return [
+                    'type' => 'process_problem',
+                    'problem' => 'missing',
+                    'names' => array_values(array_unique($found['missing'])),
+                    'servers' => self::$settings['names'],
+                ];
             }
             return null;
         }

@@ -473,9 +473,13 @@ pub(crate) fn waits_for_records(value: &Value) -> bool {
 pub enum ProcessProblem {
     /// 今回の計装と違う計装で書かれた記録の、`[[containers]]` の名前(同じマシンなら `_local`)。
     Mismatch(Vec<String>),
-    /// 記録が返ってこなかった値を渡した先。`php_args()` の名前(引数なしなら `_local`)か、
-    /// `process_headers()` なら空文字列。
-    Missing(Vec<String>),
+    /// 記録が返ってこなかった値を渡した先(`targets`)。`php_args()` の名前(引数なしなら `_local`)か、
+    /// `process_headers()` なら空文字列。`servers` は `[[containers]]` の全ての名前で、`process_headers()` の
+    /// リクエストを受け得たサーバーとして示す(ヘッダーからは、どのサーバーに送ったか分からない)。
+    Missing {
+        targets: Vec<String>,
+        servers: Vec<String>,
+    },
     /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つの `php -S` の名前。
     Single(Vec<String>),
 }

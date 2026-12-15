@@ -133,6 +133,31 @@ fn waiting_for_a_missing_record_does_not_make_a_finished_test_a_timeout() {
 }
 
 #[test]
+fn a_missing_record_of_a_request_names_the_servers_it_may_have_gone_to() {
+    let project = Project::new(
+        "[[containers]]\nname = \"api\"\nshare = \".ptest/share\"\n\n[[containers]]\nname = \"web\"\nshare = \".ptest/share\"\n",
+    )
+    .tests(
+        "unsent",
+        "#[Test]\nfunction sends_nothing(): void {\n    \\Ptest\\process_headers();\n    assert_true(true);\n}\n",
+    );
+
+    let run = project.ptest(&["run", "--coverage"]);
+
+    run.assert_stopped("process");
+    let message = run
+        .lines
+        .iter()
+        .find(|l| l["type"] == "error")
+        .map(|l| l["message"].as_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    assert!(
+        message.contains("api") && message.contains("web"),
+        "{message}"
+    );
+}
+
+#[test]
 fn a_request_running_no_instrumented_line_and_a_redirect_do_not_stop_the_run() {
     let router = ROUTER.replace(
         "    default => 'none',\n",
