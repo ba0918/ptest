@@ -105,7 +105,8 @@ fn requests_of_tests_running_at_once_go_to_their_own_tests() {
 fn after_an_instrumented_run_the_server_runs_the_original_code_and_writes_nothing() {
     let project = project(&[(
         "visible",
-        "#[Test]\nfunction sees(): void {\n    file_put_contents(getcwd() . '/seen', call('/visible', ['X-Ptest' => 'manual-1-1']) . call('/left', ['X-Ptest' => 'manual-1-2']));\n    assert_true(true);\n}\n",
+        // 計装する実行で受け取ったヘッダーを残し、計装しない実行では、それをそのまま送り直す
+        "#[Test]\nfunction sees(): void {\n    $given = [\\Ptest\\process_headers(), \\Ptest\\process_headers()];\n    if ($given[0] !== []) {\n        file_put_contents(getcwd() . '/headers', serialize($given));\n    } else {\n        $given = unserialize((string) file_get_contents(getcwd() . '/headers'));\n    }\n    file_put_contents(getcwd() . '/seen', call('/visible', $given[0]) . call('/left', $given[1]));\n    assert_true(true);\n}\n",
     )]);
     // プロセス1つのサーバーで、計装済みコードをコンパイルしたプロセスに、計装しない実行のリクエストも届ける
     let _server = start(&project, None);
