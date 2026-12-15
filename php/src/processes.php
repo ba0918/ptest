@@ -33,8 +33,8 @@ namespace Ptest\Internal {
     /**
      * 別のプロセス(docs/spec/processes.md)に渡す値の発行と、その記録の取り込み。
      *
-     * 計装する実行では、値を作るたびに新しい ID(実行の ID、このプロセスの ID、番号)を発行する。別のプロセスの
-     * 拡張は、ID ごとに、`.ptest/share/<名前>/<ID>.<pid>.<番号>.out` に記録を書き出す(形は ext/ptest.c の
+     * 計装する実行では、値を作るたびに新しい ID(実行の ID、このプロセスの ID、このプロセスだけの乱数、番号)を
+     * 発行する。別のプロセスの拡張は、ID ごとに、`.ptest/share/<名前>/<ID>.<pid>.<番号>.out` に記録を書き出す(形は ext/ptest.c の
      * ptest_write_out())。テストを実行したプロセスは、テスト1件の終わりに、その間に発行した ID の書き出しを
      * 読み、通過記録の置き場と演算子の記録に足して、読んだ書き出しを消す。
      */
@@ -57,6 +57,13 @@ namespace Ptest\Internal {
 
         /** このプロセスで発行した ID の数。 */
         private static int $issued = 0;
+
+        /**
+         * ID に入れる、このプロセスだけの値と、それを作ったプロセスの ID。fork した子と、同じ PID で起動し直した
+         * プロセスは、番号を受け継ぐか 0 から数え直すので、PID と番号だけでは ID が重なり得る。
+         */
+        private static string $instance = '';
+        private static int $instancePid = 0;
 
         /** テスト(PBT では試行)の中か。 */
         private static bool $inTest = false;
@@ -131,8 +138,13 @@ namespace Ptest\Internal {
         /** 新しい ID を発行し、別のプロセスに渡す値(ID と、子の中なら有効な mutant と上限時間)にする。 */
         private static function tag(string $target): string
         {
-            // fork した子は番号を受け継ぐが、プロセスの ID で分かれる
-            $id = self::$settings['run'] . '-' . getmypid() . '-' . ++self::$issued;
+            $pid = getmypid();
+            if (self::$instancePid !== $pid) {
+                self::$instancePid = $pid;
+                // テストの乱数(mt_rand など)の列を変えない乱数
+                self::$instance = bin2hex(random_bytes(6));
+            }
+            $id = self::$settings['run'] . '-' . $pid . '-' . self::$instance . '-' . ++self::$issued;
             if (self::$inTest) {
                 self::$testIds[$id] = $target;
             } else {
