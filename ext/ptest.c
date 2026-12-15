@@ -2438,46 +2438,80 @@ static void ptest_server_sync(const char *share, bool exists, const struct stat 
  * not yet brought in line with that change by any process, removes from OPcache every file of the old and the new map,
  * so that no compiled code of another instrumentation stays.
  */
-static void ptest_server_refresh(const char *share)
+/*
+ * Takes the lock of the shared state. False when it cannot be taken: the state is then left alone. The lock is held
+ * only by code that releases it also when php bails out (a fatal error, such as memory_limit), so that a living
+ * process never keeps it.
+ */
+static bool ptest_server_lock(ptest_server_state *state)
 {
-	ptest_server_state *state = ptest_server_shared;
-	char path[PATH_MAX];
-	struct stat now;
-	bool exists;
-	int locked;
+	int locked = pthread_mutex_lock(&state->lock);
 
-	if (!state || (size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
-		return;
-	}
-	locked = pthread_mutex_lock(&state->lock);
 	if (locked == EOWNERDEAD) {
 		/* A process died while it held the lock: what it was writing is not known, so OPcache is brought in line. */
 		state->unknown = true;
 		state->any = true;
 		memset(&state->seen, 0, sizeof(state->seen));
 		pthread_mutex_consistent(&state->lock);
-		locked = 0;
+		return true;
 	}
-	/*
-	 * Looked at under the lock: a map seen before it could be older than the one another process recorded while this
-	 * one waited, and recording it would take the state back.
-	 */
-	exists = stat(path, &now) == 0;
-	if (!exists) {
-		memset(&now, 0, sizeof(now));
+	return locked == 0;
+}
+
+/* The map seen now at path: whether it exists, and its stat (zeroed when it does not). */
+static bool ptest_stat_map(const char *path, struct stat *now)
+{
+	if (stat(path, now) == 0) {
+		return true;
 	}
-	if (!ptest_same_map(exists, &now, state->any, &state->seen)) {
-		ptest_server_sync(share, exists, &now);
-	} else if (!ptest_same_map(exists, &now, ptest_server_seen_any, &ptest_server_seen)) {
-		ptest_server_load(share, exists, &now);
-		if (ptest_share_active != state->active || ptest_share_identifier != state->identifier) {
-			/* The map was replaced between the stat and the read. */
-			ptest_server_sync(share, exists, &now);
+	memset(now, 0, sizeof(*now));
+	return false;
+}
+
+static void ptest_server_refresh(const char *share)
+{
+	ptest_server_state *state = ptest_server_shared;
+	char path[PATH_MAX];
+
+	if (!state || (size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
+		return;
+	}
+	if (!ptest_server_lock(state)) {
+		/* Not known what OPcache holds: this process only reads the map again, as it is now. */
+		struct stat now;
+		bool exists = ptest_stat_map(path, &now);
+
+		if (!ptest_same_map(exists, &now, ptest_server_seen_any, &ptest_server_seen)) {
+			ptest_server_load(share, exists, &now);
 		}
+		return;
 	}
-	if (locked == 0) {
+	zend_try {
+		/*
+		 * Looked at under the lock: a map seen before it could be older than the one another process recorded while
+		 * this one waited, and recording it would take the state back.
+		 */
+		struct stat now;
+		bool exists = ptest_stat_map(path, &now);
+
+		if (!ptest_same_map(exists, &now, state->any, &state->seen)) {
+			ptest_server_sync(share, exists, &now);
+		} else if (!ptest_same_map(exists, &now, ptest_server_seen_any, &ptest_server_seen)) {
+			ptest_server_load(share, exists, &now);
+			if (ptest_share_active != state->active || ptest_share_identifier != state->identifier) {
+				/* The map was replaced between the stat and the read. */
+				ptest_server_sync(share, exists, &now);
+			}
+		}
+	} zend_catch {
+		/* What this process was writing is not known: the next request of any process brings OPcache in line. */
+		state->unknown = true;
+		state->any = true;
+		memset(&state->seen, 0, sizeof(state->seen));
 		pthread_mutex_unlock(&state->lock);
-	}
+		zend_bailout();
+	} zend_end_try();
+	pthread_mutex_unlock(&state->lock);
 }
 
 /*
@@ -2488,36 +2522,34 @@ static void ptest_server_refresh(const char *share)
 static void ptest_server_settle(void)
 {
 	ptest_server_state *state = ptest_server_shared;
-	HashTable originals;
-	int locked;
 
-	if (!state) {
+	if (!state || !ptest_server_lock(state)) {
 		return;
 	}
-	locked = pthread_mutex_lock(&state->lock);
-	if (locked == EOWNERDEAD) {
+	zend_try {
+		if (state->active != ptest_share_active || state->identifier != ptest_share_identifier) {
+			HashTable originals;
+
+			zend_hash_init(&originals, 64, NULL, NULL, 0);
+			for (size_t at = 0; at < state->length; at += strlen(state->originals + at) + 1) {
+				zend_hash_str_add_empty_element(&originals, state->originals + at, strlen(state->originals + at));
+			}
+			ptest_add_originals(&originals);
+			ptest_invalidate(&originals);
+			if (state->unknown) {
+				ptest_opcache_reset();
+			}
+			zend_hash_destroy(&originals);
+		}
+	} zend_catch {
 		/* As in ptest_server_refresh(): the next request brings OPcache in line. */
 		state->unknown = true;
 		state->any = true;
 		memset(&state->seen, 0, sizeof(state->seen));
-		pthread_mutex_consistent(&state->lock);
-		locked = 0;
-	}
-	if (state->active != ptest_share_active || state->identifier != ptest_share_identifier) {
-		zend_hash_init(&originals, 64, NULL, NULL, 0);
-		for (size_t at = 0; at < state->length; at += strlen(state->originals + at) + 1) {
-			zend_hash_str_add_empty_element(&originals, state->originals + at, strlen(state->originals + at));
-		}
-		ptest_add_originals(&originals);
-		ptest_invalidate(&originals);
-		if (state->unknown) {
-			ptest_opcache_reset();
-		}
-		zend_hash_destroy(&originals);
-	}
-	if (locked == 0) {
 		pthread_mutex_unlock(&state->lock);
-	}
+		zend_bailout();
+	} zend_end_try();
+	pthread_mutex_unlock(&state->lock);
 }
 
 /*
