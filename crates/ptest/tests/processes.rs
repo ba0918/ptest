@@ -29,5 +29,6 @@ mod project;
 #[path = "support/records.rs"]
 mod records;
 #[path = "support/server.rs"]
+#[expect(dead_code, reason = "pid は mutate の検査で使う")]
 mod server;
 mod support;

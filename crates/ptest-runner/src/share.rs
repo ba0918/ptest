@@ -61,6 +61,10 @@ pub struct ProcessSettings {
     pub instrumented: Option<Instrumented>,
 }
 
+/// ワーカーが、テストの終わりに書き出しの無い ID を待つ時間の上限。`php -S` は、応答を送った後に書き出す
+/// ので、クライアントが先に受け取り終え得る。待つのは ID が欠けたときだけ。
+pub const RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// 計装する実行で、別のプロセスに渡す値と、返ってきた記録を確かめるもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instrumented {
@@ -305,6 +309,18 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                  (サーバーは php -S で動いているか。php-fpm などは対象外です)を確かめ、起動し直してから、もう一度実行して\
                  ください。php_args() と process_headers() は、値を送るプロセスかリクエスト1つにつき、送る直前に1回だけ\
                  呼んでください。{during}"
+            )
+        }
+        ProcessProblem::Single(names) => {
+            let who = names
+                .iter()
+                .map(|name| format!("コンテナ {name} の php -S"))
+                .collect::<Vec<_>>()
+                .join("、");
+            format!(
+                "{who}がプロセス 1 つで動いています。止まらなくなった mutant がそのプロセスを使い続けると、以後の mutant を\
+                 正しく判定できないので、mutant を実行せずに止めました。PHP_CLI_SERVER_WORKERS を 2 以上にして起動し直して\
+                 ください。{during}"
             )
         }
     }

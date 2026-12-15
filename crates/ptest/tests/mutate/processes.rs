@@ -1,0 +1,315 @@
+//! 別のプロセス(同じマシンの子プロセスと `php -S`)でだけ動くコードの mutant が、同じプロセスで呼ぶ場合と同じ
+//! 判定になり、プロセスの側の問題では止まる。
+//!
+//! ここのプロジェクトは、子プロセスに拡張を付けるため、拡張を設定の `extension` で本体に読み込ませる
+//! (`php_args()` が同じ読み込みの指定を返す)。
+
+use super::*;
+use crate::records::FORGE;
+use crate::server::{Options, Server};
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+
+/// テストが互いに状態を残さない題材。`count_up` の `+` を `-` にすると止まらなくなる。`positive` の mutant は
+/// テストが弱いので残る。`pick` の `+` は、`$more` のときだけ実行する。`unused` はどのテストも呼ばない。
+const CALC: &str = "<?php\nnamespace App;\n\nfunction count_up(int $n): int\n{\n    $i = 0;\n    while ($i < $n) {\n        $i = $i + 1;\n    }\n    return $i;\n}\n\nfunction positive(int $a): bool\n{\n    return $a * 2 > 0;\n}\n\nfunction pick(bool $more, int $a): int\n{\n    if ($more) {\n        return $a + 1;\n    }\n    return $a;\n}\n\nfunction unused(int $a): int\n{\n    return $a - 3;\n}\n";
+
+/// `call_app()` を使うテスト。
+const TESTS: &str = "#[Test]\nfunction counts(): void { assert_eq(3, call_app('count_up', [3])); }\n#[Test]\nfunction positive(): void { assert_true(call_app('positive', [2])); }\n#[Test]\nfunction picks_less(): void { assert_eq(4, call_app('pick', [false, 4])); }\n#[Test]\nfunction picks_more(): void { assert_true(call_app('pick', [true, 4]) > 4); }\n";
+
+/// 同じプロセスで呼ぶ `call_app()`。
+const IN_PROCESS: &str = "require_once __DIR__ . '/../src/calc.php';\nfunction call_app(string $name, array $args): mixed { return ('\\\\App\\\\' . $name)(...$args); }\n";
+
+/// 子プロセスで呼ぶ `call_app()`。
+const IN_CHILD: &str = "function call_app(string $name, array $args): mixed {\n    $command = [PHP_BINARY, ...\\Ptest\\php_args(), __DIR__ . '/../bin/call.php', $name, json_encode($args)];\n    $p = proc_open($command, [1 => ['pipe', 'w']], $pipes);\n    $out = stream_get_contents($pipes[1]);\n    fclose($pipes[1]);\n    proc_close($p);\n    return json_decode($out, true);\n}\n";
+
+const BIN: &str = "<?php\nrequire __DIR__ . '/../src/calc.php';\necho json_encode(('\\\\App\\\\' . $argv[1])(...json_decode($argv[2], true)));\n";
+
+/// `php -S` で呼ぶ `call_app()`(サーバーの URL は `server-url` に書く)。
+const IN_SERVER: &str = "function call_app(string $name, array $args): mixed {\n    $lines = [];\n    foreach (\\Ptest\\process_headers() as $key => $value) {\n        $lines[] = \"{$key}: {$value}\";\n    }\n    $context = stream_context_create(['http' => ['header' => implode(\"\\r\\n\", $lines), 'ignore_errors' => true]]);\n    $url = trim((string) file_get_contents(dirname(__DIR__) . '/server-url')) . '/call?' . http_build_query(['name' => $name, 'args' => json_encode($args)]);\n    return json_decode((string) file_get_contents($url, false, $context), true);\n}\n";
+
+const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/calc.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\nif ($path === '/call') {\n    echo json_encode(('\\\\App\\\\' . $_GET['name'])(...json_decode($_GET['args'], true)));\n}\n";
+
+pub const CONTAINER: &str = "[[containers]]\nname = \"web\"\nshare = \".ptest/share\"\n";
+
+/// 拡張を設定の `extension` で読み込み、`[[containers]]` に `web` を書いたプロジェクト。
+fn process_project(config: &str) -> Project {
+    Project::new().file(
+        "ptest.toml",
+        &format!(
+            "php = \"php\"\nextension = \"{}\"\n{config}{CONTAINER}",
+            support::extension().display()
+        ),
+    )
+}
+
+fn calc_project(call: &str) -> Project {
+    process_project("timeout = 20\n")
+        .file("src/calc.php", CALC)
+        .file("bin/call.php", BIN)
+        .file("public/index.php", ROUTER)
+        .tests("app", &format!("{call}{TESTS}"))
+}
+
+fn start_server(project: &Project, workers: Option<u32>) -> Server {
+    let server = Server::start(
+        project.root(),
+        "public/index.php",
+        &Options {
+            name: "web",
+            workers,
+            extension: true,
+            settings: &[],
+        },
+    );
+    fs::write(project.root().join("server-url"), &server.url).expect("書ける");
+    server
+}
+
+/// mutant の行の、判定に関わる項目(ID の順)。
+fn judgments(run: &Run) -> Vec<Value> {
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let mut found: Vec<Value> = run
+        .mutants()
+        .into_iter()
+        .map(|m| {
+            serde_json::json!({
+                "id": m["id"],
+                "status": m["status"],
+                "killed_kind": m["killed_kind"],
+                "tests_not_reaching": m["tests_not_reaching"],
+            })
+        })
+        .collect();
+    found.sort_by_key(|m| m["id"].as_str().unwrap_or_default().to_owned());
+    found
+}
+
+fn judge(project: &Project) -> Vec<Value> {
+    judgments(&project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]))
+}
+
+#[test]
+fn mutants_of_code_run_in_another_process_are_judged_as_in_the_same_process() {
+    let same = judge(&calc_project(IN_PROCESS));
+    let statuses: Vec<&Value> = same.iter().map(|m| &m["status"]).collect();
+    assert!(statuses.contains(&&Value::from("killed")), "{same:?}");
+    assert!(statuses.contains(&&Value::from("survived")), "{same:?}");
+    assert!(statuses.contains(&&Value::from("no_tests")), "{same:?}");
+    assert!(
+        same.iter().any(|m| m["killed_kind"] == "timeout"),
+        "{same:?}"
+    );
+
+    let child = judge(&calc_project(IN_CHILD));
+    assert_eq!(child, same);
+
+    let project = calc_project(IN_SERVER);
+    let _server = start_server(&project, Some(2));
+    assert_eq!(judge(&project), same);
+}
+
+/// 実行の結果のうちカバレッジに関わるもの(ファイルごとの行と集計)と、保存したカバレッジのファイル。
+fn coverage_of(project: &Project) -> (Vec<Value>, Value, Vec<u8>) {
+    let run = project.command(&["run", "--coverage", "--format", "jsonl"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let files = run.of_type("file").into_iter().cloned().collect();
+    let summary = run.summary()["coverage"].clone();
+    let saved = fs::read(project.root().join(".ptest/coverage")).unwrap_or_default();
+    (files, summary, saved)
+}
+
+#[test]
+fn coverage_and_mutate_alternate_on_a_server_kept_running() {
+    let same = judge(&calc_project(IN_PROCESS));
+    let project = calc_project(IN_SERVER);
+    let kept = start_server(&project, Some(2));
+
+    let before = coverage_of(&project);
+    assert_eq!(judge(&project), same);
+    let after = coverage_of(&project);
+    drop(kept);
+    let _fresh = start_server(&project, Some(2));
+    let restarted = coverage_of(&project);
+
+    assert!(before.1.is_object(), "{before:?}");
+    assert_eq!(after, restarted);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_single_process_server_running_a_mutant_operator_stops_before_any_mutant() {
+    let project = calc_project(IN_SERVER);
+    let _server = start_server(&project, None);
+
+    let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+    run.assert_error("process");
+    // 実行せずに決まる no_tests の行だけが出る
+    assert!(
+        run.mutants().iter().all(|m| m["status"] == "no_tests"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.of_type("summary"), Vec::<&Value>::new());
+}
+
+#[test]
+fn a_single_process_server_running_no_target_mutant_does_not_stop() {
+    let project = calc_project(IN_SERVER)
+        .file("src/spare.php", "<?php\nfunction spare(int $a): int\n{\n    return $a + 1;\n}\n")
+        .tests(
+            "spare",
+            "require_once __DIR__ . '/../src/spare.php';\n#[Test]\nfunction spares(): void { assert_eq(2, \\spare(1)); }\n",
+        );
+    let _server = start_server(&project, None);
+
+    let run = project.mutate(&["src/spare.php", "--workers", "1"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["killed"], 1, "{}", run.stdout);
+}
+
+/// `$a === 7` を `!==` にする mutant だけが、`halt` の中の処理を実行する。
+fn halting_project(halt: &str) -> Project {
+    let guard = format!(
+        "<?php\nnamespace App;\n\nfunction guard(int $a): int\n{{\n    if ($a === 7) {{\n        {halt}\n    }}\n    return $a;\n}}\n"
+    );
+    // `/park` は、サーバーの最初のプロセスなら、応答せずに止まり続ける([`park_first`])
+    let router = "<?php\nif (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/park') {\n    if (getmypid() === (int) file_get_contents(dirname(__DIR__) . '/server-pid')) {\n        while (true) {\n            sleep(1);\n        }\n    }\n    echo 'other';\n    return;\n}\nrequire __DIR__ . '/../src/guard.php';\necho json_encode(\\App\\guard((int) $_GET['a']));\n";
+    process_project("timeout = 20\n")
+        .file("src/guard.php", &guard)
+        .file("public/index.php", router)
+        .tests(
+            "guarded",
+            "function guarded(int $a): mixed {\n    $lines = [];\n    foreach (\\Ptest\\process_headers() as $key => $value) {\n        $lines[] = \"{$key}: {$value}\";\n    }\n    $context = stream_context_create(['http' => ['header' => implode(\"\\r\\n\", $lines), 'ignore_errors' => true]]);\n    return json_decode((string) @file_get_contents(trim((string) file_get_contents(dirname(__DIR__) . '/server-url')) . '/?a=' . $a, false, $context), true);\n}\n#[Test]\nfunction guards(): void { assert_eq(3, guarded(3)); }\n",
+        )
+}
+
+/// `php -S` の最初のプロセスもリクエストを受け、そのプロセスが止まるとサーバー全体が接続を受けなくなる。
+/// テストのリクエストが他のプロセスにだけ届くように、最初のプロセスを `/park` のリクエストで止めておく。返すのは、
+/// 止めたリクエストの接続。
+fn park_first(project: &Project, server: &Server) -> TcpStream {
+    fs::write(project.root().join("server-pid"), server.pid().to_string()).expect("書ける");
+    let address = server.url.trim_start_matches("http://").to_owned();
+    for _ in 0..200 {
+        let mut stream = TcpStream::connect(&address).expect("接続できる");
+        stream
+            .write_all(b"GET /park HTTP/1.0\r\n\r\n")
+            .expect("送れる");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("設定できる");
+        let mut answer = [0u8; 1];
+        match stream.read_exact(&mut answer) {
+            // 待っても答えないのは、最初のプロセスが止まっているから
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return stream;
+            }
+            // 他のプロセスが答えた
+            _ => continue,
+        }
+    }
+    panic!("php -S の最初のプロセスに /park が届かない");
+}
+
+#[test]
+fn a_mutant_ending_its_request_process_is_killed_by_crash() {
+    let project = halting_project("posix_kill(getmypid(), SIGKILL);");
+    // php -S は止まったプロセスを起動し直さない。負荷で最初の実行がタイムアウトになると、実行し直しでもう1つ
+    // 止まるので、mutant なしでの実行に1つ残す
+    let server = start_server(&project, Some(3));
+    let _parked = park_first(&project, &server);
+
+    let run = project.mutate(&["src/guard.php", "--workers", "1", "--verbose"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let kinds: Vec<&Value> = run.mutants().iter().map(|m| &m["killed_kind"]).collect();
+    assert_eq!(kinds, vec![&Value::from("crash")], "{}", run.stdout);
+    assert_eq!(run.summary()["killed"], 1, "{}", run.stdout);
+}
+
+#[test]
+fn a_mutant_leaving_the_server_stopped_stops_the_mutate() {
+    let project = halting_project("posix_kill(-posix_getpgid(getmypid()), SIGKILL);");
+    let _server = start_server(&project, Some(2));
+
+    let run = project.mutate(&["src/guard.php", "--workers", "1", "--verbose"]);
+
+    run.assert_error("process");
+    assert_eq!(run.of_type("summary"), Vec::<&Value>::new());
+}
+
+#[test]
+fn a_record_written_under_another_map_stops_the_mutate() {
+    let forging = IN_SERVER.replace(
+        "    return json_decode(",
+        "    forge_record('web', \\Ptest\\process_headers()['X-Ptest'], '0000000000000000');\n    return json_decode(",
+    );
+    let project = calc_project(&format!("{FORGE}{forging}"));
+    let _server = start_server(&project, Some(2));
+
+    project
+        .mutate(&["src/calc.php", "--workers", "1"])
+        .assert_error("process");
+}
+
+#[test]
+fn a_request_to_a_server_without_the_extension_stops_the_mutate() {
+    let project = calc_project(IN_SERVER);
+    let server = Server::start(
+        project.root(),
+        "public/index.php",
+        &Options {
+            name: "web",
+            workers: Some(2),
+            extension: false,
+            settings: &[],
+        },
+    );
+    fs::write(project.root().join("server-url"), &server.url).expect("書ける");
+
+    project
+        .mutate(&["src/calc.php", "--workers", "1"])
+        .assert_error("process");
+}
+
+#[test]
+fn a_child_started_without_the_values_of_php_args_stops_the_mutate() {
+    let unpassed = IN_CHILD.replace("...\\Ptest\\php_args(), ", "");
+    let project = calc_project(&unpassed.replace(
+        "function call_app(string $name, array $args): mixed {\n",
+        "function call_app(string $name, array $args): mixed {\n    \\Ptest\\php_args();\n",
+    ));
+
+    project
+        .mutate(&["src/calc.php", "--workers", "1"])
+        .assert_error("process");
+}
+
+#[test]
+fn a_request_without_the_values_runs_the_original_operator() {
+    let project = process_project("bootstrap = \"tests/bootstrap.php\"\n")
+        .file("src/plus.php", "<?php\nfunction plus(int $a): int\n{\n    return $a + 1;\n}\n")
+        .file(
+            "public/index.php",
+            "<?php\nrequire __DIR__ . '/../src/plus.php';\necho \\plus(2);\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../src/plus.php';\ndefine('TEST_PARENT_PID', getmypid());\n",
+        )
+        .tests(
+            "plain",
+            "function served(array $headers): string {\n    $lines = [];\n    foreach ($headers as $key => $value) {\n        $lines[] = \"{$key}: {$value}\";\n    }\n    $context = stream_context_create(['http' => ['header' => implode(\"\\r\\n\", $lines)]]);\n    return (string) file_get_contents(trim((string) file_get_contents(dirname(__DIR__) . '/server-url')), false, $context);\n}\n#[Test]\nfunction adds(): void {\n    if (getmypid() !== TEST_PARENT_PID) {\n        file_put_contents(getenv('MARKS') . '/served', served(\\Ptest\\process_headers()) . ',' . served([]) . \"\\n\", FILE_APPEND);\n    }\n    assert_eq(3, \\plus(2));\n}\n",
+        );
+    // 検査のためだけに、プロセス1つのサーバーの同じプロセスに、mutant の値を付けたリクエストと付けないリクエストを送る
+    let _server = start_server(&project, None);
+
+    let run = project.mutate(&["src/plus.php", "--workers", "1"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    // mutant を有効にした子と、その失敗を確かめる mutant なしの子が、1行ずつ書く
+    let served = fs::read_to_string(project.marks().join("served")).expect("子が書いた");
+    assert_eq!(served, "1,3\n3,3\n");
+}

@@ -167,6 +167,12 @@ fn record_parent(
                 hits,
                 elapsed,
                 operators,
+                issued: result.processes.is_some(),
+                single: result
+                    .processes
+                    .take()
+                    .map(|sent| sent.single)
+                    .unwrap_or_default(),
             });
         }
         pool::Event::Skipped { .. }
@@ -524,6 +530,7 @@ impl ParentHooks for Recorder<'_, '_> {
                 Ok(())
             }
             Ok(Reply::CoverageUnavailable { message }) => Err(StopReason::Coverage(message)),
+            Ok(Reply::Process(problem)) => Err(StopReason::Process(problem)),
             Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
             Err(error) => Err(StopReason::Worker(error)),
         }
@@ -537,6 +544,9 @@ impl ParentHooks for Recorder<'_, '_> {
             Ok(Reply::CoverageUnavailable { message }) => self
                 .shared
                 .abort(unavailable_problem(&self.shared.paths, &message)),
+            Ok(Reply::Process(problem)) => self
+                .shared
+                .abort(crate::share::process_problem(&problem, "")),
             Ok(reply) => self.shared.abort(internal(format!(
                 "読み込み中の通過記録に予期しない返事がありました({reply:?})。"
             ))),

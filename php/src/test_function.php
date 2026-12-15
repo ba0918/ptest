@@ -400,7 +400,7 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
-        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions'] as $key) {
+        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions', 'single', 'issued'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
@@ -593,7 +593,7 @@ final class TestFunction
         if ($counted) {
             $this->endCounting($outcome);
         } else {
-            Worker::processAbort(Processes::end());
+            Worker::processEnd(Processes::end(), $outcome);
         }
         return $outcome;
     }
@@ -628,7 +628,17 @@ final class TestFunction
     private function endCounting(array &$outcome): void
     {
         // 別のプロセスの記録は、このプロセスの記録と演算子の記録を読む前に足す
-        Worker::processAbort(Processes::end());
+        Worker::processEnd(Processes::end(), $outcome);
+        if (self::$operators) {
+            $single = Processes::single();
+            if ($single !== []) {
+                $outcome['single'] = $single;
+            }
+            // ID を発行したテストは、mutant の子で、記録を待つ時間を上限時間に足す
+            if (Processes::issued()) {
+                $outcome['issued'] = true;
+            }
+        }
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;

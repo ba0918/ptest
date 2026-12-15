@@ -72,8 +72,15 @@ namespace Ptest\Internal {
         /** @var array<string, string> テストの外で発行した ID と、値を渡した先。 */
         private static array $outsideIds = [];
 
-        /** 書き出しの無い ID を待つ時間の上限(秒)。 */
-        private const WAIT = 1.0;
+        /**
+         * テストの間に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+         *
+         * @var array<string, list<int>>
+         */
+        private static array $single = [];
+
+        /** 前の `end()` のテストが ID を発行したか。 */
+        private static bool $sent = false;
 
         /** 子の中の有効な mutant と、そのテスト1件の上限時間(秒)。無ければ 0。 */
         public static int $mutant = 0;
@@ -134,6 +141,24 @@ namespace Ptest\Internal {
             return self::$mutant > 0 ? "{$id}," . self::$mutant . ',' . self::$limit : $id;
         }
 
+        /**
+         * 前に呼んだ後に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+         *
+         * @return array<string, list<int>>
+         */
+        public static function single(): array
+        {
+            $single = self::$single;
+            self::$single = [];
+            return $single;
+        }
+
+        /** 前の `end()` のテスト(か試行)が、`php_args()` か `process_headers()` で ID を発行したか。 */
+        public static function issued(): bool
+        {
+            return self::$sent;
+        }
+
         /** テスト(PBT では試行)の始まり。 */
         public static function begin(): void
         {
@@ -143,7 +168,7 @@ namespace Ptest\Internal {
 
         /**
          * テスト(PBT では試行)の終わり。その間に発行した ID の記録を読んで、このプロセスの記録に足す。書き出しの
-         * 無い ID があれば、揃うか `WAIT` 秒たつまで読み直す(`php -S` は、応答を送った後に書き出す)。
+         * 無い ID があれば、揃うか本体が決めた時間がたつまで読み直す(`php -S` は、応答を送った後に書き出す)。
          *
          * @return array<string, mixed>|null 記録が食い違ったか返ってこなかったときの、本体に送る返事
          */
@@ -152,9 +177,10 @@ namespace Ptest\Internal {
             self::$inTest = false;
             $ids = self::$testIds;
             self::$testIds = [];
+            self::$sent = $ids !== [];
             $found = self::collect($ids);
             if ($found['missing'] !== []) {
-                $until = microtime(true) + self::WAIT;
+                $until = microtime(true) + self::$settings['wait_ms'] / 1000;
                 do {
                     usleep(10000);
                     $again = self::collect($found['missing']);
@@ -227,6 +253,10 @@ namespace Ptest\Internal {
                             continue;
                         }
                         self::absorb($record);
+                        // プロセス1つのサーバー(CLI のプロセスは 0)で mutant の演算子を実行したら、本体が止めるか決める
+                        if ($record['workers'] === 1 && $record['operators'] !== []) {
+                            self::$single[(string) $name] = [...self::$single[(string) $name] ?? [], ...$record['operators']];
+                        }
                     }
                 }
                 if (!$found) {

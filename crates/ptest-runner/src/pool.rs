@@ -1216,6 +1216,7 @@ impl Driver<'_> {
                         hits: Vec::new(),
                         operators: None,
                         executed: None,
+                        processes: None,
                         outputs: None,
                         seed: None,
                         counterexample: None,

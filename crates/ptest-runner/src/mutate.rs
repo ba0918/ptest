@@ -40,7 +40,8 @@ use crate::library;
 use crate::paths::Paths;
 use crate::pool::{FileJob, PoolConfig, StopReason, Stopped};
 use crate::protocol::{
-    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, Reply, TestRequest,
+    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, ProcessProblem, Reply,
+    TestRequest,
 };
 use crate::request::{Mode, Requests};
 use crate::run::{Status, TestOutcome, outcome_of};
@@ -171,6 +172,10 @@ struct Recorded {
     elapsed: Duration,
     /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
     operators: Option<Vec<u64>>,
+    /// テストの間に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+    single: Vec<(String, Vec<u64>)>,
+    /// テストが、別のプロセスに渡す値を作ったか(子の上限時間に、記録を待つ時間を足す)。
+    issued: bool,
 }
 
 /// 出力の `tests` に入れるテストの ID の数の上限。
@@ -337,6 +342,7 @@ pub fn run(
         baseline.parents.len(),
         &mut report,
     )?;
+    single_servers(&baseline.recorded, &judgments)?;
     run_parallel(&shared, &mut baseline, &judgments, &mut report)?;
     retry_timeouts(&shared, &mut baseline, &judgments, &mut report)?;
     for kept in baseline.parents {
@@ -350,6 +356,27 @@ pub fn run(
         tests_failed,
         workers: shared.peak.load(Ordering::Relaxed),
     })
+}
+
+/// 通過記録を取る実行で、対象の mutant の演算子をプロセス1つの `php -S` が実行していたら、mutant を始めずに
+/// 止める問題。止まらなくなった mutant 1件がそのプロセスを使い続け、以後の mutant が誤って survived になる。
+fn single_servers(recorded: &[Recorded], judgments: &Judgments) -> Result<(), Problem> {
+    let pending: HashSet<u64> = judgments.pending.iter().map(|m| m.number).collect();
+    let mut names: Vec<String> = recorded
+        .iter()
+        .flat_map(|test| &test.single)
+        .filter(|(_, operators)| operators.iter().any(|n| pending.contains(n)))
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(crate::share::process_problem(
+        &ProcessProblem::Single(names),
+        "",
+    ))
 }
 
 fn start_session<'a>(
@@ -905,6 +932,11 @@ fn start_loaded(
             worker.kill();
             return None;
         }
+        Ok(Reply::Process(problem)) => {
+            shared.abort(crate::share::process_problem(&problem, ""));
+            worker.kill();
+            return None;
+        }
         Ok(Reply::LoadFailed { failure, .. }) => {
             shared.abort(bootstrap_problem(
                 shared,
@@ -954,6 +986,11 @@ fn start_loaded(
             Ok(Reply::Loaded) => {}
             Ok(Reply::CoverageUnavailable { message }) => {
                 shared.abort(unavailable_problem(&shared.paths, &message));
+                worker.kill();
+                return None;
+            }
+            Ok(Reply::Process(problem)) => {
+                shared.abort(crate::share::process_problem(&problem, ""));
                 worker.kill();
                 return None;
             }
@@ -1256,7 +1293,7 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
             bootstrap_problem(shared, detail, place.as_ref())
         }
         StopReason::Coverage(message) => unavailable_problem(&shared.paths, message),
-        StopReason::Process(problem) => crate::share::process_problem(problem, ""),
+        StopReason::Process(problem) => crate::share::process_problem(problem, &during),
         StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => {
             internal(format!("{}。{during}", bytes_text(message)))
         }
@@ -1325,6 +1362,7 @@ fn fork_requests(
         requests,
         isolated: kind.isolated,
         record: kind.record,
+        limits: limits.iter().map(|&limit| whole_seconds(limit)).collect(),
     };
     let number = worker.number();
     // 問題の説明に書く、実行中だったテスト: 結果を返していない最初のテスト
@@ -1357,6 +1395,14 @@ fn fork_requests(
     shared.busy.fetch_sub(1, Ordering::Relaxed);
     match forked {
         Ok(ran) => {
+            if let Some(problem) = process_in_child(&ran, mutant) {
+                shared.abort(crate::share::process_problem(
+                    problem,
+                    &format!("実行中のテスト: {}。", running(&ran)),
+                ));
+                worker.kill();
+                return None;
+            }
             if let Some(message) = unavailable_in_child(shared, &ran) {
                 shared.abort(unavailable_problem(&shared.paths, &message));
                 worker.kill();
@@ -1380,6 +1426,17 @@ fn fork_requests(
             None
         }
     }
+}
+
+/// 子が知らせた、別のプロセスの記録の問題のうち、`ptest mutate` を止めるもの。食い違いはいつも止める。記録が
+/// 返ってこないことは、mutant が無効な子(通過記録を取る実行と、mutant なしでの実行)でだけ止める。mutant を
+/// 有効にした子では、子がそのテストを異常終了の失敗にしているので、mutant なしで確かめる。
+fn process_in_child(ran: &ForkRun, mutant: u64) -> Option<&ProcessProblem> {
+    ran.replies.iter().find_map(|reply| match reply {
+        Reply::Process(ProcessProblem::Missing(_)) if mutant > 0 => None,
+        Reply::Process(problem) => Some(problem),
+        _ => None,
+    })
 }
 
 /// 結果を返さずに終わった子が、計装済みコードを読めずに止まっていたら、その説明。拡張が標準エラー出力に
@@ -1440,8 +1497,21 @@ fn switching_problem(
 }
 
 /// mutant を有効にしたテスト1件の上限時間。
+/// 別のプロセスに掛ける実行時間の上限(秒)。秒に切り上げ、1 秒より短くしない。
+fn whole_seconds(limit: Duration) -> u64 {
+    let seconds = limit.as_secs() + u64::from(limit.subsec_nanos() > 0);
+    seconds.max(1)
+}
+
 fn limit_of(timeout: Duration, test: &Recorded) -> Duration {
-    timeout.min(test.elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA)
+    // 別のプロセスの記録が返ってこないとき、ワーカーは待ってから異常終了の失敗にする。待つ間にタイムアウトに
+    // すると、mutant がそのプロセスを止めたことを、mutant なしで確かめられない
+    let wait = if test.issued {
+        crate::share::RECORD_WAIT
+    } else {
+        Duration::ZERO
+    };
+    timeout.min(test.elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA + wait)
 }
 
 fn internal(message: String) -> Problem {

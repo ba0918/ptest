@@ -29,6 +29,11 @@ pub struct Server {
 impl Server {
     /// `root` をカレントディレクトリにして、`router` を振り分けのスクリプトにした `php -S` を起動し、接続を
     /// 受け付けるまで待つ。
+    /// 起動したプロセス(`PHP_CLI_SERVER_WORKERS` のサーバーでは、他のプロセスを fork した最初のプロセス)の ID。
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn start(root: &Path, router: &str, options: &Options<'_>) -> Server {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())

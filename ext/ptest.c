@@ -2709,6 +2709,16 @@ static PHP_RINIT_FUNCTION(ptest)
 			zend_hash_init(&ptest_ran, 64, NULL, NULL, 0);
 			ptest_recording = true;
 		}
+		if (ptest_tag_mutant > 0 && ptest_tag_limit > 0) {
+			/* A mutant that never ends must not keep the process: php's own limit (max_execution_time) stops it.
+			 * A runtime change of the setting lasts until the request ends. */
+			char seconds[32];
+			zend_string *name = zend_string_init("max_execution_time", sizeof("max_execution_time") - 1, 0);
+
+			snprintf(seconds, sizeof(seconds), ZEND_LONG_FMT, ptest_tag_limit);
+			zend_alter_ini_entry_chars(name, seconds, strlen(seconds), PHP_INI_USER, PHP_INI_STAGE_RUNTIME);
+			zend_string_release(name);
+		}
 	}
 	return SUCCESS;
 }

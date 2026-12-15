@@ -38,6 +38,7 @@ fn doubling_the_cases_in_a_fork_command_does_not_quadruple_its_size() {
                 requests,
                 isolated: false,
                 record: false,
+                limits: Vec::new(),
             },
         }
         .to_value()

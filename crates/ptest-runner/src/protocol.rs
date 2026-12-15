@@ -76,6 +76,8 @@ pub struct ChildRequest {
     pub requests: Vec<TestRequest>,
     pub isolated: bool,
     pub record: bool,
+    /// `requests` のそれぞれの上限時間(秒に切り上げ、1 以上)。子は、テストが別のプロセスに渡す値に入れる。
+    pub limits: Vec<u64>,
 }
 
 /// 実行するテスト関数1つ。
@@ -245,6 +247,9 @@ pub struct CaseResult {
     /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
+    /// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したときの、そのこと。渡して
+    /// いなければ `None`。
+    pub processes: Option<Box<SentValues>>,
     /// PBT のテストの結果で、前の返事の後にワーカーが終わりの区切りまで書いたテストの出力の数。最後のものが
     /// この結果の出力になる。PBT のテストでなければ `None`(出力は1つ)。
     pub outputs: Option<usize>,
@@ -465,4 +470,14 @@ pub enum ProcessProblem {
     /// 記録が返ってこなかった値を渡した先。`php_args()` の名前(引数なしなら `_local`)か、
     /// `process_headers()` なら空文字列。
     Missing(Vec<String>),
+    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つの `php -S` の名前。
+    Single(Vec<String>),
+}
+
+/// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したこと。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SentValues {
+    /// テストの間に記録が返った、プロセス1つの `php -S` の `[[containers]]` の名前と、そこで実行した mutant の
+    /// 演算子の番号。
+    pub single: Vec<(String, Vec<u64>)>,
 }

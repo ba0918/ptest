@@ -45,6 +45,12 @@ fn processes_value(settings: &crate::share::ProcessSettings) -> Value {
                 ),
             ),
             ("version", Value::str(&instrumented.version)),
+            (
+                "wait_ms",
+                Value::Int(
+                    i64::try_from(crate::share::RECORD_WAIT.as_millis()).unwrap_or(i64::MAX),
+                ),
+            ),
         ]);
     }
     Value::map(entries)
@@ -124,7 +130,13 @@ impl Command {
                             .iter()
                             .enumerate()
                             .map(|(i, r)| {
-                                Value::map(request_entries(r, child.requests[..i].last()))
+                                let mut entries = request_entries(r, child.requests[..i].last());
+                                let limit = child.limits.get(i).copied().unwrap_or(0);
+                                entries.push((
+                                    "limit",
+                                    Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+                                ));
+                                Value::map(entries)
                             })
                             .collect(),
                     ),
