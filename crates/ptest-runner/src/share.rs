@@ -363,9 +363,15 @@ fn inside(paths: &[(PathBuf, PathBuf)], real: &Path) -> Option<PathBuf> {
     paths
         .iter()
         .filter_map(|(host, inside)| {
-            real.strip_prefix(host)
-                .ok()
-                .map(|rest| (host.components().count(), inside.join(rest)))
+            real.strip_prefix(host).ok().map(|rest| {
+                // ファイルどうしの対応では残りが空で、join すると末尾に / が付いて拡張が当てられない
+                let path = if rest.as_os_str().is_empty() {
+                    inside.clone()
+                } else {
+                    inside.join(rest)
+                };
+                (host.components().count(), path)
+            })
         })
         .max_by_key(|(length, _)| *length)
         .map(|(_, path)| path)
@@ -402,6 +408,17 @@ mod tests {
         assert_eq!(inside(&paths, Path::new("/p/src/extra/b.php")), None);
         // 名前の先頭が同じだけのディレクトリは、当たらない
         assert_eq!(inside(&paths, Path::new("/p/src/library/c.php")), None);
+    }
+
+    #[test]
+    fn a_pair_of_files_gives_the_file_inside() {
+        let paths = pairs(&[("/p/src/a.php", "/app/a.php")]);
+
+        // Path の比較は末尾の / を区別しないので、文字列で比べる
+        assert_eq!(
+            inside(&paths, Path::new("/p/src/a.php")).map(PathBuf::into_os_string),
+            Some("/app/a.php".into())
+        );
     }
 
     #[test]

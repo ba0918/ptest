@@ -17,7 +17,7 @@ const MORE: &str =
 const RUN: &str = "<?php\nrequire __DIR__ . '/lib/tool.php';\nrequire __DIR__ . '/extra/more.php';\necho \\App\\tool(1) + \\App\\more(1);\n";
 
 /// `src` を、プロジェクトの外のディレクトリに実体ごと写し、`box` に `src/lib` だけの対応を、`empty` に何にも
-/// 当たらない対応を書いたプロジェクト。テストは、写した側の `run.php` を `php_args($name)` の値を付けて実行する。
+/// 当たらない対応を、`file` に `src/lib/tool.php` のファイルだけの対応を書いたプロジェクト。テストは、写した側の `run.php` を `php_args($name)` の値を付けて実行する。
 fn project(name: &str) -> (Project, PathBuf) {
     let staged = Project::new("")
         .file("src/lib/tool.php", TOOL)
@@ -25,7 +25,7 @@ fn project(name: &str) -> (Project, PathBuf) {
     let copy = staged.root().parent().expect("親がある").join("copy");
     let share = staged.root().join(".ptest/share");
     let config = format!(
-        "[[containers]]\nname = \"box\"\nshare = \"{share}\"\npaths = {{ \"src/lib\" = \"{copy}/lib\" }}\n\n[[containers]]\nname = \"empty\"\nshare = \"{share}\"\npaths = {{ \"src/none\" = \"/nowhere\" }}\n",
+        "[[containers]]\nname = \"box\"\nshare = \"{share}\"\npaths = {{ \"src/lib\" = \"{copy}/lib\" }}\n\n[[containers]]\nname = \"empty\"\nshare = \"{share}\"\npaths = {{ \"src/none\" = \"/nowhere\" }}\n\n[[containers]]\nname = \"file\"\nshare = \"{share}\"\npaths = {{ \"src/lib/tool.php\" = \"{copy}/lib/tool.php\" }}\n",
         share = share.display(),
         copy = copy.display(),
     );
@@ -100,5 +100,17 @@ fn a_name_whose_mapping_matches_no_file_still_returns_its_record() {
     assert_eq!(
         project.saved_lines("T\\boxed\\runs", "src/lib/tool.php"),
         Vec::<u32>::new()
+    );
+}
+
+#[test]
+fn a_mapping_of_one_file_puts_its_lines_under_the_host_path() {
+    let (project, _) = project("file");
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+
+    assert_eq!(
+        project.saved_lines("T\\boxed\\runs", "src/lib/tool.php"),
+        vec![6, 7]
     );
 }
