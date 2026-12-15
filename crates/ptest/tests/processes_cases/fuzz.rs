@@ -84,7 +84,7 @@ fn a_mismatched_record_in_a_trial_stops_the_fuzz() {
     let project = Project::new(CONTAINER).tests(
         "forged",
         &format!(
-            "{FORGE}#[Test]\nfunction trials(\\Ptest\\Draw $d): void {{\n    $d->int(0, 9);\n    forge_record('web', \\Ptest\\process_headers()['X-Ptest'], '0000000000000000');\n    assert_true(true);\n}}\n"
+            "{FORGE}#[Test]\nfunction trials(\\Ptest\\Draw $d): void {{\n    $d->int(0, 9);\n    forge_record('web', array_values(\\Ptest\\process_headers())[0], '0000000000000000');\n    assert_true(true);\n}}\n"
         ),
     );
 

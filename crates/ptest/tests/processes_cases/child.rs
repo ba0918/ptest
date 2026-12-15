@@ -118,7 +118,7 @@ fn a_plain_run_gives_empty_values_and_the_child_answers_the_same() {
     let project = project("\\Ptest\\php_args()").tests(
         "values",
         &format!(
-            "{FORGE}#[Test]\nfunction writes(): void {{\n    $values = [\\Ptest\\php_args(), \\Ptest\\process_headers()];\n    file_put_contents(getcwd() . '/values.json', json_encode($values));\n    if ($values[0] !== []) {{\n        forge_record('_local', end($values[0]));\n        forge_record('_local', $values[1]['X-Ptest']);\n    }}\n    assert_true(true);\n}}\n"
+            "{FORGE}#[Test]\nfunction writes(): void {{\n    $values = [\\Ptest\\php_args(), \\Ptest\\process_headers()];\n    file_put_contents(getcwd() . '/values.json', json_encode($values));\n    if ($values[0] !== []) {{\n        exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, ...$values[0], '-r', ''])));\n        forge_record('_local', array_values($values[1])[0]);\n    }}\n    assert_true(true);\n}}\n"
         ),
     );
     let values = || std::fs::read_to_string(project.root().join("values.json")).expect("読める");
@@ -132,12 +132,23 @@ fn a_plain_run_gives_empty_values_and_the_child_answers_the_same() {
 
 #[test]
 fn a_name_not_in_containers_fails_the_test_whether_instrumented_or_not() {
-    let project = Project::new("[[containers]]\nname = \"api\"\nshare = \"/ptest\"\n").tests(
-        "names",
-        &format!(
-            "{FORGE}#[Test]\nfunction unknown(): void {{ \\Ptest\\php_args('web'); assert_true(true); }}\n#[Test]\nfunction known(): void {{\n    $args = \\Ptest\\php_args('api');\n    if ($args !== []) {{\n        forge_record('api', end($args));\n    }}\n    assert_true(true);\n}}\n"
-        ),
-    );
+    let staged = Project::new("");
+    let share = staged.root().join(".ptest/share");
+    let project = staged
+        .append(
+            "ptest.toml",
+            &format!(
+                "[[containers]]\nname = \"api\"\nshare = \"{}\"\n",
+                share.display()
+            ),
+        )
+        .tests(
+            "names",
+            "#[Test]\nfunction unknown(): void { \\Ptest\\php_args('web'); assert_true(true); }\n#[Test]\nfunction known(): void {\n    $args = \\Ptest\\php_args('api');\n    if ($args !== []) {\n        exec(implode(' ', array_map('escapeshellarg', [PHP_BINARY, ...$args, '-r', ''])));\n    }\n    assert_true(true);\n}\n",
+        );
+    // 名前付きの php_args() は、その名前の share に置いた拡張を読み込ませる
+    std::fs::create_dir_all(&share).expect("作れる");
+    std::fs::copy(crate::support::extension(), share.join("ptest.so")).expect("写せる");
 
     for args in [&["run"][..], &["run", "--coverage"]] {
         let run = project.ptest(args);

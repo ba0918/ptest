@@ -264,7 +264,7 @@ fn a_mutant_leaving_the_server_stopped_stops_the_mutate() {
 fn a_record_written_under_another_map_stops_the_mutate() {
     let forging = IN_SERVER.replace(
         "    return json_decode(",
-        "    forge_record('web', \\Ptest\\process_headers()['X-Ptest'], '0000000000000000');\n    return json_decode(",
+        "    forge_record('web', array_values(\\Ptest\\process_headers())[0], '0000000000000000');\n    return json_decode(",
     );
     let project = calc_project(&format!("{FORGE}{forging}"));
     let _server = start_server(&project, Some(2));

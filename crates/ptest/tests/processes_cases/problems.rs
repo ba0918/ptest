@@ -15,7 +15,7 @@ fn forging(record: &str) -> Project {
         .tests(
             "forged",
             &format!(
-                "require_once __DIR__ . '/../src/add.php';\n{FORGE}\n#[Test]\nfunction adds(): void {{\n    if (is_file(getcwd() . '/forge')) {{\n        forge_record('web', \\Ptest\\process_headers()['X-Ptest']{record});\n    }}\n    assert_eq(3, \\App\\add(1, 2));\n}}\n"
+                "require_once __DIR__ . '/../src/add.php';\n{FORGE}\n#[Test]\nfunction adds(): void {{\n    if (is_file(getcwd() . '/forge')) {{\n        forge_record('web', array_values(\\Ptest\\process_headers())[0]{record});\n    }}\n    assert_eq(3, \\App\\add(1, 2));\n}}\n"
             ),
         )
 }
@@ -59,7 +59,7 @@ fn a_mismatched_record_from_outside_any_test_stops_the_run() {
     let project = Project::new(CONTAINER).tests(
         "outside",
         &format!(
-            "{FORGE}\nforge_record('web', \\Ptest\\process_headers()['X-Ptest'] ?? 'none', '0000000000000000');\n#[Test]\nfunction passes(): void {{ assert_true(true); }}\n"
+            "{FORGE}\nforge_record('web', array_values(\\Ptest\\process_headers())[0] ?? 'none', '0000000000000000');\n#[Test]\nfunction passes(): void {{ assert_true(true); }}\n"
         ),
     );
     project.ptest(&["run"]).assert_passed(1);
