@@ -2453,6 +2453,46 @@ static void ptest_server_refresh(const char *share)
 	}
 }
 
+/*
+ * At the end of a request of php -S: when another process brought OPcache in line with another map while this request
+ * ran, the files this request compiled with the map it started under are not what OPcache is recorded to hold. Removes
+ * from OPcache every file of this request's map and of the recorded one, so that they are compiled again.
+ */
+static void ptest_server_settle(void)
+{
+	ptest_server_state *state = ptest_server_shared;
+	HashTable originals;
+	int locked;
+
+	if (!state) {
+		return;
+	}
+	locked = pthread_mutex_lock(&state->lock);
+	if (locked == EOWNERDEAD) {
+		/* As in ptest_server_refresh(): the next request brings OPcache in line. */
+		state->unknown = true;
+		state->any = true;
+		memset(&state->seen, 0, sizeof(state->seen));
+		pthread_mutex_consistent(&state->lock);
+		locked = 0;
+	}
+	if (state->active != ptest_share_active || state->identifier != ptest_share_identifier) {
+		zend_hash_init(&originals, 64, NULL, NULL, 0);
+		for (size_t at = 0; at < state->length; at += strlen(state->originals + at) + 1) {
+			zend_hash_str_add_empty_element(&originals, state->originals + at, strlen(state->originals + at));
+		}
+		ptest_add_originals(&originals);
+		ptest_invalidate(&originals);
+		if (state->unknown) {
+			ptest_opcache_reset();
+		}
+		zend_hash_destroy(&originals);
+	}
+	if (locked == 0) {
+		pthread_mutex_unlock(&state->lock);
+	}
+}
+
 /* The value of the test of a request of php -S, in the X-Ptest header. */
 static void ptest_server_tag(void)
 {
@@ -2853,6 +2893,7 @@ static PHP_RSHUTDOWN_FUNCTION(ptest)
 		ptest_write_out();
 	}
 	if (ptest_server) {
+		ptest_server_settle();
 		ptest_class_visible(true);
 		ptest_recording = false;
 	}

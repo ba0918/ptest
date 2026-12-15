@@ -16,6 +16,8 @@ mod containers;
 mod fuzz;
 #[path = "processes_cases/idle.rs"]
 mod idle;
+#[path = "processes_cases/inflight.rs"]
+mod inflight;
 #[path = "processes_cases/problems.rs"]
 mod problems;
 #[path = "processes_cases/reload.rs"]
