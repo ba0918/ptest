@@ -43,6 +43,43 @@ pub struct Prepared {
     /// 元のファイルも php がコンパイルできないので、計装の対象から外したファイル(出力に使う形)。1行も
     /// 実行されないので、カバレッジには関わらない。
     pub left_out: Vec<PathBuf>,
+    /// 対応表に書いたファイル(別のプロセス用の対応表を、`.ptest/share/` に作り直すため)。
+    pub entries: Vec<MapEntry>,
+    /// 通過記録の置き場の長さ。
+    pub records: u32,
+    /// `ptest mutate` の計装か。
+    pub mutate: bool,
+}
+
+/// 対応表の1件。
+#[derive(Debug, Clone)]
+pub struct MapEntry {
+    /// 元のファイルの実体のパス。
+    pub real: PathBuf,
+    /// 計装済みコードのファイル。
+    pub instrumented: PathBuf,
+    pub original: Fingerprint,
+    pub code: Fingerprint,
+}
+
+impl MapEntry {
+    /// 拡張の対応表の1件の形(6つの欄を、それぞれ NUL で終えて並べる)。元のファイルを `real`、計装済みコードを
+    /// `instrumented` のパスで書く。
+    pub fn fields(&self, real: &Path, instrumented: &Path) -> Vec<u8> {
+        let mut map = Vec::new();
+        for field in [
+            real.as_os_str().as_encoded_bytes(),
+            instrumented.as_os_str().as_encoded_bytes(),
+            self.original.length.to_string().as_bytes(),
+            hex(self.original.hash).as_bytes(),
+            self.code.length.to_string().as_bytes(),
+            hex(self.code.hash).as_bytes(),
+        ] {
+            map.extend_from_slice(field);
+            map.push(0);
+        }
+        map
+    }
 }
 
 /// 準備に使うもの。
@@ -111,23 +148,21 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
     let left_out = lint(setup, &files)?;
     let excluded = exclusions(setup.plan, &left_out);
     let mut map = Vec::new();
+    let mut entries = Vec::new();
     for (index, (target, (file, instrumented))) in
         setup.plan.targets.iter().zip(&written).enumerate()
     {
         if excluded[index] {
             continue;
         }
-        for field in [
-            target.real.as_os_str().as_encoded_bytes(),
-            file.as_os_str().as_encoded_bytes(),
-            target.original.length.to_string().as_bytes(),
-            hex(target.original.hash).as_bytes(),
-            instrumented.length.to_string().as_bytes(),
-            hex(instrumented.hash).as_bytes(),
-        ] {
-            map.extend_from_slice(field);
-            map.push(0);
-        }
+        let entry = MapEntry {
+            real: target.real.clone(),
+            instrumented: file.clone(),
+            original: target.original,
+            code: *instrumented,
+        };
+        map.extend(entry.fields(&entry.real, &entry.instrumented));
+        entries.push(entry);
     }
     let map_file = dir.join("map");
     fs::write(&map_file, map).map_err(|e| unwritable(&map_file, e))?;
@@ -163,6 +198,9 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
             .iter()
             .map(|&i| setup.plan.targets[i].path.clone())
             .collect(),
+        entries,
+        records,
+        mutate: setup.mutate,
     })
 }
 

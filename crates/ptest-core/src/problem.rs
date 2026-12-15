@@ -24,6 +24,10 @@ pub enum ProblemKind {
     Accepted,
     /// `ptest coverage` で、今見つかるテストに、使える記録が1件も無い。
     NoCoverage,
+    /// 同じプロジェクトで、別の計装する実行が `.ptest/share/` のロックを持っている。
+    Locked,
+    /// 別のプロセスの記録が、今回の計装と食い違うか、返ってこない。
+    Process,
 }
 
 impl ProblemKind {
@@ -43,6 +47,8 @@ impl ProblemKind {
             ProblemKind::Git => "git",
             ProblemKind::Accepted => "accepted",
             ProblemKind::NoCoverage => "no_coverage",
+            ProblemKind::Locked => "locked",
+            ProblemKind::Process => "process",
         }
     }
 }

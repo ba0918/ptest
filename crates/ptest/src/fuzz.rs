@@ -6,6 +6,7 @@ use crate::{
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::fuzz::{self, Stats};
 use ptest_runner::run::{RunOptions, Status};
+use ptest_runner::share::Share;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -65,6 +66,12 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);
     }
+    let share = plan
+        .coverage
+        .is_some()
+        .then(|| Share::acquire(&root, &plan.config.containers))
+        .transpose()
+        .map_err(|p| vec![p])?;
     let options = RunOptions {
         root: &root,
         config: &plan.config,
@@ -82,6 +89,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
         known_tests: &plan.test_ids,
         coverage_summary: true,
         version: None,
+        share: share.as_ref(),
     };
     let print = |s: &str| write_all(&mut std::io::stdout().lock(), s);
     if args.format == Format::Text {

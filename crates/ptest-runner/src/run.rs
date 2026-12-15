@@ -27,6 +27,7 @@ use crate::protocol::{CaseResult, Differences, Failure, NoticeKind};
 use crate::request::{Mode, Requests};
 use crate::saving::Saving;
 use crate::seeds::Seeds;
+use crate::share::Share;
 use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
@@ -245,6 +246,8 @@ pub struct RunOptions<'a> {
     pub coverage_summary: bool,
     /// 計装した実行で、保存するカバレッジに持たせる版。
     pub version: Option<&'a Version>,
+    /// 計装する実行の間持つ `.ptest/share/` のロック。計装した後、別のプロセス用の対応表をそこに置く。
+    pub share: Option<&'a Share>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -349,6 +352,7 @@ pub(crate) fn execute(
                 processes: options.preparation.get(),
                 mutate: false,
             })?;
+            let _placed = options.share.map(|s| s.place(&prepared)).transpose()?;
             if fuzz.is_none() {
                 let empty = Version::default();
                 let version = options.version.unwrap_or(&empty);

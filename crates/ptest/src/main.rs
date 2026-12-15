@@ -20,6 +20,7 @@ use std::sync::Arc;
 use args::{Command, Format, ListArgs, RunArgs, SeedOption};
 use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
+use ptest_runner::share::Share;
 use ptest_runner::watching::Watching;
 use ptest_runner::worker::OutputSink;
 
@@ -136,6 +137,12 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);
     }
+    let share = plan
+        .coverage
+        .is_some()
+        .then(|| Share::acquire(&root, &plan.config.containers))
+        .transpose()
+        .map_err(|p| vec![p])?;
     let chosen = args
         .affected
         .then(|| affected::choose(&root, &plan, &affected::always(&root)));
@@ -173,6 +180,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         known_tests: &plan.test_ids,
         coverage_summary: !args.affected,
         version: plan.current.as_ref().map(|c| &c.version),
+        share: share.as_ref(),
     };
     let mut jsonl = JsonlReporter {
         verbose: args.verbose,

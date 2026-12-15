@@ -1,8 +1,10 @@
 //! 別のプロセスの検査のための、一時的なプロジェクトと実行の結果。
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -59,14 +61,23 @@ impl Project {
         self.file(&format!("tests/{name}.php"), &format!("{header}{body}"))
     }
 
-    /// `ptest <args> --format jsonl` を実行する。
-    pub fn ptest(&self, args: &[&str]) -> Run {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
         command
             .args(args)
             .args(["--format", "jsonl"])
             .current_dir(&self.root)
             .env("XDEBUG_MODE", "off");
+        command
+    }
+
+    /// `ptest <args> --format jsonl` を実行する。
+    pub fn ptest(&self, args: &[&str]) -> Run {
+        let mut command = self.command(args);
         let (code, stdout, stderr) = execution::capture(&mut command, self.logs.path());
         let lines = stdout
             .lines()
@@ -78,6 +89,96 @@ impl Project {
             stdout,
             stderr,
         }
+    }
+}
+
+/// 終わるのを待たずに起動した ptest。
+pub struct Started {
+    child: Child,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+impl Project {
+    /// `ptest <args> --format jsonl` を起動し、終わるのを待たない。
+    pub fn start(&self, args: &[&str]) -> Started {
+        let stdout = self.logs.path().join("started.stdout");
+        let stderr = self.logs.path().join("started.stderr");
+        let child = self
+            .command(args)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
+            .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
+            .spawn()
+            .expect("ptest を起動できる");
+        Started {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    /// プロジェクトのルートに `name` のファイルが現れるまで待つ。
+    pub fn wait_for(&self, name: &str) {
+        let started = Instant::now();
+        while !self.root.join(name).exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "{name} が現れない"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `.ptest/share/` の下の全てのファイルの、相対パスと内容。
+    pub fn shared(&self) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, base: &Path, found: &mut BTreeMap<String, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.expect("読める").path();
+                if path.is_dir() {
+                    walk(&path, base, found);
+                } else {
+                    let relative = path.strip_prefix(base).expect("下にある");
+                    found.insert(
+                        relative.to_string_lossy().into_owned(),
+                        fs::read(&path).unwrap_or_default(),
+                    );
+                }
+            }
+        }
+        let base = self.root.join(".ptest/share");
+        let mut found = BTreeMap::new();
+        walk(&base, &base, &mut found);
+        found
+    }
+}
+
+impl Started {
+    /// 終わるのを待って、結果を返す。
+    pub fn finish(mut self) -> Run {
+        let status = self.child.wait().expect("待てる");
+        let stdout = fs::read_to_string(&self.stdout).expect("読める");
+        let stderr = fs::read_to_string(&self.stderr).expect("読める");
+        Run {
+            lines: stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect(),
+            code: status.code(),
+            stdout,
+            stderr,
+        }
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        // 検査が途中で失敗しても、起動した ptest を残さない
+        let _ignored = self.child.kill();
+        let _ignored = self.child.wait();
     }
 }
 

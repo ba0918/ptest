@@ -8,6 +8,8 @@
 
 #[path = "processes_cases/config.rs"]
 mod config;
+#[path = "processes_cases/share.rs"]
+mod share;
 
 #[path = "support/execution.rs"]
 #[expect(dead_code, reason = "fixture はサーバーの起動の検査で使う")]

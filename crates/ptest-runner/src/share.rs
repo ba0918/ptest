@@ -1,0 +1,194 @@
+//! 別のプロセスのための `.ptest/share/` の用意、ロック、片付け(docs/spec/processes.md)。
+//!
+//! 計装する実行(`--coverage` か `--affected` の `ptest run`、`ptest mutate`、`ptest fuzz`)は、始めに
+//! `.ptest/share/` のディレクトリそのものに排他のロック(`flock`)を取り、`[[containers]]` の名前ごとと `_local`
+//! のディレクトリの中身を消してから、計装の準備の後に、そのプロセスから見えるパスで書いた対応表と計装済み
+//! コードを置く。終わり(実行の中止を含む)には、ディレクトリの中身を消し、ディレクトリそのものは残す
+//! (コンテナの中の利用者が書き込めるように付けた権限を失わないため)。ロックのファイルは作らない。ロックは
+//! ディレクトリを開いたファイルを閉じれば外れるので、本体が異常終了しても残らない。
+//!
+//! 対応表のファイル `map` は、NUL で終えた欄を並べたもので、始めの3つの欄が [`MAP_MAGIC`]、通過記録の置き場の
+//! 長さ、`ptest mutate` の計装なら `1`(でなければ `0`)、その後ろが拡張の `ptest.map` と同じ6つの欄の並びで
+//! ある。対応表の識別子は、このファイル全体の XXH64 である。別のプロセスの拡張は、書き出しにこの識別子を付ける。
+//!
+//! 別のプロセスの書き出しは、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
+//! コンテナの中の利用者が書き込めないことがあるため)。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use ptest_core::config::{Container, LOCAL_SHARE};
+use ptest_core::problem::{Problem, ProblemKind, path_text};
+use ptest_core::xxh64;
+
+use crate::atomic_file::write_atomic;
+use crate::coverage::Prepared;
+use crate::library::{PTEST_DIR, reject_link};
+
+/// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
+pub const SHARE_DIR: &str = "share";
+
+/// 対応表のファイルの名前(名前のディレクトリの中)。
+pub const MAP_FILE: &str = "map";
+
+/// 計装済みコードを置くディレクトリの名前(名前のディレクトリの中)。
+const CODE_DIR: &str = "code";
+
+/// 別のプロセス用の対応表の始めの欄。
+pub const MAP_MAGIC: &str = "ptest-share-map-1";
+
+/// 計装する実行の間持つ、`.ptest/share/` のロック。落とすと、名前のディレクトリの中身を消してから外れる。
+#[derive(Debug)]
+pub struct Share {
+    /// `.ptest/share/` を開いたもの。ロックはこれに付いていて、閉じると外れる。
+    _lock: fs::File,
+    root: PathBuf,
+    /// 書き出しを置くディレクトリの名前と、そのプロセスから見える `.ptest/share` のパス(`_local` が先頭)。
+    names: Vec<(String, PathBuf)>,
+}
+
+/// `.ptest/share/` に置いた、今回の計装の対応表。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// 名前ごとの、対応表の識別子(16 桁の 16 進数)。
+    pub identifiers: BTreeMap<String, String>,
+}
+
+impl Share {
+    /// `.ptest/share/` のロックを取り、名前ごとのディレクトリを作るか、前の実行が残した中身を消す。ロックを
+    /// 別の実行が持っていれば、実行前のエラー(`locked`)を返す。
+    pub fn acquire(root: &Path, containers: &[Container]) -> Result<Share, Problem> {
+        let dir = share_dir(root);
+        let unwritable = |path: &Path, error: io::Error| unwritable(root, path, &error);
+        let parent = root.join(PTEST_DIR);
+        reject_link(&parent).map_err(|e| unwritable(&parent, e))?;
+        reject_link(&dir).map_err(|e| unwritable(&dir, e))?;
+        fs::create_dir_all(&dir).map_err(|e| unwritable(&dir, e))?;
+        // std は close-on-exec で開くので、ワーカーやテストが起動するプロセスにはロックが引き継がれない
+        let lock = fs::File::open(&dir).map_err(|e| unwritable(&dir, e))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Problem::new(
+                    ProblemKind::Locked,
+                    format!(
+                        "このプロジェクトでは、別の計装する実行(--coverage か --affected の ptest run、ptest mutate、ptest fuzz)が動いています({} を使っています)。その実行が終わってから、もう一度実行してください。",
+                        path_text(&display(root, &dir))
+                    ),
+                    Vec::new(),
+                ));
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(unwritable(&dir, error)),
+        }
+        let mut names = vec![(LOCAL_SHARE.to_owned(), dir.clone())];
+        for container in containers {
+            let seen = if container.share.is_absolute() {
+                container.share.clone()
+            } else {
+                root.join(&container.share)
+            };
+            names.push((container.name.clone(), seen));
+        }
+        let share = Share {
+            _lock: lock,
+            root: root.to_path_buf(),
+            names,
+        };
+        for (name, _) in &share.names {
+            let path = dir.join(name);
+            reject_link(&path).map_err(|e| unwritable(&path, e))?;
+            fs::create_dir_all(&path).map_err(|e| unwritable(&path, e))?;
+            clear(&path).map_err(|e| unwritable(&path, e))?;
+        }
+        Ok(share)
+    }
+
+    /// 名前ごとのディレクトリに、計装済みコードと、そのプロセスから見えるパスで書いた対応表を置く。計装済み
+    /// コードは、対応表より先に置く。
+    pub fn place(&self, prepared: &Prepared) -> Result<Placed, Problem> {
+        let dir = share_dir(&self.root);
+        let mut placed = Placed::default();
+        for (name, seen) in &self.names {
+            let here = dir.join(name);
+            let code = here.join(CODE_DIR);
+            let unwritable = |path: &Path, error: io::Error| unwritable(&self.root, path, &error);
+            fs::create_dir_all(&code).map_err(|e| unwritable(&code, e))?;
+            let mut map = Vec::new();
+            for field in [
+                MAP_MAGIC.to_owned(),
+                prepared.records.to_string(),
+                u8::from(prepared.mutate).to_string(),
+            ] {
+                map.extend_from_slice(field.as_bytes());
+                map.push(0);
+            }
+            for (index, entry) in prepared.entries.iter().enumerate() {
+                let file = format!("{index}.php");
+                let target = code.join(&file);
+                // 計装済みコードの置き場は実行ごとに作り直されるので、名前を足して残す。リンクできなければ写す
+                if fs::hard_link(&entry.instrumented, &target).is_err() {
+                    fs::copy(&entry.instrumented, &target).map_err(|e| unwritable(&target, e))?;
+                }
+                let seen_code = seen.join(name).join(CODE_DIR).join(&file);
+                map.extend(entry.fields(&entry.real, &seen_code));
+            }
+            let map_file = here.join(MAP_FILE);
+            // 別のプロセスが書きかけを読まないように、別の名前で書き終えてから置き換える
+            write_atomic(&map_file, &map).map_err(|e| unwritable(&map_file, e))?;
+            placed
+                .identifiers
+                .insert(name.clone(), xxh64::hex(xxh64::xxh64(&map)));
+        }
+        Ok(placed)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let dir = share_dir(&self.root);
+        for (name, _) in &self.names {
+            let _ignored = clear(&dir.join(name));
+        }
+    }
+}
+
+/// プロジェクトの `.ptest/share/`。
+pub fn share_dir(root: &Path) -> PathBuf {
+    root.join(PTEST_DIR).join(SHARE_DIR)
+}
+
+/// ディレクトリ `dir` の中身を全て消す(`dir` そのものは残す)。中のリンクはたどらない。
+fn clear(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        let removed = if is_dir {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn unwritable(root: &Path, path: &Path, error: &io::Error) -> Problem {
+    Problem::new(
+        ProblemKind::Internal,
+        format!(
+            "別のプロセスと分け合うファイルを {} に置けません({error})。{PTEST_DIR}/ に書き込めるか確認してください。",
+            path_text(&display(root, path))
+        ),
+        Vec::new(),
+    )
+}
+
+/// 出力に使う形のパス(`root` の中なら相対パス)。
+fn display(root: &Path, path: &Path) -> PathBuf {
+    path.strip_prefix(root).unwrap_or(path).to_path_buf()
+}
