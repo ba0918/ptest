@@ -144,3 +144,54 @@ fn records_come_back_to_a_project_whose_path_has_pattern_characters() {
         vec![6, 7, 12, 13, 18, 19]
     );
 }
+
+/// クラスを宣言する振り分けのスクリプト。宣言が残っていると、同じプロセスの次のリクエストが fatal error になる。
+const DECLARING: &str =
+    "<?php\nrequire __DIR__ . '/../src/routes.php';\nclass UserThing\n{\n}\necho 'served';\n";
+
+/// サーバーに値を付けずに `/` を送り、応答の本文を返す。
+fn get(server: &crate::server::Server) -> String {
+    use std::io::{Read, Write};
+
+    let mut stream =
+        std::net::TcpStream::connect(server.url.trim_start_matches("http://")).expect("接続できる");
+    stream.write_all(b"GET / HTTP/1.0\r\n\r\n").expect("送れる");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).expect("読める");
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default()
+}
+
+/// プロセス1つのサーバーで、クラスを宣言するリクエストを、計装する実行の前と後に3回ずつ送る。どれも、前の
+/// リクエストの宣言が残らずに最後まで動く。
+fn requests_declaring_a_class_run_again(settings: &[&str]) {
+    let project = Project::new(CONTAINER)
+        .file("src/routes.php", ROUTES)
+        .file("public/index.php", DECLARING)
+        .tests(
+            "calls",
+            &format!(
+                "{CALL}#[Test]\nfunction calls(): void {{ assert_eq('served', call('/', \\Ptest\\process_headers())); }}\n"
+            ),
+        );
+    let server = start_with(&project, None, settings);
+
+    let before: Vec<String> = (0..3).map(|_| get(&server)).collect();
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+    let after: Vec<String> = (0..3).map(|_| get(&server)).collect();
+
+    assert_eq!(before, ["served"; 3]);
+    assert_eq!(after, ["served"; 3]);
+}
+
+#[test]
+fn requests_declaring_a_class_run_again_with_opcache() {
+    requests_declaring_a_class_run_again(&[]);
+}
+
+#[test]
+fn requests_declaring_a_class_run_again_without_opcache() {
+    requests_declaring_a_class_run_again(&["opcache.enable=0"]);
+}

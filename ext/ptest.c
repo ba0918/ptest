@@ -2225,25 +2225,47 @@ static void ptest_write_out(void)
 #define PTEST_CLASS_KEY "ptest\\internal\\coverage"
 
 /*
+ * The names of the class's entry in the class table, kept for the life of the process: the one php gave it, and the
+ * one it has while hidden. The hidden name begins with a NUL byte, which no class name has and which
+ * get_declared_classes() leaves out.
+ */
+static zend_string *ptest_class_key;
+static zend_string *ptest_class_hidden_key;
+
+/*
  * php -S hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
- * テストから見える違い) and shows it again when the map comes. The class stays registered: only its entry in the
- * class table is taken out (without destroying it) and put back. It is put back at the end of every request, so that
- * php cleans its static properties as it does for every internal class.
+ * テストから見える違い) and shows it again when the map comes. The entry is renamed in place, not taken out and put
+ * back: php ends a request by dropping the entries after the ones there at startup, so an entry that left its place
+ * would move that boundary, and the classes a request declared would stay into the next request. It is shown again at
+ * the end of every request.
  */
 static void ptest_class_visible(bool visible)
 {
 	HashTable *classes = CG(class_table);
-	bool present = zend_hash_str_exists(classes, PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1);
+	zend_string *from = visible ? ptest_class_hidden_key : ptest_class_key;
+	zend_string *to = visible ? ptest_class_key : ptest_class_hidden_key;
+	zval *entry;
 
-	if (visible && !present) {
-		zend_hash_str_add_ptr(classes, PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1, ptest_coverage_ce);
-	} else if (!visible && present) {
-		dtor_func_t destructor = classes->pDestructor;
-
-		classes->pDestructor = NULL;
-		zend_hash_str_del(classes, PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1);
-		classes->pDestructor = destructor;
+	if (!from || !to) {
+		return;
 	}
+	entry = zend_hash_find(classes, from);
+	if (entry) {
+		/* The value of a hash table's entry is the first member of its bucket. */
+		zend_hash_set_bucket_key(classes, (Bucket *) entry, to);
+	}
+}
+
+/*
+ * The two names of ptest_class_visible(), at the startup of php -S. Not interned: OPcache moves the interned strings
+ * of the startup into its shared memory after the modules started, and the ones made here must stay where they are.
+ */
+static void ptest_class_keys(void)
+{
+	ptest_class_key = zend_string_init(PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1, 1);
+	ptest_class_hidden_key = zend_string_init("\0" PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY), 1);
+	zend_string_hash_val(ptest_class_key);
+	zend_string_hash_val(ptest_class_hidden_key);
 }
 
 /* Removes the compiled code of every original of the map from OPcache, when OPcache is there. */
@@ -2599,6 +2621,7 @@ static void ptest_share_startup_server(void)
 	ptest_server_workers = ptest_read_server_workers();
 	ptest_server_share_state();
 	ptest_register_coverage_class();
+	ptest_class_keys();
 	/* The compiler of the files of the map; ptest_server_compile_file() goes around OPcache's at the first request. */
 	ptest_next_compile_file = zend_compile_file;
 	ptest_next_stream_open = zend_stream_open_function;
