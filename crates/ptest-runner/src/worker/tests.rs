@@ -137,6 +137,7 @@ fn worker_whose_stderr_thread_the_system_refuses_is_ended_and_the_error_says_so(
         ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
         spin: false,
         coverage: None,
+        processes: Default::default(),
     };
     let listener = Listener::new().expect("待てる");
 

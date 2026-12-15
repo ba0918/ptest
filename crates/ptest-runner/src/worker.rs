@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
-use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout};
+use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout, waits_for_records};
 use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
@@ -57,6 +57,8 @@ pub struct WorkerConfig {
     pub spin: bool,
     /// `--coverage` の実行で、php に足すもの。`--coverage` でなければ `None`。
     pub coverage: Option<CoverageProcess>,
+    /// 別のプロセスのための設定(初期化の指示で渡す)。
+    pub processes: Arc<crate::share::ProcessSettings>,
 }
 
 /// `--coverage` の実行で、ワーカーを起動するときに足すもの。
@@ -391,6 +393,12 @@ impl Worker {
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             self.process.stdout.active();
+            if waits_for_records(&value) {
+                self.deadline = self
+                    .deadline
+                    .map(|deadline| crate::share::after_record_wait(deadline, Instant::now()));
+                continue;
+            }
             if !asks_to_read_stdout(&value) {
                 break value;
             }

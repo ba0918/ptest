@@ -48,6 +48,7 @@ pub(crate) fn failed_result(failure: Failure, output: Vec<u8>, duration: Duratio
         hits: Vec::new(),
         operators: None,
         executed: None,
+        processes: None,
         outputs: None,
         seed: None,
         counterexample: None,

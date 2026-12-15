@@ -27,6 +27,7 @@ use crate::protocol::{CaseResult, Differences, Failure, NoticeKind};
 use crate::request::{Mode, Requests};
 use crate::saving::Saving;
 use crate::seeds::Seeds;
+use crate::share::{ProcessSettings, Share};
 use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
@@ -245,6 +246,8 @@ pub struct RunOptions<'a> {
     pub coverage_summary: bool,
     /// 計装した実行で、保存するカバレッジに持たせる版。
     pub version: Option<&'a Version>,
+    /// 計装する実行の間持つ `.ptest/share/` のロック。計装した後、別のプロセス用の対応表をそこに置く。
+    pub share: Option<&'a Share>,
 }
 
 /// `files` のテストを実行する。続けられなくなったら、本体が続けられなくなった問題を返す。
@@ -338,6 +341,7 @@ pub(crate) fn execute(
             tests: tests.into_iter().map(|(_, t)| t).collect(),
         });
     }
+    let mut processes = ProcessSettings::plain(&options.config.containers);
     // 実行するテストが無くても、集計に出す分母のために準備する
     let coverage = match options.coverage {
         Some(plan) => {
@@ -349,6 +353,10 @@ pub(crate) fn execute(
                 processes: options.preparation.get(),
                 mutate: false,
             })?;
+            if let Some(share) = options.share {
+                let placed = share.place(&prepared)?;
+                processes = share.settings(&placed, options.load_extension);
+            }
             if fuzz.is_none() {
                 let empty = Version::default();
                 let version = options.version.unwrap_or(&empty);
@@ -391,6 +399,7 @@ pub(crate) fn execute(
                 // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
                 spin: false,
                 coverage,
+                processes: Arc::new(processes),
             },
             bootstrap: options
                 .config
@@ -924,6 +933,10 @@ impl State<'_> {
                 format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
                 stopped.output.clone().unwrap_or_default(),
             ),
+            StopReason::Process(problem) => {
+                kind = ProblemKind::Process;
+                (crate::share::process_reason(problem, &during), Vec::new())
+            }
             StopReason::Coverage(message) => (
                 format!(
                     "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",

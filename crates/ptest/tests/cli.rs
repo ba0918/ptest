@@ -105,4 +105,7 @@ fn help_says_that_affected_cannot_follow_code_run_in_another_process() {
         .find(|line| line.starts_with("--affected"))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(line.contains("別のプロセス"), "{stdout}");
+    assert!(line.contains("php_args()"), "{stdout}");
+    assert!(line.contains("process_headers()"), "{stdout}");
+    assert!(line.contains("常駐の CLI ワーカー"), "{stdout}");
 }

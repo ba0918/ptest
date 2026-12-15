@@ -16,6 +16,7 @@ mod request;
 pub mod run;
 mod saving;
 pub mod seeds;
+pub mod share;
 pub mod stdout;
 pub mod store;
 pub mod watching;

@@ -10,6 +10,7 @@ use ptest_core::problem::{Problem, ProblemKind};
 use ptest_runner::coverage::{Prepared, Setup, prepare};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
+use ptest_runner::share::Share;
 use ptest_runner::watching::Watching;
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
@@ -154,6 +155,7 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
     let plan = ptest_core::plan_mutate(&root, cpu_count(), &args.paths)?;
     tell_short_tag_files(&plan.coverage.short_tag_files);
+    let share = Share::acquire(&root, &plan.config.containers).map_err(|p| vec![p])?;
     let (prepared, mut chosen) = prepare_selection(
         &root,
         &plan.coverage,
@@ -163,6 +165,8 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
         &args.ids,
     )
     .map_err(|p| vec![p])?;
+    let placed = share.place(&prepared).map_err(|p| vec![p])?;
+    let processes = Arc::new(share.settings(&placed, plan.extension.load.as_deref()));
     if let Some(commit) = &args.since {
         let changes = ptest_core::since::changes(&root, commit).map_err(|p| vec![p])?;
         chosen.retain(|c| in_changed_function(&plan.coverage, *c, &changes));
@@ -192,6 +196,7 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
             }),
             plan: &plan.coverage,
             process: prepared.process,
+            processes,
             chosen: &chosen,
             watch: watching,
             seed: crate::run_seed(args.seed),

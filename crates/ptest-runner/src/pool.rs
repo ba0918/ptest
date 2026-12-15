@@ -26,7 +26,7 @@ use recovery::{EndReason, Ended};
 use crate::failure::{load_failure, simple_failure};
 use crate::paths::Paths;
 use crate::protocol::{
-    CaseResult, Command, Failure, FailureKind, Notice, Place, Reply, TestRequest,
+    CaseResult, Command, Failure, FailureKind, Notice, Place, ProcessProblem, Reply, TestRequest,
 };
 use crate::watching::{Doing, Watching};
 use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
@@ -174,6 +174,8 @@ pub enum StopReason {
     /// `--coverage` の実行で、ワーカーが計装済みのコードを実行できなくなった(計装済みのコードを読めない、
     /// 内容が違う)。
     Coverage(Vec<u8>),
+    /// 計装する実行で、別のプロセスの記録が食い違ったか、返ってこなかった。
+    Process(ProcessProblem),
     /// `run_until` の呼び出し側が、`Flow::Stop` を返した。
     Requested,
 }
@@ -781,6 +783,9 @@ impl Driver<'_> {
                 Ok(Reply::CoverageUnavailable { message }) => {
                     return Err(self.stopped(running, StopReason::Coverage(message)));
                 }
+                Ok(Reply::Process(problem)) => {
+                    return Err(self.stopped(running, StopReason::Process(problem)));
+                }
                 Ok(reply) => {
                     result.failures.push(simple_failure(
                         FailureKind::Crash,
@@ -875,6 +880,7 @@ impl Driver<'_> {
             Reply::CoverageUnavailable { message } => {
                 Err(self.stopped(None, StopReason::Coverage(message)))
             }
+            Reply::Process(problem) => Err(self.stopped(None, StopReason::Process(problem))),
             reply => Err(self.unexpected(None, &reply)),
         }
     }
@@ -973,6 +979,7 @@ impl Driver<'_> {
             isolated: isolated || self.parent.is_some_and(|p| p.collects_every_boundary()),
             coverage: config.worker.coverage.as_ref().map(|c| c.records),
             operators: self.parent.is_some(),
+            processes: Arc::clone(&config.worker.processes),
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = Some(worker.last_output());
@@ -999,6 +1006,10 @@ impl Driver<'_> {
             }
             Ok(Reply::CoverageUnavailable { message }) => Err(failed(
                 self.stopped(None, StopReason::Coverage(message)),
+                &mut worker,
+            )),
+            Ok(Reply::Process(problem)) => Err(failed(
+                self.stopped(None, StopReason::Process(problem)),
                 &mut worker,
             )),
             Ok(Reply::LoadFailed { failure, fatal, .. }) => {
@@ -1205,6 +1216,7 @@ impl Driver<'_> {
                         hits: Vec::new(),
                         operators: None,
                         executed: None,
+                        processes: None,
                         outputs: None,
                         seed: None,
                         counterexample: None,
@@ -1286,6 +1298,11 @@ impl Driver<'_> {
                     self.release();
                     *live = Some(current);
                     return Err(self.stopped(None, StopReason::Coverage(message)));
+                }
+                Ok(Reply::Process(problem)) => {
+                    self.release();
+                    *live = Some(current);
+                    return Err(self.stopped(None, StopReason::Process(problem)));
                 }
                 Ok(Reply::LoadFailed { failures, .. }) if !failures.is_empty() && !reloaded => {
                     // 前のテストのデストラクタが読み込みを止めたのかもしれない。その失敗を前の結果に足し、
@@ -1743,6 +1760,9 @@ impl Driver<'_> {
                         self.stopped(Some(running(progress)), StopReason::Coverage(message))
                     );
                 }
+                Reply::Process(problem) => {
+                    return Err(self.stopped(Some(running(progress)), StopReason::Process(problem)));
+                }
                 reply @ (Reply::Hello { .. }
                 | Reply::Ready
                 | Reply::Loaded
@@ -1930,6 +1950,7 @@ mod tests {
                 ticker: Arc::new(crate::worker::Ticker::start().expect("スレッドを作れる")),
                 spin: false,
                 coverage: None,
+                processes: Default::default(),
             },
             bootstrap: None,
             fail_on_warning: true,

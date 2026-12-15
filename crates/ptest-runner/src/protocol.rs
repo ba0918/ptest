@@ -30,6 +30,8 @@ pub enum Command {
         /// `ptest mutate` の通過記録を取る実行の親か。テストごとの結果に、そのテストが実行した mutant の
         /// 演算子を入れる([`CaseResult::operators`])。
         operators: bool,
+        /// 別のプロセスのための設定。
+        processes: std::sync::Arc<crate::share::ProcessSettings>,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),
@@ -74,6 +76,8 @@ pub struct ChildRequest {
     pub requests: Vec<TestRequest>,
     pub isolated: bool,
     pub record: bool,
+    /// `requests` のそれぞれの上限時間(秒に切り上げ、1 以上)。子は、テストが別のプロセスに渡す値に入れる。
+    pub limits: Vec<u64>,
 }
 
 /// 実行するテスト関数1つ。
@@ -191,6 +195,9 @@ pub enum Reply {
     /// `--coverage` の実行で、計装済みコードを実行できなくなった(計装済みコードを読めない、内容が違う、
     /// 通過記録の置き場が無い)。ワーカーは、この後にテストの結果を返さない。`message` はその説明。
     CoverageUnavailable { message: Vec<u8> },
+    /// 計装する実行で、テスト(か試行)の間かテストの外で、別のプロセスの記録が今回の計装と食い違ったか、
+    /// テストの間に発行した ID の記録が返ってこなかった。ワーカーは、この後に結果を返さない。
+    Process(ProcessProblem),
     /// `ptest mutate` の親が、読み込みの間に通った行の通過記録のキーと、今開いているソケットの数(調べられ
     /// なければ `None`)。
     LoadHits {
@@ -240,6 +247,9 @@ pub struct CaseResult {
     /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
+    /// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したときの、そのこと。渡して
+    /// いなければ `None`。
+    pub processes: Option<Box<SentValues>>,
     /// PBT のテストの結果で、前の返事の後にワーカーが終わりの区切りまで書いたテストの出力の数。最後のものが
     /// この結果の出力になる。PBT のテストでなければ `None`(出力は1つ)。
     pub outputs: Option<usize>,
@@ -450,4 +460,34 @@ pub struct ProtocolError {
 /// 止まらないように)。本体は、待たずに読めるだけ読み、元の返事を待ち続ける。
 pub(crate) fn asks_to_read_stdout(value: &Value) -> bool {
     value.get("type").and_then(Value::as_bytes) == Some(b"read_stdout".as_slice())
+}
+
+/// ワーカーが、終わったテストの別のプロセスの記録を待ち始めたと知らせるメッセージ(`record_wait`)か。返事
+/// ではない。
+pub(crate) fn waits_for_records(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_bytes) == Some(b"record_wait".as_slice())
+}
+
+/// 別のプロセスの記録の問題。食い違いと返ってこないことが両方あれば、食い違いだけを知らせる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessProblem {
+    /// 今回の計装と違う計装で書かれた記録の、`[[containers]]` の名前(同じマシンなら `_local`)。
+    Mismatch(Vec<String>),
+    /// 記録が返ってこなかった値を渡した先(`targets`)。`php_args()` の名前(引数なしなら `_local`)か、
+    /// `process_headers()` なら空文字列。`servers` は `[[containers]]` の全ての名前で、`process_headers()` の
+    /// リクエストを受け得たサーバーとして示す(ヘッダーからは、どのサーバーに送ったか分からない)。
+    Missing {
+        targets: Vec<String>,
+        servers: Vec<String>,
+    },
+    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つの `php -S` の名前。
+    Single(Vec<String>),
+}
+
+/// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したこと。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SentValues {
+    /// テストの間に記録が返った、プロセス1つの `php -S` の `[[containers]]` の名前と、そこで実行した mutant の
+    /// 演算子の番号。
+    pub single: Vec<(String, Vec<u64>)>,
 }

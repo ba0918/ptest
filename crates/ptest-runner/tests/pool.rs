@@ -68,6 +68,7 @@ impl Project {
                 ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
                 spin: false,
                 coverage: None,
+                processes: Default::default(),
             },
             bootstrap: None,
             fail_on_warning: true,

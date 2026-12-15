@@ -29,6 +29,7 @@ fn defaults_apply_without_a_config_file() {
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).unwrap(),
             affected_watch: Vec::new(),
+            containers: Vec::new(),
         }
     );
 }
@@ -264,4 +265,108 @@ fn config_file_that_is_a_dangling_link_is_a_config_error() {
 
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert_eq!(problems[0].kind, ProblemKind::Config);
+}
+
+#[test]
+fn containers_are_read_with_name_share_and_paths() {
+    let dir = project();
+    write_config(
+        &dir,
+        "[[containers]]\nname = \"api\"\nshare = \"/ptest\"\npaths = { \"src\" = \"/app/src\", \"lib/x\" = \"/opt/x\" }\n\n[[containers]]\nname = \"web\"\nshare = \".ptest/share\"\n",
+    );
+
+    let config = load(dir.path(), CPUS).unwrap();
+
+    assert_eq!(
+        config.containers,
+        vec![
+            Container {
+                name: "api".to_owned(),
+                share: PathBuf::from("/ptest"),
+                paths: vec![
+                    (PathBuf::from("lib/x"), PathBuf::from("/opt/x")),
+                    (PathBuf::from("src"), PathBuf::from("/app/src")),
+                ],
+            },
+            Container {
+                name: "web".to_owned(),
+                share: PathBuf::from(".ptest/share"),
+                paths: Vec::new(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn no_containers_by_default() {
+    let dir = project();
+
+    let config = load(dir.path(), CPUS).unwrap();
+
+    assert!(config.containers.is_empty());
+}
+
+#[test]
+fn container_errors_are_config_errors_at_their_lines() {
+    for (text, line, word) in [
+        ("[[containers]]\nshare = \"/ptest\"\n", 1, "name"),
+        ("[[containers]]\nname = \"api\"\n", 1, "share"),
+        (
+            "[[containers]]\nname = \"api\"\nshare = \"/a\"\n[[containers]]\nname = \"api\"\nshare = \"/b\"\n",
+            5,
+            "api",
+        ),
+        ("[[containers]]\nname = \"a/b\"\nshare = \"/a\"\n", 2, "a/b"),
+        (
+            "[[containers]]\nname = \"_local\"\nshare = \"/a\"\n",
+            2,
+            "_local",
+        ),
+        (
+            "[[containers]]\nname = \"api\"\nshare = \"/a\"\nport = 8080\n",
+            4,
+            "port",
+        ),
+        ("[[containers]]\nname = 3\nshare = \"/a\"\n", 2, "name"),
+        (
+            "[[containers]]\nname = \"api\"\nshare = \"/a\"\npaths = { \"src\" = 1 }\n",
+            4,
+            "paths",
+        ),
+        ("containers = \"api\"\n", 1, "containers"),
+        ("[[containers]]\nname = \"api\"\nshare = \"\"\n", 3, "share"),
+        (
+            "[[containers]]\nname = \"api\"\nshare = \"/a\"\npaths = { \"src\" = \"/app/src\", \"lib\" = \"app/lib\" }\n",
+            4,
+            "app/lib",
+        ),
+    ] {
+        let dir = project();
+        write_config(&dir, text);
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        assert!(
+            config_problem_at(line)(&problems[0]),
+            "{text}: {problems:?}"
+        );
+        assert!(problems[0].message.contains(word), "{text}: {problems:?}");
+    }
+}
+
+#[test]
+fn container_names_that_cannot_be_directory_names_are_config_errors() {
+    for name in ["", ".", "..", "a\\u0000b", "x/"] {
+        let dir = project();
+        write_config(
+            &dir,
+            &format!("[[containers]]\nname = \"{name}\"\nshare = \"/a\"\n"),
+        );
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{name:?}: {problems:?}");
+        assert!(config_problem_at(2)(&problems[0]), "{name:?}: {problems:?}");
+    }
 }

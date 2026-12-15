@@ -192,6 +192,7 @@ final class TestFunction
     private function sendCases(Channel $channel, array $labels): void
     {
         // 組を作る間の通過記録は、最初の組を実行する前に取り出す。
+        Worker::processAbort(Processes::outside());
         $channel->send(['type' => 'cases', 'labels' => $labels, 'hits' => Worker::$coverage ? true : '']);
         $this->labels = $labels;
     }
@@ -204,7 +205,9 @@ final class TestFunction
             return true;
         }
         if (isset($cases['failure'])) {
-            // 計装した実行なら、失敗するまでに #[CasesFrom] の関数で通った行も送る
+            // 計装した実行なら、失敗するまでに #[CasesFrom] の関数で通った行も送る。関数が別のプロセスを呼んで
+            // いれば、その記録も、組を返したとき(sendCases())と同じく確かめる
+            Worker::processAbort(Processes::outside());
             $this->sendUnrun($channel, null, $cases['failure'], hrtime(true) - $start, true);
             return true;
         }
@@ -241,6 +244,8 @@ final class TestFunction
             $failure = null;
         }
         if ($failure !== null) {
+            // 呼び直した関数が別のプロセスを呼んでいれば、その記録も、組を実行するとき(sendCases())と同じく確かめる
+            Worker::processAbort(Processes::outside());
             Cleanup::discardValue($cases);
             foreach ($remaining as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
@@ -399,7 +404,7 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
-        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions'] as $key) {
+        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions', 'single', 'issued'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
@@ -523,6 +528,9 @@ final class TestFunction
         $counted = $choices === null;
         if ($counted) {
             $this->beginCounting();
+        } else {
+            // 別のプロセスの記録は、試行ごとに集めて確かめる(fuzz の新しい行の判定は試行ごと)
+            Processes::begin();
         }
         Output::begin();
         $start = hrtime(true);
@@ -588,6 +596,8 @@ final class TestFunction
         ];
         if ($counted) {
             $this->endCounting($outcome);
+        } else {
+            Worker::processEnd(Processes::end(), $outcome);
         }
         return $outcome;
     }
@@ -598,6 +608,8 @@ final class TestFunction
      */
     private function beginCounting(): void
     {
+        Processes::count();
+        Processes::begin();
         if (Worker::$coverage) {
             Hits::clear();
             if (self::$epoch === 0) {
@@ -620,6 +632,18 @@ final class TestFunction
      */
     private function endCounting(array &$outcome): void
     {
+        // 別のプロセスの記録は、このプロセスの記録と演算子の記録を読む前に足す
+        Worker::processEnd(Processes::end(), $outcome);
+        if (self::$operators) {
+            $single = Processes::single();
+            if ($single !== []) {
+                $outcome['single'] = $single;
+            }
+            // ID を発行したテストは、mutant の子で、記録を待つ時間を上限時間に足す
+            if (Processes::issued()) {
+                $outcome['issued'] = true;
+            }
+        }
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;

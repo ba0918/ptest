@@ -1,6 +1,6 @@
 ---
 name: ptest-install
-description: PHP のテストランナー ptest を、利用者のプロジェクトで使える状態にする。ptest のリポジトリから本体を静的リンクのバイナリとしてビルドして置き、ptest の拡張を利用者の php(手元の php か Docker のイメージの php)でビルドしてプロジェクトの .ptest/ext/ptest.so に置き、ptest.toml の extension にそのパスを書き、最後に ptest run --coverage が動くことを確かめる。Linux だけに対応する。「ptest を入れて」「ptest をこのプロジェクトで使えるようにして」「ptest を Docker のイメージに入れて」と頼まれたときに使う。プロジェクトのテストを書くことは含めない。
+description: PHP のテストランナー ptest を、利用者のプロジェクトで使える状態にする。ptest のリポジトリから本体を静的リンクのバイナリとしてビルドして置き、ptest の拡張を利用者の php(手元の php か Docker のイメージの php)でビルドしてプロジェクトの .ptest/ext/ptest.so に置き、ptest.toml の extension にそのパスを書き、最後に ptest run --coverage が動くことを確かめる。テストがコンテナの中の php や常駐の php -S のサーバーにつなぐプロジェクトでは、そのイメージの php で拡張をビルドして .ptest/share/ptest.so に置き、ptest.toml の [[containers]] とサーバーの起動の仕方を利用者に示してから変える。Linux だけに対応する。「ptest を入れて」「ptest をこのプロジェクトで使えるようにして」「ptest を Docker のイメージに入れて」と頼まれたときに使う。プロジェクトのテストを書くことは含めない。
 ---
 
 # ptest を入れる
@@ -15,8 +15,14 @@ description: PHP のテストランナー ptest を、利用者のプロジェ�
 - php の拡張のディレクトリ(`php -r 'echo ini_get("extension_dir");'`)と、php の設定ファイル(`php --ini` に出る
   ファイル)には書き込まない。`make install`、`docker-php-ext-enable`、`php.ini` への `extension=` の追記もしない。
   拡張はプロジェクトの中に置き、`ptest.toml` の `extension` で読み込ませる。
-- 利用者のプロジェクトのファイルで変えてよいのは、`ptest.toml`(`extension` の行)と、Docker の場合の利用者の
-  Dockerfile(本体を入れる行)だけである。どちらも、変える前に変える内容を利用者に見せる。
+- 利用者のプロジェクトのファイルで変えてよいのは、次のものだけである。どれも、変える前に変える内容(足す行と
+  書き換える行)を利用者に見せ、利用者が同意してから変える。
+  - `ptest.toml` の `extension` の行と、手順 3 の `[[containers]]`
+  - Docker の場合の利用者の Dockerfile(本体を入れる行)
+  - 手順 3 のサーバーの起動の変更(compose ファイルなどの、`.ptest/share` の
+    マウント、`-d extension=… -d ptest.share=…`、`PHP_CLI_SERVER_WORKERS`、コンテナのユーザー)
+- イメージの php の設定に ptest の拡張を読み込ませない(`docker-php-ext-enable` も使わない)。コンテナの中の php
+  には、サーバーの起動の行と `\Ptest\php_args()` が `-d extension=` で読み込ませる。
 - ネットワークに出る操作(`rustup target add`、crate の取得、`docker pull`、イメージのビルドの中の `apt-get`
   など)は、実行する前に利用者に確認する。
 - プロジェクトのテストは書かない。
@@ -185,6 +191,128 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app "<イメ�
 
 テストが実行され、終わりにカバレッジの集計が出れば完了である。
 
+## 3. コンテナの中の php と常駐のサーバーにつなぐ
+
+テストが、コンテナの中の php を起動する(`docker compose exec api php ...`)か、常駐の `php -S` のサーバー
+(コンテナの中か同じマシン)にリクエストを送るプロジェクトで行う。テストが同じマシンの子プロセスの php を
+起動するだけなら、この手順は要らない(手順 2 の `extension` で足りる)。
+
+対象は `php -S` だけである。php-fpm や Apache の mod_php などで動くサーバーは、記録が返らないので対象外である。
+利用者のサーバーがそれらで動いているときは、そのことを伝え、テスト用に `php -S` で起動するかを利用者が決める。
+
+### 利用者に聞くこと
+
+| 値 | 内容 |
+|---|---|
+| 名前 | コンテナかサーバーごとの名前(`api` など)。`ptest.toml` の `[[containers]]` の `name` と、`\Ptest\php_args('api')` に渡す名前になる。`_local` は使えない |
+| イメージ | そのコンテナの php のイメージ(compose ファイルの `image`、または `build` でできるイメージ) |
+| 起動の仕方 | サーバーを起動している所(compose ファイルの `command`、起動のスクリプトなど) |
+| マウント先 | プロジェクトの `.ptest/share` を、コンテナの中のどこに見せるか(既定値 `/ptest`) |
+| パスの対応 | コンテナの中のソースのパスがホストと違うとき、ホストのディレクトリ(プロジェクトのルートからの相対パス)とコンテナの中のパス(`src` を `/app/src` に、など) |
+| コンテナのユーザー | コンテナの中の php が動く uid と gid(`docker compose exec api id` で分かる) |
+
+### 拡張をそのイメージの php でビルドする
+
+同じマシンの `php -S` だけなら、この手順は要らない。手順 2a の `.ptest/ext/ptest.so` を使う。
+
+コンテナの中の php 用の拡張は、そのイメージの php でビルドし、`$PROJECT/.ptest/share/ptest.so` に置く。手元の php 用の
+`.ptest/ext/ptest.so` とは別のファイルである。`ptest` は `.ptest/share/` の下の、`[[containers]]` の名前の
+ディレクトリと `_local/` の中身だけを消すので、`ptest.so` は残る。
+
+1. イメージに C のコンパイラと `php-config` があるかを確かめる。
+
+   ```sh
+   docker run --rm --entrypoint sh "<イメージ>" -c 'command -v cc && command -v php-config && php -r "echo PHP_VERSION, PHP_EOL;"'
+   ```
+
+2. 両方あれば、そのイメージの中で、ネットワークに出ずにビルドする。ファイルの持ち主が root にならないように、
+   手元のユーザーで実行する。
+
+   ```sh
+   build="$(mktemp -d)"
+   docker run --rm --network none --user "$(id -u):$(id -g)"      -v "$PTEST_REPO/ext":/ptest-ext:ro -v "$build":/out --entrypoint sh "<イメージ>" -c '
+       cc -shared -fPIC -O2 -DCOMPILE_DL_PTEST=1 -DZEND_COMPILE_DL_EXT=1          $(php-config --includes) -o /out/ptest.so /ptest-ext/ptest.c &&
+       php -d extension=/out/ptest.so -r "exit(extension_loaded(\"ptest\") ? 0 : 1);"' &&
+     mkdir -p "$PROJECT/.ptest/share" &&
+     cp "$build/ptest.so" "$PROJECT/.ptest/share/ptest.so"
+   ```
+
+   `cc` が無いイメージでは、`phpize` があってもビルドできない(`phpize` の後の `configure` と `make` も
+   C のコンパイラを使う)。手順 3 に進む。
+3. コンパイラが無ければ、手順 2b と同じ `build-ext.Dockerfile` を使い、書き出し先だけを変える。イメージの
+   ビルドの中で `apt-get` で gcc を取ってくるので、ネットワークに出る。実行する前に利用者に確認する。
+
+   ```sh
+   docker build -f "<このスキルのディレクトリ>/build-ext.Dockerfile"      --build-arg PHP_IMAGE="<イメージ>"      --output type=local,dest="$PROJECT/.ptest/share"      "$PTEST_REPO/ext"
+   ```
+
+ビルドか読み込みの確認が失敗したら、`ptest.so` を置かずに、出たエラーを利用者に伝えて止める。ptest を
+ビルドし直したとき(`$PTEST_REPO` を更新したとき)は、この拡張もビルドし直す。古いままだと、
+`ptest run --coverage` が `エラー[process]` で止まる。拡張のバージョンが本体と違えば「今回の計装と
+違います」と出る。記録を書き出す仕組みを持たないほど古い拡張では、「記録が返ってきませんでした」と出る。
+
+### `[[containers]]` を書く
+
+利用者に、`ptest.toml` に足す内容を見せてから足す。
+
+```toml
+[[containers]]
+name = "api"
+share = "/ptest"                    # .ptest/share がコンテナの中で見えるパス(絶対パス)
+paths = { "src" = "/app/src" }      # コンテナの中のパスがホストと違うときだけ書く
+```
+
+- 同じマシンで動かす `php -S` は、`share = ".ptest/share"`(プロジェクトのルートからの相対パス)と書き、
+  `paths` は書かない。そのサーバーは、プロジェクトのルートで
+  `php -d extension="$PWD/.ptest/ext/ptest.so" -d ptest.share="$PWD/.ptest/share/<名前>" -S 127.0.0.1:8080 public/index.php`
+  のように、絶対パスを渡して起動する。
+- `paths` は、計装の対象(`sources`)のうち、コンテナの中で動くディレクトリを全て書く。対応に当たらない
+  ファイルは、そのコンテナでは差し替えられず、通った行が入らない。
+
+### サーバーの起動の仕方を変える
+
+サーバーの php に、拡張と、その名前の記録の置き場所を付けて起動する。利用者に、変える前の行と変えた後の行を
+見せてから変える。compose ファイルの例:
+
+```yaml
+api:
+  command: php -d extension=/ptest/ptest.so -d ptest.share=/ptest/api -S 0.0.0.0:8080 public/index.php
+  volumes: [ "./.ptest/share:/ptest" ]
+  environment:
+    PHP_CLI_SERVER_WORKERS: "4"
+```
+
+- `-d extension=` には `<share>/ptest.so`、`-d ptest.share=` には `<share>/<名前>` を渡す。
+- `.ptest/share` を、`[[containers]]` の `share` のパスにマウントする。`docker compose exec` で1回だけ php を
+  起動するコンテナにも、同じマウントが要る(拡張は `php_args('<名前>')` が付ける)。
+- `ptest mutate` を使うなら、`PHP_CLI_SERVER_WORKERS` を 2 以上にする。1つだと、mutate の対象の
+  mutant のある演算子をそのサーバーが実行したとき(テストのリクエストが、そのコードを通ったとき)に、
+  `ptest mutate` は mutant を実行せずに止まる。
+- サーバーは一度起動し直せば、その後は `ptest run --coverage` と `ptest mutate` を交互に実行しても、
+  ソースを変えても、起動し直さなくてよい。
+
+### コンテナのユーザーが書き込めるようにする
+
+記録は、コンテナの中の php が `.ptest/share/<名前>/` に書き出す。そのディレクトリは、計装する実行の始めに
+手元の ptest が手元のユーザーで作り、実行をまたいで残る。コンテナの中の php が別のユーザーで動くと
+書き込めず、`エラー[process]`(記録が返ってきませんでした)になる。次のどれにするかを利用者と決める。
+
+- コンテナの php を手元のユーザーで動かす(compose の `user: "${UID}:${GID}"` など)。サーバーの起動の
+  変更に含めて、利用者に見せる。
+- 一度 `ptest run --coverage` を実行してディレクトリを作ってから、そのディレクトリにコンテナのユーザーが
+  書き込めるように、グループか権限を利用者が設定する。
+
+### 確かめる
+
+サーバーを起動し直してから、テストのリクエストに `\Ptest\process_headers()` を付けたテスト(またはコンテナの
+中の php に `\Ptest\php_args('<名前>')` を付けたテスト)を、`ptest run --coverage` で実行する。テストの
+書き方は ptest スキルの `references/processes.md` にある。
+
+- テストが成功し、サーバーで動くファイルの行が集計に入れば完了である。
+- `エラー[process]` で止まったら、そのメッセージのとおりに直す。記録が返ってこないときは、サーバーの
+  起動の行、マウント、書き込みの権限と、`.ptest/share/ptest.so` が今の `$PTEST_REPO` でビルドしたものかを
+  見直す(古い拡張は記録を書き出さない)。食い違うときは拡張のビルドを見直す。
+
 ## うまくいかないとき
 
 `ptest run --coverage` が、テストを実行せずに終了コード 2 で終わったら、出たエラーを読む。
@@ -199,6 +327,8 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app "<イメ�
 
 最後に、利用者に次のことを伝える。
 
-- 置いたもの: 本体のパス、拡張のパス、`ptest.toml` と Dockerfile に足した行
-- ptest をビルドし直したとき(`$PTEST_REPO` を更新したとき)は、本体と拡張の両方をこの手順で置き直すこと
+- 置いたもの: 本体のパス、拡張のパス(手順 3 を行ったなら `.ptest/share/ptest.so` も)、`ptest.toml` と
+  Dockerfile に足した行、変えたサーバーの起動の行
+- ptest をビルドし直したとき(`$PTEST_REPO` を更新したとき)は、本体と拡張(`.ptest/share/ptest.so` を含む)を
+  この手順で置き直し、サーバーを起動し直すこと
 - `.ptest/` をバージョン管理から外すのは利用者が決めること

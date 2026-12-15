@@ -9,6 +9,7 @@ ptest を入れる手順は、エージェント(LLM)が読む**スキル**と�
 - 利用者は、ローカルの php に入れるか、Docker のイメージに入れるかを選んで、エージェントに頼む。
 - スキルは、ptest のリポジトリから本体を静的リンクのバイナリとしてビルドし、ローカルならパスの通った場所に、Docker なら利用者の Dockerfile でイメージに入れる。
 - スキルは、[ptest の拡張](extension.md)を利用者の php(Docker ならそのイメージの php)でビルドし、プロジェクトの中に置いて、[設定](config.md#設定の項目)の `extension` にそのパスを書く。
+- テストがコンテナの中の php や常駐のサーバーにつなぐプロジェクトでは([別のプロセスのカバレッジ](processes.md))、スキルは、拡張をそのコンテナのイメージの php でもビルドして `.ptest/share/ptest.so` に置き、`ptest.toml` に [`[[containers]]`](config.md#containers) を書く。サーバーの起動の仕方(`.ptest/share` のマウントと、`-d extension=… -d ptest.share=…`)と `[[containers]]` は、変える前に変える内容を利用者に示す。コンテナの中の php を動かす利用者が `.ptest/share/<名前>/` に書き込めるようにする手当て(ユーザーの ID やディレクトリの権限)も、スキルが利用者と決める。イメージの php の設定で ptest の拡張を読み込ませない(本体が `-d extension=` で読み込ませるため)。
 - スキルは、最後に `ptest run --coverage` が動くことを確かめる。
 - 本体は、拡張をビルドせず、インストールもしない([拡張の入れ方](extension.md#入れ方))。ビルドと配置は、スキルを読んだエージェントが行う。
 - スキルが対応する環境は Linux(手元と Docker)だけである。

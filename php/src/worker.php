@@ -21,6 +21,9 @@ final class Worker
     /** ワーカーのプロセス ID。テストが fork した子では、shutdown 関数で何もしない。 */
     private static int $pid = 0;
 
+    /** `ptest mutate` の親から fork した子か。 */
+    private static bool $forked = false;
+
     /** `--coverage` の実行か。そうなら、テストごとに通過記録を本体に送る。 */
     public static bool $coverage = false;
 
@@ -106,6 +109,7 @@ final class Worker
                 case 'init':
                     Errors::$failOnWarning = (bool) $message['fail_on_warning'];
                     TestFunction::$failFast = (bool) $message['fail_fast'];
+                    Processes::configure($message['processes']);
                     if ($message['isolated']) {
                         Cycles::neverSkip();
                     }
@@ -147,10 +151,12 @@ final class Worker
                 case 'load_hits':
                     // 準備ファイルとテストファイルの読み込みの間に通った行と、読み込みの前後の開いたソケットの
                     // 数(`ptest mutate` の親)
+                    self::processAbort(Processes::outside());
                     self::$channel->send(['type' => 'load_hits', 'sockets' => self::sockets(), 'hits' => true]);
                     break;
                 case 'outside_hits':
                     // 準備ファイルかテストファイルの読み込みの間に通った行(計装した `ptest run`)
+                    self::processAbort(Processes::outside());
                     self::$channel->send(['type' => 'load_hits', 'sockets' => null, 'hits' => true]);
                     break;
                 case 'sockets':
@@ -265,10 +271,13 @@ final class Worker
             exit_now(70);
         });
         self::$pid = getmypid();
+        self::$forked = true;
         self::$channel = Channel::open(self::$address, (string) $message['token'], self::$spin);
         $own = self::$channel;
         Output::rebind(self::$channel);
         Coverage::mutant((int) $message['mutant']);
+        // テストが別のプロセスに渡す値に、有効な mutant を入れる
+        Processes::$mutant = (int) $message['mutant'];
         // 通過記録を取る実行の子(`record`)の失敗は表示するが、mutant を有効にした子の失敗は表示しない
         Runtime::$details = (bool) $message['record'];
         // 通過記録を取る実行の親の子は、結果に演算子を入れる設定を受け継ぐので、決め直す(拡張は記録を続けるが、
@@ -291,6 +300,7 @@ final class Worker
                 $labels = $request['cases']['labels'] ?? $labels;
                 $request['cases']['labels'] = $labels;
             }
+            Processes::$limit = (int) ($request['limit'] ?? 0);
             $test = new TestFunction($request);
             // 本体が終わりを指示したら(他の親の子で mutant の判定が決まった)、次のテストを始めない
             if (!$test->run(self::$channel) || !$test->passed() || self::$channel->hasMessage()) {
@@ -303,6 +313,55 @@ final class Worker
         }
         self::$channel->send(['type' => 'done']);
         exit_now(0);
+    }
+
+    /**
+     * 別のプロセスの記録が食い違ったか返ってこなかったことを本体に知らせ、何も実行せずに終了の指示を待つ。
+     * `$problem` が null なら何もしない。
+     *
+     * @param array<string, mixed>|null $problem
+     */
+    public static function processAbort(?array $problem): void
+    {
+        if ($problem === null) {
+            return;
+        }
+        self::$channel->send($problem);
+        if (self::$forked) {
+            // 子は終了の指示を受けない。本体は、子の返事から、止めるか決める
+            exit_now(70);
+        }
+        while (self::$channel->receive()['type'] !== 'quit') {
+        }
+        exit(0);
+    }
+
+    /**
+     * テスト(か試行)の終わりに見つけた、別のプロセスの記録の問題 `$problem` を扱う。mutant を有効にした子で
+     * 記録が返ってこなかったなら、mutant がプロセスを止めたのかもしれないので、本体に知らせたうえで、
+     * そのテストを異常終了の失敗にして続ける(本体が mutant なしで確かめる)。それ以外は `processAbort()`。
+     *
+     * @param array<string, mixed>|null $problem
+     * @param array<string, mixed> $outcome
+     */
+    public static function processEnd(?array $problem, array &$outcome): void
+    {
+        if ($problem !== null && self::$forked && $problem['problem'] === 'missing' && Processes::$mutant > 0) {
+            self::$channel->send($problem);
+            // 本体は、先に送った知らせから、このテストを異常終了の失敗にする(`crash` は本体だけが作る種別)
+            $outcome['failures'][] = [
+                'kind' => 'harness',
+                'message' => '別のプロセスから、記録が返ってきませんでした(mutant がそのプロセスを止めたかもしれません)',
+            ];
+            return;
+        }
+        self::processAbort($problem);
+    }
+
+    /** 終わったテストの、別のプロセスの記録を待ち始めることを本体に知らせる(`record_wait`)。 */
+    public static function recordWait(): void
+    {
+        self::$channel->send(['type' => 'record_wait']);
     }
 
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */

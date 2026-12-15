@@ -53,17 +53,19 @@ pub struct ExtensionUse {
 ///
 /// php は値を ini として読むので、パスを引用符で囲む(囲まないと `"` と `${...}` が読み替えられる)。一重引用符の
 /// 中では何も読み替えられないが、一重引用符そのものは書けないので、それを含むパスだけ二重引用符で囲む。
-/// php は `/` を含まない値を拡張のディレクトリの中の名前として探すので、相対パスには `./` を付ける。相対パスは、
-/// php を起動するカレントディレクトリ(プロジェクトのルート)から探される。
-fn load_value(file: Option<&Path>) -> OsString {
+/// 相対パスは、プロジェクトのルート `root` からのパスにする。同じ値を `php_args()` が返し、テストはカレント
+/// ディレクトリの違うプロセスにも付けるためである。`root` も相対なら、php は `/` を含まない値を拡張の
+/// ディレクトリの中の名前として探すので、`./` を付ける(php を起動するカレントディレクトリから探される)。
+fn load_value(root: &Path, file: Option<&Path>) -> OsString {
     let Some(file) = file else {
         return OsString::from("ptest");
     };
+    let file = root.join(file);
     let mut path = OsString::new();
     if file.is_relative() {
         path.push("./");
     }
-    path.push(file);
+    path.push(&file);
     let quote = if path.as_encoded_bytes().contains(&b'\'') {
         "\""
     } else {
@@ -149,7 +151,7 @@ pub(crate) fn check_with(
     };
     // 読み込まれていなければ、拡張のディレクトリか設定の extension のファイルを、読み込みの指定を足して確かめる。
     // 読み込まれていれば足さない(同じ拡張を2回読み込ませると、php が warning を出す)
-    let value = load_value(file);
+    let value = load_value(root, file);
     let loading = if first.loaded {
         None
     } else {

@@ -1,7 +1,7 @@
 //! ワーカーの返事の型と必須項目を検査し、本体で扱う型に変換する。
 use super::{
     CaseResult, Counterexample, Difference, Differences, Drawn, Failure, FailureKind, Frame,
-    Notice, NoticeKind, Place, ProtocolError, Reply, parse_seed,
+    Notice, NoticeKind, Place, ProcessProblem, ProtocolError, Reply, SentValues, parse_seed,
 };
 use crate::wire::{self, Value};
 
@@ -221,6 +221,16 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
         hits: hits(value)?,
         operators: value.get("operators").map(operators).transpose()?,
         executed: optional_counter(value, "executed")?,
+        processes: match value.get("issued") {
+            None => None,
+            Some(issued) if issued.as_bool() == Some(true) => Some(Box::new(SentValues {
+                single: match value.get("single") {
+                    None => Vec::new(),
+                    Some(single) => single_servers(single)?,
+                },
+            })),
+            Some(_) => return Err(invalid("issued")),
+        },
         outputs: match value.get("outputs") {
             None => None,
             Some(count) => Some(count_of(count).ok_or_else(|| invalid("outputs"))?),
@@ -246,6 +256,23 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             Some(late) => late_sides(late)?,
         },
     })
+}
+
+/// プロセス1つのサーバーの名前から、そこで実行した mutant の演算子の番号の並びへの配列。
+fn single_servers(value: &Value) -> Result<Vec<(String, Vec<u64>)>, ProtocolError> {
+    let Value::Array(entries) = value else {
+        return Err(invalid("single"));
+    };
+    entries
+        .iter()
+        .map(|(key, numbers)| {
+            let name = match key {
+                wire::Key::Str(name) => String::from_utf8_lossy(name).into_owned(),
+                wire::Key::Int(name) => name.to_string(),
+            };
+            Ok((name, operators(numbers)?))
+        })
+        .collect()
 }
 
 /// 後で決まった分岐の側の並び(1つ [`wire::LATE_SIZE`] バイト: テストの番号とキー、リトルエンディアン)。
@@ -407,6 +434,23 @@ impl Reply {
             b"coverage_unavailable" => Ok(Reply::CoverageUnavailable {
                 message: bytes(value, "message")?,
             }),
+            b"process_problem" => {
+                let names = texts(value, "names")?
+                    .into_iter()
+                    .map(|name| String::from_utf8_lossy(&name).into_owned())
+                    .collect();
+                match bytes(value, "problem")?.as_slice() {
+                    b"mismatch" => Ok(Reply::Process(ProcessProblem::Mismatch(names))),
+                    b"missing" => Ok(Reply::Process(ProcessProblem::Missing {
+                        targets: names,
+                        servers: texts(value, "servers")?
+                            .into_iter()
+                            .map(|name| String::from_utf8_lossy(&name).into_owned())
+                            .collect(),
+                    })),
+                    _ => Err(invalid("problem")),
+                }
+            }
             b"notice" => {
                 let kind = match bytes(value, "kind")?.as_slice() {
                     b"deprecation" => NoticeKind::Deprecation,

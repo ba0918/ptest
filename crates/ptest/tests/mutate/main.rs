@@ -10,6 +10,7 @@ mod isolated;
 mod line_hits;
 mod operators;
 mod pbt;
+mod processes;
 mod repeated;
 mod report;
 mod restart;
@@ -19,6 +20,10 @@ mod timeouts;
 
 #[path = "../support/execution.rs"]
 mod execution;
+#[path = "../support/records.rs"]
+mod records;
+#[path = "../support/server.rs"]
+mod server;
 #[path = "../support/mod.rs"]
 mod support;
 use execution::{HEADER, fixture};

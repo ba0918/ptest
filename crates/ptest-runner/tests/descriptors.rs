@@ -64,6 +64,7 @@ fn starting_and_stopping_workers_200_times_does_not_increase_the_descriptors_or_
         ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
         spin: false,
         coverage: None,
+        processes: Default::default(),
     };
     // 最初の起動で一度だけ開くものを数えに入れない
     start_and_quit(&config);

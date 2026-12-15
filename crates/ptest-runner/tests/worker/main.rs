@@ -70,6 +70,7 @@ impl Project {
                 fail_fast: false,
                 isolated: false,
                 coverage: None,
+                processes: Default::default(),
                 operators: false,
             })
             .expect("指示を送れる");
@@ -105,6 +106,7 @@ impl Project {
             ticker: Arc::new(Ticker::start().expect("スレッドを作れる")),
             spin: self.spin,
             coverage: None,
+            processes: Default::default(),
         }
     }
 

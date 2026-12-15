@@ -36,6 +36,22 @@ pub struct Config {
     pub pbt_runs: NonZeroU64,
     /// `--affected` で、変わったら全件を実行するファイルとディレクトリ(書かれたまま。ワイルドカードを含みうる)。
     pub affected_watch: Vec<String>,
+    /// テストがつなぐ別のプロセスのうち、コンテナの中の php と常駐のサーバー(`[[containers]]`)。
+    pub containers: Vec<Container>,
+}
+
+/// 同じマシンの子プロセスの書き出しに使う、`.ptest/share/` の下の予約した名前。
+pub const LOCAL_SHARE: &str = "_local";
+
+/// `[[containers]]` の1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Container {
+    /// `\Ptest\php_args()` に渡す名前と、`.ptest/share/` の下のディレクトリの名前。
+    pub name: String,
+    /// プロジェクトの `.ptest/share/` が、そのプロセスから見えるパス(書かれたまま。相対パスはプロジェクトのルートから)。
+    pub share: PathBuf,
+    /// ホストのパス(プロジェクトのルートからの相対パス)から、そのプロセスの中のパスへの対応。
+    pub paths: Vec<(PathBuf, PathBuf)>,
 }
 
 /// 返事を待つとき、眠る前に短い間だけスピン待ちするか(`spin`)。眠ったプロセスを起こすには時間が
@@ -83,10 +99,11 @@ enum Key {
     Spin,
     PbtRuns,
     AffectedWatch,
+    Containers,
 }
 
 impl Key {
-    const ALL: [Key; 11] = [
+    const ALL: [Key; 12] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -98,6 +115,7 @@ impl Key {
         Key::Spin,
         Key::PbtRuns,
         Key::AffectedWatch,
+        Key::Containers,
     ];
 
     fn name(self) -> &'static str {
@@ -113,6 +131,7 @@ impl Key {
             Key::Spin => "spin",
             Key::PbtRuns => "pbt_runs",
             Key::AffectedWatch => "affected_watch",
+            Key::Containers => "containers",
         }
     }
 
@@ -135,6 +154,7 @@ impl Config {
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).expect("100 は 0 でない"),
             affected_watch: Vec::new(),
+            containers: Vec::new(),
         }
     }
 }
@@ -322,6 +342,13 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
         written
             .lines
             .push((known, config_location(text, key.span().start)));
+        if known == Key::Containers {
+            match read_containers(value, text) {
+                Ok(containers) => config.containers = containers,
+                Err(found) => problems.extend(found),
+            }
+            continue;
+        }
         if let Err(expected) = apply_value(&mut config, known, value.get_ref()) {
             let message = format!("{CONFIG_FILE} の {name} は、{expected}で書いてください。");
             problems.push(Problem::new(
@@ -368,6 +395,8 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
         }
+        // 誤りごとに場所が違うので、`read_containers` が読む
+        Key::Containers => {}
         Key::Spin => {
             config.spin = string(value)
                 .and_then(Spin::from_name)
@@ -375,6 +404,144 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// `[[containers]]` を読む。誤りは全て、その項目の行の場所で返す。
+fn read_containers(
+    value: &toml::Spanned<DeValue<'_>>,
+    text: &str,
+) -> Result<Vec<Container>, Vec<Problem>> {
+    let problem = |offset: usize, message: String| {
+        Problem::new(
+            ProblemKind::Config,
+            message,
+            vec![config_location(text, offset)],
+        )
+    };
+    let DeValue::Array(items) = value.get_ref() else {
+        let message =
+            format!("{CONFIG_FILE} の containers は、[[containers]] の表の配列で書いてください。");
+        return Err(vec![problem(value.span().start, message)]);
+    };
+    let mut containers: Vec<Container> = Vec::new();
+    let mut problems = Vec::new();
+    for item in items {
+        let DeValue::Table(table) = item.get_ref() else {
+            let message = format!(
+                "{CONFIG_FILE} の containers は、[[containers]] の表の配列で書いてください。"
+            );
+            problems.push(problem(item.span().start, message));
+            continue;
+        };
+        let mut name = None;
+        let mut share = None;
+        // 型の誤りを知らせた項目を、無いとは知らせ直さない
+        let mut written = Vec::new();
+        let mut paths = Vec::new();
+        for (key, entry) in table {
+            let offset = key.span().start;
+            written.push(key.get_ref().to_string());
+            match (key.get_ref().as_ref(), entry.get_ref()) {
+                ("name", DeValue::String(text)) => name = Some((text.to_string(), offset)),
+                ("share", DeValue::String(text)) if text.is_empty() => problems.push(problem(
+                    offset,
+                    format!("{CONFIG_FILE} の [[containers]] の share が空です。そのプロセスから見える .ptest/share のパスを書いてください。"),
+                )),
+                ("share", DeValue::String(text)) => share = Some(PathBuf::from(text.as_ref())),
+                ("paths", DeValue::Table(mapping)) => {
+                    let read: Option<Vec<(PathBuf, PathBuf)>> = mapping
+                        .iter()
+                        .map(|(host, inside)| {
+                            string(inside.get_ref()).map(|inside| {
+                                (PathBuf::from(host.get_ref().as_ref()), PathBuf::from(inside))
+                            })
+                        })
+                        .collect();
+                    match read {
+                        Some(read) => {
+                            // 拡張は、絶対パスでない対応の入った対応表を読まない(記録が返ってこなくなる)
+                            for (host, inside) in &read {
+                                if !inside.is_absolute() {
+                                    problems.push(problem(
+                                        offset,
+                                        format!("{CONFIG_FILE} の [[containers]] の paths の {} の先 {} が、絶対パスではありません。そのプロセスの中のパスを、絶対パスで書いてください。", host.display(), inside.display()),
+                                    ));
+                                }
+                            }
+                            paths = read;
+                        }
+                        None => problems.push(problem(
+                            offset,
+                            format!("{CONFIG_FILE} の [[containers]] の paths は、ホストのパスからそのプロセスの中のパス(文字列)への表で書いてください。"),
+                        )),
+                    }
+                }
+                (field @ ("name" | "share"), _) => problems.push(problem(
+                    offset,
+                    format!("{CONFIG_FILE} の [[containers]] の {field} は、文字列で書いてください。"),
+                )),
+                ("paths", _) => problems.push(problem(
+                    offset,
+                    format!("{CONFIG_FILE} の [[containers]] の paths は、ホストのパスからそのプロセスの中のパス(文字列)への表で書いてください。"),
+                )),
+                (other, _) => problems.push(problem(
+                    offset,
+                    format!("{CONFIG_FILE} の [[containers]] に知らない項目 {other} があります。項目名を直すか、削除してください。使える項目は name、share、paths です。"),
+                )),
+            }
+        }
+        let start = item.span().start;
+        let Some((name, name_offset)) = name else {
+            if !written.iter().any(|field| field == "name") {
+                problems.push(problem(
+                    start,
+                    format!("{CONFIG_FILE} の [[containers]] に name がありません。name を書いてください。"),
+                ));
+            }
+            continue;
+        };
+        let Some(share) = share else {
+            if !written.iter().any(|field| field == "share") {
+                problems.push(problem(
+                    start,
+                    format!("{CONFIG_FILE} の [[containers]] の {name} に share がありません。そのプロセスから見える .ptest/share のパスを書いてください。"),
+                ));
+            }
+            continue;
+        };
+        if name == LOCAL_SHARE {
+            problems.push(problem(
+                name_offset,
+                format!("{CONFIG_FILE} の [[containers]] の name に {LOCAL_SHARE} は使えません(同じマシンの子プロセスのための名前です)。別の名前にしてください。"),
+            ));
+            continue;
+        }
+        if !usable_directory_name(&name) {
+            problems.push(problem(
+                name_offset,
+                format!("{CONFIG_FILE} の [[containers]] の name {name:?} は、ディレクトリの名前に使えません。/ と NUL を含まない、. と .. でない名前にしてください。"),
+            ));
+            continue;
+        }
+        if containers.iter().any(|known| known.name == name) {
+            problems.push(problem(
+                name_offset,
+                format!("{CONFIG_FILE} の [[containers]] の name {name} が重なっています。名前を1つずつ別にしてください。"),
+            ));
+            continue;
+        }
+        containers.push(Container { name, share, paths });
+    }
+    if problems.is_empty() {
+        Ok(containers)
+    } else {
+        Err(problems)
+    }
+}
+
+/// `.ptest/share/` の下のディレクトリの名前として使えるか。
+fn usable_directory_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }
 
 fn string<'a>(value: &'a DeValue<'_>) -> Option<&'a str> {

@@ -8,6 +8,54 @@ fn path_value(path: &Path) -> Value {
     Value::str(path.as_os_str().as_encoded_bytes())
 }
 
+fn processes_value(settings: &crate::share::ProcessSettings) -> Value {
+    let mut entries = vec![(
+        "names",
+        Value::list(settings.names.iter().map(Value::str).collect()),
+    )];
+    if let Some(instrumented) = &settings.instrumented {
+        entries.extend([
+            ("run", Value::str(&instrumented.run)),
+            ("host", path_value(&instrumented.host)),
+            (
+                "shares",
+                Value::map(
+                    instrumented
+                        .shares
+                        .iter()
+                        .map(|(name, path)| (name.as_str(), path_value(path)))
+                        .collect(),
+                ),
+            ),
+            (
+                "extension",
+                instrumented
+                    .extension
+                    .as_ref()
+                    .map_or(Value::Null, |e| Value::str(e.as_encoded_bytes())),
+            ),
+            (
+                "identifiers",
+                Value::map(
+                    instrumented
+                        .identifiers
+                        .iter()
+                        .map(|(name, identifier)| (name.as_str(), Value::str(identifier)))
+                        .collect(),
+                ),
+            ),
+            ("version", Value::str(&instrumented.version)),
+            (
+                "wait_ms",
+                Value::Int(
+                    i64::try_from(crate::share::RECORD_WAIT.as_millis()).unwrap_or(i64::MAX),
+                ),
+            ),
+        ]);
+    }
+    Value::map(entries)
+}
+
 impl Command {
     pub fn to_value(&self) -> Value {
         match self {
@@ -18,6 +66,7 @@ impl Command {
                 isolated,
                 coverage,
                 operators,
+                processes,
             } => Value::map(vec![
                 ("type", Value::str("init")),
                 (
@@ -32,6 +81,7 @@ impl Command {
                     coverage.map_or(Value::Null, |records| Value::Int(i64::from(records))),
                 ),
                 ("operators", Value::Bool(*operators)),
+                ("processes", processes_value(processes)),
             ]),
             Command::Load(file) => Value::map(vec![
                 ("type", Value::str("load")),
@@ -80,7 +130,13 @@ impl Command {
                             .iter()
                             .enumerate()
                             .map(|(i, r)| {
-                                Value::map(request_entries(r, child.requests[..i].last()))
+                                let mut entries = request_entries(r, child.requests[..i].last());
+                                let limit = child.limits.get(i).copied().unwrap_or(0);
+                                entries.push((
+                                    "limit",
+                                    Value::Int(i64::try_from(limit).unwrap_or(i64::MAX)),
+                                ));
+                                Value::map(entries)
                             })
                             .collect(),
                     ),

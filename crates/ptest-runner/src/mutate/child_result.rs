@@ -1,6 +1,6 @@
 //! fork した子から届いた結果と終了状態を、テスト単位の判定に変換する。
 use crate::failure::{failed_result, simple_failure};
-use crate::protocol::{CaseResult, Failure, FailureKind, Reply};
+use crate::protocol::{CaseResult, Failure, FailureKind, ProcessProblem, Reply};
 use crate::worker::{ChildEnd, ForkRun};
 use std::time::Duration;
 
@@ -95,10 +95,12 @@ pub(super) fn exit_text(exited: Option<i64>, signal: Option<i64>) -> String {
 }
 
 /// 失敗したテストで終わった子([`read_batch`] が `UnitEnd::Failed` を返したもの)の、その失敗の種別(複数あれば
-/// 最初のもの)。
+/// 最初のもの)。別のプロセスから記録が返ってこなかったテスト(子は、そのことを結果の前に知らせ、そのテストを
+/// 失敗にして終わる)は、テストの失敗によらず異常終了とする(mutant がそのプロセスを止めたのかもしれない)。
 pub(super) fn failure_kind(ran: &ForkRun) -> FailureKind {
     for reply in &ran.replies {
         match reply {
+            Reply::Process(ProcessProblem::Missing { .. }) => return FailureKind::Crash,
             Reply::Result(result) | Reply::Collected(result) => {
                 if let Some(failure) = result.failures.first() {
                     return failure.kind;
@@ -302,5 +304,37 @@ mod tests {
             read_batch(&run, 2, true).map(|r| r.0),
             Ok(UnitEnd::Stopped { next: 1 })
         );
+    }
+
+    #[test]
+    fn a_test_whose_record_did_not_come_back_fails_as_a_crash_before_its_own_failures() {
+        let failed = Reply::Result(CaseResult {
+            failures: vec![
+                simple_failure(FailureKind::Assertion, String::new()),
+                simple_failure(FailureKind::Harness, String::new()),
+            ],
+            ..failed_result(
+                simple_failure(FailureKind::Assertion, String::new()),
+                Vec::new(),
+                Duration::ZERO,
+            )
+        });
+        let run = ran(
+            vec![
+                success(false),
+                Reply::Process(ProcessProblem::Missing {
+                    targets: vec![String::new()],
+                    servers: Vec::new(),
+                }),
+                failed,
+            ],
+            ChildEnd::Done,
+        );
+
+        assert_eq!(
+            read_batch(&run, 2, false).map(|r| r.0),
+            Ok(UnitEnd::Failed { at: 1 })
+        );
+        assert_eq!(failure_kind(&run), FailureKind::Crash);
     }
 }
