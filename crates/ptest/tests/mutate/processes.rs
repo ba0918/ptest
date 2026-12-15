@@ -115,7 +115,8 @@ fn coverage_of(project: &Project) -> (Vec<Value>, Value, Vec<u8>) {
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
     let files = run.of_type("file").into_iter().cloned().collect();
     let summary = run.summary()["coverage"].clone();
-    let saved = fs::read(project.root().join(".ptest/coverage")).unwrap_or_default();
+    let saved = read_tree(&project.root().join(".ptest/coverage"));
+    assert!(!saved.is_empty());
     (files, summary, saved)
 }
 
@@ -312,4 +313,25 @@ fn a_request_without_the_values_runs_the_original_operator() {
     // mutant を有効にした子と、その失敗を確かめる mutant なしの子が、1行ずつ書く
     let served = fs::read_to_string(project.marks().join("served")).expect("子が書いた");
     assert_eq!(served, "1,3\n3,3\n");
+}
+
+/// `dir` の下の全てのファイルの中身を、パスの順につなげたもの。
+fn read_tree(dir: &Path) -> Vec<u8> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+        .iter()
+        .flat_map(|path| fs::read(path).unwrap_or_default())
+        .collect()
 }
