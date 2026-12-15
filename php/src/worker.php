@@ -348,8 +348,9 @@ final class Worker
     {
         if ($problem !== null && self::$forked && $problem['problem'] === 'missing' && Processes::$mutant > 0) {
             self::$channel->send($problem);
+            // 本体は、先に送った知らせから、このテストを異常終了の失敗にする(`crash` は本体だけが作る種別)
             $outcome['failures'][] = [
-                'kind' => 'crash',
+                'kind' => 'harness',
                 'message' => '別のプロセスから、記録が返ってきませんでした(mutant がそのプロセスを止めたかもしれません)',
             ];
             return;
