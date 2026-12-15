@@ -443,6 +443,10 @@ fn read_containers(
             written.push(key.get_ref().to_string());
             match (key.get_ref().as_ref(), entry.get_ref()) {
                 ("name", DeValue::String(text)) => name = Some((text.to_string(), offset)),
+                ("share", DeValue::String(text)) if text.is_empty() => problems.push(problem(
+                    offset,
+                    format!("{CONFIG_FILE} の [[containers]] の share が空です。そのプロセスから見える .ptest/share のパスを書いてください。"),
+                )),
                 ("share", DeValue::String(text)) => share = Some(PathBuf::from(text.as_ref())),
                 ("paths", DeValue::Table(mapping)) => {
                     let read: Option<Vec<(PathBuf, PathBuf)>> = mapping
@@ -454,7 +458,18 @@ fn read_containers(
                         })
                         .collect();
                     match read {
-                        Some(read) => paths = read,
+                        Some(read) => {
+                            // 拡張は、絶対パスでない対応の入った対応表を読まない(記録が返ってこなくなる)
+                            for (host, inside) in &read {
+                                if !inside.is_absolute() {
+                                    problems.push(problem(
+                                        offset,
+                                        format!("{CONFIG_FILE} の [[containers]] の paths の {} の先 {} が、絶対パスではありません。そのプロセスの中のパスを、絶対パスで書いてください。", host.display(), inside.display()),
+                                    ));
+                                }
+                            }
+                            paths = read;
+                        }
                         None => problems.push(problem(
                             offset,
                             format!("{CONFIG_FILE} の [[containers]] の paths は、ホストのパスからそのプロセスの中のパス(文字列)への表で書いてください。"),

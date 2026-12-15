@@ -334,6 +334,12 @@ fn container_errors_are_config_errors_at_their_lines() {
             "paths",
         ),
         ("containers = \"api\"\n", 1, "containers"),
+        ("[[containers]]\nname = \"api\"\nshare = \"\"\n", 3, "share"),
+        (
+            "[[containers]]\nname = \"api\"\nshare = \"/a\"\npaths = { \"src\" = \"/app/src\", \"lib\" = \"app/lib\" }\n",
+            4,
+            "app/lib",
+        ),
     ] {
         let dir = project();
         write_config(&dir, text);
