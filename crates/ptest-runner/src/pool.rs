@@ -973,6 +973,7 @@ impl Driver<'_> {
             isolated: isolated || self.parent.is_some_and(|p| p.collects_every_boundary()),
             coverage: config.worker.coverage.as_ref().map(|c| c.records),
             operators: self.parent.is_some(),
+            processes: Arc::clone(&config.worker.processes),
         };
         let failed = |mut stopped: Stopped, worker: &mut Worker| {
             stopped.output = Some(worker.last_output());
@@ -1930,6 +1931,7 @@ mod tests {
                 ticker: Arc::new(crate::worker::Ticker::start().expect("スレッドを作れる")),
                 spin: false,
                 coverage: None,
+                processes: Default::default(),
             },
             bootstrap: None,
             fail_on_warning: true,

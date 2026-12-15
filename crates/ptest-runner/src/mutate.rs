@@ -72,6 +72,8 @@ pub struct MutateOptions<'a> {
     pub plan: &'a CoveragePlan,
     /// ワーカーを起動するときに足すもの(計装済みコードと mutant の切り替え)。
     pub process: CoverageProcess,
+    /// 別のプロセスのための設定。
+    pub processes: Arc<crate::share::ProcessSettings>,
     /// 対象の mutant。
     pub chosen: &'a [Chosen],
     /// 親ごとに、実行しているテストか mutant を書く場所(実行中の表示のため)。`Some` なら、状態が決まった
@@ -380,6 +382,7 @@ fn start_session<'a>(
             ticker: Arc::new(ticker),
             spin: options.config.spin.enabled(threads, cores),
             coverage: Some(options.process.clone()),
+            processes: Arc::clone(&options.processes),
         },
         bootstrap: options
             .config
@@ -890,6 +893,7 @@ fn start_loaded(
         isolated: false,
         coverage: Some(shared.options.process.records),
         operators: false,
+        processes: Arc::clone(&shared.worker.processes),
     };
     // 準備ファイルとテストファイルの読み込みにも、それぞれ設定の上限時間を使う(`ptest run` と同じ)
     let timeout = shared.timeout();

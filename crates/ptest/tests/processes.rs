@@ -6,6 +6,8 @@
 //! 子プロセスに拡張を付けるため、拡張は設定の `extension` で本体に読み込ませる(`php_args()` が同じ
 //! 読み込みの指定を返す)。
 
+#[path = "processes_cases/child.rs"]
+mod child;
 #[path = "processes_cases/config.rs"]
 mod config;
 #[path = "processes_cases/share.rs"]

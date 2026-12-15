@@ -47,6 +47,44 @@ pub struct Share {
     root: PathBuf,
     /// 書き出しを置くディレクトリの名前と、そのプロセスから見える `.ptest/share` のパス(`_local` が先頭)。
     names: Vec<(String, PathBuf)>,
+    /// 実行の ID。
+    run: String,
+}
+
+/// php ワーカーに渡す、別のプロセスのための設定(`\Ptest\php_args()` と `\Ptest\process_headers()` の値の元)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessSettings {
+    /// `[[containers]]` の名前(計装しない実行でも、知らない名前を誤りにするために渡す)。
+    pub names: Vec<String>,
+    /// 計装する実行の設定。計装しない実行では `None`(2つの関数は空の配列を返す)。
+    pub instrumented: Option<Instrumented>,
+}
+
+/// 計装する実行で、別のプロセスに渡す値と、返ってきた記録を確かめるもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instrumented {
+    /// 実行の ID。ID を、実行をまたいで重ならないようにする。
+    pub run: String,
+    /// ホストの `.ptest/share/`(ワーカーが書き出しを読む)。
+    pub host: PathBuf,
+    /// 名前ごとの、そのプロセスから見える `.ptest/share` のパス(`_local` はホストのもの)。
+    pub shares: Vec<(String, PathBuf)>,
+    /// 引数なしの `php_args()` に付ける `-d extension=` の値(本体がワーカーに付けたときだけ)。
+    pub extension: Option<std::ffi::OsString>,
+    /// 名前ごとの、対応表の識別子。
+    pub identifiers: BTreeMap<String, String>,
+    /// 求める拡張のバージョン。
+    pub version: String,
+}
+
+impl ProcessSettings {
+    /// 計装しない実行の設定。
+    pub fn plain(containers: &[Container]) -> ProcessSettings {
+        ProcessSettings {
+            names: containers.iter().map(|c| c.name.clone()).collect(),
+            instrumented: None,
+        }
+    }
 }
 
 /// `.ptest/share/` に置いた、今回の計装の対応表。
@@ -95,6 +133,7 @@ impl Share {
             _lock: lock,
             root: root.to_path_buf(),
             names,
+            run: run_id(),
         };
         for (name, _) in &share.names {
             let path = dir.join(name);
@@ -143,6 +182,44 @@ impl Share {
         }
         Ok(placed)
     }
+}
+
+impl Share {
+    /// 対応表を置いた後の、php ワーカーに渡す設定。`extension` は、本体がワーカーに付ける `-d extension=` の値。
+    pub fn settings(
+        &self,
+        placed: &Placed,
+        extension: Option<&std::ffi::OsStr>,
+    ) -> ProcessSettings {
+        ProcessSettings {
+            names: self
+                .names
+                .iter()
+                .skip(1)
+                .map(|(name, _)| name.clone())
+                .collect(),
+            instrumented: Some(Instrumented {
+                run: self.run.clone(),
+                host: share_dir(&self.root),
+                shares: self.names.clone(),
+                extension: extension.map(std::ffi::OsStr::to_os_string),
+                identifiers: placed.identifiers.clone(),
+                version: ptest_core::extension::required_version()
+                    .unwrap_or_default()
+                    .to_owned(),
+            }),
+        }
+    }
+}
+
+/// 実行の ID(16 桁の 16 進数)。プロセスの ID と時刻から作る。
+fn run_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    xxh64::hex(xxh64::xxh64(
+        format!("{}-{nanos}", std::process::id()).as_bytes(),
+    ))
 }
 
 impl Drop for Share {

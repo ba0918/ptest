@@ -292,6 +292,7 @@ fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
             isolated: false,
             coverage: None,
             operators: false,
+            processes: Default::default(),
         })
         .expect("指示を送れる");
     let reply = worker.receive().expect("返事がある");

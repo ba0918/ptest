@@ -85,6 +85,9 @@ PHP_INI_BEGIN()
 	PHP_INI_ENTRY("ptest.records", "0", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.mutate", "0", PHP_INI_SYSTEM, NULL)
 	PHP_INI_ENTRY("ptest.hits_file", "", PHP_INI_SYSTEM, NULL)
+	/* Another process (docs/spec/processes.md): the directory where ptest puts its map, and the value of the test. */
+	PHP_INI_ENTRY("ptest.share", "", PHP_INI_SYSTEM, NULL)
+	PHP_INI_ENTRY("ptest.tag", "", PHP_INI_SYSTEM, NULL)
 PHP_INI_END()
 
 static void ptest_entry_free(zval *zv)
@@ -234,25 +237,19 @@ static char *ptest_read_file(const char *path, size_t *length)
 	return buffer;
 }
 
-/* Fails the startup on anything the map should not contain: running without the instrumented code must not go unnoticed. */
-static bool ptest_load_map(const char *path)
+/* Adds the entries of a map text from `start`. Reports (when `path`) and fails on anything a map should not contain. */
+static bool ptest_parse_entries(char *text, size_t length, size_t start, const char *path)
 {
-	size_t length;
-	char *text = ptest_read_file(path, &length);
 	char *fields[PTEST_FIELDS];
-	size_t start = 0;
 	int count = 0;
 
-	if (!text) {
-		zend_error(E_CORE_WARNING, "ptest: cannot read the map %s: %s", path, strerror(errno));
-		return false;
-	}
 	if (length > 0 && text[length - 1] != '\0') {
-		zend_error(E_CORE_WARNING, "ptest: the map %s does not end with a NUL byte", path);
-		free(text);
+		if (path) {
+			zend_error(E_CORE_WARNING, "ptest: the map %s does not end with a NUL byte", path);
+		}
 		return false;
 	}
-	for (size_t i = 0; i < length; i++) {
+	for (size_t i = start; i < length; i++) {
 		if (text[i] != '\0') {
 			continue;
 		}
@@ -260,19 +257,37 @@ static bool ptest_load_map(const char *path)
 		start = i + 1;
 		if (count == PTEST_FIELDS) {
 			if (!ptest_add_entry(fields)) {
-				zend_error(E_CORE_WARNING, "ptest: the map %s has an invalid entry for %s", path, fields[0]);
-				free(text);
+				if (path) {
+					zend_error(E_CORE_WARNING, "ptest: the map %s has an invalid entry for %s", path, fields[0]);
+				}
 				return false;
 			}
 			count = 0;
 		}
 	}
-	free(text);
 	if (count != 0) {
-		zend_error(E_CORE_WARNING, "ptest: the map %s ends in the middle of an entry", path);
+		if (path) {
+			zend_error(E_CORE_WARNING, "ptest: the map %s ends in the middle of an entry", path);
+		}
 		return false;
 	}
 	return true;
+}
+
+/* Fails the startup on anything the map should not contain: running without the instrumented code must not go unnoticed. */
+static bool ptest_load_map(const char *path)
+{
+	size_t length;
+	char *text = ptest_read_file(path, &length);
+	bool loaded;
+
+	if (!text) {
+		zend_error(E_CORE_WARNING, "ptest: cannot read the map %s: %s", path, strerror(errno));
+		return false;
+	}
+	loaded = ptest_parse_entries(text, length, 0, path);
+	free(text);
+	return loaded;
 }
 
 /* ptest needs one byte per line of the instrumented files; anything near this is not a map ptest wrote. */
@@ -1883,7 +1898,37 @@ static void ptest_branches_shutdown(void)
 	ptest_epoch_slot = NULL;
 }
 
+/* Ptest\Internal\Coverage::absorb(): adds the operators and runs another process wrote out to this process's records. */
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_absorb, 0, 2, IS_VOID, 0)
+	ZEND_ARG_TYPE_INFO(0, operators, IS_ARRAY, 0)
+	ZEND_ARG_TYPE_INFO(0, executed, IS_LONG, 0)
+ZEND_END_ARG_INFO()
+
+static ZEND_METHOD(Ptest_Internal_Coverage, absorb)
+{
+	HashTable *operators;
+	zend_long executed;
+	zval *mutant;
+
+	(void) return_value;
+	ZEND_PARSE_PARAMETERS_START(2, 2)
+		Z_PARAM_ARRAY_HT(operators)
+		Z_PARAM_LONG(executed)
+	ZEND_PARSE_PARAMETERS_END();
+	if (ptest_recording) {
+		ZEND_HASH_FOREACH_VAL(operators, mutant) {
+			if (Z_TYPE_P(mutant) == IS_LONG) {
+				ptest_record(Z_LVAL_P(mutant));
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+	if (executed > 0 && ptest_executed <= ZEND_LONG_MAX - executed) {
+		ptest_executed += executed;
+	}
+}
+
 static const zend_function_entry ptest_coverage_methods[] = {
+	ZEND_ME(Ptest_Internal_Coverage, absorb, arginfo_ptest_absorb, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, b, arginfo_ptest_b, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, c, arginfo_ptest_b, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, executed, arginfo_ptest_executed, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
@@ -1933,6 +1978,266 @@ static bool ptest_config_bool(const char *name, bool fallback)
 	return result;
 }
 
+/*
+ * Another process (docs/spec/processes.md, docs/spec/extension.md 別のプロセスでの動き): a php that a test started or
+ * called, given ptest.share, the directory where ptest puts the map for that process while an instrumented run goes
+ * on. Without the map the extension does nothing at all.
+ *
+ * The map there is the map of ptest.map preceded by three fields, each ended by a NUL byte: PTEST_SHARE_MAGIC, the
+ * length of the record store, and 1 for a map of ptest mutate (0 otherwise). Its identifier is the XXH64 of the
+ * whole file, which every record written out carries, so that ptest finds a process that ran another map.
+ *
+ * The value of the test (ptest.tag for a process, the X-Ptest header for a request of php -S) is the ID ptest's PHP
+ * library issued, optionally followed by ",<mutant>,<limit in seconds>". A process or request with an ID writes out
+ * its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
+ * ptest never reads half of one:
+ *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n workers <processes of php -S, or 0>\n
+ *   operators <the mutants whose operator ran, by commas>\n executed <runs of the active mutant's operator>\n
+ *   keys <count>\n and then the keys of the records, 4 bytes each, little-endian.
+ */
+#define PTEST_SHARE_MAGIC "ptest-share-map-1"
+#define PTEST_SHARE_HEADER 3
+#define PTEST_ID_MAX 96
+
+/* Whether this process runs the map of ptest.share. */
+static bool ptest_share_active;
+static XXH64_hash_t ptest_share_identifier;
+static bool ptest_share_mutate;
+/* The ID of the process or request, empty without one. */
+static char ptest_tag_id[PTEST_ID_MAX + 1];
+static zend_long ptest_tag_mutant;
+static zend_long ptest_tag_limit;
+/* How many records this process wrote out, for their names. */
+static unsigned long ptest_out_count;
+/* The processes of php -S (0 elsewhere). */
+static zend_long ptest_server_workers;
+
+/* Reads the value of a test. False, and nothing kept, for anything that is not one. */
+static bool ptest_parse_tag(const char *value, size_t length)
+{
+	size_t id = 0;
+	zend_long numbers[2] = {0, 0};
+	int count = 0;
+
+	ptest_tag_id[0] = '\0';
+	ptest_tag_mutant = 0;
+	ptest_tag_limit = 0;
+	while (id < length && value[id] != ',') {
+		char c = value[id];
+
+		if (id == PTEST_ID_MAX || !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-')) {
+			return false;
+		}
+		id++;
+	}
+	if (id == 0) {
+		return false;
+	}
+	for (size_t i = id; i < length; i++) {
+		if (value[i] == ',') {
+			if (count == 2) {
+				return false;
+			}
+			count++;
+			continue;
+		}
+		if (value[i] < '0' || value[i] > '9' || numbers[count - 1] > (ZEND_LONG_MAX - 9) / 10) {
+			return false;
+		}
+		numbers[count - 1] = numbers[count - 1] * 10 + (value[i] - '0');
+	}
+	if (count != 0 && count != 2) {
+		return false;
+	}
+	memcpy(ptest_tag_id, value, id);
+	ptest_tag_id[id] = '\0';
+	ptest_tag_mutant = numbers[0];
+	ptest_tag_limit = numbers[1];
+	return true;
+}
+
+/*
+ * Reads the map of ptest.share into ptest_map (initialised by the caller) and the length of the record store.
+ * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there.
+ */
+static bool ptest_load_share_map(const char *share)
+{
+	char path[PATH_MAX];
+	size_t length;
+	char *text;
+	char *fields[PTEST_SHARE_HEADER];
+	size_t start = 0;
+	int count = 0;
+	size_t records;
+	bool loaded;
+
+	if ((size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
+		return false;
+	}
+	text = ptest_read_file(path, &length);
+	if (!text) {
+		return false;
+	}
+	for (size_t i = 0; i < length && count < PTEST_SHARE_HEADER; i++) {
+		if (text[i] == '\0') {
+			fields[count++] = text + start;
+			start = i + 1;
+		}
+	}
+	loaded = count == PTEST_SHARE_HEADER && strcmp(fields[0], PTEST_SHARE_MAGIC) == 0
+		&& ptest_parse_length(fields[1], &records) && records <= PTEST_MAX_RECORDS
+		&& (strcmp(fields[2], "0") == 0 || strcmp(fields[2], "1") == 0)
+		&& ptest_parse_entries(text, length, start, NULL);
+	if (loaded) {
+		ptest_records = (zend_long) records;
+		ptest_share_mutate = fields[2][0] == '1';
+		ptest_share_identifier = XXH64(text, length, 0);
+	}
+	free(text);
+	return loaded;
+}
+
+static bool ptest_append(char **buffer, size_t *length, size_t *capacity, const char *bytes, size_t size)
+{
+	if (*length + size > *capacity) {
+		size_t larger = (*capacity ? *capacity : 4096);
+		char *grown;
+
+		while (larger < *length + size) {
+			larger *= 2;
+		}
+		grown = realloc(*buffer, larger);
+		if (!grown) {
+			return false;
+		}
+		*buffer = grown;
+		*capacity = larger;
+	}
+	memcpy(*buffer + *length, bytes, size);
+	*length += size;
+	return true;
+}
+
+/* Writes the whole buffer to fd, continuing after interruptions and short writes. */
+static bool ptest_write_all(int fd, const char *bytes, size_t length)
+{
+	while (length > 0) {
+		ssize_t written = write(fd, bytes, length);
+
+		if (written < 0 && errno == EINTR) {
+			continue;
+		}
+		if (written <= 0) {
+			return false;
+		}
+		bytes += written;
+		length -= (size_t) written;
+	}
+	return true;
+}
+
+/*
+ * Writes out the records of the process or request with an ID (see above), even when it ran no line of the map, so that
+ * ptest knows the records came back. Failures leave nothing behind: ptest then finds the records missing.
+ */
+static void ptest_write_out(void)
+{
+	const char *share = INI_STR("ptest.share");
+	zval *slot = ptest_hits_slot;
+	char line[256];
+	char *buffer = NULL;
+	size_t length = 0;
+	size_t capacity = 0;
+	size_t keys = 0;
+	const char *hits = NULL;
+	size_t records = 0;
+	char temporary[PATH_MAX];
+	char final[PATH_MAX];
+	unsigned long number = ptest_out_count++;
+	int fd;
+	bool ok;
+
+	if (!ptest_tag_id[0] || !share || !*share) {
+		return;
+	}
+	if (slot) {
+		ZVAL_DEREF(slot);
+		if (Z_TYPE_P(slot) == IS_STRING) {
+			hits = Z_STRVAL_P(slot);
+			records = Z_STRLEN_P(slot);
+			for (size_t i = 0; i < records; i++) {
+				keys += hits[i] == '1';
+			}
+		}
+	}
+	ok = ptest_append(&buffer, &length, &capacity, "ptest-out-1\n", sizeof("ptest-out-1\n") - 1);
+	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nworkers " ZEND_LONG_FMT "\noperators ",
+		ptest_tag_id, (unsigned long long) ptest_share_identifier, PHP_PTEST_VERSION, ptest_server_workers);
+	ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
+	if (ptest_recording) {
+		zend_ulong mutant;
+		bool first = true;
+
+		ZEND_HASH_FOREACH_NUM_KEY(&ptest_ran, mutant) {
+			snprintf(line, sizeof(line), "%s" ZEND_ULONG_FMT, first ? "" : ",", mutant);
+			ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
+			first = false;
+		} ZEND_HASH_FOREACH_END();
+	}
+	snprintf(line, sizeof(line), "\nexecuted " ZEND_LONG_FMT "\nkeys %zu\n", ptest_executed, keys);
+	ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
+	for (size_t i = 0; ok && i < records; i++) {
+		if (hits[i] == '1') {
+			unsigned char key[4] = {(unsigned char) i, (unsigned char) (i >> 8), (unsigned char) (i >> 16), (unsigned char) (i >> 24)};
+
+			ok = ptest_append(&buffer, &length, &capacity, (const char *) key, sizeof(key));
+		}
+	}
+	if (!ok
+		|| (size_t) snprintf(temporary, sizeof(temporary), "%s/.%s.%ld.%lu.tmp", share, ptest_tag_id, (long) getpid(), number) >= sizeof(temporary)
+		|| (size_t) snprintf(final, sizeof(final), "%s/%s.%ld.%lu.out", share, ptest_tag_id, (long) getpid(), number) >= sizeof(final)) {
+		free(buffer);
+		return;
+	}
+	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd < 0) {
+		free(buffer);
+		return;
+	}
+	/* ptest, maybe another user than the one of a container, reads and removes it. */
+	ok = ptest_write_all(fd, buffer, length) && fchmod(fd, 0644) == 0;
+	free(buffer);
+	if (close(fd) != 0 || !ok || rename(temporary, final) != 0) {
+		unlink(temporary);
+	}
+}
+
+/* The startup of another process run with the cli SAPI: the map is read once, as the process runs once. */
+static void ptest_share_startup_cli(const char *share)
+{
+	const char *tag = INI_STR("ptest.tag");
+
+	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
+	ptest_map_ready = true;
+	if (!ptest_load_share_map(share)) {
+		zend_hash_destroy(&ptest_map);
+		ptest_map_ready = false;
+		return;
+	}
+	ptest_share_active = true;
+	if (tag && *tag) {
+		ptest_parse_tag(tag, strlen(tag));
+	}
+	ptest_register_coverage_class();
+	if (ptest_share_mutate) {
+		ptest_install_operators();
+	}
+	ptest_next_compile_file = zend_compile_file;
+	zend_compile_file = ptest_compile_file;
+	ptest_next_stream_open = zend_stream_open_function;
+	zend_stream_open_function = ptest_stream_open;
+}
+
 static PHP_MINIT_FUNCTION(ptest)
 {
 	const char *map;
@@ -1942,6 +2247,12 @@ static PHP_MINIT_FUNCTION(ptest)
 	REGISTER_INI_ENTRIES();
 	map = INI_STR("ptest.map");
 	if (!map || !*map) {
+		const char *share = INI_STR("ptest.share");
+
+		/* Other SAPIs (php-fpm, php-cgi) are not served: nothing is done, and their startup does not fail. */
+		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
+			ptest_share_startup_cli(share);
+		}
 		return SUCCESS;
 	}
 	/*
@@ -2209,6 +2520,15 @@ static PHP_RINIT_FUNCTION(ptest)
 	if (hits == ptest_shared_hits) {
 		ptest_shared_slot = ptest_hits_slot;
 	}
+	if (ptest_share_active && ptest_share_mutate) {
+		/* The operators the process runs, and the runs of the mutant the test made active, go to the test. */
+		ptest_active = ptest_tag_mutant;
+		ptest_executed = 0;
+		if (!ptest_recording) {
+			zend_hash_init(&ptest_ran, 64, NULL, NULL, 0);
+			ptest_recording = true;
+		}
+	}
 	return SUCCESS;
 }
 
@@ -2216,6 +2536,9 @@ static PHP_RSHUTDOWN_FUNCTION(ptest)
 {
 	(void) type;
 	(void) module_number;
+	if (ptest_share_active) {
+		ptest_write_out();
+	}
 	ptest_branches_shutdown();
 	return SUCCESS;
 }

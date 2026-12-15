@@ -27,7 +27,7 @@ use crate::protocol::{CaseResult, Differences, Failure, NoticeKind};
 use crate::request::{Mode, Requests};
 use crate::saving::Saving;
 use crate::seeds::Seeds;
-use crate::share::Share;
+use crate::share::{ProcessSettings, Share};
 use crate::watching::Watching;
 use crate::worker::{OutputSink, Ticker, WorkerConfig, WorkerError};
 
@@ -341,6 +341,7 @@ pub(crate) fn execute(
             tests: tests.into_iter().map(|(_, t)| t).collect(),
         });
     }
+    let mut processes = ProcessSettings::plain(&options.config.containers);
     // 実行するテストが無くても、集計に出す分母のために準備する
     let coverage = match options.coverage {
         Some(plan) => {
@@ -352,7 +353,10 @@ pub(crate) fn execute(
                 processes: options.preparation.get(),
                 mutate: false,
             })?;
-            let _placed = options.share.map(|s| s.place(&prepared)).transpose()?;
+            if let Some(share) = options.share {
+                let placed = share.place(&prepared)?;
+                processes = share.settings(&placed, options.load_extension);
+            }
             if fuzz.is_none() {
                 let empty = Version::default();
                 let version = options.version.unwrap_or(&empty);
@@ -395,6 +399,7 @@ pub(crate) fn execute(
                 // 起動するワーカーの数が分かってから、`pool::run` が下の `spin` で決める
                 spin: false,
                 coverage,
+                processes: Arc::new(processes),
             },
             bootstrap: options
                 .config

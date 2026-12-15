@@ -165,7 +165,8 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
         &args.ids,
     )
     .map_err(|p| vec![p])?;
-    let _placed = share.place(&prepared).map_err(|p| vec![p])?;
+    let placed = share.place(&prepared).map_err(|p| vec![p])?;
+    let processes = Arc::new(share.settings(&placed, plan.extension.load.as_deref()));
     if let Some(commit) = &args.since {
         let changes = ptest_core::since::changes(&root, commit).map_err(|p| vec![p])?;
         chosen.retain(|c| in_changed_function(&plan.coverage, *c, &changes));
@@ -195,6 +196,7 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
             }),
             plan: &plan.coverage,
             process: prepared.process,
+            processes,
             chosen: &chosen,
             watch: watching,
             seed: crate::run_seed(args.seed),

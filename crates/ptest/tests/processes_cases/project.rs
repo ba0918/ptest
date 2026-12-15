@@ -182,7 +182,55 @@ impl Drop for Started {
     }
 }
 
+impl Project {
+    /// `old` を `new` に書き換える。
+    pub fn edit(&self, relative: &str, old: &str, new: &str) {
+        let path = self.root.join(relative);
+        let text = fs::read_to_string(&path).expect("読める");
+        assert!(text.contains(old), "{relative} に {old} が無い");
+        fs::write(path, text.replacen(old, new, 1)).expect("書ける");
+    }
+
+    /// 保存してあるカバレッジ: テストの ID ごとの、通ったファイルと行。
+    pub fn saved(&self) -> BTreeMap<String, Vec<(String, u32)>> {
+        ptest_runner::store::read_all(&self.root)
+            .into_iter()
+            .flat_map(|file| file.tests)
+            .map(|(id, places)| {
+                let places = places
+                    .into_iter()
+                    .map(|p| (p.file.to_string_lossy().into_owned(), p.line))
+                    .collect();
+                (id, places)
+            })
+            .collect()
+    }
+
+    /// テスト `id` の、保存してある `file` の通った行。
+    pub fn saved_lines(&self, id: &str, file: &str) -> Vec<u32> {
+        self.saved()
+            .get(id)
+            .unwrap_or_else(|| panic!("{id} のカバレッジが保存されていない: {:?}", self.saved()))
+            .iter()
+            .filter(|(f, _)| f == file)
+            .map(|(_, line)| *line)
+            .collect()
+    }
+}
+
 impl Run {
+    /// 結果の出たテストの ID。
+    pub fn ran(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .lines
+            .iter()
+            .filter(|l| l["type"] == "test")
+            .map(|l| l["id"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     /// `error` の行の `kind` の並び。
     pub fn error_kinds(&self) -> Vec<String> {
         self.lines

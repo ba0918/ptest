@@ -1,0 +1,258 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Ptest {
+    use Ptest\Internal\Processes;
+
+    /**
+     * 別のプロセスとして起動する php のコマンドラインに付ける引数。`$container` を渡すと、設定の `[[containers]]`
+     * のその名前のコンテナの中で起動する php 用になる。計装する実行でなければ、空の配列を返す。起動する
+     * プロセス1つごとに、起動の直前に1回呼ぶ。
+     *
+     * @return list<string>
+     */
+    function php_args(?string $container = null): array
+    {
+        return Processes::args($container);
+    }
+
+    /**
+     * 常駐のサーバーへのリクエストに付ける HTTP のヘッダー(名前から値への連想配列)。計装する実行でなければ、
+     * 空の配列を返す。リクエスト1つごとに、送る直前に1回呼ぶ。
+     *
+     * @return array<string, string>
+     */
+    function process_headers(): array
+    {
+        return Processes::headers();
+    }
+}
+
+namespace Ptest\Internal {
+    /**
+     * 別のプロセス(docs/spec/processes.md)に渡す値の発行と、その記録の取り込み。
+     *
+     * 計装する実行では、値を作るたびに新しい ID(実行の ID、このプロセスの ID、番号)を発行する。別のプロセスの
+     * 拡張は、ID ごとに、`.ptest/share/<名前>/<ID>.<pid>.<番号>.out` に記録を書き出す(形は ext/ptest.c の
+     * ptest_write_out())。テストを実行したプロセスは、テスト1件の終わりに、その間に発行した ID の書き出しを
+     * 読み、通過記録の置き場と演算子の記録に足して、読んだ書き出しを消す。
+     */
+    final class Processes
+    {
+        /** 値を付けた php とリクエストを示すヘッダーの名前。 */
+        public const HEADER = 'X-Ptest';
+
+        /**
+         * 本体の初期化の指示の `processes`: `names`(`[[containers]]` の名前)と、計装する実行では `run`(実行の
+         * ID)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
+         * `extension`、`identifiers`(名前ごとの対応表の識別子)、`version`(求める拡張のバージョン)。
+         *
+         * 受け取ったまま持つ。中の配列を取り出して作り直すと、計装するかどうかで、テストから見える GC の根の数が
+         * 変わる。
+         *
+         * @var array<string, mixed>
+         */
+        private static array $settings = ['names' => []];
+
+        /** このプロセスで発行した ID の数。 */
+        private static int $issued = 0;
+
+        /** テスト(PBT では試行)の中か。 */
+        private static bool $inTest = false;
+
+        /** @var list<string> テストの中で発行した ID。 */
+        private static array $testIds = [];
+
+        /** @var list<string> テストの外で発行した ID。 */
+        private static array $outsideIds = [];
+
+        /** 子の中の有効な mutant と、そのテスト1件の上限時間(秒)。無ければ 0。 */
+        public static int $mutant = 0;
+        public static int $limit = 0;
+
+        /** @param array<string, mixed> $settings 本体の初期化の指示の `processes` */
+        public static function configure(array $settings): void
+        {
+            self::$settings = $settings;
+        }
+
+        /** @return list<string> */
+        public static function args(?string $container): array
+        {
+            if ($container !== null && !in_array($container, self::$settings['names'], true)) {
+                $names = self::$settings['names'] === [] ? 'ありません' : 'は ' . implode('、', self::$settings['names']) . ' です';
+                throw new \InvalidArgumentException(
+                    "php_args() に渡した名前 {$container} は、ptest.toml の [[containers]] にありません(書いてある名前{$names})。名前を直すか、[[containers]] に足してください。"
+                );
+            }
+            if (!isset(self::$settings['run'])) {
+                return [];
+            }
+            $settings = self::$settings;
+            $args = [];
+            if ($container === null) {
+                if ($settings['extension'] !== null) {
+                    $args = ['-d', "extension={$settings['extension']}"];
+                }
+                $share = $settings['shares']['_local'] . '/_local';
+            } else {
+                $base = $settings['shares'][$container];
+                $args = ['-d', "extension={$base}/ptest.so"];
+                $share = "{$base}/{$container}";
+            }
+            return [...$args, '-d', "ptest.share={$share}", '-d', 'ptest.tag=' . self::tag()];
+        }
+
+        /** @return array<string, string> */
+        public static function headers(): array
+        {
+            if (!isset(self::$settings['run'])) {
+                return [];
+            }
+            return [self::HEADER => self::tag()];
+        }
+
+        /** 新しい ID を発行し、別のプロセスに渡す値(ID と、子の中なら有効な mutant と上限時間)にする。 */
+        private static function tag(): string
+        {
+            // fork した子は番号を受け継ぐが、プロセスの ID で分かれる
+            $id = self::$settings['run'] . '-' . getmypid() . '-' . ++self::$issued;
+            if (self::$inTest) {
+                self::$testIds[] = $id;
+            } else {
+                self::$outsideIds[] = $id;
+            }
+            return self::$mutant > 0 ? "{$id}," . self::$mutant . ',' . self::$limit : $id;
+        }
+
+        /** テスト(PBT では試行)の始まり。 */
+        public static function begin(): void
+        {
+            self::$inTest = true;
+            self::$testIds = [];
+        }
+
+        /**
+         * テスト(PBT では試行)の終わり。その間に発行した ID の記録を読んで、このプロセスの記録に足す。
+         *
+         * @return array{missing: list<string>, mismatched: list<string>} 書き出しの無い ID と、今回の計装と
+         *         食い違った記録の名前
+         */
+        public static function end(): array
+        {
+            self::$inTest = false;
+            $ids = self::$testIds;
+            self::$testIds = [];
+            return self::collect($ids);
+        }
+
+        /**
+         * テストの外で発行した ID の記録を読んで、このプロセスの記録に足す(返ってこなくても確かめない)。
+         *
+         * @return list<string> 今回の計装と食い違った記録の名前
+         */
+        public static function outside(): array
+        {
+            $ids = self::$outsideIds;
+            self::$outsideIds = [];
+            return self::collect($ids)['mismatched'];
+        }
+
+        /**
+         * @param list<string> $ids
+         * @return array{missing: list<string>, mismatched: list<string>}
+         */
+        private static function collect(array $ids): array
+        {
+            $missing = [];
+            $mismatched = [];
+            // 発行していなければ、設定の配列に触らない(計装するかどうかで、GC の根の数を変えない)
+            if ($ids === [] || !isset(self::$settings['run'])) {
+                return ['missing' => $missing, 'mismatched' => $mismatched];
+            }
+            $settings = self::$settings;
+            foreach ($ids as $id) {
+                $found = false;
+                foreach ($settings['identifiers'] as $name => $identifier) {
+                    $files = glob("{$settings['host']}/{$name}/{$id}.*.out", GLOB_NOSORT);
+                    foreach ($files === false ? [] : $files as $file) {
+                        $record = self::read($file);
+                        @unlink($file);
+                        if ($record === null) {
+                            continue;
+                        }
+                        $found = true;
+                        if ($record['map'] !== $identifier || $record['version'] !== $settings['version']) {
+                            $mismatched[] = (string) $name;
+                            continue;
+                        }
+                        self::absorb($record);
+                    }
+                }
+                if (!$found) {
+                    $missing[] = $id;
+                }
+            }
+            return ['missing' => $missing, 'mismatched' => array_values(array_unique($mismatched))];
+        }
+
+        /**
+         * 書き出し1つ。形が違えば null。
+         *
+         * @return array{map: string, version: string, workers: int, operators: list<int>, executed: int, keys: string}|null
+         */
+        private static function read(string $file): ?array
+        {
+            $text = @file_get_contents($file);
+            if ($text === false || !str_starts_with($text, "ptest-out-1\n")) {
+                return null;
+            }
+            $at = strpos($text, "\nkeys ");
+            $end = $at === false ? false : strpos($text, "\n", $at + 1);
+            if ($end === false) {
+                return null;
+            }
+            $fields = [];
+            foreach (explode("\n", substr($text, 12, $end - 12)) as $line) {
+                [$key, $value] = explode(' ', $line, 2) + [1 => ''];
+                $fields[$key] = $value;
+            }
+            foreach (['map', 'version', 'workers', 'operators', 'executed', 'keys'] as $key) {
+                if (!isset($fields[$key])) {
+                    return null;
+                }
+            }
+            $keys = substr($text, $end + 1);
+            if (strlen($keys) !== 4 * (int) $fields['keys']) {
+                return null;
+            }
+            return [
+                'map' => $fields['map'],
+                'version' => $fields['version'],
+                'workers' => (int) $fields['workers'],
+                'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
+                'executed' => (int) $fields['executed'],
+                'keys' => $keys,
+            ];
+        }
+
+        /** @param array{operators: list<int>, executed: int, keys: string} $record */
+        private static function absorb(array $record): void
+        {
+            if (!class_exists(Coverage::class, false)) {
+                return;
+            }
+            $length = strlen(Coverage::$hits);
+            $keys = $record['keys'];
+            for ($at = 0, $end = strlen($keys); $at < $end; $at += 4) {
+                $key = unpack('V', $keys, $at)[1];
+                if ($key < $length) {
+                    // 置き場はプロパティのまま1つずつ書く(写すと、ptest mutate のファイルの置き場との対応が切れる)
+                    Coverage::$hits[$key] = '1';
+                }
+            }
+            Coverage::absorb($record['operators'], $record['executed']);
+        }
+    }
+}

@@ -144,6 +144,7 @@ fn exception_thrown_while_loading_is_reported() {
             isolated: false,
             coverage: None,
             operators: false,
+            processes: Default::default(),
         })
         .unwrap();
     assert_eq!(worker.receive().unwrap(), Reply::Ready);

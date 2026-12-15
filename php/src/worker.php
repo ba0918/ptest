@@ -106,6 +106,7 @@ final class Worker
                 case 'init':
                     Errors::$failOnWarning = (bool) $message['fail_on_warning'];
                     TestFunction::$failFast = (bool) $message['fail_fast'];
+                    Processes::configure($message['processes']);
                     if ($message['isolated']) {
                         Cycles::neverSkip();
                     }
@@ -147,10 +148,12 @@ final class Worker
                 case 'load_hits':
                     // 準備ファイルとテストファイルの読み込みの間に通った行と、読み込みの前後の開いたソケットの
                     // 数(`ptest mutate` の親)
+                    Processes::outside();
                     self::$channel->send(['type' => 'load_hits', 'sockets' => self::sockets(), 'hits' => true]);
                     break;
                 case 'outside_hits':
                     // 準備ファイルかテストファイルの読み込みの間に通った行(計装した `ptest run`)
+                    Processes::outside();
                     self::$channel->send(['type' => 'load_hits', 'sockets' => null, 'hits' => true]);
                     break;
                 case 'sockets':

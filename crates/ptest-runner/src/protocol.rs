@@ -30,6 +30,8 @@ pub enum Command {
         /// `ptest mutate` の通過記録を取る実行の親か。テストごとの結果に、そのテストが実行した mutant の
         /// 演算子を入れる([`CaseResult::operators`])。
         operators: bool,
+        /// 別のプロセスのための設定。
+        processes: std::sync::Arc<crate::share::ProcessSettings>,
     },
     /// テストファイルを読み込む。返事は `Loaded` か `LoadFailed`。
     Load(PathBuf),

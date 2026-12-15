@@ -57,6 +57,8 @@ pub struct WorkerConfig {
     pub spin: bool,
     /// `--coverage` の実行で、php に足すもの。`--coverage` でなければ `None`。
     pub coverage: Option<CoverageProcess>,
+    /// 別のプロセスのための設定(初期化の指示で渡す)。
+    pub processes: Arc<crate::share::ProcessSettings>,
 }
 
 /// `--coverage` の実行で、ワーカーを起動するときに足すもの。

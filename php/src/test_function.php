@@ -192,6 +192,7 @@ final class TestFunction
     private function sendCases(Channel $channel, array $labels): void
     {
         // 組を作る間の通過記録は、最初の組を実行する前に取り出す。
+        Processes::outside();
         $channel->send(['type' => 'cases', 'labels' => $labels, 'hits' => Worker::$coverage ? true : '']);
         $this->labels = $labels;
     }
@@ -598,6 +599,7 @@ final class TestFunction
      */
     private function beginCounting(): void
     {
+        Processes::begin();
         if (Worker::$coverage) {
             Hits::clear();
             if (self::$epoch === 0) {
@@ -620,6 +622,8 @@ final class TestFunction
      */
     private function endCounting(array &$outcome): void
     {
+        // 別のプロセスの記録は、このプロセスの記録と演算子の記録を読む前に足す
+        Processes::end();
         if (Worker::$coverage) {
             // 通過記録は、結果を送るときに取り出す(間でテストのコードは動かない)
             $outcome['hits'] = true;
