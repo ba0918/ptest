@@ -1,0 +1,118 @@
+//! テストが `process_headers()` の値を付けて、同じマシンの `php -S` に送ったリクエストの記録。
+
+use crate::project::Project;
+use crate::server::{Options, Server};
+
+pub const CONTAINER: &str = "[[containers]]\nname = \"web\"\nshare = \".ptest/share\"\n";
+
+/// `left()` と `right()` は、サーバーの中でだけ呼ばれる。`wait()` は、自分の印を置いてから相手の印を待つ。
+pub const ROUTES: &str = "<?php\nnamespace App;\n\nfunction left(): string\n{\n    wait('l', 'r');\n    return 'left';\n}\n\nfunction right(): string\n{\n    wait('r', 'l');\n    return 'right';\n}\n\nfunction wait(string $mine, string $theirs): void\n{\n    if (!isset($_GET['wait'])) {\n        return;\n    }\n    touch(getcwd() . '/' . $mine);\n    $until = microtime(true) + 30;\n    while (!is_file(getcwd() . '/' . $theirs) && microtime(true) < $until) {\n        usleep(5000);\n    }\n}\n";
+
+pub const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/routes.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\necho match ($path) {\n    '/left' => \\App\\left(),\n    '/right' => \\App\\right(),\n    '/visible' => class_exists('Ptest\\\\Internal\\\\Coverage', false) ? 'visible' : 'hidden',\n    default => 'none',\n};\n";
+
+/// テストから、`server-url` に書いたサーバーにリクエストを送る関数 `call()`。
+pub const CALL: &str = "function call(string $path, array $headers): string {\n    $lines = [];\n    foreach ($headers as $name => $value) {\n        $lines[] = \"{$name}: {$value}\";\n    }\n    $context = stream_context_create(['http' => ['header' => implode(\"\\r\\n\", $lines), 'ignore_errors' => true]]);\n    return (string) file_get_contents(trim((string) file_get_contents(getcwd() . '/server-url')) . $path, false, $context);\n}\n";
+
+pub fn project(tests: &[(&str, &str)]) -> Project {
+    let mut project = Project::new(CONTAINER)
+        .file("src/routes.php", ROUTES)
+        .file("public/index.php", ROUTER);
+    for (name, body) in tests {
+        project = project.tests(name, &format!("{CALL}{body}"));
+    }
+    project
+}
+
+pub fn start(project: &Project, workers: Option<u32>) -> Server {
+    let server = Server::start(
+        project.root(),
+        "public/index.php",
+        &Options {
+            name: "web",
+            workers,
+            extension: true,
+            settings: &[],
+        },
+    );
+    std::fs::write(project.root().join("server-url"), &server.url).expect("書ける");
+    server
+}
+
+fn records(project: &Project) -> Vec<String> {
+    project
+        .shared()
+        .into_keys()
+        .filter(|path| path.ends_with(".out"))
+        .collect()
+}
+
+#[test]
+fn lines_run_by_a_request_given_the_headers_go_to_the_test() {
+    let project = project(&[
+        (
+            "given",
+            "#[Test]\nfunction calls(): void { assert_eq('left', call('/left', \\Ptest\\process_headers())); }\n",
+        ),
+        (
+            "bare",
+            "#[Test]\nfunction calls(): void { assert_eq('right', call('/right', [])); }\n",
+        ),
+    ]);
+    let _server = start(&project, Some(2));
+
+    project.ptest(&["run", "--coverage"]).assert_passed(2);
+
+    assert_eq!(
+        project.saved_lines("T\\given\\calls", "src/routes.php"),
+        vec![6, 7, 18, 19]
+    );
+    assert_eq!(
+        project.saved_lines("T\\bare\\calls", "src/routes.php"),
+        Vec::<u32>::new()
+    );
+}
+
+#[test]
+fn requests_of_tests_running_at_once_go_to_their_own_tests() {
+    let project = project(&[
+        (
+            "a",
+            "#[Test]\nfunction left_side(): void { assert_eq('left', call('/left?wait=1', \\Ptest\\process_headers())); }\n",
+        ),
+        (
+            "b",
+            "#[Test]\nfunction right_side(): void { assert_eq('right', call('/right?wait=1', \\Ptest\\process_headers())); }\n",
+        ),
+    ]);
+    let _server = start(&project, Some(2));
+
+    project
+        .ptest(&["run", "--coverage", "--workers", "2"])
+        .assert_passed(2);
+
+    let left = project.saved_lines("T\\a\\left_side", "src/routes.php");
+    let right = project.saved_lines("T\\b\\right_side", "src/routes.php");
+    assert!(left.contains(&6) && !left.contains(&12), "{left:?}");
+    assert!(right.contains(&12) && !right.contains(&6), "{right:?}");
+}
+
+#[test]
+fn after_an_instrumented_run_the_server_runs_the_original_code_and_writes_nothing() {
+    let project = project(&[(
+        "visible",
+        "#[Test]\nfunction sees(): void {\n    file_put_contents(getcwd() . '/seen', call('/visible', ['X-Ptest' => 'manual-1-1']) . call('/left', ['X-Ptest' => 'manual-1-2']));\n    assert_true(true);\n}\n",
+    )]);
+    let _server = start(&project, Some(2));
+    let seen = || std::fs::read_to_string(project.root().join("seen")).expect("読める");
+
+    project.ptest(&["run"]).assert_passed(1);
+    assert_eq!(seen(), "hiddenleft");
+    assert_eq!(records(&project), Vec::<String>::new());
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+    assert_eq!(seen(), "visibleleft");
+
+    project.ptest(&["run"]).assert_passed(1);
+    assert_eq!(seen(), "hiddenleft");
+    assert_eq!(records(&project), Vec::<String>::new());
+}

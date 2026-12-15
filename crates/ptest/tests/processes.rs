@@ -10,6 +10,8 @@
 mod child;
 #[path = "processes_cases/config.rs"]
 mod config;
+#[path = "processes_cases/server.rs"]
+mod server_cases;
 #[path = "processes_cases/share.rs"]
 mod share;
 
@@ -18,4 +20,6 @@ mod share;
 mod execution;
 #[path = "processes_cases/project.rs"]
 mod project;
+#[path = "support/server.rs"]
+mod server;
 mod support;

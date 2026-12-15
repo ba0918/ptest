@@ -23,6 +23,8 @@
 #include "php_ini.h"
 #include "SAPI.h"
 #include "main/php_streams.h"
+#include "main/php_globals.h"
+#include "main/php_variables.h"
 #include "php_ptest.h"
 
 /* php installs xxhash.h with its headers; inlined, so the extension does not depend on ext/hash's symbols. */
@@ -2011,6 +2013,11 @@ static zend_long ptest_tag_limit;
 static unsigned long ptest_out_count;
 /* The processes of php -S (0 elsewhere). */
 static zend_long ptest_server_workers;
+/* Whether this is php -S given ptest.share, which reads the map again at the start of every request. */
+static bool ptest_server;
+/* The map as last seen (by stat), so that a request reads it again only when it changed. */
+static struct stat ptest_server_seen;
+static bool ptest_server_seen_any;
 
 /* Reads the value of a test. False, and nothing kept, for anything that is not one. */
 static bool ptest_parse_tag(const char *value, size_t length)
@@ -2212,6 +2219,162 @@ static void ptest_write_out(void)
 	}
 }
 
+
+/* The class of the record store, as php keeps it in the class table, for php -S to hide it while there is no map. */
+#define PTEST_CLASS_KEY "ptest\\internal\\coverage"
+
+/*
+ * php -S hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
+ * テストから見える違い) and shows it again when the map comes. The class stays registered: only its entry in the
+ * class table is taken out (without destroying it) and put back. It is put back at the end of every request, so that
+ * php cleans its static properties as it does for every internal class.
+ */
+static void ptest_class_visible(bool visible)
+{
+	HashTable *classes = CG(class_table);
+	bool present = zend_hash_str_exists(classes, PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1);
+
+	if (visible && !present) {
+		zend_hash_str_add_ptr(classes, PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1, ptest_coverage_ce);
+	} else if (!visible && present) {
+		dtor_func_t destructor = classes->pDestructor;
+
+		classes->pDestructor = NULL;
+		zend_hash_str_del(classes, PTEST_CLASS_KEY, sizeof(PTEST_CLASS_KEY) - 1);
+		classes->pDestructor = destructor;
+	}
+}
+
+/* Removes the compiled code of every original of the map from OPcache, when OPcache is there. */
+static void ptest_invalidate(HashTable *originals)
+{
+	zend_function *invalidate = zend_hash_str_find_ptr(CG(function_table), "opcache_invalidate", sizeof("opcache_invalidate") - 1);
+	zend_string *original;
+
+	if (!invalidate) {
+		return;
+	}
+	ZEND_HASH_FOREACH_STR_KEY(originals, original) {
+		zval arguments[2];
+		zval result;
+
+		ZVAL_STR_COPY(&arguments[0], original);
+		ZVAL_TRUE(&arguments[1]);
+		ZVAL_UNDEF(&result);
+		zend_call_known_function(invalidate, NULL, NULL, &result, 2, arguments, NULL);
+		zval_ptr_dtor(&arguments[0]);
+		zval_ptr_dtor(&result);
+	} ZEND_HASH_FOREACH_END();
+}
+
+/* The originals of the current map, in request memory, for ptest_invalidate(). */
+static void ptest_add_originals(HashTable *originals)
+{
+	zend_string *original;
+
+	ZEND_HASH_FOREACH_STR_KEY(&ptest_map, original) {
+		zend_hash_add_empty_element(originals, original);
+	} ZEND_HASH_FOREACH_END();
+}
+
+/*
+ * At the start of a request of php -S: reads the map again when it changed (or appeared or went away), and removes
+ * from OPcache every file of the old and the new map, so that no compiled code of another instrumentation stays.
+ */
+static void ptest_server_refresh(const char *share)
+{
+	char path[PATH_MAX];
+	struct stat now;
+	bool exists;
+	HashTable originals;
+	XXH64_hash_t before = ptest_share_identifier;
+	bool was_active = ptest_share_active;
+
+	if ((size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
+		return;
+	}
+	exists = stat(path, &now) == 0;
+	if (exists && ptest_server_seen_any && now.st_dev == ptest_server_seen.st_dev && now.st_ino == ptest_server_seen.st_ino
+		&& now.st_size == ptest_server_seen.st_size && now.st_mtim.tv_sec == ptest_server_seen.st_mtim.tv_sec
+		&& now.st_mtim.tv_nsec == ptest_server_seen.st_mtim.tv_nsec) {
+		return;
+	}
+	if (!exists && !ptest_server_seen_any && !ptest_share_active) {
+		return;
+	}
+	ptest_server_seen = now;
+	ptest_server_seen_any = exists;
+	zend_hash_init(&originals, 64, NULL, NULL, 0);
+	ptest_add_originals(&originals);
+	zend_hash_clean(&ptest_map);
+	ptest_substituted = 0;
+	memset(ptest_skipped, 0, sizeof(ptest_skipped));
+	memset(ptest_first_skipped, 0, sizeof(ptest_first_skipped));
+	ptest_share_active = exists && ptest_load_share_map(share);
+	if (!ptest_share_active) {
+		/* A map that cannot be read (not one ptest wrote) is read again at the next request. */
+		zend_hash_clean(&ptest_map);
+		ptest_server_seen_any = false;
+		ptest_share_identifier = 0;
+	} else {
+		ptest_add_originals(&originals);
+		if (ptest_share_mutate && !ptest_operators_installed) {
+			/*
+			 * Installed once and kept until the server ends: code compiled while they were installed calls them. Every
+			 * file of the map is compiled again after this (it is removed from OPcache below).
+			 */
+			ptest_install_operators();
+		}
+	}
+	if (was_active != ptest_share_active || before != ptest_share_identifier) {
+		ptest_invalidate(&originals);
+	}
+	zend_hash_destroy(&originals);
+}
+
+/* The value of the test of a request of php -S, in the X-Ptest header. */
+static void ptest_server_tag(void)
+{
+	zval *server;
+	zval *value;
+
+	ptest_tag_id[0] = '\0';
+	ptest_tag_mutant = 0;
+	ptest_tag_limit = 0;
+	zend_is_auto_global_str(ZEND_STRL("_SERVER"));
+	server = &PG(http_globals)[TRACK_VARS_SERVER];
+	if (Z_TYPE_P(server) != IS_ARRAY) {
+		return;
+	}
+	value = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("HTTP_X_PTEST"));
+	if (value && Z_TYPE_P(value) == IS_STRING) {
+		ptest_parse_tag(Z_STRVAL_P(value), Z_STRLEN_P(value));
+	}
+}
+
+/* The processes of php -S, read as php -S reads them. */
+static zend_long ptest_read_server_workers(void)
+{
+	const char *text = getenv("PHP_CLI_SERVER_WORKERS");
+	zend_long workers = text ? ZEND_ATOL(text) : 0;
+
+	return workers > 1 ? workers : 1;
+}
+
+/* The startup of php -S given ptest.share: the class and the hooks are there from the start, the map comes per request. */
+static void ptest_share_startup_server(void)
+{
+	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
+	ptest_map_ready = true;
+	ptest_server = true;
+	ptest_server_workers = ptest_read_server_workers();
+	ptest_register_coverage_class();
+	ptest_next_compile_file = zend_compile_file;
+	zend_compile_file = ptest_compile_file;
+	ptest_next_stream_open = zend_stream_open_function;
+	zend_stream_open_function = ptest_stream_open;
+}
+
 /* The startup of another process run with the cli SAPI: the map is read once, as the process runs once. */
 static void ptest_share_startup_cli(const char *share)
 {
@@ -2252,6 +2415,8 @@ static PHP_MINIT_FUNCTION(ptest)
 		/* Other SAPIs (php-fpm, php-cgi) are not served: nothing is done, and their startup does not fail. */
 		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
 			ptest_share_startup_cli(share);
+		} else if (share && *share && strcmp(sapi_module.name, "cli-server") == 0) {
+			ptest_share_startup_server();
 		}
 		return SUCCESS;
 	}
@@ -2491,6 +2656,22 @@ static PHP_RINIT_FUNCTION(ptest)
 		return SUCCESS;
 	}
 	ptest_compiling = NULL;
+	if (ptest_server) {
+		/* Nothing of the previous request stays: its records and mutant were in its own memory. */
+		ptest_hits_slot = NULL;
+		ptest_epoch_slot = NULL;
+		ptest_recording = false;
+		ptest_active = 0;
+		ptest_executed = 0;
+		ptest_armed = 0;
+		ptest_server_refresh(INI_STR("ptest.share"));
+		ptest_class_visible(ptest_share_active);
+		if (!ptest_share_active) {
+			ptest_tag_id[0] = '\0';
+			return SUCCESS;
+		}
+		ptest_server_tag();
+	}
 	path = INI_STR("ptest.hits_file");
 	if (path && *path) {
 		hits = ptest_map_hits(path);
@@ -2538,6 +2719,10 @@ static PHP_RSHUTDOWN_FUNCTION(ptest)
 	(void) module_number;
 	if (ptest_share_active) {
 		ptest_write_out();
+	}
+	if (ptest_server) {
+		ptest_class_visible(true);
+		ptest_recording = false;
 	}
 	ptest_branches_shutdown();
 	return SUCCESS;
