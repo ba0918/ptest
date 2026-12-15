@@ -52,6 +52,8 @@ pub struct Share {
     paths: Vec<Vec<(PathBuf, PathBuf)>>,
     /// 実行の ID。
     run: String,
+    /// `names` の先頭から、リンクでないことを確かめて用意したディレクトリの数。片付けるのはこれだけである。
+    managed: usize,
 }
 
 /// php ワーカーに渡す、別のプロセスのための設定(`\Ptest\php_args()` と `\Ptest\process_headers()` の値の元)。
@@ -158,17 +160,19 @@ impl Share {
                     .collect(),
             );
         }
-        let share = Share {
+        let mut share = Share {
             _lock: lock,
             root: root.to_path_buf(),
             names,
             paths,
             run: run_id(),
+            managed: 0,
         };
-        for (name, _) in &share.names {
-            let path = dir.join(name);
+        for index in 0..share.names.len() {
+            let path = dir.join(&share.names[index].0);
             reject_link(&path).map_err(|e| unwritable(&path, e))?;
             fs::create_dir_all(&path).map_err(|e| unwritable(&path, e))?;
+            share.managed = index + 1;
             clear(&path).map_err(|e| unwritable(&path, e))?;
         }
         Ok(share)
@@ -259,7 +263,7 @@ fn run_id() -> String {
 impl Drop for Share {
     fn drop(&mut self) {
         let dir = share_dir(&self.root);
-        for (name, _) in &self.names {
+        for (name, _) in self.names.iter().take(self.managed) {
             let _ignored = clear(&dir.join(name));
         }
     }
@@ -270,8 +274,10 @@ pub fn share_dir(root: &Path) -> PathBuf {
     root.join(PTEST_DIR).join(SHARE_DIR)
 }
 
-/// ディレクトリ `dir` の中身を全て消す(`dir` そのものは残す)。中のリンクはたどらない。
+/// ディレクトリ `dir` の中身を全て消す(`dir` そのものは残す)。`dir` がリンクなら何も消さない。中のリンクも
+/// たどらない。
 fn clear(dir: &Path) -> io::Result<()> {
+    reject_link(dir)?;
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let is_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());

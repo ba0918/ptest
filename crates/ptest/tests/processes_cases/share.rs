@@ -163,3 +163,28 @@ fn a_plain_run_does_not_create_the_share() {
 
     assert!(!project.root().join(".ptest/share").exists());
 }
+
+/// 名前のディレクトリがシンボリックリンクなら、計装する実行はテストを実行せずに止まり、リンクの先の中身を消さない。
+#[test]
+fn a_name_directory_that_is_a_link_stops_the_run_and_its_target_is_kept() {
+    let project = project();
+    let outside = project.root().parent().expect("親がある").join("outside");
+    std::fs::create_dir_all(&outside).expect("作れる");
+    std::fs::write(outside.join("sentinel"), "kept").expect("書ける");
+    let share = project.root().join(".ptest/share");
+    std::fs::create_dir_all(&share).expect("作れる");
+    std::os::unix::fs::symlink(&outside, share.join("api")).expect("リンクを作れる");
+
+    let run = project.ptest(&["run", "--coverage"]);
+
+    run.assert_stopped("internal");
+    assert!(
+        !run.lines.iter().any(|l| l["type"] == "test"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("sentinel")).ok(),
+        Some("kept".to_owned())
+    );
+}
