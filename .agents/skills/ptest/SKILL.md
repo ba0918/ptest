@@ -1,6 +1,6 @@
 ---
 name: ptest
-description: PHP のテストランナー ptest の使い方。ptest.toml があるプロジェクトで、テストを書く、テストを実行する、テストの結果を読む、カバレッジ(ptest run --coverage、ptest coverage)、影響のあるテストの実行(ptest run --affected)、ptest mutate、ptest fuzz、PBT を使うときに、最初に読む。検証の関数と属性の選び方、--affected の限界、出力の読み方を扱う。ptest をプロジェクトに入れる作業は ptest-install スキルが扱う。
+description: PHP のテストランナー ptest の使い方。ptest.toml があるプロジェクトで、テストを書く、テストを実行する、テストの結果を読む、カバレッジ(ptest run --coverage、ptest coverage)、影響のあるテストの実行(ptest run --affected)、ptest mutate、ptest fuzz、PBT を使うときに、最初に読む。検証の関数と属性の選び方、別のプロセス越しのテスト(php_args()、process_headers()、エラー[process])、--affected の限界、出力の読み方を扱う。ptest をプロジェクトに入れる作業は ptest-install スキルが扱う。
 ---
 
 # ptest の使い方
@@ -14,22 +14,29 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 
 `ptest run --affected` は、保存したカバレッジ(どのテストがどの関数を通ったか)から、変更の影響を受けうるテストだけを選ぶ。次のコードは追えないので、変えても選ばれないことがある。
 
-- テストが別のプロセスとして起動した php で動くコード(`proc_open`、`exec`、`shell_exec` で `php src/cli.php` などを起動するテスト)。そのプロセスで通った行は、どのテストのカバレッジにも入らない
+- テストが `\Ptest\php_args()` か `\Ptest\process_headers()` の値を付けずに動かした別のプロセスのコード(`proc_open`、`exec`、`shell_exec` で、値を付けずに `php src/cli.php` などを起動するテスト、値を付けずにサーバーへ送ったリクエスト)。そのプロセスで通った行は、どのテストのカバレッジにも入らない。値を付ければ追える(`references/processes.md`)
+- 常駐の CLI ワーカー(キューのジョブを処理し続ける `php bin/app worker` など)で動くコード
 - 文字列や変数でクラスを指すコード(`$name::RATE`、設定ファイルにクラス名を書く DI コンテナなど)
 - static プロパティなどで、前のテストが作った状態を使うコード
 - `sources` とテストのディレクトリの外にあるファイルと、`sources` の中の `.php` 以外のファイル(テンプレート、fixture など)。`ptest.toml` の `affected_watch` に書けば、変わったときに全件を実行する
 
-例: テストが `proc_open` で `bin/report.php` を起動して出力を検証するプロジェクトで、`bin/report.php` からだけ呼ばれる関数 `App\Report::header` を変えると、次のように出て終了コード 0 で終わる。それでも全件の `ptest run` では、その出力を検証するテストが失敗する。
+例: テストが `shell_exec` で、値を付けずに `bin/report.php` を起動して出力を検証するプロジェクトで、`bin/report.php` からだけ呼ばれる関数 `App\Report::header` を変えると、次のように出て終了コード 0 で終わる。それでも全件の `ptest run` では、その出力を検証するテストが失敗する。
 
 ```text
- 影響のあるテスト: 1 件のうち 0 件を実行(変わった関数 1 個、関数の外が変わったファイル 0 個)
+ 影響のあるテスト: 2 件のうち 0 件を実行(変わった関数 1 個、関数の外が変わったファイル 0 個)
  注意: どのテストも通っていない関数が変わりました(1 個): App\Report::header
-       別のプロセスで動くコードや、テストの無いコードは、全件を実行するまで確かめられません。
+       php_args() や process_headers() を付けずに動かした別のプロセスのコード、常駐の CLI ワーカーのコード、テストの無いコードは、全件を実行するまで確かめられません。
 ```
 
-`注意:` の行は、変わった関数を、保存したどのテストも通っていないときに出る。この行が出たら、全件の `ptest run` を実行する。行が出なくても、安全とは言えない。文字列や変数で指すクラス、前のテストが作った状態、`.php` 以外のファイルの変更では、この行は出ない。
+`注意:` の行は、変わった関数を、保存したどのテストも通っていないときに出る。この行が出たら、全件の `ptest run` を実行する。行が出なくても、安全とは言えない。文字列や変数で指すクラス、前のテストが作った状態、`.php` 以外のファイルの変更では、この行は出ない。値を付けずに動かした別のプロセスのコードも、ほかのテストが同じ関数を同じプロセスで通っていれば、この行は出ない。
 
 変えたコードがこの形で動く可能性があるとき、または変更が安全だと結論する前には、全件の `ptest run` を実行する。全件を実行できないときは、0 件や少ない件数を根拠にせず、追えていない理由を報告する。
+
+### 別のプロセス越しのテストには値を付ける
+
+ロジックは、テストから同じプロセスで呼んで確かめるのを基本にする。別のプロセス越し(子プロセスの php、`php -S` へのリクエスト)は、HTTP のルーティング、サーバーの起動時の処理、`php -r` で動かすスクリプトのように、そこでしか動かないコードを確かめるときに使う。
+
+別のプロセス越しにするときは、起動する php のコマンドラインに `\Ptest\php_args()` の値を、リクエストに `\Ptest\process_headers()` の値を付ける。付けないと、そこで通った行はどのテストのカバレッジにも入らず、`--affected` も追えない。関数は、リクエストかプロセス1つにつき、送る直前に1回だけ呼ぶ。呼んだのに送らないと、`エラー[process]` で実行が止まる。書き方、`エラー[process]` の直し方、`ptest mutate` での扱いは `references/processes.md` にある。
 
 ### `assert_eq` と `assert_same` は比べ方が違う
 
@@ -148,3 +155,4 @@ function adds_two_numbers(): void
 | テストを実行する、失敗の出力や JSONL を読む、`--affected` の結果を読む、終了コード | `references/running.md` |
 | カバレッジの割合を読む、`ptest coverage` で通っていない行と分岐を辿ってテストを足す | `references/coverage.md` |
 | `ptest mutate` の結果を読む、PBT のテストを書く、`ptest fuzz` を使う | `references/mutate-fuzz-pbt.md` |
+| 子プロセスの php やサーバーへのリクエストを通すテストを書く、`エラー[process]` を直す | `references/processes.md` |
