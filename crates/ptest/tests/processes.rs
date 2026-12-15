@@ -1,0 +1,17 @@
+//! テストが `\Ptest\php_args()` か `\Ptest\process_headers()` の値を付けた別のプロセス(同じマシンの子
+//! プロセス、パスの違う場所で動く1回だけの CLI、`php -S` のサーバー)で通った行が、そのテストの記録に
+//! 入ること、記録が食い違うか返ってこなければ止まること、`.ptest/share/` の用意と片付けとロックを確かめる。
+//!
+//! Docker は使わない。サーバーは、検査のコードが同じマシンの `php -S` を起動する。
+//! 子プロセスに拡張を付けるため、拡張は設定の `extension` で本体に読み込ませる(`php_args()` が同じ
+//! 読み込みの指定を返す)。
+
+#[path = "processes_cases/config.rs"]
+mod config;
+
+#[path = "support/execution.rs"]
+#[expect(dead_code, reason = "fixture はサーバーの起動の検査で使う")]
+mod execution;
+#[path = "processes_cases/project.rs"]
+mod project;
+mod support;
