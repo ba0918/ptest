@@ -22,6 +22,7 @@
 #include "php.h"
 #include "php_ini.h"
 #include "SAPI.h"
+#include "main/php_main.h"
 #include "main/php_streams.h"
 #include "main/php_globals.h"
 #include "main/php_variables.h"
@@ -2534,13 +2535,15 @@ static zend_op_array *ptest_server_compile_file(zend_file_handle *handle, int ty
 	if (handle->type == ZEND_HANDLE_FILENAME) {
 		/*
 		 * Opened here with php's own opener: OPcache answers the open of a file it holds (include_once, require_once)
-		 * without opening it, for its compiler to use what it holds.
+		 * without opening it, for its compiler to use what it holds. Opened without reporting: a file that cannot be
+		 * opened goes on to the compiler it went around, which opens and warns once, as without the extension, or
+		 * uses what OPcache holds.
 		 */
 		zend_string *opened = handle->opened_path;
 		bool primary = handle->primary_script;
 
 		handle->opened_path = NULL;
-		if (ptest_next_stream_open(handle) != SUCCESS) {
+		if (php_stream_open_for_zend_ex(handle, USE_PATH | STREAM_OPEN_FOR_INCLUDE) != SUCCESS) {
 			handle->opened_path = opened;
 			return ptest_server_next_compile_file(handle, type);
 		}
@@ -2968,7 +2971,6 @@ static PHP_RSHUTDOWN_FUNCTION(ptest)
 }
 
 /* The functions of the fork of ptest mutate (docs/spec/extension.md, 役割): called only by ptest's PHP library. */
-#include "main/php_main.h"
 #include "ext/standard/basic_functions.h"
 #include <sys/wait.h>
 

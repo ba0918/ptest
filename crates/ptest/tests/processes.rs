@@ -26,6 +26,8 @@ mod reload;
 mod server_cases;
 #[path = "processes_cases/share.rs"]
 mod share;
+#[path = "processes_cases/warnings.rs"]
+mod warnings;
 
 #[path = "support/execution.rs"]
 #[expect(dead_code, reason = "fixture はサーバーの起動の検査で使う")]
