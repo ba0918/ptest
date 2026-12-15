@@ -23,6 +23,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [カバレッジの内訳](spec/coverage-report.md):行と分岐の割合、穴のあるファイル、`ptest coverage` で通っていない位置を辿る
 - [影響のあるテストの実行](spec/affected.md):`ptest run --affected` での、保存したカバレッジを使ったテストの選択
 - [ptest の拡張](spec/extension.md):計装済みのコードを php に読み込ませる拡張
+- [別のプロセスのカバレッジ](spec/processes.md):子プロセス、コンテナの中の CLI、`php -S` のサーバーで通った行を、テスト、mutant、fuzz の試行の記録に入れる
 - [mutation](spec/mutation.md):`ptest mutate` での mutant の実行と判定、確認済みの記録、差分の実行、速さの基準
 
 ### PoC
