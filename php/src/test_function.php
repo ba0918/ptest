@@ -185,7 +185,12 @@ final class TestFunction
 
     private function provide(Channel $channel): ?array
     {
-        return CaseProvider::collect($channel, $this->function, (string) $this->cases['function']);
+        $cases = CaseProvider::collect($channel, $this->function, (string) $this->cases['function']);
+        if ($cases !== null && isset($cases['failure'])) {
+            // 失敗した関数が別のプロセスを呼んでいれば、その記録も確かめる(組を返したときは sendCases() で確かめる)
+            Worker::processAbort(Processes::outside());
+        }
+        return $cases;
     }
 
     /** @param list<string> $labels */

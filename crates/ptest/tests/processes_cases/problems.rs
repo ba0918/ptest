@@ -225,3 +225,24 @@ fn a_test_timing_out_while_the_server_waits_is_a_timeout() {
         run.stdout
     );
 }
+
+#[test]
+fn a_mismatched_record_from_a_cases_from_function_that_throws_stops_the_run() {
+    let project = Project::new(CONTAINER).tests(
+        "provider",
+        &format!(
+            "{FORGE}\nfunction rows(): array\n{{\n    forge_record('web', \\Ptest\\process_headers()['X-Ptest'] ?? 'none', '0000000000000000');\n    throw new \\RuntimeException('no rows');\n}}\n#[Test]\n#[CasesFrom('rows')]\nfunction uses(int $n): void {{ assert_true(true); }}\n"
+        ),
+    );
+
+    let run = project.ptest(&["run", "--coverage"]);
+
+    run.assert_stopped("process");
+    assert!(
+        !run.lines
+            .iter()
+            .any(|l| l["type"] == "test" || l["type"] == "summary"),
+        "{}",
+        run.stdout
+    );
+}
