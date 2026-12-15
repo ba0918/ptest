@@ -604,6 +604,7 @@ final class TestFunction
      */
     private function beginCounting(): void
     {
+        Processes::count();
         Processes::begin();
         if (Worker::$coverage) {
             Hits::clear();

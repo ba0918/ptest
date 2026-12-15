@@ -156,6 +156,25 @@ fn a_single_process_server_running_a_mutant_operator_stops_before_any_mutant() {
 }
 
 #[test]
+fn a_single_process_server_running_a_mutant_operator_from_a_pbt_test_stops_before_any_mutant() {
+    let project = process_project("timeout = 20\n")
+        .file("src/calc.php", CALC)
+        .file("public/index.php", ROUTER)
+        .tests(
+            "app",
+            &format!(
+                "{IN_SERVER}#[Test]\nfunction positive(\\Ptest\\Draw $d): void {{ assert_true(call_app('positive', [$d->int(1, 5)])); }}\n"
+            ),
+        );
+    let _server = start_server(&project, None);
+
+    let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+    run.assert_error("process");
+    assert_eq!(run.of_type("summary"), Vec::<&Value>::new());
+}
+
+#[test]
 fn a_single_process_server_running_no_target_mutant_does_not_stop() {
     let project = calc_project(IN_SERVER)
         .file("src/spare.php", "<?php\nfunction spare(int $a): int\n{\n    return $a + 1;\n}\n")

@@ -79,7 +79,7 @@ namespace Ptest\Internal {
          */
         private static array $single = [];
 
-        /** 前の `end()` のテストが ID を発行したか。 */
+        /** `count()` の後に終わったテスト(PBT では全ての試行)が、ID を発行したか。 */
         private static bool $sent = false;
 
         /** 子の中の有効な mutant と、そのテスト1件の上限時間(秒)。無ければ 0。 */
@@ -153,10 +153,19 @@ namespace Ptest\Internal {
             return $single;
         }
 
-        /** 前の `end()` のテスト(か試行)が、`php_args()` か `process_headers()` で ID を発行したか。 */
+        /**
+         * `count()` の後に終わったテスト(PBT では全ての試行)が、`php_args()` か `process_headers()` で ID を発行
+         * したか。
+         */
         public static function issued(): bool
         {
             return self::$sent;
+        }
+
+        /** テスト1件(PBT では全ての試行をまとめた1件)の始まり。`issued()` が見る範囲を始める。 */
+        public static function count(): void
+        {
+            self::$sent = false;
         }
 
         /** テスト(PBT では試行)の始まり。 */
@@ -177,7 +186,7 @@ namespace Ptest\Internal {
             self::$inTest = false;
             $ids = self::$testIds;
             self::$testIds = [];
-            self::$sent = $ids !== [];
+            self::$sent = self::$sent || $ids !== [];
             $found = self::collect($ids);
             if ($found['missing'] !== []) {
                 $until = microtime(true) + self::$settings['wait_ms'] / 1000;
