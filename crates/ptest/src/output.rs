@@ -4,7 +4,8 @@ mod jsonl;
 mod mutation;
 mod report;
 pub(crate) use jsonl::{
-    deprecation_line, error_line, file_line, file_lines, run_test_line, summary_line, test_line,
+    deprecation_line, error_line, file_line, file_lines, run_test_line, setup_line, summary_line,
+    test_line,
 };
 pub(crate) use jsonl::{fuzz_line, fuzz_summary};
 pub(crate) use mutation::*;

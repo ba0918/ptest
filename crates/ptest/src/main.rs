@@ -9,6 +9,7 @@ mod live;
 mod mutation;
 mod output;
 mod report;
+mod setup;
 mod style;
 
 use std::io::{IsTerminal, Write};
@@ -43,6 +44,7 @@ fn main() -> ExitCode {
         Ok(Command::Mutate(mutate)) => finish(mutation::mutate(&mutate), mutate.format),
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
+        Ok(Command::Setup(args)) => finish(setup::run(&args), args.format),
         Ok(Command::Help) => {
             write_all(
                 &mut std::io::stdout().lock(),

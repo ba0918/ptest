@@ -14,6 +14,7 @@ pub const USAGE: &str = "使い方:
   ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
   ptest coverage <ファイルかディレクトリ>... [--format <text|jsonl>]
+  ptest setup [--format <text|jsonl>]
   ptest --help";
 
 /// `ptest --help` で、書式に続けて出すテストの書き方の一覧(ptest のライブラリの属性と関数)。
@@ -120,6 +121,7 @@ pub enum Command {
     Mutate(MutateArgs),
     Accept(AcceptArgs),
     Coverage(CoverageArgs),
+    Setup(SetupArgs),
     /// `--help`、`-h`、`help`。使い方を表示する。
     Help,
 }
@@ -149,6 +151,12 @@ fn seconds(value: &str) -> Option<u64> {
         .ok()?
         .checked_mul(factor)
         .filter(|&n| n > 0)
+}
+
+/// `ptest setup` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupArgs {
+    pub format: Format,
 }
 
 /// `ptest accept` の引数。
@@ -285,6 +293,20 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             paths: options.paths,
             format: options.format,
         }))
+    } else if subcommand == "setup" {
+        let options = parse_options(rest, Subcommand::Setup)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
+        if let Some(path) = options.paths.first() {
+            return Err(format!(
+                "ptest setup は引数 {} を取りません。",
+                text(path.as_os_str())
+            ));
+        }
+        Ok(Command::Setup(SetupArgs {
+            format: options.format,
+        }))
     } else {
         Err(format!("知らないサブコマンド {} です。", text(subcommand)))
     }
@@ -299,6 +321,7 @@ enum Subcommand {
     Mutate,
     Accept,
     Coverage,
+    Setup,
 }
 
 #[derive(Default)]
@@ -383,7 +406,11 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 })?;
                 options.reason = Some(reason.to_owned());
             }
-            "--filter" if !mutate && !accept && subcommand != Subcommand::Coverage => {
+            "--filter"
+                if !mutate
+                    && !accept
+                    && !matches!(subcommand, Subcommand::Coverage | Subcommand::Setup) =>
+            {
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
                     format!(

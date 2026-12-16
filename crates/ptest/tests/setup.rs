@@ -1,0 +1,282 @@
+//! 一時的なプロジェクトで `ptest setup` を実行して、本体に埋め込んだ拡張のソースを設定の `php` に合わせて
+//! ビルドし、既定の置き場所に置くことを確かめる。
+//!
+//! `ptest setup` は C のコンパイラと `php-config` を `PATH` から探す。`php-config` が `PATH` に無い開発環境では、
+//! 環境変数 `PTEST_PHP_CONFIG` で渡された `php-config` へのリンクを置いたディレクトリを、`PATH` の前に足す。
+
+#[path = "support/another_version.rs"]
+mod another_version;
+#[expect(
+    dead_code,
+    reason = "この検査は support の拡張を使わず、ビルドの関数だけを使う"
+)]
+mod support;
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+/// 1 つの検査のプロジェクト。`tests/` だけを持つ。
+struct Project {
+    dir: tempfile::TempDir,
+    /// `PATH` に足すコマンドの置き場。プロジェクトの外に置く。
+    tools: tempfile::TempDir,
+}
+
+/// `ptest setup` の 1 回の実行の結果。
+struct Out {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+impl Out {
+    fn lines(&self) -> Vec<Value> {
+        self.stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONL の行"))
+            .collect()
+    }
+
+    fn assert_success(&self) {
+        assert_eq!(self.code, Some(0), "{}{}", self.stdout, self.stderr);
+    }
+}
+
+impl Project {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        fs::create_dir(dir.path().join("tests")).expect("tests を作れる");
+        Project {
+            dir,
+            tools: tempfile::tempdir().expect("一時ディレクトリを作れる"),
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn file(&self, relative: &str, text: &str) {
+        let path = self.root().join(relative);
+        fs::create_dir_all(path.parent().expect("親がある")).expect("作れる");
+        fs::write(path, text).expect("書ける");
+    }
+
+    /// 起動する ptest の `PATH`。`PTEST_PHP_CONFIG` があれば、それを指す `php-config` を先に置く。
+    fn path(&self) -> OsString {
+        let mut dirs = Vec::new();
+        if let Some(php_config) = std::env::var_os("PTEST_PHP_CONFIG") {
+            let link = self.tools.path().join("php-config");
+            if !link.exists() {
+                std::os::unix::fs::symlink(&php_config, &link).expect("リンクを作れる");
+            }
+            dirs.push(self.tools.path().to_path_buf());
+        }
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::join_paths(dirs).expect("PATH にできる")
+    }
+
+    /// プロジェクトのルートで `ptest setup` に `args` を付けて実行する。
+    fn setup(&self, args: &[&str]) -> Out {
+        let output = Command::new(env!("CARGO_BIN_EXE_ptest"))
+            .arg("setup")
+            .args(args)
+            .current_dir(self.root())
+            .env("PATH", self.path())
+            .env("XDEBUG_MODE", "off")
+            .output()
+            .expect("ptest を起動できる");
+        Out {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).expect("UTF-8"),
+            stderr: String::from_utf8(output.stderr).expect("UTF-8"),
+        }
+    }
+
+    /// `.ptest/ext/` の下のファイル(ディレクトリを除く)。
+    fn placed(&self) -> Vec<PathBuf> {
+        files_under(&self.root().join(".ptest/ext"))
+    }
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries {
+        let path = entry.expect("読める").path();
+        if path.is_dir() {
+            found.extend(files_under(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `extension` を `php -d extension=` で読み込ませたときの `phpversion('ptest')`。読み込めなければ空。
+fn loaded_version(extension: &Path) -> String {
+    let output = Command::new("php")
+        .arg("-d")
+        .arg(format!("extension={}", extension.display()))
+        .args(["-r", "echo (string) phpversion('ptest');"])
+        .env("XDEBUG_MODE", "off")
+        .output()
+        .expect("php を起動できる");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// 日本語の文字(ひらがな、カタカナ、漢字)を含むか。
+fn has_japanese(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{4E00}'..='\u{9FFF}')
+    })
+}
+
+fn php_answer(code: &str) -> String {
+    let output = Command::new("php")
+        .args(["-r", code])
+        .env("XDEBUG_MODE", "off")
+        .output()
+        .expect("php を起動できる");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// php の拡張のディレクトリのファイルの一覧と、`php --ini` が示す設定ファイルの内容。
+fn php_installation() -> (Vec<PathBuf>, Vec<(String, Vec<u8>)>) {
+    let extension_dir = php_answer("echo ini_get('extension_dir');");
+    let ini = php_answer("echo php_ini_loaded_file() ?: '', ',', php_ini_scanned_files() ?: '';");
+    let settings = ini
+        .split(',')
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| (path.to_owned(), fs::read(path).unwrap_or_default()))
+        .collect();
+    (files_under(Path::new(&extension_dir)), settings)
+}
+
+#[test]
+fn setup_builds_the_extension_into_one_file_under_ptest_ext_that_php_loads() {
+    let project = Project::new();
+
+    let out = project.setup(&[]);
+
+    out.assert_success();
+    let placed = project.placed();
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(loaded_version(&placed[0]), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn setup_does_not_write_to_the_php_settings_the_extension_directory_or_ptest_toml() {
+    let project = Project::new();
+    let toml = "extension = \"elsewhere/ptest.so\"\n";
+    project.file("ptest.toml", toml);
+    let before = php_installation();
+
+    let out = project.setup(&[]);
+
+    out.assert_success();
+    assert_eq!(php_installation(), before);
+    assert_eq!(
+        fs::read_to_string(project.root().join("ptest.toml")).expect("読める"),
+        toml
+    );
+}
+
+#[test]
+fn second_setup_leaves_the_extension_as_it_is() {
+    let project = Project::new();
+    project.setup(&[]).assert_success();
+    let placed = project.placed();
+    let modified = fs::metadata(&placed[0])
+        .and_then(|m| m.modified())
+        .expect("更新時刻を読める");
+
+    let out = project.setup(&[]);
+
+    out.assert_success();
+    assert_eq!(project.placed(), placed);
+    assert_eq!(
+        fs::metadata(&placed[0])
+            .and_then(|m| m.modified())
+            .expect("更新時刻を読める"),
+        modified
+    );
+}
+
+#[test]
+fn setup_rebuilds_an_extension_of_another_version_in_the_default_location() {
+    let project = Project::new();
+    project.setup(&[]).assert_success();
+    let placed = project.placed().remove(0);
+    fs::copy(another_version::extension_of_another_version(), &placed).expect("写せる");
+    assert_eq!(loaded_version(&placed), another_version::OTHER_VERSION);
+
+    let out = project.setup(&[]);
+
+    out.assert_success();
+    assert_eq!(loaded_version(&placed), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn output_of_a_successful_setup_is_english() {
+    let project = Project::new();
+
+    let built = project.setup(&[]);
+    let unchanged = project.setup(&[]);
+
+    for out in [built, unchanged] {
+        out.assert_success();
+        assert!(!out.stdout.is_empty());
+        assert!(
+            !has_japanese(&out.stdout) && !has_japanese(&out.stderr),
+            "{}{}",
+            out.stdout,
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn jsonl_output_of_setup_is_one_setup_line_with_the_placed_extension() {
+    let project = Project::new();
+
+    let built = project.setup(&["--format", "jsonl"]);
+    let unchanged = project.setup(&["--format", "jsonl"]);
+
+    for (out, action) in [(built, "built"), (unchanged, "unchanged")] {
+        out.assert_success();
+        let lines = out.lines();
+        assert_eq!(lines.len(), 1, "{}", out.stdout);
+        assert_eq!(lines[0]["type"], "setup");
+        assert_eq!(lines[0]["extension"]["action"], action);
+        let path = lines[0]["extension"]["path"].as_str().expect("文字列");
+        assert!(Path::new(path).is_relative(), "{path}");
+        assert!(path.starts_with(".ptest/ext/"), "{path}");
+        assert!(project.root().join(path).is_file(), "{path}");
+    }
+}
+
+#[test]
+fn setup_with_an_argument_or_an_option_of_another_command_is_a_usage_error() {
+    let project = Project::new();
+    for args in [&["foo"][..], &["--filter", "x"], &["--coverage"]] {
+        let mut all = args.to_vec();
+        all.extend(["--format", "jsonl"]);
+
+        let out = project.setup(&all);
+
+        assert_eq!(out.code, Some(2), "{args:?}");
+        assert_eq!(out.lines()[0]["kind"], "usage", "{args:?}");
+        assert!(project.placed().is_empty(), "{args:?}");
+    }
+}

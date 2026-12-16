@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::php_version::{self, PhpFacts};
@@ -20,8 +20,10 @@ const HEADER: &str = include_str!("../../../ext/php_ptest.h");
 const MARK: &str = "\0ptest-extension-probe\0";
 
 /// 問い合わせ。印の後に、読み込まれているか、バージョン、ZTS か、SAPI、CLI で OPcache が有効か、拡張の
-/// ディレクトリを、それぞれ NUL で終えて出す。OPcache の判定は拡張と同じく、OPcache が読み込まれていなくても
-/// php の設定の値で見る(`opcache.enable` の既定は有効、`opcache.enable_cli` の既定は無効)。
+/// ディレクトリ、php のモジュールの API の番号、デバッグ版か、CPU、libc を、それぞれ NUL で終えて出す。OPcache
+/// の判定は拡張と同じく、OPcache が読み込まれていなくても php の設定の値で見る(`opcache.enable` の既定は有効、
+/// `opcache.enable_cli` の既定は無効)。API の番号は `phpinfo()` の `PHP Extension` の行から、libc は php の
+/// プロセスが読み込んでいるファイルの名前から得る(分からなければ `unknown`)。
 const QUERY: &str = r#"$on = static function (string $name, bool $default): bool {
     $value = ini_get($name);
     if ($value === false) {
@@ -40,6 +42,31 @@ echo "\0ptest-extension-probe\0", implode("\0", [
     PHP_SAPI,
     $on('opcache.enable', true) && $on('opcache.enable_cli', false) ? '1' : '0',
     (string) ini_get('extension_dir'),
+    (static function (): string {
+        ob_start();
+        phpinfo(INFO_GENERAL);
+        $info = (string) ob_get_clean();
+        return preg_match('/^PHP Extension => (\S+)\s*$/m', $info, $m) === 1 ? $m[1] : '';
+    })(),
+    PHP_DEBUG ? '1' : '0',
+    php_uname('m'),
+    (static function (): string {
+        $maps = @file_get_contents('/proc/self/maps');
+        if ($maps === false) {
+            return 'unknown';
+        }
+        $libc = 'unknown';
+        foreach (explode("\n", $maps) as $line) {
+            $file = basename(trim((string) strrchr($line, ' ')));
+            if (preg_match('/^(ld-musl-|libc\.musl-)/', $file) === 1) {
+                return 'musl';
+            }
+            if (preg_match('/^(libc\.so\.6|libc-[0-9.]+\.so)$/', $file) === 1) {
+                $libc = 'glibc';
+            }
+        }
+        return $libc;
+    })(),
 ]), "\0";"#;
 
 /// 拡張を使えると分かったときの、ワーカーの起動の仕方。
@@ -97,6 +124,56 @@ pub(crate) struct Answer {
     sapi: String,
     opcache: bool,
     extension_dir: String,
+    /// php のモジュールの API の番号(`phpinfo()` の `PHP Extension`)。
+    api: String,
+    debug: bool,
+    /// CPU(`php_uname('m')`)。
+    machine: String,
+    /// `glibc`、`musl`、`unknown` のどれか。
+    libc: String,
+}
+
+impl Answer {
+    /// php の種類の名前。拡張を読み込めるかどうかを分ける条件(php のモジュールの API の番号、スレッド対応、
+    /// デバッグ、CPU、libc)から作る。既定の置き場所の、php の種類ごとのディレクトリの名前に使う。
+    pub(crate) fn kind(&self) -> String {
+        let part = |text: &str| -> String {
+            let cleaned: String = text
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+                "unknown".to_owned()
+            } else {
+                cleaned
+            }
+        };
+        format!(
+            "{}-{}{}-{}-{}",
+            part(&self.api),
+            if self.zts { "zts" } else { "nts" },
+            if self.debug { "-debug" } else { "" },
+            part(&self.machine),
+            part(&self.libc)
+        )
+    }
+}
+
+/// 拡張の既定の置き場所の親。プロジェクトのルートからの相対パス。
+pub const DEFAULT_DIR: &str = ".ptest/ext";
+
+/// 拡張の既定の置き場所のファイルの名前。
+const FILE_NAME: &str = "ptest.so";
+
+/// `answer` の php の、拡張の既定の置き場所。プロジェクトのルートからの相対パス。
+pub(crate) fn default_location(answer: &Answer) -> PathBuf {
+    Path::new(DEFAULT_DIR).join(answer.kind()).join(FILE_NAME)
 }
 
 /// 計装する実行では、バージョン確認の php で拡張の読み込み状態も調べる。
@@ -125,6 +202,23 @@ pub(crate) fn inspect(
         // ラッパーが片方にしか答えない場合も、個別に問い合わせて元のエラーを報告する。
     }
     php_version::inspect(php, root).map(|facts| (facts, None))
+}
+
+/// 設定の `php` に、バージョンと拡張の読み込み状態を問い合わせる(`ptest setup` が使う)。
+pub(crate) fn probe(php: &str, root: &Path) -> Result<(PhpFacts, Answer), Vec<Problem>> {
+    let (facts, answer) = inspect(php, root, true).map_err(|p| vec![p])?;
+    let answer = match answer {
+        Some(answer) => answer,
+        None => ask(php, root, None)?,
+    };
+    Ok((facts, answer))
+}
+
+/// `file`(プロジェクトのルートからの相対パスか、絶対パス)を設定の `php` に読み込ませて、読み込めて、バージョンが
+/// この本体の求めるものか。php の設定で拡張が読み込まれていない php に対して使う。
+pub(crate) fn loads_current(php: &str, root: &Path, file: &Path) -> bool {
+    ask(php, root, Some(&load_value(root, Some(file))))
+        .is_ok_and(|answer| answer.loaded && Some(answer.version.as_str()) == required_version())
 }
 
 /// 設定の `php` を `root` で起動して、拡張を使えるかを確かめる。使えなければ、当たった条件ごとの問題を返す。
@@ -259,6 +353,10 @@ fn parse(stdout: &[u8]) -> Option<Answer> {
         sapi: next()?,
         opcache: flag(next()?),
         extension_dir: next()?,
+        api: next()?,
+        debug: flag(next()?),
+        machine: next()?,
+        libc: next()?,
     };
     // 最後の欄も NUL で終わる
     next()?;
@@ -313,13 +411,19 @@ mod tests {
             .into_owned()
     }
 
+    /// 問い合わせの答えのうち、php の種類の欄(API の番号、デバッグ版か、CPU、libc)。
+    const KIND: [&str; 4] = ["20250925", "0", "x86_64", "glibc"];
+
     /// `dir` を、問い合わせに答えるコマンド(`answering`)の答えの置き場にして、そのコマンドを返す。`plain` は
     /// 起動されたままの答え、`loading` は `-d extension=ptest` を付けて起動されたときの答え。答えは、問い合わせと
-    /// 同じ欄の並び。
+    /// 同じ欄の並びのうち、拡張のディレクトリまでの 6 つで、php の種類の欄([`KIND`])は後ろに足す。
     fn fake_php(dir: &Path, plain: &[&str], loading: &[&str]) -> String {
         let answer = |fields: &[&str]| {
             let mut text = MARK.to_owned();
-            for field in fields {
+            if fields.is_empty() {
+                return text;
+            }
+            for field in fields.iter().chain(KIND.iter()) {
                 text.push_str(field);
                 text.push('\0');
             }

@@ -13,10 +13,16 @@ use std::sync::OnceLock;
 /// ビルドした拡張のパス。検査のプロセスの中で最初に呼んだときにビルドする。
 pub fn extension() -> &'static Path {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT.get_or_init(build)
+    BUILT.get_or_init(|| {
+        build(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ext"),
+            "ptest-ext",
+        )
+    })
 }
 
-fn build() -> PathBuf {
+/// `ext` のソースをビルドして、`CARGO_TARGET_TMPDIR` の下の `name` のディレクトリに置く。
+pub fn build(ext: &Path, name: &str) -> PathBuf {
     let php_config =
         std::env::var_os("PTEST_PHP_CONFIG").unwrap_or_else(|| OsString::from("php-config"));
     let output = Command::new(&php_config)
@@ -36,8 +42,7 @@ fn build() -> PathBuf {
     );
     let includes = String::from_utf8(output.stdout).expect("php-config の出力は UTF-8");
 
-    let ext = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ext");
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ptest-ext");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     fs::create_dir_all(&dir).expect("ビルドの置き場を作れる");
     // 他の検査のプロセスが同時にビルドしても、読み込み中のものを壊さないように、別の名前で作ってから置き換える。
     let partial = dir.join(format!("ptest.so.{}", std::process::id()));

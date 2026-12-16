@@ -1,11 +1,18 @@
 use super::*;
 
 /// 拡張の確認の問い合わせに、`fields`(読み込まれているか、バージョン、ZTS か、SAPI、CLI で OPcache が有効か、
-/// 拡張のディレクトリ)を答え、それ以外は拡張を読み込んだ php を起動するスクリプトにする。
+/// 拡張のディレクトリ)と、決まった php の種類の欄(API の番号、デバッグ版か、CPU、libc)を答え、それ以外は拡張を
+/// 読み込んだ php を起動するスクリプトにする。
 fn answer_probe(project: &Project, fields: [&str; 6]) {
+    let all: Vec<String> = fields
+        .iter()
+        .chain(["20250925", "0", "x86_64", "glibc"].iter())
+        .map(|f| format!("'{f}'"))
+        .collect();
     let answer = format!(
-        "printf '\\000ptest-extension-probe\\000%s\\000%s\\000%s\\000%s\\000%s\\000%s\\000' {}",
-        fields.map(|f| format!("'{f}'")).join(" ")
+        "printf '\\000ptest-extension-probe{}' {}",
+        "\\000%s".repeat(all.len()) + "\\000",
+        all.join(" ")
     );
     php_script(
         project,

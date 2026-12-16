@@ -1,0 +1,207 @@
+//! `ptest setup`: 本体に埋め込んだ ptest の拡張のソースを、設定の `php` に合わせてビルドし、既定の置き場所に置く。
+//!
+//! ビルドは C のコンパイラ(`PATH` の `cc`)と `PATH` の `php-config` で行う。ビルドの途中のファイルは、
+//! プロジェクトの外の一時ディレクトリに作り、成功しても失敗しても消す。置く前に、設定の `php` で読み込めることと
+//! バージョンを確かめ、同じディレクトリに別の名前で書いてから名前を変える(その拡張を読み込んでいる最中の php を
+//! 壊さないため)。
+//!
+//! `ptest setup` に固有のエラーの文は英語で書く。
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::config::{self, Config};
+use crate::extension;
+use crate::problem::{Problem, ProblemKind, bytes_text, path_text};
+
+/// 埋め込んだ拡張のソース。ビルドの一時ディレクトリに、この名前で書き出す。
+const SOURCES: &[(&str, &str)] = &[
+    ("ptest.c", include_str!("../../../ext/ptest.c")),
+    ("php_ptest.h", include_str!("../../../ext/php_ptest.h")),
+];
+
+/// 拡張について、したこと。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// ビルドして置いた。
+    Built,
+    /// 合うものがあって、何もしなかった。
+    Unchanged,
+}
+
+/// 置いた拡張。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    /// 置いたファイル。プロジェクトのルートからの相対パス。
+    pub path: PathBuf,
+    pub action: Action,
+}
+
+/// `ptest setup` の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setup {
+    pub config: Config,
+    pub extension: Placed,
+}
+
+/// プロジェクトのルート `root` で `ptest setup` を行う。`cpu_count` は設定の `workers` の既定値。
+pub fn run(root: &Path, cpu_count: NonZeroUsize) -> Result<Setup, Vec<Problem>> {
+    let config = config::load(root, cpu_count)?;
+    let (_facts, answer) = extension::probe(&config.php, root)?;
+    let relative = extension::default_location(&answer);
+    let target = root.join(&relative);
+    let action = if target.is_file() && extension::loads_current(&config.php, root, &target) {
+        Action::Unchanged
+    } else {
+        build(&config.php, root, &target).map_err(|p| vec![p])?;
+        Action::Built
+    };
+    Ok(Setup {
+        config,
+        extension: Placed {
+            path: relative,
+            action,
+        },
+    })
+}
+
+/// 拡張をビルドできなかった問題。
+fn failure(message: String) -> Problem {
+    Problem::new(ProblemKind::Internal, message, Vec::new())
+}
+
+/// 拡張をビルドして、設定の `php` で読み込めることを確かめてから、`target` に置く。
+fn build(php: &str, root: &Path, target: &Path) -> Result<(), Problem> {
+    let work = Work::create()?;
+    let built = work.compile()?;
+    if !extension::loads_current(php, root, &built) {
+        return Err(failure(format!(
+            "The configured php ({php}) cannot load the ptest extension that was just built, or it reports another version. Check that php-config in PATH belongs to that php."
+        )));
+    }
+    place(&built, target)
+}
+
+/// ビルドした `built` を `target` に置く。同じディレクトリに別の名前で写してから、名前を変える。
+fn place(built: &Path, target: &Path) -> Result<(), Problem> {
+    let cannot = |path: &Path, error: &io::Error| {
+        failure(format!(
+            "Cannot write the ptest extension to {} ({error}). Check that the directory is writable.",
+            path_text(path)
+        ))
+    };
+    let parent = target.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| cannot(parent, &e))?;
+    let mut name = OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(format!(".tmp-{}", std::process::id()));
+    let partial = parent.join(name);
+    let placed = fs::copy(built, &partial).and_then(|_| fs::rename(&partial, target));
+    if let Err(error) = placed {
+        let _ignored = fs::remove_file(&partial);
+        return Err(cannot(target, &error));
+    }
+    Ok(())
+}
+
+/// ビルドの一時ディレクトリ。プロジェクトの外に作り、捨てるときに消す。
+struct Work {
+    dir: PathBuf,
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let _ignored = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Work {
+    fn create() -> Result<Self, Problem> {
+        let base = std::env::temp_dir();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = base.join(format!("ptest-setup-{}-{nanos}", std::process::id()));
+        fs::create_dir(&dir).map_err(|error| {
+            failure(format!(
+                "Cannot create a temporary directory {} to build the ptest extension in ({error}).",
+                path_text(&dir)
+            ))
+        })?;
+        let work = Work { dir };
+        for (name, content) in SOURCES {
+            let path = work.dir.join(name);
+            fs::write(&path, content).map_err(|error| {
+                failure(format!(
+                    "Cannot write the source of the ptest extension to {} ({error}).",
+                    path_text(&path)
+                ))
+            })?;
+        }
+        Ok(work)
+    }
+
+    /// ソースを `cc` でビルドして、できたファイルのパスを返す。
+    fn compile(&self) -> Result<PathBuf, Problem> {
+        let includes = run_tool(Command::new("php-config").arg("--includes"), "php-config")?;
+        let includes = bytes_text(&includes);
+        let built = self.dir.join("ptest.so");
+        run_tool(
+            Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "-O2",
+                    "-DCOMPILE_DL_PTEST=1",
+                    "-DZEND_COMPILE_DL_EXT=1",
+                ])
+                .args(includes.split_whitespace())
+                .arg("-o")
+                .arg(&built)
+                .arg(self.dir.join("ptest.c"))
+                .current_dir(&self.dir)
+                .env("LC_ALL", "C"),
+            "cc",
+        )?;
+        Ok(built)
+    }
+}
+
+/// ビルドの道具 `name` を実行して、標準出力を返す。見つからない、または失敗したら、その内容の問題。
+fn run_tool(command: &mut Command, name: &str) -> Result<Vec<u8>, Problem> {
+    let output = command
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => failure(format!(
+                "Cannot build the ptest extension: `{name}` was not found in PATH. {}",
+                install_hint(name)
+            )),
+            _ => failure(format!(
+                "Cannot build the ptest extension: `{name}` could not be started ({error})."
+            )),
+        })?;
+    if !output.status.success() {
+        let mut text = output.stdout.clone();
+        text.extend_from_slice(&output.stderr);
+        return Err(failure(format!(
+            "Cannot build the ptest extension: `{name}` failed ({}).\n{}",
+            output.status,
+            bytes_text(text.trim_ascii())
+        )));
+    }
+    Ok(output.stdout)
+}
+
+/// 見つからない道具の入れ方。
+fn install_hint(name: &str) -> &'static str {
+    if name == "cc" {
+        "Install a C compiler (for example gcc) so that `cc` is in PATH."
+    } else {
+        "Install the development files of the configured php (php-config and the headers; for example the php-dev package) so that `php-config` is in PATH."
+    }
+}

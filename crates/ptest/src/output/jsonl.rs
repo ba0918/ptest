@@ -30,6 +30,34 @@ pub(super) fn location_line(location: &Location) -> LocationLine {
     }
 }
 
+#[derive(Serialize)]
+struct SetupLine {
+    #[serde(rename = "type")]
+    line_type: &'static str,
+    extension: SetupItem,
+}
+
+#[derive(Serialize)]
+struct SetupItem {
+    path: String,
+    action: &'static str,
+}
+
+/// `ptest setup` の結果を、JSONL の `setup` の行にする(改行なし)。
+pub fn setup_line(done: &ptest_core::setup::Setup) -> String {
+    let line = SetupLine {
+        line_type: "setup",
+        extension: SetupItem {
+            path: path_text(&done.extension.path),
+            action: match done.extension.action {
+                ptest_core::setup::Action::Built => "built",
+                ptest_core::setup::Action::Unchanged => "unchanged",
+            },
+        },
+    };
+    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+}
+
 /// 実行前のエラー1件を、JSONL の `error` の行にする(改行なし)。
 pub fn error_line(problem: &Problem) -> String {
     // 標準出力だけを読む利用者には、止まったプロセスが出していた内容が、ここにしか届かない
