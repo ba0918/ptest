@@ -165,6 +165,17 @@ function f($a, $b) {
 }
 
 #[test]
+fn a_long_condition_is_shortened_to_its_first_200_bytes_in_the_original() {
+    let long = format!("$a{}", "x".repeat(250));
+    let found = conditions(&format!("{long} && $b"));
+    let shortened: Vec<&(String, String)> = found.iter().filter(|(o, _)| o != "$b").collect();
+    assert_eq!(shortened.len(), 2, "{found:?}");
+    for (original, _) in shortened {
+        assert_eq!(original, &format!("{}…", &long[..200]));
+    }
+}
+
+#[test]
 fn a_condition_mutant_names_its_kind_and_value_in_its_id() {
     let ids: Vec<String> = list("<?php\nfunction f($a, $b) {\n    return $a && $b;\n}\n")
         .mutants

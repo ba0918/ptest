@@ -221,3 +221,14 @@ fn a_path_and_an_id_select_condition_mutants_and_the_ids_stay_after_adding_a_fun
     );
     assert_eq!(condition_ids(&shifted, "src/both.php"), ids);
 }
+
+#[test]
+fn mutate_conditions_that_is_not_a_boolean_is_a_config_error_before_the_run() {
+    let project = both_project().file(
+        "ptest.toml",
+        "bootstrap = \"tests/bootstrap.php\"\nmutate_conditions = \"no\"\n",
+    );
+    let run = project.mutate(&["src/both.php"]);
+    run.assert_error("config");
+    assert!(run.of_type("summary").is_empty(), "{}", run.stdout);
+}

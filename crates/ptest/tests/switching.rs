@@ -96,6 +96,20 @@ const FOLDED_LEFTS: [&str; 18] = [
     "!PHP_DEBUG",
 ];
 
+/// 条件の mutant の条件の形(入れ子の条件、`!` と括弧、連鎖、副作用のある条件、リテラル、代入、`xor`)。
+const CONDITION_ROWS: [&str; 10] = [
+    "return $this->g($a && $b) || $x;",
+    "return !($a && $b) || $x;",
+    "return ($a && $b) || !$x;",
+    "return $a && $b && $x;",
+    "return $this->g($a) && $this->g($b) || $this->g($x);",
+    "return $a and true;",
+    "return false or $this->g($x);",
+    "$r = $a and $x; return [$r, $a];",
+    "return $a xor $b || $x;",
+    "if ($this->g($a) || ($b && $this->g($x) > 1)) { return 1; } return 0;",
+];
+
 /// `*` の左で、php が被演算子を入れ替える形。
 const MULTIPLIED_LEFTS: [&str; 3] = ["$a * $b", "2 * 3", "-$a"];
 
@@ -122,6 +136,7 @@ fn rows() -> Vec<String> {
     for left in MULTIPLIED_LEFTS {
         rows.push(format!("return {left} * $x;"));
     }
+    rows.extend(CONDITION_ROWS.iter().map(|row| (*row).to_owned()));
     // 演算子自身がエラーを出す、配列の被演算子と、それぞれの種類の被演算子
     for op in OPERATORS {
         for operand in OPERANDS.iter().chain(&MORE_OPERANDS) {
