@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request supersedes the running check.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    name: Checks
+    # actionlint 1.7.12 rejects the "$/" self-repository form that zizmor suggests, so keep the documented "./" form.
+    uses: ./.github/workflows/checks.yml # zizmor: ignore[self-repository]
