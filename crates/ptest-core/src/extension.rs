@@ -1,8 +1,9 @@
 //! `--coverage` の実行の前に、設定の `php` で ptest の拡張を使えるかを確かめる。
 //!
 //! 確かめるのは、拡張が読み込まれているか(読み込まれていなければ、`-d extension=ptest` か、設定の `extension`
-//! のファイルの読み込みの指定を足して読み込めるか)、そのバージョン、スレッド対応版(ZTS)か、CLI の php か、CLI で OPcache が有効か。php は拡張の読み込み
-//! の失敗を終了コードで知らせないので、起動した php の中で `extension_loaded()` を見る。
+//! のファイルの読み込みの指定を足して読み込めるか)、そのバージョン、CLI の php か、CLI で OPcache が有効か。php は拡張の読み込み
+//! の失敗を終了コードで知らせないので、起動した php の中で `extension_loaded()` を見る。スレッド対応版(ZTS)かは、
+//! 拡張の既定の置き場所を php の種類ごとに分けるために聞く(スレッド対応版でも拡張は使える)。
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -439,14 +440,9 @@ enum Source {
     ExtensionDir,
 }
 
-/// 設定の `php` が、拡張を使えない php である(スレッド対応版、CLI 以外、CLI で OPcache が有効)問題。
+/// 設定の `php` が、拡張を使えない php である(CLI 以外、CLI で OPcache が有効)問題。
 pub(crate) fn unusable(answer: &Answer) -> Vec<Problem> {
     let mut problems = Vec::new();
-    if answer.zts {
-        problems.push(problem(
-            "設定の php は、スレッド対応版(ZTS)です。--coverage は、スレッド対応版の php に対応していません。スレッド対応でない php を ptest.toml の php に指定してください。".to_owned(),
-        ));
-    }
     if answer.sapi != "cli" {
         problems.push(problem(format!(
             "設定の php は CLI の php ではありません(PHP_SAPI が {})。CLI 以外の php では、設定に関わらず OPcache が働き、計装済みコードが次の実行に残るので、--coverage に使えません。CLI の php を ptest.toml の php に指定してください。",
@@ -718,17 +714,14 @@ mod tests {
     }
 
     #[test]
-    fn thread_safe_php_is_an_error() {
-        let problems = problems(
-            &["0", "", "1", "cli", "0", "/x"],
-            &["0", "", "1", "cli", "0", "/x"],
-        );
+    fn thread_safe_php_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = ["1", version(), "1", "cli", "0", "/x"];
+        let php = fake_php(dir.path(), &loaded, &loaded);
 
-        assert!(
-            problems
-                .iter()
-                .any(|p| p.kind == ProblemKind::Extension && p.message.contains("ZTS")),
-            "{problems:?}"
+        assert_eq!(
+            check(&php, dir.path(), None, "ptest run --coverage"),
+            Ok(ExtensionUse { load: None })
         );
     }
 
@@ -736,7 +729,7 @@ mod tests {
     fn every_condition_that_is_met_is_reported() {
         let problems = problems(&["1", "0.0.1", "1", "cgi-fcgi", "1", "/x"], &[]);
 
-        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert_eq!(problems.len(), 3, "{problems:?}");
     }
 
     #[test]
