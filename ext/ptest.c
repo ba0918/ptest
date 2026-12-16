@@ -800,17 +800,19 @@ ZEND_END_ARG_INFO()
 static ZEND_METHOD(Ptest_Internal_Coverage, status)
 {
 	zval skipped;
+	/* Outside the first thread, nothing was substituted or skipped there: the counts are 0. */
+	bool elsewhere = PTEST_ELSEWHERE();
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	array_init(return_value);
-	add_assoc_long(return_value, "substituted", ptest_substituted);
+	add_assoc_long(return_value, "substituted", elsewhere ? 0 : ptest_substituted);
 	array_init(&skipped);
 	for (int reason = 0; reason < PTEST_REASONS; reason++) {
 		zval detail;
 
 		array_init(&detail);
-		add_assoc_long(&detail, "count", ptest_skipped[reason]);
-		if (ptest_first_skipped[reason]) {
+		add_assoc_long(&detail, "count", elsewhere ? 0 : ptest_skipped[reason]);
+		if (!elsewhere && ptest_first_skipped[reason]) {
 			add_assoc_string(&detail, "first", ptest_first_skipped[reason]);
 		} else {
 			add_assoc_null(&detail, "first");
@@ -1098,6 +1100,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, mutant)
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_LONG(mutant)
 	ZEND_PARSE_PARAMETERS_END();
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
 	ptest_active = mutant;
 }
 
@@ -1109,7 +1114,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, record)
 {
 	(void) return_value;
 	ZEND_PARSE_PARAMETERS_NONE();
-	if (!ptest_recording) {
+	if (!PTEST_ELSEWHERE() && !ptest_recording) {
 		zend_hash_init(&ptest_ran, 64, NULL, NULL, 0);
 		ptest_recording = true;
 	}
@@ -1125,7 +1130,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, operators)
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	array_init(return_value);
-	if (!ptest_recording) {
+	if (PTEST_ELSEWHERE() || !ptest_recording) {
 		return;
 	}
 	ZEND_HASH_FOREACH_NUM_KEY(&ptest_ran, mutant) {
@@ -1140,9 +1145,12 @@ ZEND_END_ARG_INFO()
 /* How many times the active mutant's operator ran since the last call. */
 static ZEND_METHOD(Ptest_Internal_Coverage, executed)
 {
-	zend_long count = ptest_executed;
+	zend_long count = PTEST_ELSEWHERE() ? 0 : ptest_executed;
 
 	ZEND_PARSE_PARAMETERS_NONE();
+	if (PTEST_ELSEWHERE()) {
+		RETURN_LONG(0);
+	}
 	ptest_executed = 0;
 	RETURN_LONG(count);
 }
@@ -1841,6 +1849,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, late)
 	size_t scanned = 0;
 
 	ZEND_PARSE_PARAMETERS_NONE();
+	if (PTEST_ELSEWHERE()) {
+		RETURN_EMPTY_STRING();
+	}
 	if (!ptest_late_count) {
 		ptest_late_next = 0;
 		RETURN_EMPTY_STRING();
@@ -1899,6 +1910,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, absorb)
 		Z_PARAM_ARRAY_HT(operators)
 		Z_PARAM_LONG(executed)
 	ZEND_PARSE_PARAMETERS_END();
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
 	if (ptest_recording) {
 		ZEND_HASH_FOREACH_VAL(operators, mutant) {
 			if (Z_TYPE_P(mutant) == IS_LONG) {
