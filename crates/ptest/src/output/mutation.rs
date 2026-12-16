@@ -218,7 +218,8 @@ fn mutant_code(
     let bytes = file.bytes();
     let at = |(from, to): (u32, u32)| (from as usize, to as usize);
     let (from, to) = at(place.operator);
-    if bytes.get(from..to)? != place.original.as_bytes() {
+    // 元の演算子(条件)は、UTF-8 として正しくないバイトを置き換えた、解析したテキストから取ったもの
+    if ptest_core::instrument::parsable(bytes.get(from..to)?) != place.original {
         return None;
     }
     // 書き換え(範囲と、そこに置くテキスト)を、位置の順に並べる
@@ -238,7 +239,18 @@ fn mutant_code(
     let mut copied = line_start;
     for (start, end, text) in edits {
         replaced.extend_from_slice(&bytes[copied..start]);
+        // `return$a && $b` の `$a` を `true` にすると、前後の語とつながって別のコード(`returntrue`)になる
+        if replaced.last().copied().is_some_and(is_name_byte)
+            && text.bytes().next().is_some_and(is_name_byte)
+        {
+            replaced.push(b' ');
+        }
         replaced.extend_from_slice(text.as_bytes());
+        if text.bytes().last().is_some_and(is_name_byte)
+            && bytes.get(end).copied().is_some_and(is_name_byte)
+        {
+            replaced.push(b' ');
+        }
         copied = end;
     }
     replaced.extend_from_slice(&bytes[copied..line_end]);
@@ -268,6 +280,11 @@ fn mutant_code(
         }
     }
     Some(text)
+}
+
+/// PHP の名前に使われるバイトか。
+fn is_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 /// 確認済みの記録1件の text の行(末尾に改行を含む)。
@@ -370,5 +387,85 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('│'), "{text}");
+    }
+
+    /// `source` を `a.php` に書いて、そのソースから作った条件の mutant それぞれの text の行。
+    fn condition_texts(source: &[u8]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let path = dir.path().join("a.php");
+        std::fs::write(&path, source).expect("書ける");
+        let mutations = ptest_core::mutation::mutations(
+            source,
+            ptest_core::php_version::SyntaxVersion::Php85,
+            "src/a.php",
+            true,
+        )
+        .expect("解析できる");
+        let mut sources = Sources::default();
+        mutations
+            .mutants
+            .iter()
+            .filter(|m| m.kind == ptest_core::mutation::MutantKind::Condition)
+            .map(|m| {
+                let mutant = MutantLine {
+                    id: m.id.clone(),
+                    status: "survived",
+                    file: "src/a.php".to_owned(),
+                    line: m.line,
+                    function: m.function.clone(),
+                    original: m.original.clone(),
+                    replacement: m.replacement.clone(),
+                    tests: vec![],
+                    tests_total: 0,
+                    also_in_load: false,
+                    unexecuted: false,
+                    tests_not_reaching: None,
+                    tests_not_reaching_total: None,
+                    killed_by: None,
+                    killed_kind: None,
+                    place: MutantPlace {
+                        operator: m.place.operator,
+                        original: m.operator.clone(),
+                        replacement: m.replacement_operator.clone(),
+                        wrapped: m.place.wrapped.clone(),
+                    },
+                };
+                mutant_text(Paint { color: false }, &mut sources, &mutant, &path, true)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_condition_replaced_next_to_a_name_is_shown_apart_from_it() {
+        let texts = condition_texts(b"<?php\nfunction f($a, $b) {\n    return$a&&$b and$b;\n}\n");
+        assert_eq!(texts.len(), 6, "{texts:?}");
+        assert!(
+            texts[0]
+                .lines()
+                .any(|line| line.ends_with("    return true&&$b and$b;")),
+            "{}",
+            texts[0]
+        );
+        assert!(
+            texts[5]
+                .lines()
+                .any(|line| line.ends_with("    return$a&&$b and false;")),
+            "{}",
+            texts[5]
+        );
+    }
+
+    #[test]
+    fn a_condition_holding_bytes_that_are_not_utf8_is_shown_with_its_lines() {
+        let texts =
+            condition_texts(b"<?php\nfunction f($a, $b) {\n    return $a === \"\xff\" && $b;\n}\n");
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!(
+            texts[0]
+                .lines()
+                .any(|line| line.ends_with("    return true && $b;")),
+            "{}",
+            texts[0]
+        );
     }
 }

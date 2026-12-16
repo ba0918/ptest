@@ -32,6 +32,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 | `timeout` | 整数 | `60` | テスト1件の上限時間(秒)。準備ファイルの読み込み、テストファイルの読み込み、`#[CasesFrom]` の関数にも使う([異常時の動き](test-run.md#異常時の動き)) |
 | `pbt_runs` | 整数 | `100` | [PBT のテスト](pbt.md#書き方)1件で試す試行の数。`#[Runs]` を付けたテストでは使わない |
 | `fail_on_warning` | 真偽値 | `true` | [warning と notice でテストを失敗にする](test-writing.md#warning-と-notice)かどうか |
+| `mutate_conditions` | 真偽値 | `true` | `ptest mutate` で[条件の mutant](mutation.md#条件の-mutant)を作るかどうか |
 | `affected_watch` | 文字列の配列 | `[]` | [影響のあるテストの実行](affected.md#見張るファイル)で、変わったら全件を実行するファイルとディレクトリ。ワイルドカードを使える |
 | `containers` | 表の配列 | なし | [別のプロセス](processes.md)のうち、コンテナの中の php と常駐のサーバー。[containers](#containers) にある |
 | `spin` | 文字列 | `"auto"` | 本体と php ワーカーが返事を待つとき、眠る前に最大 100 マイクロ秒スピン待ちするかどうか。`"on"` はスピン待ちし、`"off"` はすぐ眠る。`"auto"` は、実際に起動するワーカーの数の 2 倍が CPU のコア数以下ならスピン待ちする |

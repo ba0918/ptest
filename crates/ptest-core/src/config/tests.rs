@@ -26,6 +26,7 @@ fn defaults_apply_without_a_config_file() {
             workers: CPUS,
             timeout_secs: NonZeroU64::new(60).unwrap(),
             fail_on_warning: true,
+            mutate_conditions: true,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).unwrap(),
             affected_watch: Vec::new(),
@@ -48,6 +49,31 @@ fn the_former_mutate_items_are_unknown_items() {
             problems[0].message.contains("知らない項目"),
             "{text}: {problems:?}"
         );
+    }
+}
+
+#[test]
+fn mutate_conditions_reads_true_and_false() {
+    for (text, expected) in [("true", true), ("false", false)] {
+        let dir = project();
+        write_config(&dir, &format!("mutate_conditions = {text}\n"));
+
+        let config = load(dir.path(), CPUS).unwrap();
+
+        assert_eq!(config.mutate_conditions, expected, "{text}");
+    }
+}
+
+#[test]
+fn mutate_conditions_other_than_a_boolean_is_a_config_error() {
+    for text in ["\"false\"", "0", "[]"] {
+        let dir = project();
+        write_config(&dir, &format!("mutate_conditions = {text}\n"));
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
     }
 }
 

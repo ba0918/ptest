@@ -109,6 +109,32 @@ fn mutants_of_code_run_in_another_process_are_judged_as_in_the_same_process() {
     assert_eq!(judge(&project), same);
 }
 
+#[test]
+fn condition_mutants_of_conditions_evaluated_in_a_child_process_are_recorded_and_killed() {
+    let project = process_project("timeout = 20\n")
+        .file(
+            "src/both.php",
+            "<?php\nnamespace App;\n\nfunction both(bool $a, bool $b): bool\n{\n    return $a && $b;\n}\n",
+        )
+        .file(
+            "bin/both.php",
+            "<?php\nrequire __DIR__ . '/../src/both.php';\necho json_encode(\\App\\both(...json_decode($argv[1], true)));\n",
+        )
+        .tests(
+            "both",
+            "function both_in_child(bool $a, bool $b): bool {\n    $command = [PHP_BINARY, ...\\Ptest\\php_args(), __DIR__ . '/../bin/both.php', json_encode([$a, $b])];\n    $p = proc_open($command, [1 => ['pipe', 'w']], $pipes);\n    $out = stream_get_contents($pipes[1]);\n    fclose($pipes[1]);\n    proc_close($p);\n    return json_decode($out, true);\n}\n\
+             #[Test]\nfunction pairs(): void { assert_true(both_in_child(true, true)); assert_false(both_in_child(false, true)); assert_false(both_in_child(true, false)); }\n",
+        );
+    let run = project.mutate(&["src/both.php", "--workers", "1", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 4, "{}", run.stdout);
+    for mutant in mutants {
+        assert_eq!(mutant["status"], "killed", "{mutant}");
+        assert_eq!(mutant["unexecuted"], false, "{mutant}");
+    }
+}
+
 /// 実行の結果のうちカバレッジに関わるもの(ファイルごとの行と集計)と、保存したカバレッジのファイル。
 fn coverage_of(project: &Project) -> (Vec<Value>, Value, Vec<u8>) {
     let run = project.command(&["run", "--coverage", "--format", "jsonl"]);

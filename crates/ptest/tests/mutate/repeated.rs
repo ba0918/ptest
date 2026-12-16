@@ -242,13 +242,22 @@ fn a_mutant_whose_operator_no_test_runs_is_survived_and_unexecuted_and_not_no_te
         .expect("* の mutant");
     assert_eq!(times["status"], "survived", "{times}");
     assert_eq!(times["unexecuted"], true, "{times}");
+    // `$x > 10` の `>` の mutant と、`$x > 10` の条件の mutant
     let compared: Vec<&&Value> = mutants
         .iter()
         .filter(|m| m["original"] == "$x > 10")
         .collect();
-    assert!(!compared.is_empty(), "{}", run.stdout);
+    assert_eq!(compared.len(), 4, "{}", run.stdout);
     for mutant in compared {
         assert_eq!(mutant["unexecuted"], false, "{mutant}");
+    }
+    let right: Vec<&&Value> = mutants
+        .iter()
+        .filter(|m| m["original"] == "$y * 2 > 100")
+        .collect();
+    assert_eq!(right.len(), 4, "{}", run.stdout);
+    for mutant in right {
+        assert_eq!(mutant["unexecuted"], true, "{mutant}");
     }
     assert!(
         mutants.iter().all(|m| m["status"] != "no_tests"),

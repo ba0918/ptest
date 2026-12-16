@@ -1,7 +1,9 @@
 //! mutant の切り替え: 有効にした mutant の演算子が、置き換え後の演算子を元のコードに書いた場合と同じに働くこと。
+//! 条件の mutant では、条件を評価したうえで値を `true` か `false` にする式を元のコードに書いた場合と同じに働くこと。
 //!
 //! 式の形の表から作ったソースを計装して、mutant を1件ずつ有効にした結果(値、警告、例外のクラス、メッセージ、行、
-//! 被演算子の呼び出しの記録)を、その演算子だけを置き換え後の演算子に書き換えた元のソースの結果と突き合わせる。
+//! 被演算子の呼び出しの記録)を、その演算子だけを置き換え後の演算子に書き換えた元のソース(条件の mutant では、
+//! 条件 `C` を `((C) || true)` か `((C) && false)` に書き換えた元のソース)の結果と突き合わせる。
 //! 行は、クラスの先頭からの行で比べる。
 //! mutant が無効の結果は、元のソースの結果と突き合わせる。
 
@@ -11,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// 仕様の表の演算子(書く順)。
+/// 仕様の表の演算子と、条件の mutant を作る演算子(書く順)。
 const OPERATORS: [&str; 18] = [
     "+", "-", "*", "/", "%", "**", "==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||",
     "and", "or",
@@ -94,6 +96,23 @@ const FOLDED_LEFTS: [&str; 18] = [
     "!PHP_DEBUG",
 ];
 
+/// 条件の mutant の条件の形(入れ子の条件、`!` と括弧、連鎖、副作用のある条件、リテラル、代入、`xor`、
+/// 真偽値にするときに警告を出す NAN)。
+const CONDITION_ROWS: [&str; 12] = [
+    "return $this->g($a && $b) || $x;",
+    "return !($a && $b) || $x;",
+    "return ($a && $b) || !$x;",
+    "return $a && $b && $x;",
+    "return $this->g($a) && $this->g($b) || $this->g($x);",
+    "return $a and true;",
+    "return false or $this->g($x);",
+    "$r = $a and $x; return [$r, $a];",
+    "return $a xor $b || $x;",
+    "if ($this->g($a) || ($b && $this->g($x) > 1)) { return 1; } return 0;",
+    "return sqrt(-$a - 1) && $b;",
+    "return $x || sqrt(-$a - 1);",
+];
+
 /// `*` の左で、php が被演算子を入れ替える形。
 const MULTIPLIED_LEFTS: [&str; 3] = ["$a * $b", "2 * 3", "-$a"];
 
@@ -120,6 +139,7 @@ fn rows() -> Vec<String> {
     for left in MULTIPLIED_LEFTS {
         rows.push(format!("return {left} * $x;"));
     }
+    rows.extend(CONDITION_ROWS.iter().map(|row| (*row).to_owned()));
     // 演算子自身がエラーを出す、配列の被演算子と、それぞれの種類の被演算子
     for op in OPERATORS {
         for operand in OPERANDS.iter().chain(&MORE_OPERANDS) {
@@ -359,6 +379,7 @@ fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives()
             &file_keys,
             &name,
             mutants.len() as u64 + 1,
+            true,
         )
         .expect("計装できる");
         mutants.extend(result.mutations.mutants);
@@ -395,6 +416,24 @@ fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives()
         let chunk = &chunks[file];
         let source = &chunk.source;
         let (from, to) = (chunk.line_starts[first], chunk.line_starts[last]);
+        if mutant.kind == ptest_core::mutation::MutantKind::Condition {
+            // 条件を評価してから、値を置き換え後の値にする式
+            let (start, end) = (
+                mutant.place.operator.0 as usize,
+                mutant.place.operator.1 as usize,
+            );
+            let replaced = match mutant.replacement_operator.as_str() {
+                "true" => format!("(({}) || true)", &source[start..end]),
+                _ => format!("(({}) && false)", &source[start..end]),
+            };
+            let class_text = format!("{}{replaced}{}", &source[from..start], &source[end..to]);
+            let path = dir.path().join(format!("native-{number}.php"));
+            fs::write(&path, format!("<?php\n{}", rename(&class_text, number))).expect("書ける");
+            requires.push(path);
+            native_cases.push(format!("[{number}, \"_{number}\", \"{class}\"]"));
+            switched_cases.push(format!("[{number}, \"\", \"{class}\"]"));
+            continue;
+        }
         let found = find_squeezed(source, from, to, &mutant.original);
         assert_eq!(
             found.len(),

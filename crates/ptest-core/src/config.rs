@@ -31,6 +31,8 @@ pub struct Config {
     pub workers: NonZeroUsize,
     pub timeout_secs: NonZeroU64,
     pub fail_on_warning: bool,
+    /// `ptest mutate` で条件の mutant を作るか。
+    pub mutate_conditions: bool,
     pub spin: Spin,
     /// PBT のテスト1件で試す試行の数(`#[Runs]` の無いテスト)。
     pub pbt_runs: NonZeroU64,
@@ -96,6 +98,7 @@ enum Key {
     Workers,
     Timeout,
     FailOnWarning,
+    MutateConditions,
     Spin,
     PbtRuns,
     AffectedWatch,
@@ -103,7 +106,7 @@ enum Key {
 }
 
 impl Key {
-    const ALL: [Key; 12] = [
+    const ALL: [Key; 13] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -112,6 +115,7 @@ impl Key {
         Key::Workers,
         Key::Timeout,
         Key::FailOnWarning,
+        Key::MutateConditions,
         Key::Spin,
         Key::PbtRuns,
         Key::AffectedWatch,
@@ -128,6 +132,7 @@ impl Key {
             Key::Workers => "workers",
             Key::Timeout => "timeout",
             Key::FailOnWarning => "fail_on_warning",
+            Key::MutateConditions => "mutate_conditions",
             Key::Spin => "spin",
             Key::PbtRuns => "pbt_runs",
             Key::AffectedWatch => "affected_watch",
@@ -151,6 +156,7 @@ impl Config {
             workers: cpu_count,
             timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
             fail_on_warning: true,
+            mutate_conditions: true,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).expect("100 は 0 でない"),
             affected_watch: Vec::new(),
@@ -386,6 +392,10 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         }
         Key::FailOnWarning => match value {
             DeValue::Boolean(b) => config.fail_on_warning = *b,
+            _ => return Err("真偽値(true か false)"),
+        },
+        Key::MutateConditions => match value {
+            DeValue::Boolean(b) => config.mutate_conditions = *b,
             _ => return Err("真偽値(true か false)"),
         },
         Key::AffectedWatch => {

@@ -177,3 +177,24 @@ fn the_cases_from_function_and_each_case_of_an_isolated_test_get_their_own_limit
         run.stderr
     );
 }
+
+#[test]
+fn condition_mutants_that_only_an_isolated_test_kills_are_killed_by_it() {
+    let project = source_project(
+        "both",
+        "<?php\nfunction both($a, $b) {\n    return $a && $b;\n}\n",
+    )
+    .tests(
+        "Both",
+        "#[Test]\nfunction a_weak(): void { \\both(true, true); assert_true(true); }\n\
+         #[Test]\n#[Isolated]\nfunction b_pairs(): void { assert_true(\\both(true, true)); assert_false(\\both(false, true)); assert_false(\\both(true, false)); }\n",
+    );
+    let run = project.mutate(&["src/both.php", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let mutants = run.mutants();
+    assert_eq!(mutants.len(), 4, "{}", run.stdout);
+    for mutant in mutants {
+        assert_eq!(mutant["status"], "killed", "{mutant}");
+        assert_eq!(mutant["killed_by"], "T\\Both\\b_pairs", "{mutant}");
+    }
+}

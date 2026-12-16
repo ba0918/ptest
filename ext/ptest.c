@@ -784,14 +784,17 @@ static ZEND_METHOD(Ptest_Internal_Coverage, status)
  * operator's instruction, so that errors, their lines and traces are those of the replacement written in place.
  *
  * Arithmetic and comparison: m() finds the instruction that reads its result (the next one) and arms it.
- * && and ||: the right operand is wrapped; the jump finds its mutant from the BOOL at its target, which reads the
- * result of m() (looked up while a mutant is active only). The handlers are installed only when ptest.mutate is set.
+ * The handlers are installed only when ptest.mutate is set.
+ *
+ * Conditions (the operands of &&, ||, and, or): the instrumented code wraps each in Coverage::k(T, F, condition),
+ * which gets the condition already evaluated and gives && or || true when mutant T is active, false when mutant F is,
+ * and the value itself otherwise, so that the operator short-circuits on the replaced value.
  */
 static zend_long ptest_active;
 /*
  * While recording (Coverage::record()), the mutants whose operator ran, for Coverage::operators(). An arithmetic or
  * comparison operator is recorded by m() (both numbers of a comparison with two replacements), as it runs right
- * after m(); a && or || by its jump, as m() wraps its right operand, which may not run.
+ * after m(); a condition by k(), once it has been evaluated.
  */
 static bool ptest_recording;
 static HashTable ptest_ran;
@@ -827,7 +830,7 @@ static user_opcode_handler_t ptest_previous[256];
 static const uint8_t ptest_operators[] = {
 	ZEND_ADD, ZEND_SUB, ZEND_MUL, ZEND_DIV, ZEND_MOD, ZEND_POW,
 	ZEND_IS_EQUAL, ZEND_IS_NOT_EQUAL, ZEND_IS_IDENTICAL, ZEND_IS_NOT_IDENTICAL,
-	ZEND_IS_SMALLER, ZEND_IS_SMALLER_OR_EQUAL, ZEND_JMPZ_EX, ZEND_JMPNZ_EX,
+	ZEND_IS_SMALLER, ZEND_IS_SMALLER_OR_EQUAL,
 };
 
 static int ptest_variants(uint8_t opcode)
@@ -848,20 +851,6 @@ static bool ptest_is_operator(uint8_t opcode)
 static bool ptest_reads(uint8_t type, znode_op node, const zend_op *call)
 {
 	return (type & (IS_TMP_VAR | IS_VAR)) && node.var == call->result.var;
-}
-
-static zend_long ptest_jump_mutant(const zend_op_array *op_array, const zend_op *jump);
-
-/* Whether a && or || jump of mutant `first` ends right after `boolean`, so that the jump handler switches it. */
-static bool ptest_has_jump(const zend_op_array *op_array, const zend_op *boolean, zend_long first)
-{
-	for (const zend_op *at = op_array->opcodes; at < boolean; at++) {
-		if ((at->opcode == ZEND_JMPZ_EX || at->opcode == ZEND_JMPNZ_EX) && OP_JMP_ADDR(at, at->op2) == boolean + 1
-			&& ptest_jump_mutant(op_array, at) == first) {
-			return true;
-		}
-	}
-	return false;
 }
 
 /*
@@ -928,21 +917,11 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		while (next->opcode == ZEND_EXT_FCALL_END) {
 			next++;
 		}
-		if (UNEXPECTED(ptest_recording) && next->opcode != ZEND_BOOL) {
+		if (UNEXPECTED(ptest_recording)) {
 			ptest_record(first);
 			if (ptest_variants(next->opcode) == 2) {
 				ptest_record(first + 1);
 			}
-		}
-		/*
-		 * The right operand of a && or ||: the jump before it has already been carried out. Without that jump (php
-		 * compiled the operator away), the mutant cannot be switched, which must not pass for a survived one.
-		 */
-		if (next->opcode == ZEND_BOOL) {
-			if (ptest_active == first && !ptest_has_jump(&caller->func->op_array, next, first)) {
-				ptest_not_found(first);
-			}
-			RETURN_COPY_DEREF(value);
 		}
 		in_op1 = call->result_type != IS_UNUSED && ptest_reads(next->op1_type, next->op1, call);
 		in_op2 = call->result_type != IS_UNUSED && ptest_reads(next->op2_type, next->op2, call);
@@ -1009,6 +988,45 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		 */
 		arm->swapped = next->opcode != ZEND_IS_SMALLER && next->opcode != ZEND_IS_SMALLER_OR_EQUAL && in_op1;
 		arm->native_swap = (in_op1 ? next->op2_type : next->op1_type) < ptest_native_type(call);
+	}
+	RETURN_COPY_DEREF(value);
+}
+
+ZEND_BEGIN_ARG_WITH_RETURN_TYPE_INFO_EX(arginfo_ptest_k, 0, 3, IS_MIXED, 0)
+	ZEND_ARG_TYPE_INFO(0, truthy, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, falsy, IS_LONG, 0)
+	ZEND_ARG_TYPE_INFO(0, value, IS_MIXED, 0)
+ZEND_END_ARG_INFO()
+
+/*
+ * A condition, already evaluated: true when mutant `truthy` is the active one, false when mutant `falsy` is (0: no such
+ * mutant), the value itself otherwise. The replaced value is still converted to bool first, as the && or || around it
+ * would have done, so that what the conversion does besides giving a value (the warning for NAN, an object's cast
+ * handler) still happens.
+ */
+static ZEND_METHOD(Ptest_Internal_Coverage, k)
+{
+	zend_long truthy;
+	zend_long falsy;
+	zval *value;
+
+	ZEND_PARSE_PARAMETERS_START(3, 3)
+		Z_PARAM_LONG(truthy)
+		Z_PARAM_LONG(falsy)
+		Z_PARAM_ZVAL(value)
+	ZEND_PARSE_PARAMETERS_END();
+	if (UNEXPECTED(ptest_recording)) {
+		if (truthy > 0) {
+			ptest_record(truthy);
+		}
+		if (falsy > 0) {
+			ptest_record(falsy);
+		}
+	}
+	if (ptest_active > 0 && (ptest_active == truthy || ptest_active == falsy)) {
+		ptest_executed++;
+		(void) zend_is_true(value);
+		RETURN_BOOL(ptest_active == truthy);
 	}
 	RETURN_COPY_DEREF(value);
 }
@@ -1098,125 +1116,23 @@ static void ptest_free_operand(zval *value, uint8_t type)
 
 
 
-static bool ptest_is_init(uint8_t opcode)
-{
-	switch (opcode) {
-		case ZEND_INIT_FCALL: case ZEND_INIT_FCALL_BY_NAME: case ZEND_INIT_NS_FCALL_BY_NAME:
-		case ZEND_INIT_METHOD_CALL: case ZEND_INIT_STATIC_METHOD_CALL: case ZEND_INIT_DYNAMIC_CALL:
-		case ZEND_INIT_USER_CALL: case ZEND_NEW: case ZEND_INIT_PARENT_PROPERTY_HOOK_CALL:
-			return true;
-	}
-	return false;
-}
-
-static bool ptest_is_call(uint8_t opcode)
-{
-	switch (opcode) {
-		case ZEND_DO_FCALL: case ZEND_DO_ICALL: case ZEND_DO_UCALL: case ZEND_DO_FCALL_BY_NAME: case ZEND_CALLABLE_CONVERT:
-			return true;
-	}
-	return false;
-}
-
-/*
- * The mutant of a && or || that the instrumented code wrote as "L && Coverage::m(N, R)": the operand of the BOOL at
- * the end of the jump is the result of that call. 0 when the jump is not one of these.
- */
-static zend_long ptest_jump_mutant(const zend_op_array *op_array, const zend_op *jump)
-{
-	const zend_op *boolean = OP_JMP_ADDR(jump, jump->op2) - 1;
-	const zend_op *call;
-	const zend_op *at;
-	const zend_op *send = NULL;
-	int depth = 0;
-
-	if (boolean <= jump || boolean->opcode != ZEND_BOOL || boolean->result.var != jump->result.var
-		|| !(boolean->op1_type & (IS_VAR | IS_TMP_VAR))) {
-		return 0;
-	}
-	call = boolean - 1;
-	while (call > jump && call->opcode == ZEND_EXT_FCALL_END) {
-		call--;
-	}
-	if (call <= jump || !ptest_is_call(call->opcode) || call->opcode == ZEND_CALLABLE_CONVERT
-		|| call->result.var != boolean->op1.var) {
-		return 0;
-	}
-	for (at = call - 1; at > jump; at--) {
-		if (ptest_is_call(at->opcode)) {
-			depth++;
-		} else if (ptest_is_init(at->opcode)) {
-			if (depth > 0) {
-				depth--;
-				continue;
-			}
-			if (at->opcode != ZEND_INIT_STATIC_METHOD_CALL || at->op1_type != IS_CONST || at->op2_type != IS_CONST
-				|| !zend_string_equals_literal(Z_STR_P(RT_CONSTANT(at, at->op1)), "Ptest\\Internal\\Coverage")
-				|| !zend_string_equals_literal(Z_STR_P(RT_CONSTANT(at, at->op2)), "m")
-				|| !send) {
-				return 0;
-			}
-			return Z_LVAL_P(RT_CONSTANT(send, send->op1));
-		} else if (depth == 0 && at->opcode == ZEND_SEND_VAL && at->op2.num == 1 && at->op1_type == IS_CONST
-			&& Z_TYPE_P(RT_CONSTANT(at, at->op1)) == IS_LONG) {
-			send = at;
-		}
-	}
-	(void) op_array;
-	return 0;
-}
-
 static int ptest_operator(zend_execute_data *execute_data)
 {
 	const zend_op *opline = EX(opline);
 	zval *op1;
 	zval *op2 = NULL;
 	zval *result = EX_VAR(opline->result.var);
-	ptest_arm arm = {opline, execute_data, 1, ptest_active, false, false};
+	ptest_arm arm;
 	bool first;
 
-	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
-		if (UNEXPECTED(ptest_recording)) {
-			zend_long mutant = ptest_jump_mutant(&EX(func)->op_array, opline);
-
-			if (mutant > 0) {
-				ptest_record(mutant);
-			}
-		}
-		/*
-		 * Looked up at every jump, not remembered by address: php frees the op_array of an included file's top
-		 * level after running it, and the same address may later hold another jump.
-		 */
-		if (EXPECTED(ptest_active <= 0 || ptest_jump_mutant(&EX(func)->op_array, opline) != ptest_active)) {
-			user_opcode_handler_t previous = ptest_previous[opline->opcode];
-			return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
-		}
-		ptest_executed++;
-	} else if (EXPECTED(ptest_armed == 0 || ptest_arms[ptest_armed - 1].op != opline
+	if (EXPECTED(ptest_armed == 0 || ptest_arms[ptest_armed - 1].op != opline
 		|| ptest_arms[ptest_armed - 1].ex != execute_data)) {
 		user_opcode_handler_t previous = ptest_previous[opline->opcode];
 		return previous ? previous(execute_data) : ZEND_USER_OPCODE_DISPATCH;
-	} else {
-		arm = ptest_arms[--ptest_armed];
 	}
+	arm = ptest_arms[--ptest_armed];
 	first = arm.variant == 1;
 	op1 = ptest_operand(execute_data, opline, opline->op1_type, opline->op1);
-	if (opline->opcode == ZEND_JMPZ_EX || opline->opcode == ZEND_JMPNZ_EX) {
-		bool truth = EG(exception) ? false : zend_is_true(op1);
-
-		ptest_free_operand(op1, opline->op1_type);
-		if (EG(exception)) {
-			return ZEND_USER_OPCODE_CONTINUE;
-		}
-		ZVAL_BOOL(result, truth);
-		/* && jumps to the end on false; as || it does on true, and the reverse. */
-		if (truth == (opline->opcode == ZEND_JMPZ_EX)) {
-			EX(opline) = OP_JMP_ADDR(opline, opline->op2);
-		} else {
-			EX(opline) = opline + 1;
-		}
-		return ZEND_USER_OPCODE_CONTINUE;
-	}
 	if (!EG(exception)) {
 		op2 = ptest_operand(execute_data, opline, opline->op2_type, opline->op2);
 	}
@@ -1939,6 +1855,7 @@ static const zend_function_entry ptest_coverage_methods[] = {
 	ZEND_ME(Ptest_Internal_Coverage, fb, arginfo_ptest_fb, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, fe, arginfo_ptest_fe, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, h, arginfo_ptest_h, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
+	ZEND_ME(Ptest_Internal_Coverage, k, arginfo_ptest_k, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, late, arginfo_ptest_late, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, m, arginfo_ptest_m, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)
 	ZEND_ME(Ptest_Internal_Coverage, mutant, arginfo_ptest_mutant, ZEND_ACC_PUBLIC | ZEND_ACC_STATIC)

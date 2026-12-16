@@ -16,7 +16,9 @@ use crate::xxh64::{hex, xxh64};
 pub enum MutantKind {
     Arithmetic,
     Comparison,
-    Logical,
+    /// [条件の mutant](../../../docs/spec/mutation.md#条件の-mutant): `&&`、`||`、`and`、`or` の被演算子(条件)の値を、
+    /// 評価したうえで `true` か `false` にする。
+    Condition,
 }
 
 impl MutantKind {
@@ -24,7 +26,7 @@ impl MutantKind {
         match self {
             MutantKind::Arithmetic => "arithmetic",
             MutantKind::Comparison => "comparison",
-            MutantKind::Logical => "logical",
+            MutantKind::Condition => "condition",
         }
     }
 }
@@ -32,7 +34,7 @@ impl MutantKind {
 /// 置き換えの表の1行: 元の演算子の種類と、置き換え後の演算子(書く順)。表に無い演算子なら `None`。
 pub(crate) fn replacements(op: BinaryOp) -> Option<(MutantKind, &'static [BinaryOp])> {
     use BinaryOp::*;
-    use MutantKind::{Arithmetic, Comparison, Logical};
+    use MutantKind::{Arithmetic, Comparison};
     Some(match op {
         Add => (Arithmetic, &[Sub]),
         Sub => (Arithmetic, &[Add]),
@@ -48,10 +50,6 @@ pub(crate) fn replacements(op: BinaryOp) -> Option<(MutantKind, &'static [Binary
         LessOrEqual => (Comparison, &[Less, Greater]),
         Greater => (Comparison, &[GreaterOrEqual, LessOrEqual]),
         GreaterOrEqual => (Comparison, &[Greater, Less]),
-        BooleanAnd => (Logical, &[BooleanOr]),
-        BooleanOr => (Logical, &[BooleanAnd]),
-        LogicalAnd => (Logical, &[LogicalOr]),
-        LogicalOr => (Logical, &[LogicalAnd]),
         _ => return None,
     })
 }
@@ -72,10 +70,6 @@ fn symbol(op: BinaryOp) -> &'static str {
         LessOrEqual => "<=",
         Greater => ">",
         GreaterOrEqual => ">=",
-        BooleanAnd => "&&",
-        BooleanOr => "||",
-        LogicalAnd => "and",
-        LogicalOr => "or",
         _ => unreachable!("置き換えの表に無い演算子: {op:?}"),
     }
 }
@@ -134,9 +128,9 @@ pub struct Mutant {
     /// mutant の ID。ファイルのパスで始まり、[`path_of_id`] でそのパスを取り出せる。
     pub id: String,
     pub kind: MutantKind,
-    /// 元の演算子(ソースに書かれたとおり)。
+    /// 元の演算子(ソースに書かれたとおり)。条件の mutant では、条件のソース(書かれたとおり)。
     pub operator: String,
-    /// 置き換え後の演算子。
+    /// 置き換え後の演算子。条件の mutant では `true` か `false`。
     pub replacement_operator: String,
     /// その演算子を含む、通過記録のある一番内側の文の開始行。
     pub line: u32,
@@ -145,9 +139,9 @@ pub struct Mutant {
     /// その演算子を含む関数かメソッドの宣言([`Mutations::functions`] の番号)。同じ名前の宣言が
     /// 複数あっても、それぞれ別のものを指す。
     pub unit: usize,
-    /// 出力の `original`: 二項演算子の式のソース。
+    /// 出力の `original`: 二項演算子の式のソース。条件の mutant では、条件のソース。
     pub original: String,
-    /// 出力の `replacement`: 演算子だけを置き換えた式。
+    /// 出力の `replacement`: 演算子だけを置き換えた式。条件の mutant では `true` か `false`。
     pub replacement: String,
     /// ソースの中で、`original` を `replacement` にするために書き換える場所。
     pub place: Place,
@@ -156,7 +150,7 @@ pub struct Mutant {
 /// mutant の、ソースの中の場所(バイトの位置)。出力で、元の行を置き換え後の行にするために使う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Place {
-    /// 元の演算子の範囲。
+    /// 元の演算子の範囲。条件の mutant では、条件の範囲。
     pub operator: (u32, u32),
     /// 置き換え後に括弧で包む被演算子の範囲(左、右の順。包むものだけ)。
     pub wrapped: Vec<(u32, u32)>,
@@ -181,14 +175,15 @@ pub struct Mutations {
     pub functions: Vec<Function>,
 }
 
-/// `source`(プロジェクトのルートからの相対パス `path` のファイル)の mutant と関数の一覧。
-/// 解析は、深い入れ子でもスタックが尽きないように、専用のスレッドで行う。
+/// `source`(プロジェクトのルートからの相対パス `path` のファイル)の mutant と関数の一覧。`conditions` なら、
+/// 条件の mutant も作る。解析は、深い入れ子でもスタックが尽きないように、専用のスレッドで行う。
 pub fn mutations(
     source: &[u8],
     syntax: SyntaxVersion,
     path: &str,
+    conditions: bool,
 ) -> Result<Mutations, InstrumentError> {
-    with_instrumenter(|instrumenter| instrumenter.mutations(source, syntax, path))
+    with_instrumenter(|instrumenter| instrumenter.mutations(source, syntax, path, conditions))
         .map_err(|error| InstrumentError::Thread(error.to_string()))?
         .map_err(InstrumentError::Syntax)
 }
@@ -220,9 +215,28 @@ pub fn path_of_id(id: &str) -> Option<&str> {
     Some(head)
 }
 
+/// 歩いて見つけた、mutant を作る場所1つ。
+#[derive(Debug, Clone)]
+pub(crate) enum Site {
+    Operator(OperatorSite),
+    Condition(ConditionSite),
+}
+
+/// mutant を作る条件([`MutantKind::Condition`])1つ。
+#[derive(Debug, Clone)]
+pub(crate) struct ConditionSite {
+    pub line: u32,
+    /// 含む関数([`Unit`] の番号)。
+    pub unit: usize,
+    /// 条件の範囲(バイト)。
+    pub span: (u32, u32),
+    /// 置き換える値(mutant の順)。リテラルの `true` と `false` には、もう一方の値だけ。
+    pub values: &'static [bool],
+}
+
 /// 歩いて見つけた、mutant を作る二項演算子1つ。
 #[derive(Debug, Clone)]
-pub(crate) struct Site {
+pub(crate) struct OperatorSite {
     pub op: BinaryOp,
     pub line: u32,
     /// 含む関数([`Unit`] の番号)。
@@ -297,6 +311,19 @@ fn squeeze(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 出力のための条件のテキスト。200 バイトを超えたら、初めの 200 バイトまでを残す。
+fn shorten_condition(text: &str) -> String {
+    const LIMIT: usize = 200;
+    if text.len() <= LIMIT {
+        return text.to_owned();
+    }
+    let mut cut = LIMIT;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &text[..cut])
+}
+
 /// 出力のための式のテキスト。200 バイトを超えたら、演算子とその両側それぞれ 80 バイトまでを残す。
 fn shorten(left: &str, operator: &str, right: &str) -> String {
     const LIMIT: usize = 200;
@@ -351,7 +378,48 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
         .collect();
     let mut mutants = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut push = |base: String, mutant: Mutant| {
+        let count = seen.entry(base.clone()).or_insert(0);
+        *count += 1;
+        mutants.push(Mutant {
+            id: format!("{base}{SEPARATOR}{count}"),
+            ..mutant
+        });
+    };
     for site in &found.sites {
+        let site = match site {
+            Site::Operator(site) => site,
+            Site::Condition(site) => {
+                let function = &found.units[site.unit].name;
+                let code = hash_of(source, &text, site.span.0, site.span.1);
+                let written = &text[site.span.0 as usize..site.span.1 as usize];
+                for &value in site.values {
+                    let replacement = if value { "true" } else { "false" };
+                    let base = format!(
+                        "{path}{SEPARATOR}{function}{SEPARATOR}condition>{replacement}{SEPARATOR}{code}"
+                    );
+                    push(
+                        base,
+                        Mutant {
+                            id: String::new(),
+                            kind: MutantKind::Condition,
+                            operator: written.to_owned(),
+                            replacement_operator: replacement.to_owned(),
+                            line: site.line,
+                            function: function.clone(),
+                            unit: site.unit,
+                            original: shorten_condition(&squeeze(written)),
+                            replacement: replacement.to_owned(),
+                            place: Place {
+                                operator: site.span,
+                                wrapped: Vec::new(),
+                            },
+                        },
+                    );
+                }
+                continue;
+            }
+        };
         let Some((kind, replaced)) = replacements(site.op) else {
             continue;
         };
@@ -370,36 +438,34 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
             let base = format!(
                 "{path}{SEPARATOR}{function}{SEPARATOR}{operator}>{replacement}{SEPARATOR}{code}"
             );
-            let ordinal = {
-                let count = seen.entry(base.clone()).or_insert(0);
-                *count += 1;
-                *count
-            };
-            mutants.push(Mutant {
-                id: format!("{base}{SEPARATOR}{ordinal}"),
-                kind,
-                operator: operator.clone(),
-                replacement_operator: replacement.to_owned(),
-                line: site.line,
-                function: function.clone(),
-                unit: site.unit,
-                original: shorten(&left, &operator, &right),
-                replacement: shorten(
-                    &operand_text(&left, wrap_left),
-                    replacement,
-                    &operand_text(&right, wrap_right),
-                ),
-                place: Place {
-                    operator: (operator_span.0 as u32, operator_span.1 as u32),
-                    wrapped: [
-                        wrap_left.then_some(site.left),
-                        wrap_right.then_some(site.right),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
+            push(
+                base,
+                Mutant {
+                    id: String::new(),
+                    kind,
+                    operator: operator.clone(),
+                    replacement_operator: replacement.to_owned(),
+                    line: site.line,
+                    function: function.clone(),
+                    unit: site.unit,
+                    original: shorten(&left, &operator, &right),
+                    replacement: shorten(
+                        &operand_text(&left, wrap_left),
+                        replacement,
+                        &operand_text(&right, wrap_right),
+                    ),
+                    place: Place {
+                        operator: (operator_span.0 as u32, operator_span.1 as u32),
+                        wrapped: [
+                            wrap_left.then_some(site.left),
+                            wrap_right.then_some(site.right),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    },
                 },
-            });
+            );
         }
     }
     Mutations { mutants, functions }
