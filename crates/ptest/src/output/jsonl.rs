@@ -41,7 +41,7 @@ struct SetupLine {
 
 #[derive(Serialize)]
 struct SetupItem {
-    path: String,
+    path: Option<String>,
     action: &'static str,
 }
 
@@ -50,14 +50,14 @@ pub fn setup_line(done: &ptest_core::setup::Setup) -> String {
     let line = SetupLine {
         line_type: "setup",
         extension: SetupItem {
-            path: path_text(&done.extension.path),
+            path: done.extension.path.as_deref().map(path_text),
             action: match done.extension.action {
                 ptest_core::setup::Action::Built => "built",
                 ptest_core::setup::Action::Unchanged => "unchanged",
             },
         },
         config: done.config_file.map(|action| SetupItem {
-            path: ptest_core::config::CONFIG_FILE.to_owned(),
+            path: Some(ptest_core::config::CONFIG_FILE.to_owned()),
             action: match action {
                 ptest_core::setup::ConfigAction::Created => "created",
                 ptest_core::setup::ConfigAction::Unchanged => "unchanged",

@@ -6,10 +6,6 @@
 
 #[path = "support/another_version.rs"]
 mod another_version;
-#[expect(
-    dead_code,
-    reason = "この検査は support の拡張を使わず、ビルドの関数だけを使う"
-)]
 mod support;
 
 use std::ffi::OsString;
@@ -717,4 +713,95 @@ fn jsonl_output_of_setup_with_output_has_the_given_path_and_no_config() {
     assert_eq!(lines[0]["extension"]["path"], "out/ptest.so");
     assert_eq!(lines[0]["extension"]["action"], "built");
     assert!(lines[0].get("config").is_none(), "{}", out.stdout);
+}
+
+/// php の設定(`PHP_INI_SCAN_DIR` で足す設定ファイル)で `extension` を読み込ませて、`ptest setup` に `args` を付けて
+/// 実行する。
+fn setup_with_the_extension_loaded(project: &Project, extension: &Path, args: &[&str]) -> Out {
+    let ini = project.tools.path().join("ini-loading");
+    fs::create_dir_all(&ini).expect("作れる");
+    fs::write(
+        ini.join("zz-ptest.ini"),
+        format!("extension={}\n", extension.display()),
+    )
+    .expect("書ける");
+    let scan = format!(":{}", ini.display());
+    project.setup_with(args, project.path(), &[("PHP_INI_SCAN_DIR", scan.as_str())])
+}
+
+#[test]
+fn setup_with_a_php_that_loads_the_extension_of_this_version_builds_nothing_but_does_the_rest() {
+    let project = Project::new();
+
+    let text = setup_with_the_extension_loaded(&project, support::extension(), &[]);
+    let jsonl =
+        setup_with_the_extension_loaded(&project, support::extension(), &["--format", "jsonl"]);
+
+    text.assert_success();
+    assert!(project.root().join("ptest.toml").is_file());
+    assert!(
+        !has_japanese(&text.stdout) && !has_japanese(&text.stderr),
+        "{}{}",
+        text.stdout,
+        text.stderr
+    );
+    assert!(project.placed().is_empty());
+    assert!(
+        fs::symlink_metadata(project.root().join(".ptest/lib/current")).is_ok(),
+        "current が無い"
+    );
+    jsonl.assert_success();
+    let lines = jsonl.lines();
+    assert_eq!(lines.len(), 1, "{}", jsonl.stdout);
+    assert_eq!(lines[0]["type"], "setup");
+    assert_eq!(lines[0]["extension"]["action"], "unchanged");
+    assert!(lines[0]["extension"]["path"].is_null(), "{}", jsonl.stdout);
+}
+
+#[test]
+fn setup_with_a_php_that_loads_an_extension_of_another_version_makes_nothing() {
+    let project = Project::new();
+
+    let text = setup_with_the_extension_loaded(
+        &project,
+        another_version::extension_of_another_version(),
+        &[],
+    );
+    let jsonl = setup_with_the_extension_loaded(
+        &project,
+        another_version::extension_of_another_version(),
+        &["--format", "jsonl"],
+    );
+
+    assert_eq!(text.code, Some(2), "{}{}", text.stdout, text.stderr);
+    assert!(
+        !has_japanese(&text.stdout) && !has_japanese(&text.stderr),
+        "{}{}",
+        text.stdout,
+        text.stderr
+    );
+    let (kind, message) = error_of(&jsonl);
+    assert_eq!(kind, "extension");
+    assert!(!message.contains("ptest setup"), "{message}");
+    for made in ["ptest.toml", ".ptest/ext", ".ptest/lib"] {
+        assert!(!project.root().join(made).exists(), "{made}");
+    }
+}
+
+#[test]
+fn setup_tells_on_standard_error_of_jsonl_that_extension_of_ptest_toml_is_used_instead() {
+    let project = Project::new();
+    project.file("ptest.toml", "extension = 'elsewhere/ptest.so'\n");
+    let other = Project::new();
+
+    let with = project.setup(&["--format", "jsonl"]);
+    let without = other.setup(&["--format", "jsonl"]);
+
+    with.assert_success();
+    assert_eq!(project.placed().len(), 1);
+    assert_eq!(with.lines().len(), 1, "{}", with.stdout);
+    assert!(!with.stderr.is_empty());
+    assert!(!has_japanese(&with.stderr), "{}", with.stderr);
+    without.assert_success();
+    assert_eq!(without.stderr, "");
 }

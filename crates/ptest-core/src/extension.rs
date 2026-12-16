@@ -134,6 +134,16 @@ pub(crate) struct Answer {
 }
 
 impl Answer {
+    /// php の設定で、拡張が既に読み込まれているか。
+    pub(crate) fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// 読み込まれている拡張のバージョン(読み込まれていなければ空)。
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
+
     /// php の種類の名前。拡張を読み込めるかどうかを分ける条件(php のモジュールの API の番号、スレッド対応、
     /// デバッグ、CPU、libc)から作る。既定の置き場所の、php の種類ごとのディレクトリの名前に使う。
     pub(crate) fn kind(&self) -> String {

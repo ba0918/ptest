@@ -36,9 +36,19 @@ pub enum Action {
 /// 置いた拡張。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placed {
-    /// 置いたファイル。プロジェクトのルートからの相対パス。
-    pub path: PathBuf,
+    /// 置いたファイル。プロジェクトのルートからの相対パス(`--output` ではその値)。php の設定で同じバージョンの
+    /// 拡張が読み込まれていて、置かなかったときは `None`。
+    pub path: Option<PathBuf>,
     pub action: Action,
+}
+
+/// 置いた拡張が使われないことの案内。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// php の設定で、この本体と同じバージョンの拡張が既に読み込まれている。
+    LoadedBySettings,
+    /// `ptest.toml` の `extension`(書かれたまま)が、既定の置き場所より先に使われる。
+    ConfigExtension(PathBuf),
 }
 
 /// `ptest.toml` について、したこと。
@@ -57,6 +67,7 @@ pub struct Setup {
     pub extension: Placed,
     /// `ptest.toml` について、したこと。`--output` を付けたときは `None`(ひな形を作らない)。
     pub config_file: Option<ConfigAction>,
+    pub notices: Vec<Notice>,
 }
 
 /// プロジェクトのルート `root` で `ptest setup` を行う。`cpu_count` は設定の `workers` の既定値。`output`
@@ -74,15 +85,45 @@ pub fn run(
     if !unusable.is_empty() {
         return Err(unusable);
     }
+    // php の設定で読み込み済みなら、置いても使われず、読み込みの確認で同じ拡張を2回読み込ませると php が warning
+    // を出すので、ビルドしない
+    if answer.loaded() {
+        if Some(answer.version()) != extension::required_version() {
+            return Err(vec![Problem::english(
+                ProblemKind::Extension,
+                format!(
+                    "The settings of the configured php ({}) already load the ptest extension of version {}, but this ptest requires version {}. Replace that extension with the one of version {}, or remove the setting that loads it.",
+                    config.php,
+                    answer.version(),
+                    extension::required_version().unwrap_or("(unknown)"),
+                    extension::required_version().unwrap_or("(unknown)"),
+                ),
+            )]);
+        }
+        let config_file = match output {
+            Some(_) => None,
+            None => Some(create_template(root)?),
+        };
+        return Ok(Setup {
+            config,
+            extension: Placed {
+                path: None,
+                action: Action::Unchanged,
+            },
+            config_file,
+            notices: vec![Notice::LoadedBySettings],
+        });
+    }
     if let Some(output) = output {
         build(&config.php, root, &root.join(output)).map_err(|p| vec![p])?;
         return Ok(Setup {
             config,
             extension: Placed {
-                path: output.to_path_buf(),
+                path: Some(output.to_path_buf()),
                 action: Action::Built,
             },
             config_file: None,
+            notices: Vec::new(),
         });
     }
     let relative = extension::default_location(&answer);
@@ -94,13 +135,19 @@ pub fn run(
         Action::Built
     };
     let config_file = Some(create_template(root)?);
+    let notices = config
+        .extension
+        .iter()
+        .map(|file| Notice::ConfigExtension(file.clone()))
+        .collect();
     Ok(Setup {
         config,
         extension: Placed {
-            path: relative,
+            path: Some(relative),
             action,
         },
         config_file,
+        notices,
     })
 }
 
