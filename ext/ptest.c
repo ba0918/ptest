@@ -868,7 +868,15 @@ typedef struct {
  */
 #define PTEST_ARMS 64
 static ptest_arm ptest_arms[PTEST_ARMS];
+/*
+ * How many arms the stack holds. On a thread-safe php it is the thread's own: m() arms only in the first thread, so in
+ * the others it stays 0 and ptest_operator() never reads the stack the first thread is changing.
+ */
+#ifdef ZTS
+static TSRM_TLS int ptest_armed TSRM_TLS_MODEL_ATTR;
+#else
 static int ptest_armed;
+#endif
 static bool ptest_operators_installed;
 static user_opcode_handler_t ptest_previous[256];
 static const uint8_t ptest_operators[] = {
