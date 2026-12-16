@@ -46,7 +46,7 @@ ptest setup [--output <ファイル>] [--format <text|jsonl>]
 - 終了コードは、成功が 0、それ以外が 2 である。
 - 設定の誤り、php が使えない、引数の誤りは、他のコマンドと同じ[実行前のエラー](test-run.md#実行前のエラー)になる。設定の `php` が[拡張を使えない php](extension.md#使えないとき)(CLI で OPcache が有効、など)のときも、ビルドせずに実行前のエラーにする。
 - C のコンパイラか `php-config` が無い、コンパイルに失敗した、ビルドした拡張を読み込めない、のどれかのときは、足りないものや失敗の内容を示して、拡張を置かずに終わる。
-- `ptest setup` に固有の出力とエラー(ビルドの結果、ビルドできない理由、この節の案内)は、英語で書く。他のコマンドと共通の実行前のエラー(設定、php、引数)は、他のコマンドと同じ文のままである。
+- 出力とエラーは、他のコマンドと同じく英語で書く([CLI とログの言語](release.md#cli-とログの言語))。
 - `--format jsonl` では、成功したときに [`setup` の行](output.md#setup-の行)を1つ出し、エラーのときは [`error` の行](output.md#error-の行)を出す。
 
 `ptest setup` が要るのは、拡張を使う操作だけである。`--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage` は、`ptest setup` を実行していないプロジェクトでも動く。

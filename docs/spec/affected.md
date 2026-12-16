@@ -84,20 +84,20 @@
 
 ```text
 $ ptest run --affected
- 影響のあるテスト: 1,204 件のうち 37 件を実行(変わった関数 3 個、関数の外が変わったファイル 1 個)
+ Affected tests: running 37 of 1,204 (changed functions: 3; files with changes outside functions: 1)
  ...
- 37 件  36 成功  1 失敗  0 スキップ  0 未実行   812.4 ms  ワーカー 8
+ 37 tests  36 passed  1 failed  0 skipped  0 not run   812.4 ms  workers 8
 ```
 
 確認: テストが `proc_open` で `\Ptest\php_args()` の値を付けずに起動した php でだけ動く関数 `Shop\Invoice::tax` を変えて `ptest run --affected` を実行すると、次のように出て(文面と桁揃えは定めない)、終了コード 0 で終わる。JSONL 形式では summary の `affected` が `"unreached":["Shop\\Invoice::tax"]` を持つ。
 
 ```text
 $ ptest run --affected
- 影響のあるテスト: 7 件のうち 0 件を実行(変わった関数 1 個、関数の外が変わったファイル 0 個)
- 注意: どのテストも通っていない関数が変わりました(1 個): Shop\Invoice::tax
-       php_args() や process_headers() を付けずに動かした別のプロセスのコード、常駐の CLI ワーカーのコード、テストの無いコードは、全件を実行するまで確かめられません。
+ Affected tests: running 0 of 7 (changed functions: 1; files with changes outside functions: 0)
+ Warning: changed functions not covered by any test (1): Shop\Invoice::tax
+       Run all tests to check changes in processes without php_args() or process_headers(), long-running CLI workers, and untested code.
 
- 0 件  0 成功  0 失敗  0 スキップ  0 未実行   0.0 ms  ワーカー 0
+ 0 tests  0 passed  0 failed  0 skipped  0 not run   0.0 ms  workers 0
 ```
 
 ## CI への持ち込み

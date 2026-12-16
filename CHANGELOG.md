@@ -1,30 +1,31 @@
-# 変更履歴
+# Changelog
 
-ptest の利用者に見える変更を、リリースごとに書く。まだリリースしていない変更は「Unreleased」の節にある。
+User-visible changes to ptest are recorded here by release.
 
-## [Unreleased]
+## [0.1.0]
 
-最初のリリースで届けるもの。
+Initial release of ptest, a PHP test runner distributed as a standalone binary.
 
-### テストの実行
+### Test execution
 
-- `#[Test]` を付けた PHP の関数をテストとして実行する `ptest run` と、対象のテストを一覧にする `ptest list`。PHP 8.5 以降(PHP 8.6 を含む)の CLI に対応し、スレッド対応版(ZTS)の php でも使える。
-- テストは複数の php ワーカーで並べて実行する。データを変えて繰り返すテスト(`#[Cases]`、`#[CasesFrom]`)、別のプロセスで実行するテスト(`#[Isolated]`)、PBT のテスト(値を引数 `Ptest\Draw` から取るテスト)を書ける。
-- 検証の関数(`assert_eq`、`assert_same`、`assert_throws` など)と属性は、本体に埋め込んだ PHP 側のライブラリが持つ。プロジェクトの composer に足すものは無い。
-- 出力は text 形式と、機械が読む JSONL 形式(`--format jsonl`)から選べる。
+- `ptest run` executes PHP functions marked with `#[Ptest\Test]` across parallel PHP workers, and `ptest list` discovers and lists tests without running PHP test code. Supports PHP 8.5 and later (including PHP 8.6 and ZTS builds) via the CLI.
+- Supports parameterized tests (`#[Cases]`, `#[CasesFrom]`), separate-process tests (`#[Isolated]`), expected exceptions (`#[Throws]`), `#[BeforeEach]` functions running before each test in the same file, reverse-order teardown (`Ptest\cleanup()`), typed per-test context (`Ptest\context()`), and property-based tests accepting `Ptest\Draw`.
+- Bundles the `Ptest\` assertion functions (`assert_eq`, `assert_ne`, `assert_same`, `assert_true`, `assert_false`, `assert_null`, `assert_throws`, `assert_no_exception`, `fail`) and attributes inside the binary, requiring no Composer dependencies.
+- Outputs results in English as human-readable text (including structured diffs for arrays, objects, and multi-line strings with surrounding source lines) or machine-readable JSONL (`--format jsonl`), preserving user-supplied strings as written.
 
-### カバレッジ、mutation、fuzz
+### Coverage, affected tests, mutation testing, and fuzzing
 
-- `ptest run --coverage` で、テストごとの行と分岐のカバレッジを取る。`ptest coverage` で、保存したカバレッジの内訳をファイルごとに出す。
-- `ptest run --affected` で、変更の影響を受けうるテストだけを実行する。
-- `ptest mutate` で mutation テストを、`ptest fuzz` で通過記録を使った入力の探索を行う。
-- テストが起動した別の php のプロセスや、コンテナの中の php、常駐の `php -S` のサーバーで通った行も、テストの記録に入れられる(`\Ptest\php_args()`、`\Ptest\process_headers()`)。
-- これらの機能は ptest の拡張を使う。拡張は `ptest setup` で置く。テストが php のスレッドを作った場合、そのスレッドの中で実行されたコードは、カバレッジと mutant の判定に入らない(そのことを実行ごとに1回知らせる)。
+- `ptest run --coverage` collects per-test line and branch coverage, and `ptest coverage` reports file-level uncovered lines and branch sides from saved coverage.
+- `ptest run --affected` runs only the tests that can be affected by current source changes.
+- `ptest mutate` runs mutation testing (with `ptest accept` to record accepted mutants), and `ptest fuzz` runs coverage-guided fuzzing using property-based tests.
+- Supports collecting coverage and running mutation testing across child PHP processes, PHP inside containers, and long-running `php -S` servers via `\Ptest\php_args()` and `\Ptest\process_headers()`.
+- These features use the ptest C extension installed by `ptest setup`. When a test starts PHP threads, only the initial thread is recorded; ptest prints a notice once per run when additional threads are started during an instrumented run.
 
-### 入れ方
+### Installation and tooling
 
-- 本体は、静的リンクのバイナリとして GitHub Releases で配る。対象は Linux の `x86_64-unknown-linux-musl` と `aarch64-unknown-linux-musl` である。
-- `ptest setup` は、本体に埋め込んだ拡張のソースを、プロジェクトの php に合わせてビルドし、`.ptest/ext/` の下に置く。`ptest.toml` が無ければ、全ての項目をコメントにしたひな形を作る。php の設定ファイルと php の拡張のディレクトリには書き込まない。
-- コンテナの中の php 用の拡張は、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行して置く。
-- PHPStan や IDE に `Ptest\` の関数と属性を見せるには、道具の設定に `.ptest/lib/current` を書く。
-- エージェント(LLM)が読むスキル(使い方の `ptest` と、入れ方の `ptest-install`)は、`apm install ba0918/ptest` で入れる。
+- Distributed on GitHub Releases as statically linked Linux binaries for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` (with `.sha256` checksums), and installable via mise (`github:ba0918/ptest`).
+- `ptest setup` builds the embedded extension source for the project's PHP into `.ptest/ext/` and creates a commented-out `ptest.toml` template if none exists, without modifying PHP settings or the PHP extension directory. For PHP inside containers, `ptest setup --output .ptest/share/ptest.so` builds the extension for the container's PHP.
+- Exports the bundled PHP library to `.ptest/lib/current` so PHPStan and IDEs can resolve `Ptest\` symbols.
+- Provides coding-agent skills (`ptest` and `ptest-install`) installable with APM (`apm install --target claude,opencode ba0918/ptest`).
+
+[0.1.0]: https://github.com/ba0918/ptest/releases/tag/v0.1.0
