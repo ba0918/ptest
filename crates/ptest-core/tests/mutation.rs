@@ -106,6 +106,18 @@ fn a_literal_true_or_false_condition_gets_only_the_other_value() {
 }
 
 #[test]
+fn a_fully_qualified_true_or_false_is_a_literal_too() {
+    let mut expected = both(&["$x"]);
+    expected.push(pair("\\TRUE", "false"));
+    expected.sort();
+    assert_eq!(conditions("$x && \\TRUE"), expected);
+    let mut expected = both(&["$x"]);
+    expected.push(pair("\\false", "true"));
+    expected.sort();
+    assert_eq!(conditions("\\false || $x"), expected);
+}
+
+#[test]
 fn a_negated_or_parenthesized_and_or_or_is_not_a_condition_but_its_operands_are() {
     assert_eq!(conditions("!($a && $b) || $c"), both(&["$a", "$b", "$c"]));
     assert_eq!(

@@ -1005,10 +1005,10 @@ impl Walker<'_> {
         if is_logical_expr(operand) {
             return;
         }
-        let values: &'static [bool] = match &without_parentheses(operand).kind {
-            ExprKind::Bool(true) => &[false],
-            ExprKind::Bool(false) => &[true],
-            _ => &[true, false],
+        let values: &'static [bool] = match literal_bool(&without_parentheses(operand).kind) {
+            Some(true) => &[false],
+            Some(false) => &[true],
+            None => &[true, false],
         };
         if let Some(number) = self.switching {
             self.switching = Some(number + values.len() as u64);
@@ -1812,6 +1812,22 @@ fn without_parentheses<'e, 'arena, 'src>(expr: &'e Expr<'arena, 'src>) -> &'e Ex
     match &expr.kind {
         ExprKind::Parenthesized(inner) => without_parentheses(inner),
         _ => expr,
+    }
+}
+
+/// `true` か `false` のリテラルなら、その値。php は `\true` と `\false`(大文字小文字を問わない)を、
+/// `true` と `false` と同じ定数にコンパイルする。
+fn literal_bool(kind: &ExprKind<'_, '_>) -> Option<bool> {
+    match kind {
+        ExprKind::Bool(value) => Some(*value),
+        ExprKind::Name(name) if name.kind() == NameKind::FullyQualified => {
+            match name.parts_slice() {
+                [part] if part.eq_ignore_ascii_case("true") => Some(true),
+                [part] if part.eq_ignore_ascii_case("false") => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
