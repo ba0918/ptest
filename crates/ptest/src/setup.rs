@@ -10,6 +10,8 @@ use crate::{CommandResult, cpu_count, output, project_root, write_all};
 pub(crate) fn run(args: &SetupArgs) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
     let done = setup::run(&root, cpu_count())?;
+    // PHPStan と IDE が、ptest setup の直後から .ptest/lib/current でライブラリを読めるようにする
+    ptest_runner::library::export(&root).map_err(|e| vec![e.problem()])?;
     let text = match args.format {
         Format::Jsonl => output::setup_line(&done) + "\n",
         Format::Text => setup_text(&done),

@@ -575,3 +575,73 @@ fn setup_leaves_an_existing_ptest_toml_as_it_is() {
     );
     assert_eq!(modified(), before);
 }
+
+/// `.ptest/lib/` の下の、今の本体のライブラリのディレクトリの名前(`current` と `old` を除いた、ただ 1 つのもの)。
+fn library_name(project: &Project) -> String {
+    let names: Vec<String> = fs::read_dir(project.root().join(".ptest/lib"))
+        .expect("読める")
+        .map(|e| e.expect("読める").file_name().into_string().expect("UTF-8"))
+        .filter(|name| name != "current" && name != "0.0.1-old")
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    names[0].clone()
+}
+
+/// `.ptest/lib/current` が、今のライブラリのディレクトリの名前だけを指すリンクで、辿った先に `ptest.php` がある
+/// ことを確かめる。
+fn assert_current_points_at_the_library(project: &Project) {
+    let current = project.root().join(".ptest/lib/current");
+    let meta = fs::symlink_metadata(&current).expect("current がある");
+    assert!(meta.is_symlink(), "{current:?}");
+    let target = fs::read_link(&current).expect("リンクを読める");
+    assert_eq!(target, PathBuf::from(library_name(project)));
+    assert!(current.join("ptest.php").is_file());
+}
+
+#[test]
+fn run_points_current_at_the_library_from_any_state_but_leaves_a_file_that_is_not_a_link() {
+    let mut results = Vec::new();
+    for state in ["none", "other", "file"] {
+        let project = Project::new().with_a_test();
+        let lib = project.root().join(".ptest/lib");
+        match state {
+            "other" => {
+                fs::create_dir_all(lib.join("0.0.1-old")).expect("作れる");
+                std::os::unix::fs::symlink("0.0.1-old", lib.join("current")).expect("作れる");
+            }
+            "file" => {
+                project.file(".ptest/lib/current", "the user's file\n");
+            }
+            _ => {}
+        }
+
+        let out = project.ptest(&["run"], &[]);
+
+        let summary = out.lines().pop().expect("集計がある");
+        results.push((
+            out.code,
+            summary["total"].clone(),
+            summary["passed"].clone(),
+        ));
+        if state == "file" {
+            assert_eq!(
+                fs::read_to_string(lib.join("current")).expect("読める"),
+                "the user's file\n"
+            );
+        } else {
+            assert_current_points_at_the_library(&project);
+        }
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
+    assert_eq!(results[0].0, Some(0));
+}
+
+#[test]
+fn setup_points_current_at_the_library() {
+    let project = Project::new();
+
+    project.setup(&[]).assert_success();
+
+    assert_current_points_at_the_library(&project);
+}

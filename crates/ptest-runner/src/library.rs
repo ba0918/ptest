@@ -86,8 +86,49 @@ impl ExportError {
     }
 }
 
-/// ライブラリを `root` の `.ptest/` の下に書き出し、そのディレクトリのパスを返す。
+/// 書き出したライブラリのディレクトリを指すリンク。`.ptest/lib/` の下の名前。利用者が PHPStan や IDE の設定に書く、
+/// 本体のバージョンで変わらないパスである。
+pub const CURRENT: &str = "current";
+
+/// ライブラリを `root` の `.ptest/` の下に書き出し、そのディレクトリのパスを返す。書き出した(既にあった)
+/// ディレクトリを、`.ptest/lib/current` に指させる。
 pub fn export(root: &Path) -> Result<PathBuf, ExportError> {
+    let target = write_library(root)?;
+    point_current(&target);
+    Ok(target)
+}
+
+/// `.ptest/lib/current` を、`target` の名前だけを指す(相対パスの)リンクにする。`current` がリンクでないもの
+/// (利用者が置いたファイルやディレクトリ)なら触らない。リンクを作れなくても、何もせずに続ける(PHPStan などの
+/// ためのリンクで、テストの実行には使わない)。向け直すときは、別の名前でリンクを作ってから名前を変える。同時に
+/// 動いた別の ptest が、リンクの無い瞬間を見ないためである。
+fn point_current(target: &Path) {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return;
+    };
+    let current = parent.join(CURRENT);
+    match fs::symlink_metadata(&current) {
+        Ok(meta) if !meta.is_symlink() => return,
+        Ok(_) if fs::read_link(&current).is_ok_and(|link| link == Path::new(name)) => return,
+        _ => {}
+    }
+    let staging = parent.join(format!(
+        ".{CURRENT}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(name, &staging);
+    #[cfg(not(unix))]
+    let linked: io::Result<()> = Err(io::Error::from(io::ErrorKind::Unsupported));
+    if linked.is_ok() && fs::rename(&staging, &current).is_err() {
+        let _ignored = fs::remove_file(&staging);
+    }
+}
+
+fn write_library(root: &Path) -> Result<PathBuf, ExportError> {
     let parent = root.join(PTEST_DIR).join("lib");
     let target = parent.join(format!(
         "{}-{:016x}",
