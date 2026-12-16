@@ -49,7 +49,7 @@ description: PHP のテストランナー ptest を、利用者のプロジェ�
 | 本体の入れ方(手元) | mise か、Releases のファイルを直接取得するか(mise が入っていれば mise) |
 | 本体の置き場所(手元、直接取得) | パスの通った、書き込めるディレクトリ(`~/.local/bin` が `PATH` にあればそこ) |
 | php のイメージ(Docker) | テストを実行するイメージ。利用者の Dockerfile をビルドしたもの |
-| バージョン | 入れる ptest のバージョン(Releases の最新)。以下 `$VERSION`(`0.1.0` の形。タグは `v$VERSION`) |
+| バージョン | 入れる ptest のバージョン(Releases の最新)。以下 `$VERSION`(`0.1.0` の形。タグは `v$VERSION`)。最新は https://github.com/ba0918/ptest/releases で分かる。手元とイメージ(手順 1a、1b、3)には、同じ `$VERSION` を入れる |
 
 Releases に置かれるファイルの名前は、次の形である。`<対象>` は `x86_64-unknown-linux-musl` か
 `aarch64-unknown-linux-musl` で、`uname -m` の値(`x86_64` か `aarch64`)に `-unknown-linux-musl` を付けたものである。
@@ -64,7 +64,7 @@ ptest-<バージョン>-<対象>.tar.gz.sha256   # tar.gz の SHA-256(sha256sum 
 mise を使うなら:
 
 ```sh
-mise use -g github:ba0918/ptest
+mise use -g "github:ba0918/ptest@$VERSION"
 command -v ptest   # 入れたものが出ること
 ```
 
