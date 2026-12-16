@@ -241,9 +241,11 @@ fn output_target(
     Ok(target)
 }
 
-/// 絶対パス `path` の、最後の要素より前の、あるディレクトリをリンクを辿った実際のパスにし、`.` と `..` を除いた
-/// パス。最後の要素はリンクでも辿らない(置くときは、名前の変更でその場所を置き換えるため)。最後の要素が無ければ
-/// `None`。無いディレクトリ(`ptest setup` が作る)は、リンクを含まないので、`..` は1つ前の要素を外すことになる。
+/// 絶対パス `path` に書き込むとき、実際に書き込まれる場所。最後の要素より前を1つずつ辿り、あるものはリンクを辿った
+/// 実際のパスにする。無いディレクトリは `ptest setup` がその場所に作るので名前のまま置き、その後の `..` はそれを外す。
+/// `..` であるディレクトリに戻った後の要素も、またリンクを辿る。最後の要素はリンクでも辿らない(置くときは、名前の
+/// 変更でその場所を置き換えるため)。最後の要素が無いときと、途中に辿れないリンク(先が無いリンクなど)があるときは
+/// `None`。
 fn resolve(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
     let mut components: Vec<Component> = path.components().collect();
@@ -255,7 +257,6 @@ fn resolve(path: &Path) -> Option<PathBuf> {
         _ => return None,
     };
     let mut resolved = PathBuf::new();
-    let mut real = true;
     for component in components {
         match component {
             Component::Prefix(_) | Component::RootDir => resolved.push(component),
@@ -265,11 +266,11 @@ fn resolve(path: &Path) -> Option<PathBuf> {
             }
             Component::Normal(name) => {
                 resolved.push(name);
-                if real {
-                    match fs::canonicalize(&resolved) {
-                        Ok(canonical) => resolved = canonical,
-                        Err(_) => real = false,
-                    }
+                match fs::canonicalize(&resolved) {
+                    Ok(canonical) => resolved = canonical,
+                    // あるのに辿れないものの先は分からない
+                    Err(_) if fs::symlink_metadata(&resolved).is_ok() => return None,
+                    Err(_) => {}
                 }
             }
         }

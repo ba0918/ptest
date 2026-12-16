@@ -931,3 +931,52 @@ fn setup_with_output_at_the_file_that_a_linked_scanned_ini_file_points_at_is_a_u
 
     assert_output_is_refused(&project, &out, &ini, b"memory_limit = 256M\n");
 }
+
+#[test]
+fn setup_with_output_through_a_missing_directory_and_a_link_is_refused_where_it_would_write() {
+    let project = Project::new();
+    project.file("ptest.toml", "timeout = 30\n");
+    let extension_dir = php_answer("echo ini_get('extension_dir');");
+    let scan = project.tools.path().join("conf.d");
+    fs::create_dir_all(&scan).expect("作れる");
+    let ini = scan.join("zz-settings.ini");
+    fs::write(&ini, "memory_limit = 256M\n").expect("書ける");
+    let scan_dir = format!(":{}", scan.display());
+    let link = |name: &str, to: &Path| {
+        std::os::unix::fs::symlink(to, project.root().join(name)).expect("リンクを作れる");
+    };
+    link("root", project.root());
+    link("extensions", Path::new(&extension_dir));
+    link("scan", &scan);
+    let installation = php_installation();
+
+    for output in [
+        "nope/../root/ptest.toml",
+        "nope/deeper/../../root/ptest.toml",
+        "nope/../extensions/ptest.so",
+        "nope/../scan/zz-settings.ini",
+    ] {
+        let before = everything_in(&project);
+
+        let out = project.setup_with(
+            &["--output", output, "--format", "jsonl"],
+            project.path(),
+            &[("PHP_INI_SCAN_DIR", scan_dir.as_str())],
+        );
+
+        let (kind, message) = error_of(&out);
+        assert_eq!(kind, "usage", "{output}: {message}");
+        assert_eq!(everything_in(&project), before, "{output}");
+        assert_eq!(
+            fs::read(project.root().join("ptest.toml")).expect("読める"),
+            b"timeout = 30\n",
+            "{output}"
+        );
+        assert_eq!(
+            fs::read(&ini).expect("読める"),
+            b"memory_limit = 256M\n",
+            "{output}"
+        );
+        assert_eq!(php_installation(), installation, "{output}");
+    }
+}
