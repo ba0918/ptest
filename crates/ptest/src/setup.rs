@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use ptest_core::setup::{self, Action};
+use ptest_core::setup::{self, Action, ConfigAction};
 
 use crate::args::{Format, SetupArgs};
 use crate::{CommandResult, cpu_count, output, project_root, write_all};
@@ -21,10 +21,17 @@ pub(crate) fn run(args: &SetupArgs) -> CommandResult {
 /// text 形式の出力(末尾に改行を含む)。
 fn setup_text(done: &setup::Setup) -> String {
     let path = ptest_core::problem::path_text(&done.extension.path);
-    match done.extension.action {
+    let mut text = match done.extension.action {
         Action::Built => format!("Built the ptest extension for the configured php: {path}\n"),
         Action::Unchanged => {
             format!("The ptest extension for the configured php is up to date: {path}\n")
         }
-    }
+    };
+    text.push_str(match done.config_file {
+        ConfigAction::Created => {
+            "Created ptest.toml with every setting commented out at its default value.\n"
+        }
+        ConfigAction::Unchanged => "Left the existing ptest.toml as it is.\n",
+    });
+    text
 }

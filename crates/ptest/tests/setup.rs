@@ -536,3 +536,42 @@ fn setup_with_a_php_that_enables_opcache_for_the_cli_is_an_extension_error_witho
     assert!(message.contains("opcache.enable_cli"), "{message}");
     assert!(project.placed().is_empty());
 }
+
+#[test]
+fn setup_creates_a_template_of_ptest_toml_whose_lines_are_all_comments() {
+    let project = Project::new();
+
+    let out = project.setup(&["--format", "jsonl"]);
+
+    out.assert_success();
+    let line = &out.lines()[0];
+    assert_eq!(line["config"]["path"], "ptest.toml");
+    assert_eq!(line["config"]["action"], "created");
+    let template = fs::read_to_string(project.root().join("ptest.toml")).expect("読める");
+    assert!(!template.trim().is_empty());
+    for text in template.lines().filter(|l| !l.trim().is_empty()) {
+        assert!(text.starts_with('#'), "{text}");
+    }
+}
+
+#[test]
+fn setup_leaves_an_existing_ptest_toml_as_it_is() {
+    let project = Project::new();
+    project.file("ptest.toml", "timeout = 30\n");
+    let modified = || {
+        fs::metadata(project.root().join("ptest.toml"))
+            .and_then(|m| m.modified())
+            .expect("更新時刻を読める")
+    };
+    let before = modified();
+
+    let out = project.setup(&["--format", "jsonl"]);
+
+    out.assert_success();
+    assert_eq!(out.lines()[0]["config"]["action"], "unchanged");
+    assert_eq!(
+        fs::read_to_string(project.root().join("ptest.toml")).expect("読める"),
+        "timeout = 30\n"
+    );
+    assert_eq!(modified(), before);
+}

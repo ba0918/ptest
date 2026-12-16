@@ -35,6 +35,7 @@ struct SetupLine {
     #[serde(rename = "type")]
     line_type: &'static str,
     extension: SetupItem,
+    config: SetupItem,
 }
 
 #[derive(Serialize)]
@@ -52,6 +53,13 @@ pub fn setup_line(done: &ptest_core::setup::Setup) -> String {
             action: match done.extension.action {
                 ptest_core::setup::Action::Built => "built",
                 ptest_core::setup::Action::Unchanged => "unchanged",
+            },
+        },
+        config: SetupItem {
+            path: ptest_core::config::CONFIG_FILE.to_owned(),
+            action: match done.config_file {
+                ptest_core::setup::ConfigAction::Created => "created",
+                ptest_core::setup::ConfigAction::Unchanged => "unchanged",
             },
         },
     };

@@ -41,11 +41,22 @@ pub struct Placed {
     pub action: Action,
 }
 
+/// `ptest.toml` について、したこと。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigAction {
+    /// ひな形を作った。
+    Created,
+    /// 既にあって、触らなかった。
+    Unchanged,
+}
+
 /// `ptest setup` の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
     pub config: Config,
     pub extension: Placed,
+    /// `ptest.toml` について、したこと。
+    pub config_file: ConfigAction,
 }
 
 /// プロジェクトのルート `root` で `ptest setup` を行う。`cpu_count` は設定の `workers` の既定値。
@@ -65,13 +76,38 @@ pub fn run(root: &Path, cpu_count: NonZeroUsize) -> Result<Setup, Vec<Problem>> 
         build(&config.php, root, &target).map_err(|p| vec![p])?;
         Action::Built
     };
+    let config_file = create_template(root)?;
     Ok(Setup {
         config,
         extension: Placed {
             path: relative,
             action,
         },
+        config_file,
     })
+}
+
+/// `ptest.toml` が無ければ、ひな形を作る。あれば(読めないリンクなども)触らない。
+fn create_template(root: &Path) -> Result<ConfigAction, Vec<Problem>> {
+    use std::io::Write;
+    let path = root.join(config::CONFIG_FILE);
+    if fs::symlink_metadata(&path).is_ok() {
+        return Ok(ConfigAction::Unchanged);
+    }
+    let written = fs::File::create_new(&path)
+        .and_then(|mut file| file.write_all(config::TEMPLATE.as_bytes()));
+    match written {
+        Ok(()) => Ok(ConfigAction::Created),
+        // 同時に動いた別の ptest setup が先に作った
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(ConfigAction::Unchanged),
+        Err(error) => Err(vec![Problem::english(
+            ProblemKind::Internal,
+            format!(
+                "Cannot write the template of {} ({error}). Check that the project root is writable.",
+                config::CONFIG_FILE
+            ),
+        )]),
+    }
 }
 
 /// 拡張をビルドできなかった問題。

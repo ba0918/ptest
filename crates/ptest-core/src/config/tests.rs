@@ -370,3 +370,50 @@ fn container_names_that_cannot_be_directory_names_are_config_errors() {
         assert!(config_problem_at(2)(&problems[0]), "{name:?}: {problems:?}");
     }
 }
+
+/// ひな形の、値を書いた行(`# ` で始まり `## ` で始まらない行)のコメントを外したもの。
+fn uncommented_template() -> String {
+    TEMPLATE
+        .lines()
+        .filter_map(|line| line.strip_prefix("# "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+#[test]
+fn every_line_of_the_template_is_a_comment() {
+    for line in TEMPLATE.lines().filter(|line| !line.trim().is_empty()) {
+        assert!(line.starts_with('#'), "{line}");
+    }
+}
+
+#[test]
+fn template_with_its_value_lines_uncommented_reads_as_the_defaults() {
+    let dir = project();
+    fs::create_dir_all(dir.path().join("vendor")).unwrap();
+    fs::write(dir.path().join("vendor/autoload.php"), "<?php\n").unwrap();
+    let without_file = load(dir.path(), CPUS).unwrap();
+    fs::write(dir.path().join(CONFIG_FILE), uncommented_template()).unwrap();
+
+    let with_template = load(dir.path(), CPUS).unwrap();
+
+    assert_eq!(with_template, without_file);
+}
+
+#[test]
+fn template_writes_the_value_of_every_item_that_has_one_and_names_the_others() {
+    let written: Vec<String> = uncommented_template()
+        .lines()
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key.to_owned()))
+        .collect();
+
+    let without_value = [Key::Workers, Key::Extension, Key::Containers];
+    for key in Key::ALL {
+        if without_value.contains(&key) {
+            assert!(!written.iter().any(|w| w == key.name()), "{}", key.name());
+            assert!(TEMPLATE.contains(key.name()), "{}", key.name());
+        } else {
+            assert!(written.iter().any(|w| w == key.name()), "{}", key.name());
+        }
+    }
+}
