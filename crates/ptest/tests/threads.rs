@@ -138,7 +138,7 @@ final class InThread
 "#;
 
 /// どちらのプロジェクトのテストファイルにも置くもの。`flags()` は、スレッドの始まりと終わりを伝えるファイルの
-/// パス(プロセスと呼び出しごとに別のもの)。
+/// パス(プロセスと呼び出しごとに別のもの)。プロジェクトの `markers/` の下に置き、プロジェクトと一緒に消す。
 const COMMON: &str = r#"
 use App\InThread;
 use App\Main;
@@ -146,7 +146,7 @@ use App\Main;
 /** @return array{string, string} */
 function flags(): array
 {
-    $base = sys_get_temp_dir() . '/ptest-threads-' . getmypid() . '-' . uniqid('', true);
+    $base = dirname(__DIR__) . '/markers/' . getmypid() . '-' . uniqid('', true);
     return [$base . '-started', $base . '-stop'];
 }
 
@@ -293,7 +293,7 @@ impl Project {
         } else {
             WITHOUT_THREADS
         };
-        Project::empty()
+        let project = Project::empty()
             .file("ptest.toml", "")
             .file("src/Main.php", MAIN)
             .file("src/InThread.php", IN_THREAD)
@@ -301,7 +301,9 @@ impl Project {
                 "tests/bootstrap.php",
                 "<?php\nrequire __DIR__ . '/../src/Main.php';\nrequire __DIR__ . '/../src/InThread.php';\n",
             )
-            .tests("Threads", &format!("{COMMON}{tests}"))
+            .tests("Threads", &format!("{COMMON}{tests}"));
+        fs::create_dir(project.root().join("markers")).expect("ディレクトリを作れる");
+        project
     }
 
     fn empty() -> Self {
