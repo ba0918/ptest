@@ -1205,6 +1205,7 @@ fn forward(
                                         reports.unavailable_found(message)
                                     }
                                     Found::Wrapper(path) => reports.wrapper_found(path),
+                                    Found::Thread => reports.thread_found(),
                                 }
                             }
                         }

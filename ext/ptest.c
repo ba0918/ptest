@@ -352,6 +352,39 @@ static bool ptest_tell(const char *what, const char *original)
 /* The process that last told ptest of a read through a wrapper or filter: each process tells it once. */
 static pid_t ptest_told_wrapper;
 
+/*
+ * Thread-safe php (docs/spec/extension.md, スレッド): a test may start threads (the parallel extension), each running
+ * a request of its own while the hooks, the handlers and the extension's state stay those of the process. In any
+ * thread but the one that started the module (in a forked process, the thread that forked), the extension does
+ * nothing: php compiles the original files, nothing is recorded and no mutant is switched, and the records of the
+ * first thread are left alone. Code compiled in the first thread and copied to another (a closure) still runs
+ * instrumented there: what it writes goes to that thread's own static properties of the record class, which nothing
+ * reads, and the extension's functions it calls do nothing. The first request of such a thread tells ptest, once per
+ * process.
+ * A php that is not thread-safe gets none of this: PTEST_ELSEWHERE() is the constant 0.
+ */
+#ifdef ZTS
+#include <stdatomic.h>
+
+static TSRM_TLS bool ptest_first_thread TSRM_TLS_MODEL_ATTR;
+/* The process that last told ptest of a thread. Threads start their requests at the same time. */
+static _Atomic pid_t ptest_told_thread;
+#define PTEST_ELSEWHERE() UNEXPECTED(!ptest_first_thread)
+
+static void ptest_tell_thread(void)
+{
+	pid_t self = getpid();
+	pid_t told = atomic_load(&ptest_told_thread);
+
+	/* Only one thread tells; if it cannot tell ptest yet, the next thread to start a request tries again. */
+	if (told != self && atomic_compare_exchange_strong(&ptest_told_thread, &told, self) && !ptest_tell("thread", "")) {
+		atomic_store(&ptest_told_thread, told);
+	}
+}
+#else
+#define PTEST_ELSEWHERE() 0
+#endif
+
 static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
 	if (ptest_skipped[reason]++ == 0) {
@@ -720,9 +753,13 @@ static zend_file_handle *ptest_compiling;
 
 static zend_op_array *ptest_compile_file(zend_file_handle *handle, int type)
 {
-	zend_file_handle *volatile outer = ptest_compiling;
+	zend_file_handle *volatile outer;
 	zend_op_array *volatile op_array = NULL;
 
+	if (PTEST_ELSEWHERE()) {
+		return ptest_next_compile_file(handle, type);
+	}
+	outer = ptest_compiling;
 	if (!handle->buf) {
 		if (handle->type == ZEND_HANDLE_STREAM) {
 			/* include_once, require_once and spl_autoload() open the file before they compile it. */
@@ -747,7 +784,7 @@ static zend_result ptest_stream_open(zend_file_handle *handle)
 {
 	zend_result result = ptest_next_stream_open(handle);
 
-	if (result == SUCCESS && handle == ptest_compiling) {
+	if (result == SUCCESS && !PTEST_ELSEWHERE() && handle == ptest_compiling) {
 		ptest_adopt(handle);
 	}
 	return result;
@@ -912,7 +949,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		Z_PARAM_LONG(first)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	if (first > 0 && ptest_operators_installed) {
+	if (first > 0 && ptest_operators_installed && !PTEST_ELSEWHERE()) {
 		const zend_execute_data *caller = EX(prev_execute_data);
 		const zend_op *call = caller->opline;
 		const zend_op *next = call + 1;
@@ -1022,6 +1059,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, k)
 		Z_PARAM_LONG(falsy)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
+	if (PTEST_ELSEWHERE()) {
+		RETURN_COPY_DEREF(value);
+	}
 	if (UNEXPECTED(ptest_recording)) {
 		if (truthy > 0) {
 			ptest_record(truthy);
@@ -1307,6 +1347,9 @@ static void ptest_hit_for(zend_long key, zend_long epoch)
 	uint64_t mixed;
 	size_t at;
 
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
 	if (epoch == ptest_epoch()) {
 		ptest_hit(key);
 		return;
@@ -1385,8 +1428,12 @@ static void ptest_states_clear(void)
 static void ptest_state_begin(zend_execute_data *execute_data, zend_long key, zend_long epoch)
 {
 	const zend_execute_data *frame = EX(prev_execute_data);
-	ptest_state *slot = ptest_state_slot(frame, key);
+	ptest_state *slot;
 
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
+	slot = ptest_state_slot(frame, key);
 	if (!slot->frame) {
 		if (ptest_states_count >= PTEST_STATES_MAX) {
 			ptest_states_clear();
@@ -1404,7 +1451,7 @@ static zend_long *ptest_state_find(zend_execute_data *execute_data, zend_long ke
 {
 	ptest_state *slot;
 
-	if (!ptest_states_count) {
+	if (!ptest_states_count || PTEST_ELSEWHERE()) {
 		return NULL;
 	}
 	slot = ptest_state_slot(EX(prev_execute_data), key);
@@ -1418,7 +1465,7 @@ static void ptest_state_end(zend_execute_data *execute_data, zend_long key)
 	size_t hole;
 	size_t at;
 
-	if (!ptest_states_count) {
+	if (!ptest_states_count || PTEST_ELSEWHERE()) {
 		return;
 	}
 	slot = ptest_state_slot(EX(prev_execute_data), key);
@@ -2536,7 +2583,7 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 	zend_result (*const outer_open)(zend_file_handle *handle) = zend_stream_open_function;
 	zend_op_array *volatile op_array = NULL;
 
-	if (!ptest_share_active || handle->buf || !ptest_in_map(handle)) {
+	if (PTEST_ELSEWHERE() || !ptest_share_active || handle->buf || !ptest_in_map(handle)) {
 		return ptest_outside_next_compile_file(handle, type);
 	}
 	if (handle->type == ZEND_HANDLE_FILENAME && handle->opened_path) {
@@ -2633,6 +2680,9 @@ static PHP_MINIT_FUNCTION(ptest)
 	const char *hits_file;
 
 	(void) type;
+#ifdef ZTS
+	ptest_first_thread = true;
+#endif
 	REGISTER_INI_ENTRIES();
 	map = zend_ini_string("ptest.map", sizeof("ptest.map") - 1, 0);
 	if (!map || !*map) {
@@ -2884,6 +2934,12 @@ static PHP_RINIT_FUNCTION(ptest)
 	if (!ptest_coverage_ce) {
 		return SUCCESS;
 	}
+#ifdef ZTS
+	if (PTEST_ELSEWHERE()) {
+		ptest_tell_thread();
+		return SUCCESS;
+	}
+#endif
 	ptest_compiling = NULL;
 	if (ptest_outside_opcache && !ptest_outside_next_compile_file) {
 		ptest_outside_next_compile_file = zend_compile_file;
@@ -2960,6 +3016,9 @@ static PHP_RSHUTDOWN_FUNCTION(ptest)
 {
 	(void) type;
 	(void) module_number;
+	if (PTEST_ELSEWHERE()) {
+		return SUCCESS;
+	}
 	if (ptest_share_active) {
 		ptest_write_out();
 	}

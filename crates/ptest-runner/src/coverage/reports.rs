@@ -9,6 +9,9 @@ use std::sync::{Arc, OnceLock};
 /// - 利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行されたファイル(`wrapper_found`)。
 ///   拡張は、プロセスごとに最初のファイルを書く。カバレッジが足りないことの知らせで、テストの結果には関わらない。
 /// - 計装済みのコードを使えなかったこと(`unavailable_found`)。拡張は、行を書いてから、その場で php を止める。
+/// - テストが php のスレッドを作ったこと(`thread_found`)。拡張は、最初のスレッドでないスレッドでリクエストが
+///   始まると、プロセスごとに1回書く。そのスレッドで実行されたコードは記録に入らないことの知らせで、テストの
+///   結果には関わらない。
 #[derive(Debug, Clone, Default)]
 pub struct Reports(Arc<FirstReports>);
 
@@ -16,6 +19,7 @@ pub struct Reports(Arc<FirstReports>);
 struct FirstReports {
     wrapper: OnceLock<Vec<u8>>,
     unavailable: OnceLock<Vec<u8>>,
+    thread: OnceLock<()>,
 }
 
 impl PartialEq for Reports {
@@ -35,6 +39,16 @@ impl Reports {
     /// 計装済みのコードを使えなかったことの説明を覚える(最初のものだけ)。
     pub fn unavailable_found(&self, message: Vec<u8>) {
         let _ = self.0.unavailable.set(message);
+    }
+
+    /// テストが php のスレッドを作ったことを覚える。
+    pub fn thread_found(&self) {
+        let _ = self.0.thread.set(());
+    }
+
+    /// テストが php のスレッドを作ったか。
+    pub fn thread(&self) -> bool {
+        self.0.thread.get().is_some()
     }
 
     /// 計装済みのコードを使えなかったことが分かっていれば、その説明。
@@ -59,7 +73,13 @@ pub enum Found {
     Unavailable(Vec<u8>),
     /// 利用者の stream wrapper かフィルタを通して読まれた(そのプロセスで初めての)ファイルの元の実体のパス。
     Wrapper(Vec<u8>),
+    /// 最初のスレッドでないスレッドで、php のリクエストが始まった(そのプロセスで初めて)。行は `thread 0:\n`。
+    Thread,
 }
+
+/// テストが php のスレッドを作ったときに、実行ごとに1回、標準エラー出力に出す行。
+pub const THREAD_LINE: &str = "ptest: テストが php のスレッドを作りました。最初のスレッドの外で実行されたコードは、\
+     カバレッジと mutant の判定に入りません\n";
 
 /// 拡張が php を止めたときの fatal error の説明の始まり(`<始まり><パス> cannot be used (<理由>)...`)。
 const FATAL: &[u8] = b"ptest: the instrumented code of ";
@@ -165,7 +185,8 @@ enum Mark {
     Invalid,
 }
 
-/// 拡張が書いた行の、始まりの後(`unavailable <理由> <長さ>:<パス>\n` か `wrapper <長さ>:<パス>\n`)を読む。
+/// 拡張が書いた行の、始まりの後(`unavailable <理由> <長さ>:<パス>\n`、`wrapper <長さ>:<パス>\n`、
+/// `thread 0:\n`)を読む。
 fn parse_mark(rest: &[u8]) -> Mark {
     let mut at = 0;
     let mut word = || -> Option<Option<Vec<u8>>> {
@@ -189,7 +210,7 @@ fn parse_mark(rest: &[u8]) -> Mark {
         Some(Some(kind)) => kind,
     };
     let reason = match kind.as_slice() {
-        b"wrapper" => None,
+        b"wrapper" | b"thread" => None,
         b"unavailable" => match word() {
             None => return Mark::Invalid,
             Some(None) => return Mark::Incomplete,
@@ -219,6 +240,7 @@ fn parse_mark(rest: &[u8]) -> Mark {
         None => Mark::Incomplete,
         Some(b'\n') => {
             let found = match reason {
+                None if kind == b"thread" => Found::Thread,
                 None => Found::Wrapper(path.to_vec()),
                 Some(reason) => {
                     let mut report = reason;
@@ -324,6 +346,28 @@ mod tests {
 
         assert_eq!(out, b"a\nb");
         assert_eq!(found, vec![Found::Wrapper(b"/x.php".to_vec())]);
+    }
+
+    #[test]
+    fn line_of_the_extension_for_a_thread_is_recognised() {
+        let mut filter = MarkFilter::default();
+
+        let (out, found) = filter.feed(b"a\nptest-extension: thread 0:\nb");
+
+        assert_eq!(out, b"a\nb");
+        assert_eq!(found, vec![Found::Thread]);
+    }
+
+    #[test]
+    fn thread_is_remembered_for_every_worker_of_the_run() {
+        let run = Reports::default();
+        let worker = run.clone();
+
+        worker.thread_found();
+        worker.thread_found();
+
+        assert!(run.thread());
+        assert!(!Reports::default().thread());
     }
 
     #[test]
