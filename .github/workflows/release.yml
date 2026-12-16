@@ -1,0 +1,97 @@
+name: Release
+
+# Started by hand on main: gh workflow run release.yml --ref main
+# The version comes from Cargo.toml. Nothing is published unless every check and every build passes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Releases run one at a time, and a running release is never cancelled halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  preflight:
+    name: Check the ref and the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail unless on main and the tag is new
+        env:
+          REF: ${{ github.ref }}
+        run: scripts/release-preflight.sh "$REF"
+
+  checks:
+    name: Checks
+    needs: preflight
+    # actionlint 1.7.12 rejects the "$/" self-repository form that zizmor suggests, so keep the documented "./" form.
+    uses: ./.github/workflows/checks.yml # zizmor: ignore[self-repository]
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: checks
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the distributed files in the CI image
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/in-image.sh scripts/dist.sh "$TARGET" dist
+
+      - name: Keep the files for the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish the tag and the release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # creates the release and its tag; no other job can write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Collect the files of every target
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.sha }}
+        run: scripts/publish-release.sh dist "$COMMIT"
