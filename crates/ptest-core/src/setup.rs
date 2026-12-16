@@ -295,16 +295,40 @@ fn place(built: &Path, target: &Path) -> Result<(), Problem> {
     };
     let parent = target.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(parent).map_err(|e| cannot(parent, &e))?;
-    let mut name = OsString::from(".");
-    name.push(target.file_name().unwrap_or_default());
-    name.push(format!(".tmp-{}", std::process::id()));
-    let partial = parent.join(name);
-    let placed = fs::copy(built, &partial).and_then(|_| fs::rename(&partial, target));
+    // 一時ファイルは新しく作る。既にあるもの(止まった前の実行が残したものや、リンク)は開かず、消さず、別の名前で
+    // 作り直す
+    let mut attempt = 0;
+    let (partial, mut file) = loop {
+        let partial = temporary_name(target, attempt);
+        match fs::File::create_new(&partial) {
+            Ok(file) => break (partial, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(error) => return Err(cannot(&partial, &error)),
+        }
+    };
+    let placed = fs::File::open(built)
+        .and_then(|mut source| {
+            io::copy(&mut source, &mut file)?;
+            file.set_permissions(source.metadata()?.permissions())
+        })
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&partial, target));
     if let Err(error) = placed {
+        // この実行が作った一時ファイルだけを消す
         let _ignored = fs::remove_file(&partial);
         return Err(cannot(target, &error));
     }
     Ok(())
+}
+
+/// `target` を置くために、同じディレクトリに作る一時ファイルの、`attempt` 回目の名前。
+fn temporary_name(target: &Path, attempt: u32) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(format!(".tmp-{}-{attempt}", std::process::id()));
+    target.with_file_name(name)
 }
 
 /// ビルドの一時ディレクトリ。プロジェクトの外に作り、捨てるときに消す。
@@ -402,5 +426,32 @@ fn install_hint(name: &str) -> &'static str {
         "Install a C compiler (for example gcc) so that `cc` is in PATH."
     } else {
         "Install the development files of the configured php (php-config and the headers; for example the php-dev package) so that `php-config` is in PATH."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_neither_follows_nor_removes_what_is_already_at_the_temporary_names() {
+        let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        let built = dir.path().join("built.so");
+        fs::write(&built, "built").expect("書ける");
+        let victim = dir.path().join("victim");
+        fs::write(&victim, "victim").expect("書ける");
+        let target = dir.path().join("out").join("ptest.so");
+        fs::create_dir(dir.path().join("out")).expect("作れる");
+        let link = temporary_name(&target, 0);
+        std::os::unix::fs::symlink(&victim, &link).expect("リンクを作れる");
+        let file = temporary_name(&target, 1);
+        fs::write(&file, "left").expect("書ける");
+
+        place(&built, &target).expect("置ける");
+
+        assert_eq!(fs::read_to_string(&target).expect("読める"), "built");
+        assert_eq!(fs::read_to_string(&victim).expect("読める"), "victim");
+        assert_eq!(fs::read_link(&link).expect("リンクのまま"), victim);
+        assert_eq!(fs::read_to_string(&file).expect("読める"), "left");
     }
 }
