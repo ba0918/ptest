@@ -322,9 +322,22 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join("、");
+            // 拡張は、その php が動く所で ptest setup で置き直す(コンテナの中では --output で、マウントした
+            // .ptest/share/ に置く)
+            let mut fixes = Vec::new();
+            if names.iter().any(|name| name == LOCAL_SHARE) {
+                fixes.push("同じマシンの php では ptest setup を実行し".to_owned());
+            }
+            if names.iter().any(|name| name != LOCAL_SHARE) {
+                fixes.push(
+                    "コンテナの php では、そのコンテナの中で ptest setup --output .ptest/share/ptest.so を実行し"
+                        .to_owned(),
+                );
+            }
             format!(
                 "{who} の記録が、今回の計装と違います。その php に今の ptest の拡張と ptest.share を付けて起動し直してください。\
-                 拡張のバージョンが本体と違うなら、その php で拡張をビルドし直してください。{during}"
+                 拡張のバージョンが本体と違うなら、{}、拡張を置き直してから、その php(サーバー)を起動し直してください。{during}",
+                fixes.join("、")
             )
         }
         ProcessProblem::Missing { targets, servers } => {
@@ -402,6 +415,21 @@ fn inside(paths: &[(PathBuf, PathBuf)], real: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mismatch_tells_to_place_the_extension_again_with_ptest_setup_where_the_php_runs() {
+        let container = process_reason(&ProcessProblem::Mismatch(vec!["api".to_owned()]), "");
+        let local = process_reason(&ProcessProblem::Mismatch(vec![LOCAL_SHARE.to_owned()]), "");
+
+        assert!(
+            container.contains("api") && container.contains("ptest setup --output"),
+            "{container}"
+        );
+        assert!(
+            local.contains("ptest setup") && !local.contains("--output"),
+            "{local}"
+        );
+    }
 
     fn pairs(list: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
         list.iter()
