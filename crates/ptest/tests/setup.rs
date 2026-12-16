@@ -588,15 +588,15 @@ fn library_name(project: &Project) -> String {
     names[0].clone()
 }
 
-/// `.ptest/lib/current` が、今のライブラリのディレクトリの名前だけを指すリンクで、辿った先に `ptest.php` がある
-/// ことを確かめる。
+/// `.ptest/lib/current` が、今のライブラリのディレクトリの名前だけを指すリンクで、辿った先に、検証の関数と属性を
+/// 置く `src/` がある(usage-skill.md が案内する場所)ことを確かめる。
 fn assert_current_points_at_the_library(project: &Project) {
     let current = project.root().join(".ptest/lib/current");
     let meta = fs::symlink_metadata(&current).expect("current がある");
     assert!(meta.is_symlink(), "{current:?}");
     let target = fs::read_link(&current).expect("リンクを読める");
     assert_eq!(target, PathBuf::from(library_name(project)));
-    assert!(current.join("ptest.php").is_file());
+    assert!(current.join("src").is_dir());
 }
 
 #[test]
