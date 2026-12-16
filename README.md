@@ -2,33 +2,28 @@
 
 English | [日本語](README.ja.md)
 
-> **No release yet.** The install commands below work once the first release (v0.1.0) is published on
-> GitHub Releases. Until then, build the binary from this repository with
-> `cargo build --release --target x86_64-unknown-linux-musl`.
+ptest is a test runner for PHP. A test is a plain PHP function marked with `#[Test]`; ptest discovers tests, runs
+them in parallel PHP workers, and prints results in English as human-readable text or as JSONL (`--format jsonl`) for
+machines.
 
-ptest is a test runner for PHP. A test is a PHP function marked with `#[Test]`; ptest finds the tests, runs
-them in parallel php workers, and reports the results as text or as JSONL for machines.
-
-- Per-test line and branch coverage (`ptest run --coverage`), and its breakdown by file (`ptest coverage`)
+- Structured failure diffs for arrays, objects, and multi-line strings, with surrounding source lines
+- Per-test line and branch coverage (`ptest run --coverage`) and file-level uncovered locations (`ptest coverage`)
 - Running only the tests that a change can affect (`ptest run --affected`)
-- Mutation testing (`ptest mutate`), fuzzing (`ptest fuzz`), and property-based tests
-- Coverage of other php processes that the tests start, php inside containers, and long-running `php -S`
-  servers
-
-The assertion functions and attributes are built into ptest; nothing is added to your composer dependencies.
-Apart from `ptest setup`, the output of ptest is currently written in Japanese.
+- Mutation testing (`ptest mutate`), coverage-guided fuzzing (`ptest fuzz`), and property-based tests (`Ptest\Draw`)
+- Coverage and mutation testing across child PHP processes, PHP inside containers, and long-running `php -S` servers
+- Built-in assertion functions and attributes bundled in the binary; nothing is added to your Composer dependencies
 
 ## Requirements
 
 - Linux on x86_64 or aarch64
-- PHP 8.5 or later (the CLI)
-- For coverage, `--affected`, `ptest mutate`, and `ptest fuzz`: a C compiler (`cc`) and `php-config` of that
-  php, which `ptest setup` uses to build the ptest extension
+- PHP 8.5 or later (CLI; supports both NTS and ZTS)
+- For coverage, `--affected`, `ptest mutate`, and `ptest fuzz`: a C compiler (`cc`) and `php-config` for that PHP,
+  which `ptest setup` uses to build the ptest extension
 
-When a test starts php threads (with the parallel extension, for example), only the thread that php started in is
-recorded: code that runs in the other threads is not in the coverage, and a mutant in code that runs only there is
+When a test starts PHP threads (with the `parallel` extension, for example), only the thread that PHP started in is
+recorded: code that runs in other threads is excluded from coverage, and a mutant in code that runs only there is
 reported as having no tests. When a test starts a thread in a run with coverage, `--affected`, `ptest mutate`, or
-`ptest fuzz`, ptest says so once per run.
+`ptest fuzz`, ptest prints a notice once per run.
 
 ## Install
 
@@ -52,11 +47,13 @@ curl -fsSL https://github.com/ba0918/ptest/releases/download/v0.1.0/ptest-0.1.0-
 For aarch64, replace `x86_64` with `aarch64`. Each archive has a `.sha256` file next to it. In a Docker image,
 put the binary in the image the same way.
 
+The ptest extension and coding-agent skills below are optional and not required for plain `ptest run`; you can jump straight to [Quick start](#quick-start).
+
 ### The ptest extension: `ptest setup`
 
 Coverage, `--affected`, `ptest mutate`, and `ptest fuzz` need the ptest extension, a PHP extension written in C.
-Run `ptest setup` in the project root. It builds the extension source embedded in ptest for the php that runs
-your tests and places it under `.ptest/ext/`. It does not touch the php settings or the php extension directory.
+Run `ptest setup` in the project root. It builds the extension source embedded in ptest for the PHP that runs
+your tests and places it under `.ptest/ext/`. It does not touch PHP settings or the PHP extension directory.
 Like the other commands, it reads the configuration first, so the tests directory (`tests/` unless `ptest.toml`
 says otherwise) must exist.
 
@@ -69,8 +66,8 @@ ptest setup
 `ptest setup` also creates a `ptest.toml` with every setting commented out, if there is none. After upgrading
 ptest, run `ptest setup` again.
 
-When the tests use php inside a container, run `ptest setup --output .ptest/share/ptest.so` inside that
-container to place the extension for its php.
+When the tests use PHP inside a container, run `ptest setup --output .ptest/share/ptest.so` inside that
+container to place the extension for its PHP.
 
 ### Skills for coding agents
 
@@ -85,15 +82,20 @@ apm install --target claude,opencode ba0918/ptest
 
 ## Quick start
 
-Create a project with a source file and a test.
+Create a source file and a test file:
 
 ```php
 <?php
 // src/price.php
 
-function with_tax(int $price): int
+function invoice(int $subtotal): array
 {
-    return intdiv($price * 110, 100);
+    $tax = intdiv($subtotal * 10, 100);
+    return [
+        'subtotal' => $subtotal,
+        'tax' => $tax,
+        'total' => $subtotal + $tax,
+    ];
 }
 ```
 
@@ -110,25 +112,70 @@ use function Ptest\assert_eq;
 require_once __DIR__ . '/../src/price.php';
 
 #[Test]
-function adds_ten_percent_tax(): void
+function calculates_invoice_with_ten_percent_tax(): void
 {
-    assert_eq(110, \with_tax(100));
+    assert_eq(['subtotal' => 100, 'tax' => 10, 'total' => 110], \invoice(100));
 }
 ```
 
-Then run the tests, and run them again with coverage.
+Run the test:
+
+```sh
+ptest run
+```
+
+```text
+ All tests passed in 1 file
+
+ 1 test  1 passed  0 failed  0 skipped  0 not run   12.4 ms  workers 1
+ deprecations: 0  non-fatal warnings and notices: 0
+```
+
+To collect coverage as well, build the extension once and run with `--coverage`:
 
 ```sh
 ptest setup
-ptest run
 ptest run --coverage
 ```
 
-`ptest --help` lists the commands, the attributes, and the assertion functions.
+If `src/price.php` calculates 8% tax instead of 10%, `ptest run` prints a structured diff and the failing source
+location:
+
+```text
+ ✗ tests/PriceTest.php                         1 test  ✗ 1
+
+── Failure ──────────────────────────────────────────────
+
+ ✗ Tests\calculates_invoice_with_ten_percent_tax  tests/PriceTest.php:13
+   assert_eq: values are not equal
+   - Expected
+   + Actual
+     [
+       'subtotal' => 100,
+   -   'tax' => 10,
+   -   'total' => 110,
+   +   'tax' => 8,
+   +   'total' => 108,
+     ]
+
+   at tests/PriceTest.php:15
+      13 │ function calculates_invoice_with_ten_percent_tax(): void
+      14 │ {
+   ➜  15 │     assert_eq(['subtotal' => 100, 'tax' => 10, 'total' => 110], \invoice(100));
+      16 │ }
+
+   Stack trace
+   tests/PriceTest.php:15 Tests\calculates_invoice_with_ten_percent_tax
+
+ 1 test  0 passed  1 failed  0 skipped  0 not run   14.2 ms  workers 1
+ deprecations: 0  non-fatal warnings and notices: 0
+```
+
+`ptest --help` lists the commands, attributes, and assertion functions.
 
 ### PHPStan and IDEs
 
-The `Ptest\` functions and attributes are not in `vendor/`. To show them to static analysis and code completion,
+The `Ptest\` functions and attributes are not in `vendor/`. To expose them to static analysis and code completion,
 add `.ptest/lib/current` to the tool's settings. For PHPStan:
 
 ```neon
@@ -136,6 +183,30 @@ parameters:
   scanDirectories:
     - .ptest/lib/current
 ```
+
+## How ptest differs from PHPUnit
+
+ptest does not aim for compatibility with existing PHPUnit test suites. The main differences in day-to-day usage are:
+
+| Area | PHPUnit | ptest |
+|---|---|---|
+| Test structure | Methods on `TestCase` subclasses | Plain functions marked with `#[Ptest\Test]` |
+| Discovery | Filename and method-name conventions, or `#[Test]` method attributes | Static scan of `.php` files under `tests/` for `#[Test]` functions |
+| Dependencies & config | Composer package or PHAR; optional `phpunit.xml` | Standalone binary with built-in `Ptest\` library; optional `ptest.toml` and `bootstrap` (defaults to `vendor/autoload.php` if present) |
+| Assertions | `$this->assert*()` methods | `Ptest\assert_*()` functions (`assert_eq`, `assert_same`, `assert_throws`, etc.) |
+| Setup & teardown | `setUp()` / `tearDown()` and properties on `$this` | `#[BeforeEach]` functions (run before each test in the same file), `Ptest\cleanup()`, and typed per-test `Ptest\context(ClassName::class)` |
+| Data & isolation | `#[DataProvider]` and process isolation attributes | `#[Cases]`, `#[CasesFrom]`, and `#[Isolated]` |
+| Coverage & analysis | Xdebug or PCOV for coverage; separate tools for mutation/fuzzing | ptest's own C extension (`ptest setup`) powers `--coverage`, `--affected`, `ptest mutate`, and `ptest fuzz` |
+| Output & execution | Single-process by default; text/JUnit/etc. | Parallel PHP workers built in; text and `--format jsonl` output |
+
+A few behavioral defaults to know when coming from PHPUnit:
+
+- `assert_eq` compares scalars strictly (`===`), ignores associative array key order, and compares objects by class
+  and property values; use `assert_same` for `===` (same object instance).
+- A test that runs no assertion (without `#[Throws]`) fails as `no_assertion`.
+- PHP warnings and notices fail the test by default (`fail_on_warning = true` in `ptest.toml`).
+- Property-based tests are regular `#[Test]` functions taking a `Ptest\Draw` parameter, and `ptest fuzz` reuses the
+  same tests.
 
 ## License
 

@@ -90,7 +90,7 @@ api:
 - 食い違いを見つけたテストは、結果を出さず、そのテストの前回までの保存したカバレッジは残す(計装済みコードを読めなかったことを見つけたテストと同じ。[保存](coverage.md#保存))。
 
 ```text
-エラー[process]: コンテナ api の記録が、今回の計装と違います。api の php に今の ptest の拡張と ptest.share を付けて起動し直してください。
+error[process]: Data from PHP in container api does not match the current instrumentation. Restart PHP with the current ptest extension and ptest.share. If the extension version differs, run ptest setup --output .ptest/share/ptest.so inside the container (or ptest setup for a local server such as php -S), replace the extension and restart PHP or the server.
 ```
 
 ## 記録が返ってこないとき
@@ -104,7 +104,7 @@ api:
 - 本体には、テストが値を実際に送ったかは分からない。関数を呼んだのに送らなかったテストは、記録が返ってこなかったとして止まる。これを避ける手段は設けない。関数は、送る直前に、1つのリクエストかプロセスにつき1回呼ぶ。
 
 ```text
-エラー[process]: コンテナ api から、テスト Shop\route_test の記録が返ってきませんでした。api の php が ptest の拡張と ptest.share を付けて php -S で動いているかを確かめ、起動し直してから、もう一度実行してください。
+error[process]: No data returned by the server on api receiving a request with process_headers(). Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. Call php_args() or process_headers() exactly once immediately before each process or request. Running test: Shop\route_test.
 ```
 
 ## ptest mutate
@@ -121,7 +121,7 @@ api:
 - 止める場合は、[mutation の実行の中止](mutation.md#実行の中止)として扱う。JSONL の `kind` は `"process"`、終了コードは 2 で、集計を出さない。それまでに出した mutant の行は、取り消さない。文面は定めない。
 
 ```text
-エラー[process]: コンテナ api の php -S がプロセス 1 つで動いています。PHP_CLI_SERVER_WORKERS を 2 以上にして起動し直してください。
+error[process]: Single-process server: php -S in container api. Aborted before running mutants because a hanging mutant could block subsequent results. Restart with PHP_CLI_SERVER_WORKERS set to at least 2.
 ```
 
 ## ptest fuzz

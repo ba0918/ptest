@@ -83,23 +83,23 @@ C2 と MCC は、資料によって条件網羅や複合条件網羅を指すこ
 確認: `src/Gate.php` の5行のうち4行と、分岐の4つの側のうち2つを通るテストがあるとき、text 形式の集計は次の順になる(文面と桁揃えは[出力](output.md#色)のとおり定めない)。
 
 ```text
- 1 件  1 成功  0 失敗  0 スキップ  0 未実行   56.3 ms  ワーカー 1
- src/Gate.php  行 80.0% (4/5)  分岐 50.0% (2/4)
- カバレッジ: 行 80.0% (4/5)  分岐 50.0% (2/4)
- 通っていない位置: ptest coverage src
- deprecation 0  失敗にしなかった warning と notice 0
+ 1 test  1 passed  0 failed  0 skipped  0 not run   56.3 ms  workers 1
+ src/Gate.php  lines 80.0% (4/5)  branches 50.0% (2/4)
+ Coverage: lines 80.0% (4/5)  branches 50.0% (2/4)
+ Uncovered locations: ptest coverage src
+ deprecations: 0  non-fatal warnings and notices: 0
 ```
 
 確認: `src/Pricing.php` と `src/Slug.php` に穴があり、`src/Money.php` は全て通ったとき、text 形式の集計は次の順になる(文面と桁揃えは定めない)。
 
 ```text
- 5 件  5 成功  0 失敗  0 スキップ  0 未実行   64.8 ms  ワーカー 1
- src/Pricing.php  行 76.9% (10/13)  分岐 64.3% (18/28)
- src/Slug.php  行 75.0% (6/8)  分岐 50.0% (3/6)
- 穴の無いファイル 1 個(行も分岐も 100%)
- カバレッジ: 行 76.2% (16/21)  分岐 61.8% (21/34)
- 通っていない位置: ptest coverage src
- deprecation 0  失敗にしなかった warning と notice 0
+ 5 tests  5 passed  0 failed  0 skipped  0 not run   64.8 ms  workers 1
+ src/Pricing.php  lines 76.9% (10/13)  branches 64.3% (18/28)
+ src/Slug.php  lines 75.0% (6/8)  branches 50.0% (3/6)
+ Fully covered files: 1 (no uncovered lines or branches)
+ Coverage: lines 76.2% (16/21)  branches 61.8% (21/34)
+ Uncovered locations: ptest coverage src
+ deprecations: 0  non-fatal warnings and notices: 0
 ```
 
 ## ptest coverage
@@ -124,10 +124,10 @@ ptest coverage [--format text|jsonl] <ファイルかディレクトリ>...
 確認: `src/Gate.php` の `if ($u->isActive() && $u->isVerified())` を、`(true, true)` の1件だけで呼ぶテストがあるとき、`ptest coverage src/Gate.php` の text 形式は次の項目を、この順で出す(文面と桁揃えは定めない)。
 
 ```text
-src/Gate.php  行 80.0% (4/5)  分岐 50.0% (2/4)
-  13  if の偽の側を通っていない  $u->isActive() && $u->isVerified()  反対の側に進んだテスト 1 件: Tests\active_and_verified_can_login
-  13  && の右側を評価しない側を通っていない  $u->isVerified()  反対の側に進んだテスト 1 件: Tests\active_and_verified_can_login
-  16  行を通っていない
+src/Gate.php  lines 80.0% (4/5)  branches 50.0% (2/4)
+     13  if branch not covered: false (column 13)  $u->isActive() && $u->isVerified()  tests covering the other branch (1): Tests\active_and_verified_can_login
+     13  && branch not covered: right operand not evaluated (column 31)  $u->isVerified()  tests covering the other branch (1): Tests\active_and_verified_can_login
+     16  uncovered line
 ```
 
 確認: 2件のテストのうち1件だけを `--filter` で `--coverage` を付けて実行し直した後でも、`ptest coverage` は、実行し直さなかったテストが通った行を、通っていないと出さない。

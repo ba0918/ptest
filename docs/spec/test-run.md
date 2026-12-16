@@ -272,18 +272,18 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 `ptest --help` は、サブコマンドの書式に続けて、テストの書き方の一覧を出す。属性と検証の関数の名前に、一言の説明を付けたもので、全ての引数はプロジェクトの `.ptest/lib/<版>/src/` の `functions.php` と `attributes.php` にあることを添える。エージェントは最初に `--help` を読むが、`.ptest/lib/` は読まずに、例外の検証を try/catch で書いたためである。文面と並びは定めない。
 
 ```text
-テストの書き方(全部の引数は .ptest/lib/<版>/src/ の functions.php と attributes.php):
-  #[Test]                       テストにする関数に付ける
-  #[Throws(クラス::class)]      テストがその例外で終わることを確かめる
-  assert_eq(期待, 実際)         等しい(配列のキーの順とオブジェクトの同一性は見ない)
-  assert_throws(クラス::class, fn)  例外が投げられる。投げられた例外を返す
+Writing tests (Ptest namespace; see functions.php and attributes.php in .ptest/lib/<version>/src/ for full signatures):
+  #[Test]                         Mark a test function, optionally with a display name
+  #[Throws(Exception::class)]     Expect this exception or a subclass
+  assert_eq(expected, actual)     Compare values ignoring array key order and object identity
+  assert_throws(Type::class, fn)  Expect fn to throw this exception and return the exception
   ...
 ```
 
 `--help` は、[`--affected`](affected.md) が追えない別のプロセスのコード(`\Ptest\php_args()` か `\Ptest\process_headers()` の値を付けずに起動したプロセスや送ったリクエストで動くコードと、常駐の CLI ワーカーで動くコード)があることも添える。[どのテストも通っていない関数の注意](affected.md#出力)は、どのテストも通っていない関数にしか出ない。同じ関数を、同じプロセスのテストが通り、別のプロセスのテストも使うと、注意は出ずに後者が選ばれない。スキルを入れていないエージェントも `--help` は読むので、ここに書く。文面は定めない。
 
 ```text
---affected は、別のプロセスで動くコードのうち、\Ptest\php_args() か \Ptest\process_headers() を付けずに起動した php や送ったリクエスト、常駐の CLI ワーカーで動くものの変更を追えません。注意が出なくても、そのコードを使うテストは選ばれないことがあります。
+--affected cannot track changes in other processes started without php_args() or process_headers(), or in long-running CLI workers. Tests that use this code may be omitted even without a warning.
 ```
 
 ## 作らないもの

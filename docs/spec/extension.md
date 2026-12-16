@@ -64,7 +64,7 @@ ptest が php ワーカーに読み込ませる、C で書いた PHP の拡張�
 
 ```text
 $ ptest mutate
-エラー[extension]: ptest mutate には ptest の拡張が要りますが、設定の php に入っていません。ptest setup を実行してください。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。
+error[extension]: ptest mutate requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list and ptest coverage work without the extension.
 ```
 
 文面は定めない。
