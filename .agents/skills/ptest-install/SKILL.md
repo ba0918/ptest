@@ -275,9 +275,11 @@ api:
 
 - テストが成功し、サーバーで動くファイルの行が集計に入れば完了である。
 - `エラー[process]` で止まったら、そのメッセージのとおりに直す。記録が返ってこないときは、サーバーの
-  起動の行、マウント、書き込みの権限と、`.ptest/share/ptest.so` が今の本体で置いたものかを見直す(古い
-  拡張は記録を書き出さない)。記録が今回の計装と違うときは、そのコンテナの中で
-  `ptest setup --output .ptest/share/ptest.so` を実行し直して、サーバーを起動し直す。
+  起動の行、マウント、書き込みの権限と、サーバーに渡した拡張(コンテナなら `.ptest/share/ptest.so`、同じ
+  マシンの `php -S` なら手順 2 で置いた `.ptest/ext/.../ptest.so`)が今の本体で置いたものかを見直す(古い
+  拡張は記録を書き出さない)。記録が今回の計装と違うときは、拡張を置き直して、サーバーを起動し直す。
+  コンテナの php なら、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行し直す。同じ
+  マシンの `php -S` なら、プロジェクトのルートで `ptest setup` を実行し直す。
 
 ## 4. PHPStan と IDE
 
@@ -300,14 +302,16 @@ parameters:
 
 - プロジェクトのルートで `ptest setup` を実行し直す(Docker のイメージの php なら、そのイメージの中で)。
   `.ptest/ext/` の拡張を作り直す。
-- 手順 3 を行ったプロジェクトでは、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行し直し、
-  サーバーを起動し直す。
+- 手順 3 を行ったプロジェクトでは、サーバーの拡張も置き直して、サーバーを起動し直す。コンテナの php なら、
+  そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行し直す。同じマシンの `php -S` なら、
+  上の `ptest setup` で置き直した拡張を使う(`ptest setup` の出力のパスが、起動の行に渡したパスと違えば、
+  起動の行も直す)。
 - スキル(このスキルと ptest スキル)は、本体を上げても古いまま残る。利用者が apm で入れ替える。
 
 ## 最後に伝えること
 
-- 入れたもの: 本体のパス(またはイメージの名前)、`ptest setup` が置いた拡張のパス(手順 3 を行ったなら
-  `.ptest/share/ptest.so` も)、`ptest setup` が `ptest.toml` のひな形を作ったか、Dockerfile に足した行、
+- 入れたもの: 本体のパス(またはイメージの名前)、`ptest setup` が置いた拡張のパス(手順 3 でコンテナの php 用に
+  置いたなら `.ptest/share/ptest.so` も)、`ptest setup` が `ptest.toml` のひな形を作ったか、Dockerfile に足した行、
   変えたサーバーの起動の行
 - 本体を更新したときは、「本体を更新したとき」の手順を行うこと
 - `.ptest/` を消すと、置いた拡張も消えるので、`ptest setup` をやり直すこと
