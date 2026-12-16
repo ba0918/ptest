@@ -170,6 +170,15 @@ fn mutate_does_not_touch_the_saved_coverage() {
 
 #[test]
 fn the_extension_forks_waits_and_ends_a_child_without_pcntl_or_posix() {
+    // pcntl か posix を php に組み込んでいると、-n でも読み込まれて、無い場合を観察できない
+    let loaded = php_n(&[
+        "-r",
+        "echo json_encode([extension_loaded('pcntl'), extension_loaded('posix')]);",
+    ]);
+    if loaded != "[false,false]" {
+        eprintln!("php に pcntl か posix が組み込まれているので、この検査を飛ばした: {loaded}");
+        return;
+    }
     let out = php_n(&[
         "-d",
         "display_errors=0",

@@ -27,7 +27,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 | `sources` | 文字列の配列 | `["src"]` | [カバレッジ](coverage.md)、[mutation](mutation.md)、[fuzz](fuzz.md) で計装の対象にするディレクトリ。テストのディレクトリとの[名前の重複](test-run.md#実行前のエラー)の検査にも使う |
 | `php` | 文字列 | `"php"` | php ワーカーの起動に使うコマンド |
 | `bootstrap` | 文字列 | `"vendor/autoload.php"` | [準備ファイル](#準備ファイル) |
-| `extension` | 文字列 | なし | 計装済みコードを実行するときにワーカーに読み込ませる [ptest の拡張](extension.md#入れ方)のファイル |
+| `extension` | 文字列 | なし | 計装済みコードを実行するときにワーカーに読み込ませる [ptest の拡張](extension.md#入れ方)のファイル。書かなければ、[`ptest setup`](install.md#ptest-setup) が置いた既定の置き場所のものを使う |
 | `workers` | 整数 | CPU のコア数 | php ワーカーの数 |
 | `timeout` | 整数 | `60` | テスト1件の上限時間(秒)。準備ファイルの読み込み、テストファイルの読み込み、`#[CasesFrom]` の関数にも使う([異常時の動き](test-run.md#異常時の動き)) |
 | `pbt_runs` | 整数 | `100` | [PBT のテスト](pbt.md#書き方)1件で試す試行の数。`#[Runs]` を付けたテストでは使わない |
@@ -94,28 +94,29 @@ ptest の PHP 側のライブラリ(属性のクラス、検証の関数、php �
 - 本体は、実行時にライブラリを [`.ptest/`](#ptest-が作るファイル) の下に書き出し、php ワーカーはそこから読み込む。
 - プロジェクトの composer に、ptest のパッケージを足す必要は無い。
 - 書き出されるライブラリは、常に実行中の本体と同じバージョンのものである。
+- 本体は、ライブラリを使う実行のたびに(ライブラリのディレクトリが既にあって書き出しを省いたときも)、`.ptest/lib/current` を、そのディレクトリへの相対パスのシンボリックリンクにする。`current` がシンボリックリンクでないもの(利用者が置いたファイルやディレクトリ)なら触らない。リンクを作れなくても、実行は続ける。利用者が PHPStan や IDE に `Ptest\` の関数と属性を見せるための、本体のバージョンで変わらないパスである([PHPStan と IDE](install.md#phpstan-と-ide))。php ワーカーは、このリンクを通さずにライブラリを読み込む。バージョンの違う本体を同じプロジェクトで交互に実行すると、リンクの先は最後に実行した本体のものになる。
 
 確認: composer に ptest のパッケージが無いプロジェクトで、`use Ptest\Test;` と `Ptest\assert_eq()` を使うテストが実行できる。
 反例: 古いバージョンの本体が書き出したライブラリが `.ptest/` に残っていても、新しい本体はそれを使ってはならない。
 
 ## ptest が作るファイル
 
-ptest が作るファイルは、全てプロジェクトのルートの `.ptest/` の下に置く。
+ptest が作るファイルは、この節の終わりに挙げる例外を除いて、プロジェクトのルートの `.ptest/` の下に置く。
 
-- 置くのは、PHP 側のライブラリ、計装済みコードとその対応表、カバレッジ、キャッシュ、[PBT の失敗した seed](pbt.md#seed-の保存と再現) である。
-- `.ptest/` を削除しても、次の実行で必要なものは作り直される。ただし、保存した PBT の seed と [fuzz の入力](fuzz.md#入力の探索と保存)は失われ、その失敗は次の実行で見つかるとは限らない。前回失敗したテストの記録と[保存したカバレッジ](coverage.md#保存)も失われ、次の `--affected` は全件を実行する。利用者が `.ptest/share/ptest.so` に置いたコンテナ用の拡張も失われる。
-- `.ptest/` の中の構成とファイルの形式は定めない。例外は、CI に持ち込む[保存したカバレッジ](affected.md#ci-への持ち込み)の置き場の `.ptest/coverage/` と、利用者がコンテナにマウントする[別のプロセス](processes.md#サーバーの起動)のための `.ptest/share/` である(置き場だけを定め、形式は定めない)。
-- `.ptest/share/` の下で本体が作り、消すのは、`[[containers]]` の名前のディレクトリと `_local/` だけである。作るのは計装する実行(`--coverage` か `--affected` を付けた `ptest run`、`ptest mutate`、`ptest fuzz`)の始めで、計装しない実行は `.ptest/share/` に触らない。利用者が置いた `.ptest/share/ptest.so` には触らない。
-- ptest は `.ptest/` の外にファイルを作らず、プロジェクトのファイルを書き換えない。例外は、`ptest accept` が書く[確認済みの記録](mutation.md#確認済みの記録)のファイルだけである。`.ptest/` をバージョン管理の対象から外すのは、利用者が行う。
+- 置くのは、PHP 側のライブラリ、[`ptest setup`](install.md#ptest-setup) がビルドした拡張、計装済みコードとその対応表、カバレッジ、キャッシュ、[PBT の失敗した seed](pbt.md#seed-の保存と再現) である。
+- `.ptest/` を削除しても、次の実行で必要なものは作り直される。ただし、保存した PBT の seed と [fuzz の入力](fuzz.md#入力の探索と保存)は失われ、その失敗は次の実行で見つかるとは限らない。前回失敗したテストの記録と[保存したカバレッジ](coverage.md#保存)も失われ、次の `--affected` は全件を実行する。[`ptest setup`](install.md#ptest-setup) が置いた拡張(既定の置き場所のものと、`.ptest/share/ptest.so` に置いたコンテナ用のもの)も失われるので、`ptest setup` をやり直す。
+- `.ptest/` の中の構成とファイルの形式は定めない。例外は、CI に持ち込む[保存したカバレッジ](affected.md#ci-への持ち込み)の置き場の `.ptest/coverage/`、利用者がコンテナにマウントする[別のプロセス](processes.md#サーバーの起動)のための `.ptest/share/`、利用者が道具の設定に書く [`.ptest/lib/current`](#php-側のライブラリ)、拡張の[既定の置き場所](extension.md#入れ方)の `.ptest/ext/` である(置き場だけを定め、形式は定めない)。
+- `.ptest/share/` の下で計装する実行が作り、消すのは、`[[containers]]` の名前のディレクトリと `_local/` だけである。作るのは計装する実行(`--coverage` か `--affected` を付けた `ptest run`、`ptest mutate`、`ptest fuzz`)の始めで、計装しない実行は `.ptest/share/` に触らない。`.ptest/share/ptest.so`(利用者が [`ptest setup --output`](install.md#ptest-setup) で置くか、自分で置いた、コンテナ用の拡張)には、計装する実行は触らない。
+- ptest は `.ptest/` の外にファイルを作らず、プロジェクトのファイルを書き換えない。例外は、`ptest accept` が書く[確認済みの記録](mutation.md#確認済みの記録)のファイルと、[`ptest setup`](install.md#ptest-setup) が作る `ptest.toml` のひな形(`ptest.toml` が無いときだけ)、`ptest setup --output` に指定したファイルである。`.ptest/` をバージョン管理の対象から外すのは、利用者が行う。
 
 ## 動かせる範囲
 
-この仕様の範囲では、このリポジトリをビルドして得たバイナリを、次の2つで動かせる。
+[配ったバイナリ](install.md#本体)と、このリポジトリをビルドして得たバイナリを、次の2つで動かせる。
 
 - リポジトリの `examples/` 以下のサンプルのプロジェクト。unit のテストと、SQLite を使う integration のテストを含む。
 - カレントディレクトリにした手元の任意のプロジェクト。
 
-`--coverage`、`--affected`、`ptest mutate`、`ptest fuzz` を使うには、リポジトリの `ext/` をビルドした [ptest の拡張](extension.md#入れ方)を、php に入れておくか、`extension` に指定する。
+`--coverage`、`--affected`、`ptest mutate`、`ptest fuzz` を使うには、[`ptest setup`](install.md#ptest-setup) を実行して [ptest の拡張](extension.md#入れ方)を置く。
 
 入れ方は[入れ方](install.md)にある。
 
@@ -126,8 +127,8 @@ ptest が作るファイルは、全てプロジェクトのルートの `.ptest
 ## 作らないもの
 
 - PHP で組み立てる設定(Configuration オブジェクト)
-- 設定ファイルの雛形を作るコマンド
-- composer のパッケージとしての PHP 側のライブラリの提供(別の仕様)
+- 設定ファイルを対話で組み立てるコマンド(ひな形は [`ptest setup`](install.md#ptest-setup) が作る)
+- composer のパッケージとしての PHP 側のライブラリの提供
 
 ## 見送った案
 
@@ -138,7 +139,6 @@ ptest が作るファイルは、全てプロジェクトのルートの `.ptest
 | 設定ファイルを JSON にする | コメントを書けるようにする |
 | PHP 側のライブラリの場所を設定で指定する | 本体とライブラリのバージョンが必ず一致するようにする |
 | ptest が作るファイルを利用者のキャッシュディレクトリに置く | プロジェクトごとに分かれ、消せば初期状態に戻るようにする |
-| 配布とインストールを最初の仕様に含める | 最初のブランチを動作そのものに集中させる |
 | `packages/` に Rust と PHP を並べる | 言語ごとにディレクトリを分ける |
 
 ## 任せたこと

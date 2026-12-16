@@ -4,7 +4,7 @@
 case "$*" in
 *ptest-extension-probe*)
     version=$(sed -n 's/^#define PHP_PTEST_VERSION "\(.*\)"$/\1/p' "$(dirname "$0")/../../../../../ext/php_ptest.h")
-    printf '\000ptest-extension-probe\000%s\000%s\000%s\000%s\000%s\000%s\000' 1 "$version" 0 cli 0 /nowhere
+    printf '\000ptest-extension-probe\000%s\000%s\000%s\000%s\000%s\000%s\000%s\000%s\000%s\000%s\000' 1 "$version" 0 cli 0 /nowhere 20250925 0 x86_64 glibc
     exit 0
     ;;
 esac

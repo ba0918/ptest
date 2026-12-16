@@ -12,6 +12,58 @@ use crate::problem::{Location, Problem, ProblemKind};
 /// 設定ファイルの名前。プロジェクトのルートに置く。
 pub const CONFIG_FILE: &str = "ptest.toml";
 
+/// `ptest setup` が、`ptest.toml` が無いプロジェクトに作るひな形。全ての行がコメントである。`# ` で始まる行は
+/// 値を書いた行で、`# ` を外すと既定値と同じ設定になる。説明の行と、値で書けない既定値の項目(`workers`、
+/// `extension`、`containers`)は `## ` で始める。`ptest setup` の出力なので英語で書く。
+pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out and shows its default value.
+## To change a setting, remove the leading "# " of its line and edit the value.
+## Paths are relative to the project root.
+
+## Directories that contain the tests.
+# tests = ["tests"]
+
+## Directories of the code to instrument for coverage, mutation testing, and fuzzing.
+# sources = ["src"]
+
+## Command that starts the php workers.
+# php = "php"
+
+## File that each php worker loads once when it starts. Without this line,
+## vendor/autoload.php is loaded if it exists; with this line, the file must exist.
+# bootstrap = "vendor/autoload.php"
+
+## extension: file of the ptest extension to load when instrumented code runs.
+## Default: the extension that `ptest setup` placed under .ptest/ext/.
+
+## workers: number of php workers. Default: the number of CPU cores.
+
+## Time limit of one test, in seconds.
+# timeout = 60
+
+## Number of inputs to try in a property-based test without #[Runs].
+# pbt_runs = 100
+
+## Whether a warning or a notice fails the test.
+# fail_on_warning = true
+
+## Whether `ptest mutate` makes mutants that replace the value of each condition.
+# mutate_conditions = true
+
+## Files and directories (wildcards allowed) whose change makes
+## `ptest run --affected` run every test.
+# affected_watch = []
+
+## Whether to spin briefly before sleeping while waiting for a reply: "auto", "on", or "off".
+# spin = "auto"
+
+## [[containers]]: php in containers and long-running servers that the tests connect to.
+## Write one table for each. Default: none. For example:
+##   [[containers]]
+##   name = "api"
+##   share = "/ptest"
+##   paths = { "src" = "/app/src" }
+"##;
+
 /// 設定に書かれていないときに使う準備ファイル。
 const DEFAULT_BOOTSTRAP: &str = "vendor/autoload.php";
 
@@ -268,7 +320,7 @@ fn check_extension(root: &Path, config: &Config, written: &Written) -> Option<Pr
         return None;
     }
     let message = format!(
-        "ptest の拡張のファイル {} がありません。ext/ をビルドした ptest.so を置くか、{CONFIG_FILE} の extension を直してください。",
+        "ptest の拡張のファイル {} がありません。拡張のファイルを置くか、{CONFIG_FILE} の extension を直すか、extension の指定を外してください。",
         extension.display()
     );
     Some(Problem::new(

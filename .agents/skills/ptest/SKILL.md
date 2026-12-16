@@ -78,14 +78,14 @@ function rejects_zero_quantity_with_message(): void
 拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `エラー[extension]` を出して終了コード 2 で終わる。拡張が入っていないときは、次のように、実行した操作の名前と、拡張の要らない操作が出る。
 
 ```text
-エラー[extension]: ptest mutate には ptest の拡張が要りますが、設定の php に入っていません。ptest.toml の extension に ptest.so のパスを書いてください。ビルドの手順はスキル ptest-install にあります。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。
+エラー[extension]: ptest mutate には ptest の拡張が要りますが、設定の php に入っていません。ptest setup を実行してください。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。
 ```
 
-そのときは `ptest.toml` の `extension` を確認する。拡張がまだ無ければ、入れる作業は ptest-install スキルの手順で行い、ビルドや設定の変更は利用者に確認してから行う。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。
+そのときは、利用者に確認してから、プロジェクトのルートで `ptest setup` を実行する。`ptest setup` は、ptest に埋め込まれた拡張のソースを設定の php でビルドして `.ptest/ext/` の下に置く。C のコンパイラと `php-config` が要り、無ければ足りないものを示して止まる。そのときは、出たメッセージを利用者に伝える。ptest を更新した後に、拡張のバージョンが違うというエラーが出たときも、`ptest setup` を実行し直す。ただし、エラーが `ptest setup` を案内していないとき(php の設定で読み込んだ拡張か、`ptest.toml` の `extension` のファイルが古いとき)は、`ptest setup` では直らないので、エラーの内容を利用者に伝える。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。
 
 ## 検証の関数と属性の全体
 
-このスキルには、よく使うものだけを書いている。`ptest --help` は、サブコマンドの書式に続けて、属性と関数の名前を一言の説明付きで並べる。引数を含む全体は、`ptest run` を1回実行するとプロジェクトにできる `.ptest/lib/<版>/src/` の PHP のファイルを読む(`ptest list` だけでは作られない)。
+このスキルには、よく使うものだけを書いている。`ptest --help` は、サブコマンドの書式に続けて、属性と関数の名前を一言の説明付きで並べる。引数を含む全体は、プロジェクトの `.ptest/lib/current/src/` の PHP のファイルを読む。`.ptest/lib/current` は、`ptest run` か `ptest setup` を1回実行するとできる(`ptest list` だけでは作られない)。
 
 - `functions.php`: 検証の関数(名前空間 `Ptest`)、`cleanup()`、`context()`
 - `attributes.php`: 属性(`#[Test]`、`#[Throws]`、`#[Cases]` など)

@@ -1,7 +1,7 @@
 use super::*;
 
-/// `.ptest/` の下にあるもの: 直下の名前と、`.ptest/lib` の直下の数。書き出したライブラリだけなら
-/// `(["lib"], 1)`。
+/// `.ptest/` の下にあるもの: 直下の名前と、`.ptest/lib` の直下のライブラリの数(`current` のリンクを除く)。
+/// 書き出したライブラリだけなら `(["lib"], 1)`。
 fn ptest_dir_contents(root: &Path) -> (Vec<String>, usize) {
     let names = |dir: &Path| -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
@@ -17,7 +17,12 @@ fn ptest_dir_contents(root: &Path) -> (Vec<String>, usize) {
         names
     };
     let ptest = root.join(".ptest");
-    (names(&ptest), names(&ptest.join("lib")).len())
+    // `current` は、ライブラリのディレクトリを指すリンクで、ライブラリの数に入れない
+    let libraries = names(&ptest.join("lib"))
+        .into_iter()
+        .filter(|name| name != "current")
+        .count();
+    (names(&ptest), libraries)
 }
 
 #[test]

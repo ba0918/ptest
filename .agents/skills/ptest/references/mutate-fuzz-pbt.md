@@ -105,7 +105,7 @@ function total_is_sum_of_lines(Draw $d): void
 }
 ```
 
-- よく使う値の取り方: `int($min, $max)`、`string($minLength, $maxLength)`、`ascii(...)`、`bool()`、`list($item, $minLength, $maxLength)`、`choice([...])`、`assume($condition)`。全体は `.ptest/lib/<版>/src/draw.php` にある。
+- よく使う値の取り方: `int($min, $max)`、`string($minLength, $maxLength)`、`ascii(...)`、`bool()`、`list($item, $minLength, $maxLength)`、`choice([...])`、`assume($condition)`。全体は `.ptest/lib/current/src/draw.php` にある。
 - `label:` を渡すと、最小反例の表示にその名前が使われる。
 - `#[Cases]` と一緒には使えない。前準備と片付けは試行ごとに実行するので、前準備の重いテストには向かない。
 - PBT のテストは、試行の数によらず、1件のテストと数える。
