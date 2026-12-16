@@ -184,13 +184,15 @@ fn create_template(root: &Path) -> Result<ConfigAction, Vec<Problem>> {
 
 /// `--output` の値 `output` を、拡張を置くファイルの絶対パスにする。ファイルを指さない値(空、`/`、既にある
 /// ディレクトリなど)と、`ptest setup` が書き込まないもの(プロジェクトの `ptest.toml`、設定の php の拡張の
-/// ディレクトリの中、php が読み込む設定ファイル)を指す値は、引数の誤りにする。
+/// ディレクトリの中、php が読み込む設定ファイル)になる値は、引数の誤りにする。守るものかどうかは、書き込む場所に
+/// 実際にあるもので決める。
 fn output_target(
     php: &str,
     root: &Path,
     answer: &extension::Answer,
     output: &Path,
 ) -> Result<PathBuf, Problem> {
+    use std::os::unix::fs::MetadataExt;
     let usage = |reason: &str| {
         Problem::english(
             ProblemKind::Usage,
@@ -203,14 +205,34 @@ fn output_target(
     let target = resolve(&root.join(output))
         .filter(|target| !output.as_os_str().is_empty() && target.file_name().is_some())
         .ok_or_else(|| usage("does not name a file"))?;
-    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+    let extension_dir = answer.extension_dir();
+    if !extension_dir.is_empty() {
+        let extension_dir = root.join(extension_dir);
+        let canonical = fs::canonicalize(&extension_dir)
+            .ok()
+            .or_else(|| resolve(&extension_dir));
+        if canonical.is_some_and(|dir| target.starts_with(dir)) {
+            return Err(usage(
+                "is inside the extension directory of the configured php, which ptest setup does not write",
+            ));
+        }
+    }
+    let Ok(existing) = fs::symlink_metadata(&target) else {
+        return Ok(target);
+    };
+    if existing.is_dir() {
         return Err(usage("is a directory"));
     }
-    // 守るファイルがリンクなら、リンクそのものと、その先のファイルの両方を守る
+    // 名前の変更はリンクそのものを置き換えるので、リンクの先が何であっても、リンクは置き換えない
+    if existing.is_symlink() {
+        return Err(usage(
+            "is a symbolic link, which ptest setup does not replace",
+        ));
+    }
+    // 守るファイルに、リンクをいくつ辿って着いても、ハードリンクでも、同じファイルなら同じ装置と inode になる
     let is = |file: &Path| {
-        let file = root.join(file);
-        resolve(&file).as_ref() == Some(&target)
-            || fs::canonicalize(&file).is_ok_and(|real| real == target)
+        fs::metadata(root.join(file))
+            .is_ok_and(|meta| meta.dev() == existing.dev() && meta.ino() == existing.ino())
     };
     if is(Path::new(config::CONFIG_FILE)) {
         return Err(usage(&format!(
@@ -218,22 +240,7 @@ fn output_target(
             config::CONFIG_FILE
         )));
     }
-    let extension_dir = answer.extension_dir();
-    if !extension_dir.is_empty()
-        && [
-            resolve(&root.join(extension_dir)),
-            fs::canonicalize(root.join(extension_dir)).ok(),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|dir| target.starts_with(dir))
-    {
-        return Err(usage(
-            "is inside the extension directory of the configured php, which ptest setup does not write",
-        ));
-    }
-    let ini_files = extension::ini_files(php, root)?;
-    if ini_files.iter().any(|file| is(file)) {
+    if extension::ini_files(php, root)?.iter().any(|file| is(file)) {
         return Err(usage(
             "is a settings file that the configured php reads, which ptest setup does not write",
         ));

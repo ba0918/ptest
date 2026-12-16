@@ -933,6 +933,76 @@ fn setup_with_output_at_the_file_that_a_linked_scanned_ini_file_points_at_is_a_u
 }
 
 #[test]
+fn setup_with_output_at_a_link_in_the_middle_of_the_links_from_ptest_toml_is_a_usage_error() {
+    let project = Project::new();
+    project.file("conf/real.toml", "timeout = 30\n");
+    std::os::unix::fs::symlink("real.toml", project.root().join("conf/mid.toml"))
+        .expect("リンクを作れる");
+    std::os::unix::fs::symlink("conf/mid.toml", project.root().join("ptest.toml"))
+        .expect("リンクを作れる");
+    let destination = project.root().join("ptest.toml");
+
+    let out = project.setup(&["--output", "conf/mid.toml", "--format", "jsonl"]);
+
+    assert_output_is_refused(&project, &out, &destination, b"timeout = 30\n");
+    assert!(
+        fs::symlink_metadata(project.root().join("conf/mid.toml"))
+            .expect("ある")
+            .is_symlink()
+    );
+}
+
+#[test]
+fn setup_with_output_at_a_hard_link_of_ptest_toml_is_a_usage_error() {
+    let project = Project::new();
+    project.file("ptest.toml", "timeout = 30\n");
+    fs::hard_link(
+        project.root().join("ptest.toml"),
+        project.root().join("copy.toml"),
+    )
+    .expect("リンクを作れる");
+    let destination = project.root().join("ptest.toml");
+
+    let out = project.setup(&["--output", "copy.toml", "--format", "jsonl"]);
+
+    assert_output_is_refused(&project, &out, &destination, b"timeout = 30\n");
+}
+
+#[test]
+fn setup_with_output_at_a_link_in_the_middle_of_the_links_from_a_scanned_ini_file_is_a_usage_error()
+{
+    let project = Project::new();
+    let available = project.tools.path().join("mods-available");
+    let scan = project.tools.path().join("conf.d");
+    fs::create_dir_all(&available).expect("作れる");
+    fs::create_dir_all(&scan).expect("作れる");
+    fs::write(available.join("real.ini"), "memory_limit = 256M\n").expect("書ける");
+    let middle = available.join("mid.ini");
+    std::os::unix::fs::symlink("real.ini", &middle).expect("リンクを作れる");
+    std::os::unix::fs::symlink(&middle, scan.join("zz.ini")).expect("リンクを作れる");
+    let scan_dir = format!(":{}", scan.display());
+
+    let out = project.setup_with(
+        &[
+            "--output",
+            middle.to_str().expect("UTF-8"),
+            "--format",
+            "jsonl",
+        ],
+        project.path(),
+        &[("PHP_INI_SCAN_DIR", scan_dir.as_str())],
+    );
+
+    assert_output_is_refused(
+        &project,
+        &out,
+        &scan.join("zz.ini"),
+        b"memory_limit = 256M\n",
+    );
+    assert!(fs::symlink_metadata(&middle).expect("ある").is_symlink());
+}
+
+#[test]
 fn setup_with_output_through_a_missing_directory_and_a_link_is_refused_where_it_would_write() {
     let project = Project::new();
     project.file("ptest.toml", "timeout = 30\n");
