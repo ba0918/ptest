@@ -592,8 +592,29 @@ show('after');
     let with = fixture.php(Ext::Map(&map, 10), "run.php");
 
     assert_eq!(without.code, Some(0), "{without:?}");
-    assert_eq!((&with.stdout, with.code), (&without.stdout, without.code));
+    assert_eq!(
+        (without_pids(&with.stdout), with.code),
+        (without_pids(&without.stdout), without.code)
+    );
     assert_eq!(status(&with)["substituted"], 2, "{with:?}");
+}
+
+/// `/proc/<pid>` の pid を揃える。スレッド対応版の php では、realpath のキャッシュに、`/proc/self` を辿った
+/// `/proc/<pid>` が入り、拡張の有無で別のプロセスになる。
+fn without_pids(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("/proc/") {
+        let (before, after) = rest.split_at(at + "/proc/".len());
+        out.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            out.push_str("<pid>");
+        }
+        rest = &after[digits..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 開けないファイルの読み込みの検査で使う、利用者の `file` の stream wrapper。`Failing::$how` が
