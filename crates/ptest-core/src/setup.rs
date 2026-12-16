@@ -52,6 +52,11 @@ pub struct Setup {
 pub fn run(root: &Path, cpu_count: NonZeroUsize) -> Result<Setup, Vec<Problem>> {
     let config = config::load(root, cpu_count)?;
     let (_facts, answer) = extension::probe(&config.php, root)?;
+    // 拡張を使えない php では、ビルドできても使えないので、ビルドしない
+    let unusable = extension::unusable(&answer);
+    if !unusable.is_empty() {
+        return Err(unusable);
+    }
     let relative = extension::default_location(&answer);
     let target = root.join(&relative);
     let action = if target.is_file() && extension::loads_current(&config.php, root, &target) {
@@ -71,7 +76,7 @@ pub fn run(root: &Path, cpu_count: NonZeroUsize) -> Result<Setup, Vec<Problem>> 
 
 /// 拡張をビルドできなかった問題。
 fn failure(message: String) -> Problem {
-    Problem::new(ProblemKind::Internal, message, Vec::new())
+    Problem::english(ProblemKind::Build, message)
 }
 
 /// 拡張をビルドして、設定の `php` で読み込めることを確かめてから、`target` に置く。

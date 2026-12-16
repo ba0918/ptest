@@ -9,6 +9,8 @@ pub enum ProblemKind {
     Php,
     /// `--coverage` で、ptest の拡張を使えない。
     Extension,
+    /// `ptest setup` で、拡張をビルドできないか、ビルドした拡張を読み込めない。
+    Build,
     Syntax,
     DuplicateName,
     Attribute,
@@ -37,6 +39,7 @@ impl ProblemKind {
             ProblemKind::Config => "config",
             ProblemKind::Php => "php",
             ProblemKind::Extension => "extension",
+            ProblemKind::Build => "build",
             ProblemKind::Syntax => "syntax",
             ProblemKind::DuplicateName => "duplicate_name",
             ProblemKind::Attribute => "attribute",
@@ -70,6 +73,8 @@ pub struct Problem {
     /// 実行を中止したときに、止まったプロセスが最後に出していた内容。無ければ空。標準エラー出力には
     /// もう出ているので、text 形式では繰り返さない。
     pub output: String,
+    /// `ptest setup` に固有の、英語で書いた問題か。text 形式の行頭も英語にする。
+    pub english: bool,
 }
 
 /// 出力に書くパスの文字列。UTF-8 として正しくないバイトは、1バイトずつ `\xHH` で表す。
@@ -97,6 +102,15 @@ impl Problem {
             message: message.into(),
             locations,
             output: String::new(),
+            english: false,
+        }
+    }
+
+    /// `ptest setup` に固有の、英語で書いた問題。
+    pub fn english(kind: ProblemKind, message: impl Into<String>) -> Self {
+        Self {
+            english: true,
+            ..Self::new(kind, message, Vec::new())
         }
     }
 }

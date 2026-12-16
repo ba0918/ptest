@@ -23,7 +23,12 @@ use crate::style::{self, Paint};
 
 /// 実行前のエラー1件を、text 形式にする(末尾に改行を含む)。
 pub fn error_text(problem: &Problem) -> String {
-    let mut text = format!("エラー[{}]: {}\n", problem.kind.as_str(), problem.message);
+    let label = if problem.english {
+        "error"
+    } else {
+        "エラー"
+    };
+    let mut text = format!("{label}[{}]: {}\n", problem.kind.as_str(), problem.message);
     for location in &problem.locations {
         text.push_str(&format!(
             "  --> {}:{}\n",

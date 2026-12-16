@@ -85,12 +85,30 @@ impl Project {
 
     /// プロジェクトのルートで `ptest setup` に `args` を付けて実行する。
     fn setup(&self, args: &[&str]) -> Out {
+        self.setup_with(args, self.path(), &[])
+    }
+
+    /// `commands` のコマンドだけを置いたディレクトリを `PATH` にして、`ptest setup` に `args` を付けて実行する。
+    /// コマンドは、今の `PATH`(`php-config` は `PTEST_PHP_CONFIG` を先に)から探したものへのリンクである。
+    fn setup_only_with(&self, commands: &[&str], args: &[&str]) -> Out {
+        let dir = self.tools.path().join("only");
+        let _ignored = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).expect("作れる");
+        for command in commands {
+            let found = which(command).unwrap_or_else(|| panic!("{command} が PATH に無い"));
+            std::os::unix::fs::symlink(found, dir.join(command)).expect("リンクを作れる");
+        }
+        self.setup_with(args, dir.into_os_string(), &[])
+    }
+
+    fn setup_with(&self, args: &[&str], path: OsString, env: &[(&str, &str)]) -> Out {
         let output = Command::new(env!("CARGO_BIN_EXE_ptest"))
             .arg("setup")
             .args(args)
             .current_dir(self.root())
-            .env("PATH", self.path())
+            .env("PATH", path)
             .env("XDEBUG_MODE", "off")
+            .envs(env.iter().copied())
             .output()
             .expect("ptest を起動できる");
         Out {
@@ -142,6 +160,21 @@ impl Project {
         files_under(&self.root().join(".ptest/ext"))
     }
 }
+
+/// `name` のコマンドのパス。`php-config` は `PTEST_PHP_CONFIG` があればそれ。他は `PATH` から探す。
+fn which(name: &str) -> Option<PathBuf> {
+    if name == "php-config"
+        && let Some(path) = std::env::var_os("PTEST_PHP_CONFIG")
+    {
+        return Some(PathBuf::from(path));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// C のコンパイラが拡張のビルドで起動するコマンド。
+const COMPILER: [&str; 3] = ["cc", "as", "ld"];
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
@@ -439,4 +472,67 @@ fn extension_of_another_version_loaded_by_the_php_settings_is_not_fixed_by_setup
         "{message}"
     );
     assert!(!message.contains("ptest setup"), "{message}");
+}
+
+#[test]
+fn setup_without_a_c_compiler_stops_with_a_build_error_in_english_and_places_nothing() {
+    let project = Project::new();
+    let commands = ["php", "php-config"];
+
+    let text = project.setup_only_with(&commands, &[]);
+    let jsonl = project.setup_only_with(&commands, &["--format", "jsonl"]);
+
+    assert_eq!(text.code, Some(2), "{}{}", text.stdout, text.stderr);
+    assert!(text.stderr.contains("cc"), "{}", text.stderr);
+    assert!(
+        !has_japanese(&text.stdout) && !has_japanese(&text.stderr),
+        "{}{}",
+        text.stdout,
+        text.stderr
+    );
+    let (kind, _) = error_of(&jsonl);
+    assert_eq!(kind, "build");
+    assert!(project.placed().is_empty());
+}
+
+#[test]
+fn setup_without_php_config_stops_with_a_build_error_in_english_and_places_nothing() {
+    let mut commands = vec!["php"];
+    commands.extend(COMPILER);
+    let project = Project::new();
+
+    let text = project.setup_only_with(&commands, &[]);
+    let jsonl = project.setup_only_with(&commands, &["--format", "jsonl"]);
+
+    assert_eq!(text.code, Some(2), "{}{}", text.stdout, text.stderr);
+    assert!(text.stderr.contains("php-config"), "{}", text.stderr);
+    assert!(
+        !has_japanese(&text.stdout) && !has_japanese(&text.stderr),
+        "{}{}",
+        text.stdout,
+        text.stderr
+    );
+    let (kind, _) = error_of(&jsonl);
+    assert_eq!(kind, "build");
+    assert!(project.placed().is_empty());
+}
+
+#[test]
+fn setup_with_a_php_that_enables_opcache_for_the_cli_is_an_extension_error_without_a_build() {
+    let project = Project::new();
+    let ini = project.tools.path().join("ini");
+    fs::create_dir(&ini).expect("作れる");
+    fs::write(ini.join("zz-opcache.ini"), "opcache.enable_cli=1\n").expect("書ける");
+    let scan = format!(":{}", ini.display());
+
+    let out = project.setup_with(
+        &["--format", "jsonl"],
+        project.path(),
+        &[("PHP_INI_SCAN_DIR", scan.as_str())],
+    );
+
+    let (kind, message) = error_of(&out);
+    assert_eq!(kind, "extension");
+    assert!(message.contains("opcache.enable_cli"), "{message}");
+    assert!(project.placed().is_empty());
 }
