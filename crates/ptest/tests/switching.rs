@@ -96,8 +96,9 @@ const FOLDED_LEFTS: [&str; 18] = [
     "!PHP_DEBUG",
 ];
 
-/// 条件の mutant の条件の形(入れ子の条件、`!` と括弧、連鎖、副作用のある条件、リテラル、代入、`xor`)。
-const CONDITION_ROWS: [&str; 10] = [
+/// 条件の mutant の条件の形(入れ子の条件、`!` と括弧、連鎖、副作用のある条件、リテラル、代入、`xor`、
+/// 真偽値にするときに警告を出す NAN)。
+const CONDITION_ROWS: [&str; 12] = [
     "return $this->g($a && $b) || $x;",
     "return !($a && $b) || $x;",
     "return ($a && $b) || !$x;",
@@ -108,6 +109,8 @@ const CONDITION_ROWS: [&str; 10] = [
     "$r = $a and $x; return [$r, $a];",
     "return $a xor $b || $x;",
     "if ($this->g($a) || ($b && $this->g($x) > 1)) { return 1; } return 0;",
+    "return sqrt(-$a - 1) && $b;",
+    "return $x || sqrt(-$a - 1);",
 ];
 
 /// `*` の左で、php が被演算子を入れ替える形。

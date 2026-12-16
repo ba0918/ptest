@@ -1000,7 +1000,9 @@ ZEND_END_ARG_INFO()
 
 /*
  * A condition, already evaluated: true when mutant `truthy` is the active one, false when mutant `falsy` is (0: no such
- * mutant), the value itself otherwise.
+ * mutant), the value itself otherwise. The replaced value is still converted to bool first, as the && or || around it
+ * would have done, so that what the conversion does besides giving a value (the warning for NAN, an object's cast
+ * handler) still happens.
  */
 static ZEND_METHOD(Ptest_Internal_Coverage, k)
 {
@@ -1021,15 +1023,10 @@ static ZEND_METHOD(Ptest_Internal_Coverage, k)
 			ptest_record(falsy);
 		}
 	}
-	if (ptest_active > 0) {
-		if (ptest_active == truthy) {
-			ptest_executed++;
-			RETURN_TRUE;
-		}
-		if (ptest_active == falsy) {
-			ptest_executed++;
-			RETURN_FALSE;
-		}
+	if (ptest_active > 0 && (ptest_active == truthy || ptest_active == falsy)) {
+		ptest_executed++;
+		(void) zend_is_true(value);
+		RETURN_BOOL(ptest_active == truthy);
 	}
 	RETURN_COPY_DEREF(value);
 }
