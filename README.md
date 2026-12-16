@@ -27,7 +27,8 @@ Apart from `ptest setup`, the output of ptest is currently written in Japanese.
 
 When a test starts php threads (with the parallel extension, for example), only the thread that php started in is
 recorded: code that runs in the other threads is not in the coverage, and a mutant in code that runs only there is
-reported as having no tests. When a test starts a thread, ptest says so once per run.
+reported as having no tests. When a test starts a thread in a run with coverage, `--affected`, `ptest mutate`, or
+`ptest fuzz`, ptest says so once per run.
 
 ## Install
 
