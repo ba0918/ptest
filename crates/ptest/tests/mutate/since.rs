@@ -232,3 +232,21 @@ fn since_without_changes_targets_nothing_and_runs_no_test() {
     assert_eq!(run.summary()["mutants"], 0);
     assert!(marks_named(&project, "bootstrap-").is_empty());
 }
+
+#[test]
+fn since_runs_the_condition_mutants_of_a_changed_function() {
+    let project = committed_project().file(
+        "src/two.php",
+        "<?php\nfunction first($a) {\n    $b = $a + 1;\n    return $b * 2;\n}\n\nfunction second($a) {\n    return $a - 1 && $a;\n}\n",
+    );
+    let run = project.mutate(&["--since", "HEAD", "--verbose"]);
+    assert_eq!(
+        run.functions(),
+        vec!["second".to_owned()],
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    // - 1 と、条件 `$a - 1` と `$a` のそれぞれ true と false
+    assert_eq!(run.summary()["mutants"], 5, "{}", run.stdout);
+}

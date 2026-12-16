@@ -209,3 +209,35 @@ fn accept_with_an_unknown_id_among_known_ones_is_a_filter_error_and_writes_nothi
         .assert_error("filter");
     assert_eq!(project.accepted(), None);
 }
+
+#[test]
+fn an_accepted_survived_condition_mutant_is_not_counted_as_survived() {
+    let project = source_project(
+        "both",
+        "<?php\nfunction both($a, $b) {\n    return $a && $b;\n}\n",
+    )
+    .tests(
+        "Both",
+        "#[Test]\nfunction pairs(): void { assert_true(\\both(true, true)); assert_false(\\both(false, true)); }\n",
+    );
+    // (true, false) の組が無いので、$b を true にする mutant だけが survived
+    let run = project.mutate(&["src/both.php"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let survived = run.mutants();
+    assert_eq!(survived.len(), 1, "{}", run.stdout);
+    assert_eq!(survived[0]["original"], "$b", "{}", run.stdout);
+    assert_eq!(survived[0]["replacement"], "true", "{}", run.stdout);
+    let id = survived[0]["id"].as_str().expect("文字列");
+    let accepted = project.accept(&[id, "--reason", "r"]);
+    assert_eq!(
+        accepted.code,
+        Some(0),
+        "{}{}",
+        accepted.stdout,
+        accepted.stderr
+    );
+    let run = project.mutate(&["src/both.php"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["accepted"], 1, "{}", run.stdout);
+    assert_eq!(run.summary()["survived"], 0, "{}", run.stdout);
+}
