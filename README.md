@@ -21,9 +21,13 @@ Apart from `ptest setup`, the output of ptest is currently written in Japanese.
 ## Requirements
 
 - Linux on x86_64 or aarch64
-- PHP 8.5 or later (the CLI, not thread-safe)
+- PHP 8.5 or later (the CLI)
 - For coverage, `--affected`, `ptest mutate`, and `ptest fuzz`: a C compiler (`cc`) and `php-config` of that
   php, which `ptest setup` uses to build the ptest extension
+
+When a test starts php threads (with the parallel extension, for example), only the thread that php started in is
+recorded: code that runs in the other threads is not in the coverage, and a mutant in code that runs only there is
+reported as having no tests. When a test starts a thread, ptest says so once per run.
 
 ## Install
 
