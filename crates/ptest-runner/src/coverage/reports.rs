@@ -1,5 +1,7 @@
 //! ptest の拡張が標準エラー出力に書く通知の読み取り。
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// ptest の拡張が計装済みのコードに差し替えなかったことの、実行全体の知らせ。全てのワーカーで共有する。
 ///
@@ -12,6 +14,9 @@ use std::sync::{Arc, OnceLock};
 /// - テストが php のスレッドを作ったこと(`thread_found`)。拡張は、最初のスレッドでないスレッドでリクエストが
 ///   始まると、プロセスごとに1回書く。そのスレッドで実行されたコードは記録に入らないことの知らせで、テストの
 ///   結果には関わらない。
+///
+/// 実行がエラーで終わるときは、止めたワーカーの標準エラー出力を読むスレッドが、知らせの行をまだ読んでいない
+/// ことがある。知らせを読む前に [`Reports::settle`] で、読み終えるのを少し待つ。
 #[derive(Debug, Clone, Default)]
 pub struct Reports(Arc<FirstReports>);
 
@@ -20,7 +25,24 @@ struct FirstReports {
     wrapper: OnceLock<Vec<u8>>,
     unavailable: OnceLock<Vec<u8>>,
     thread: OnceLock<()>,
+    /// 標準エラー出力を読み終えていないスレッドの数。
+    readers: AtomicUsize,
 }
+
+/// 標準エラー出力を読むスレッドが、読み終えるまで持つもの。手放すと、読み終えたことになる。
+#[derive(Debug)]
+pub(crate) struct Reading(Reports);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        (self.0).0.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// [`Reports::settle`] が、読み終えたかを確かめる回数と間隔。ワーカーが終わった後に出力を読み終えるのを待つ
+/// のと同じく、テストが残したプロセスがパイプを持っていて読み終わらなくても、過ぎたら待たずに進む。
+const SETTLE_STEPS: usize = 40;
+const SETTLE_PAUSE: Duration = Duration::from_millis(5);
 
 impl PartialEq for Reports {
     fn eq(&self, other: &Reports) -> bool {
@@ -44,6 +66,24 @@ impl Reports {
     /// テストが php のスレッドを作ったことを覚える。
     pub fn thread_found(&self) {
         let _ = self.0.thread.set(());
+    }
+
+    /// ワーカーの標準エラー出力を読み始める。読み終えたら、返したものを手放す。
+    pub(crate) fn reading(&self) -> Reading {
+        self.0.readers.fetch_add(1, Ordering::SeqCst);
+        Reading(self.clone())
+    }
+
+    /// 標準エラー出力を読むスレッドが全て読み終えるのを、少しだけ待つ。
+    pub fn settle(&self) {
+        for step in 0..=SETTLE_STEPS {
+            if self.0.readers.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            if step < SETTLE_STEPS {
+                std::thread::sleep(SETTLE_PAUSE);
+            }
+        }
     }
 
     /// テストが php のスレッドを作ったか。
@@ -368,6 +408,35 @@ mod tests {
 
         assert!(run.thread());
         assert!(!Reports::default().thread());
+    }
+
+    #[test]
+    fn settling_waits_for_a_reader_that_is_still_reading() {
+        let run = Reports::default();
+        let worker = run.clone();
+        let reading = worker.reading();
+
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            worker.thread_found();
+            drop(reading);
+        });
+        run.settle();
+
+        assert!(run.thread());
+        reader.join().expect("読み手のスレッドが終わる");
+    }
+
+    #[test]
+    fn settling_gives_up_on_a_reader_that_does_not_end() {
+        let run = Reports::default();
+        let _reading = run.reading();
+        let started = std::time::Instant::now();
+
+        run.settle();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!run.thread());
     }
 
     #[test]

@@ -1189,6 +1189,8 @@ fn forward(
     let reports = config.coverage.as_ref().map(|c| c.reports.clone());
     // `--coverage` の実行でだけ、拡張が書く行を取り除いて読む(そのままでは利用者に見せない)
     let mut filter = reports.as_ref().map(|_| MarkFilter::default());
+    // 読み終えるまで持つ(エラーで終わる実行は、知らせを読む前に、読み終えるのを待つ)
+    let reading = reports.as_ref().map(Reports::reading);
     spawn_thread(may_spawn, move || {
         let mut buffer = [0; 8192];
         loop {
@@ -1222,6 +1224,7 @@ fn forward(
                 pass_outside(number, &output, &tail, &rest);
             }
         }
+        drop(reading);
     })
 }
 

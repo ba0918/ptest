@@ -146,7 +146,14 @@ fn in_changed_function(
 pub(super) fn mutate(args: &MutateArgs) -> (CommandResult, bool) {
     let mut reports = None;
     let result = mutate_reporting(args, &mut reports);
-    (result, reports.is_some_and(|r: Reports| r.thread()))
+    let thread = reports.is_some_and(|r: Reports| {
+        // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを読み終えるのを待つ
+        if result.is_err() {
+            r.settle();
+        }
+        r.thread()
+    });
+    (result, thread)
 }
 
 /// [`mutate`]。拡張の知らせを受けるものを、作った時点で `reports` に置く。

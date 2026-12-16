@@ -473,6 +473,10 @@ pub(crate) fn execute(
             Ok(())
         };
         if let Some(reports) = &reports {
+            // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを読み終えるのを待つ
+            if ran.is_err() {
+                reports.settle();
+            }
             tell_skipped(reports, &paths, options.output.as_ref());
             // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
             if ran.is_ok()
