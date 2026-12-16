@@ -32,7 +32,8 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
 done
 (cd "$directory" && sha256sum --check --strict ./*.sha256)
 
-if [ -n "$(git -C "$root" ls-remote --tags origin "refs/tags/$tag")" ]; then
+existing="$(git -C "$root" ls-remote --tags origin "refs/tags/$tag")"
+if [ -n "$existing" ]; then
   echo "The tag $tag already exists; nothing is published." >&2
   exit 1
 fi
