@@ -2,7 +2,7 @@
 # scripts/in-image.sh builds it and runs a command inside it.
 
 # php:8.5-cli (8.5.13-cli-trixie). The digest is the multi-platform index, so the same line works on both CPUs.
-FROM php:8.5-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
+FROM php:8.6-cli@sha256:9bc69093cdff73d2dcf12bc34f4c308b8496a27dc3e6a4d0c332877289c6bf13
 
 # The tests fork workers with pcntl, run git for --since, and send signals with kill (procps).
 # docker-php-ext-install builds pcntl from the PHP source inside the image.
