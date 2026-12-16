@@ -5,7 +5,7 @@ use super::*;
 fn wrapper_notices(run: &Run) -> Vec<&str> {
     run.stderr
         .lines()
-        .filter(|line| line.contains("stream wrapper かフィルタを通して読み込まれた"))
+        .filter(|line| line.contains("loaded through a custom stream wrapper or filter"))
         .collect()
 }
 
@@ -14,7 +14,7 @@ fn assert_one_wrapper_notice(run: &Run, file: &str) {
     let notices = wrapper_notices(run);
     assert_eq!(notices.len(), 1, "{}", run.stderr);
     assert!(
-        notices[0].contains(&format!("最初に見つけたファイル: {file})")),
+        notices[0].contains(&format!("first file: {file})")),
         "{}",
         notices[0]
     );

@@ -364,7 +364,7 @@ pub(crate) fn execute(
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
-                            "カバレッジの置き場所を作れません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                            "Cannot create coverage storage ({error}). Check write permissions on {PTEST_DIR}/."
                         ),
                         Vec::new(),
                     )
@@ -461,7 +461,7 @@ pub(crate) fn execute(
                     Problem::new(
                         ProblemKind::Internal,
                         format!(
-                            "無くなったテストファイルのカバレッジを消せません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                            "Cannot remove coverage for deleted test files ({error}). Check write permissions on {PTEST_DIR}/."
                         ),
                         Vec::new(),
                     )
@@ -487,7 +487,7 @@ pub(crate) fn execute(
                 return Err(Problem::new(
                     ProblemKind::Internal,
                     format!(
-                        "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。",
+                        "{}. Aborted because uninstrumented code would underreport coverage.",
                         bytes_text(&paths.relative_in(&message))
                     ),
                     Vec::new(),
@@ -548,9 +548,7 @@ fn tell_skipped(reports: &Reports, paths: &Paths, output: &dyn OutputSink) {
         return;
     };
     let line = format!(
-        "ptest: 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読み込まれたので、\
-         計装されないまま実行されました(最初に見つけたファイル: {})。そのファイルで通った行は、\
-         カバレッジに入りません\n",
+        "ptest: source files loaded through a custom stream wrapper or filter ran without instrumentation (first file: {}). Their executed lines are excluded from coverage.\n",
         path_text(&paths.display(&file))
     );
     output.write(0, line.as_bytes());
@@ -590,7 +588,7 @@ fn save_failed(
         Problem::new(
             ProblemKind::Internal,
             format!(
-                "失敗したテストの記録を保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                "Cannot save failed test records ({error}). Check write permissions on {PTEST_DIR}/."
             ),
             Vec::new(),
         )
@@ -613,7 +611,7 @@ fn save_seeds(options: &RunOptions<'_>, results: &[(String, u64, bool)]) -> Resu
         Problem::new(
             ProblemKind::Internal,
             format!(
-                "失敗した PBT のテストの seed を保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。"
+                "Cannot save seeds for failed property tests ({error}). Check write permissions on {PTEST_DIR}/."
             ),
             Vec::new(),
         )
@@ -655,7 +653,7 @@ fn thread_problem(error: &std::io::Error) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "テストの実行に使うスレッドを作れませんでした({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+            "Cannot create a test thread ({error}). Check memory and process limits (e.g. ulimit)."
         ),
         Vec::new(),
     )
@@ -666,7 +664,7 @@ fn save_problem(test_file: &Path, error: &std::io::Error) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "テストファイル {} のカバレッジを保存できません({error})。{PTEST_DIR}/ に書き込めるか確認してください。",
+            "Cannot save coverage for test file {} ({error}). Check write permissions on {PTEST_DIR}/.",
             path_text(test_file)
         ),
         Vec::new(),
@@ -775,7 +773,7 @@ impl State<'_> {
                     // テストの失敗にはしないが、同じファイルの次のテストから static の状態が無くなるので、
                     // 利用者が原因を追えるように出す
                     let line = format!(
-                        "ptest: テスト {id} の後で、php ワーカー {worker} を作り直しました: {}\n",
+                        "ptest: restarted PHP worker {worker} after test {id}: {}\n",
                         bytes_text(reason)
                     );
                     self.output.write(worker, line.as_bytes());
@@ -783,10 +781,7 @@ impl State<'_> {
                 if result.deferred && !self.skipping_told {
                     self.skipping_told = true;
                     let line = format!(
-                        "ptest: テストの後の循環参照の回収に時間がかかり、何も回収しなかったので、一部のテストの後で\
-                         回収を省きました(最初は、php ワーカー {worker} のテスト {id} の後)。省いた間に残された\
-                         オブジェクトのデストラクタは、後のテストの境界の回収か、後のテストの中で PHP の自動の回収が\
-                         動いたときに動き、そのテストの結果に入ります。その失敗の説明には、省いたことを書きます\n"
+                        "ptest: deferred cycle collection after some tests because it was slow and collected nothing (first after test {id} in PHP worker {worker}). Destructors may run during a later test or its cleanup and affect its result. Failure messages will note the deferral.\n"
                     );
                     self.output.write(worker, line.as_bytes());
                 }
@@ -867,22 +862,22 @@ impl State<'_> {
         let worker = stopped.worker;
         let during = stopped
             .running
-            .map(|r| format!("実行中のテスト: {}。", self.id(job_files, r)))
+            .map(|r| format!(" Running test: {}.", self.id(job_files, r)))
             .unwrap_or_default();
         let mut locations = Vec::new();
         let mut kind = ProblemKind::Internal;
         let (reason, output) = match &stopped.reason {
             StopReason::Worker(WorkerError::Exited { status, output }) => {
-                let status = status.map_or_else(|| "不明".to_owned(), |s| s.to_string());
+                let status = status.map_or_else(|| "unknown".to_owned(), |s| s.to_string());
                 (
                     format!(
-                        "php ワーカー {worker} が、結果を返さずに終わりました(終了の状態: {status})。{during}"
+                        "PHP worker {worker} exited without a result (status: {status}).{during}"
                     ),
                     output.clone(),
                 )
             }
             StopReason::Worker(WorkerError::Unreadable { output }) => (
-                format!("php ワーカー {worker} の返事を読めなかったので、止めました。{during}"),
+                format!("Stopped PHP worker {worker} because its reply was unreadable.{during}"),
                 output.clone(),
             ),
             StopReason::Worker(WorkerError::Spawn(error)) => {
@@ -890,25 +885,25 @@ impl State<'_> {
                 let hint = if is_resource_limit(error) {
                     RESOURCE_LIMIT_HINT
                 } else {
-                    "ptest.toml の php を確認してください。"
+                    "Check the php setting in ptest.toml."
                 };
                 (
-                    format!("php ワーカーを起動できません({error})。{hint}"),
+                    format!("Cannot start PHP worker ({error}). {hint}"),
                     Vec::new(),
                 )
             }
             StopReason::Worker(WorkerError::Thread(error)) => return thread_problem(error),
             StopReason::Worker(WorkerError::Io(error)) => (
-                format!("php ワーカー {worker} と通信できません({error})。{during}"),
+                format!("Cannot communicate with PHP worker {worker} ({error}).{during}"),
                 stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Worker(WorkerError::TimedOut) => (
-                format!("php ワーカー {worker} の返事が、上限時間までに届きませんでした。{during}"),
+                format!("PHP worker {worker} did not reply before the deadline.{during}"),
                 stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Worker(WorkerError::Protocol(error)) => (
                 format!(
-                    "php ワーカー {worker} の返事を読めません({})。{during}",
+                    "Cannot read reply from PHP worker {worker} ({}).{during}",
                     error.reason
                 ),
                 stopped.output.clone().unwrap_or_default(),
@@ -926,7 +921,7 @@ impl State<'_> {
                 ));
                 (
                     format!(
-                        "準備ファイル {} の読み込みに失敗しました: {}",
+                        "Failed to load bootstrap file {}: {}",
                         path_text(&bootstrap),
                         bytes_text(detail)
                     ),
@@ -934,13 +929,13 @@ impl State<'_> {
                 )
             }
             StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => (
-                format!("{}。{during}", bytes_text(message)),
+                format!("{}.{during}", bytes_text(message)),
                 stopped.output.clone().unwrap_or_default(),
             ),
             // 中止を求めたときは、その理由を先に覚えているので、ここには来ない
-            StopReason::Requested => ("実行を中止しました。".to_owned(), Vec::new()),
+            StopReason::Requested => ("Run aborted.".to_owned(), Vec::new()),
             StopReason::Unexpected(reply) => (
-                format!("php ワーカー {worker} が予期しない返事をしました({reply})。{during}"),
+                format!("Unexpected reply from PHP worker {worker} ({reply}).{during}"),
                 stopped.output.clone().unwrap_or_default(),
             ),
             StopReason::Process(problem) => {
@@ -949,7 +944,7 @@ impl State<'_> {
             }
             StopReason::Coverage(message) => (
                 format!(
-                    "{}。計装されないままのコードを実行するとカバレッジが少なく出るので、実行を中止しました。{during}",
+                    "{}. Aborted because uninstrumented code would underreport coverage.{during}",
                     bytes_text(&self.paths.relative_in(message))
                 ),
                 // 拡張が php を止めたときの fatal error の内容は、説明に書いたこと(元のファイル)と同じで、出力に
@@ -1059,7 +1054,7 @@ mod tests {
         assert_eq!(
             problem.message,
             format!(
-                "テストの実行に使うスレッドを作れませんでした({})。メモリやプロセスの資源の制限(ulimit など)を確認してください。",
+                "Cannot create a test thread ({}). Check memory and process limits (e.g. ulimit).",
                 std::io::Error::from_raw_os_error(11)
             )
         );
@@ -1131,7 +1126,7 @@ mod tests {
             assert_eq!(
                 problem.message,
                 format!(
-                    "php ワーカーを起動できません({text})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                    "Cannot start PHP worker ({text}). Check memory and process limits (e.g. ulimit)."
                 )
             );
         }
@@ -1147,7 +1142,7 @@ mod tests {
         assert_eq!(problem.kind, ProblemKind::Internal);
         assert_eq!(
             problem.message,
-            format!("php ワーカーを起動できません({text})。ptest.toml の php を確認してください。")
+            format!("Cannot start PHP worker ({text}). Check the php setting in ptest.toml.")
         );
     }
 

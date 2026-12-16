@@ -46,7 +46,7 @@ fn the_former_mutate_items_are_unknown_items() {
         assert_eq!(problems.len(), 1, "{text}: {problems:?}");
         assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
         assert!(
-            problems[0].message.contains("知らない項目"),
+            problems[0].message.contains("unknown key"),
             "{text}: {problems:?}"
         );
     }

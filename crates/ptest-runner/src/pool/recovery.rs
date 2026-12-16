@@ -166,7 +166,7 @@ impl Driver<'_> {
     /// テスト1件が上限時間を超えた。
     fn timeout_failure(&self, deferred: bool) -> Failure {
         let mut message = format!(
-            "テストの実行時間が、上限時間({})を超えたので、php ワーカーを止めました",
+            "Stopped the PHP worker because the test exceeded the time limit ({})",
             seconds(self.timeout)
         );
         if deferred {
@@ -194,7 +194,7 @@ fn recall_failure(status: Option<ExitStatus>) -> Failure {
     simple_failure(
         FailureKind::Data,
         format!(
-            "ワーカーを作り直した後に #[CasesFrom] の関数を呼び直している間に、php ワーカーが終わりました({})",
+            "PHP worker exited while calling the #[CasesFrom] provider again after restart ({})",
             exit_status_text(status)
         ),
     )

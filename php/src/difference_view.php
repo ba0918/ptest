@@ -53,7 +53,7 @@ final class DifferenceView
             return (string) $key;
         }
         $text = self::cut(Export::key(substr($key, 0, $max)), $max);
-        return strlen($key) > $max ? $text . ' /* 長さ ' . strlen($key) . ' */' : $text;
+        return strlen($key) > $max ? $text . ' /* length ' . strlen($key) . ' */' : $text;
     }
 
     /** プロパティのキーの、宣言したクラスを除いた名前。 */
@@ -197,7 +197,7 @@ final class DifferenceView
             $y = self::cut($y, $max);
         }
         if ($x === $y) {
-            $note = ' /* 表示は同じだが等しくない */';
+            $note = ' /* identical display but unequal values */';
             $y = ($max === null ? $y : self::cut($y, $max - strlen($note))) . $note;
         }
         return [$x, $y];
@@ -212,9 +212,9 @@ final class DifferenceView
             return $text;
         }
         // 注記の長さは、省くバイト数が一番大きい場合の桁で見積もる
-        $room = $max - strlen(' /* 後ろの ' . strlen($text) . ' バイトを省略 */');
+        $room = $max - strlen(' /* last ' . strlen($text) . ' bytes omitted */');
         $kept = Export::head($text, $room);
-        return $kept . ' /* 後ろの ' . (strlen($text) - strlen($kept)) . ' バイトを省略 */';
+        return $kept . ' /* last ' . (strlen($text) - strlen($kept)) . ' bytes omitted */';
     }
 
     // ---------------------------------------------------------------- JSONL
@@ -367,8 +367,8 @@ final class DifferenceView
             // 深い入れ子の省いた段。最初と最後の段の場所を書き、その下の段を続ける
             foreach ($tree['kids'] as $kid) {
                 $hidden = $kid['item']['depth'] - $item['depth'];
-                $range = $hidden > 1 ? $item['seg'] . ' 〜 ' . $kid['item']['before'] : $item['seg'];
-                $E[] = $A[] = $pad . '... (' . $range . ' の ' . $hidden . ' 段を省略)';
+                $range = $hidden > 1 ? $item['seg'] . ' – ' . $kid['item']['before'] : $item['seg'];
+                $E[] = $A[] = $pad . '... (' . $range . ': ' . $hidden . ' levels omitted)';
                 $this->node($kid, $kid['item']['seg'] . ' => ', $E, $A, $indent + 1, $stopPath);
             }
             return;
@@ -418,8 +418,8 @@ final class DifferenceView
     }
 
     /**
-     * 省いた行 `$from` 〜 `$to` の1行。それぞれの値の中の位置で書く(`... ([3] 〜 [9] は同じ)`)。前で抜けたか
-     * 増えた要素があり、実際の値の中の位置が違えば、それも書く(`... ([3] 〜 [9] は同じ。実際の側では [2] 〜 [8])`)。
+     * 省いた行 `$from` – `$to` の1行。それぞれの値の中の位置で書く(`... ([3] – [9] は同じ)`)。前で抜けたか
+     * 増えた要素があり、実際の値の中の位置が違えば、それも書く(`... ([3] – [9] は同じ。実際の側では [2] – [8])`)。
      *
      * @param array{int, int}|null $shift
      * @param callable(int): string $name
@@ -436,15 +436,15 @@ final class DifferenceView
             if ($f <= $t) {
                 $x = self::aligned($f, $na, $nb, $shift)[$side];
                 $y = self::aligned($t, $na, $nb, $shift)[$side];
-                $sides[$side] = ($x === $y ? $name($x) : $name($x) . ' 〜 ' . $name($y)) . $unit;
+                $sides[$side] = $unit . ($x === $y ? $name($x) : $name($x) . ' – ' . $name($y));
             }
         }
         if (!isset($sides[1]) || ($sides[0] ?? null) === $sides[1]) {
             return '... (' . ($sides[0] ?? '') . $what . ')';
         }
         return isset($sides[0])
-            ? '... (' . $sides[0] . $what . '。実際の側では ' . $sides[1] . ')'
-            : '... (実際の側の ' . $sides[1] . $what . ')';
+            ? '... (' . $sides[0] . $what . '; actual: ' . $sides[1] . ')'
+            : '... (actual: ' . $sides[1] . $what . ')';
     }
 
     /**
@@ -527,22 +527,22 @@ final class DifferenceView
         }
         $range = function (int $from, int $to, string $what) use ($isList, $isProperties, $cE, $cA, $shift, $shadowed, &$keyAt): string {
             if ($isList) {
-                return self::gapLine($from, $to, count($cE), count($cA), $shift, fn ($i) => '[' . $i . ']', ' ' . $what);
+                return self::gapLine($from, $to, count($cE), count($cA), $shift, fn ($i) => '[' . $i . ']', $what);
             }
             if (!isset($keyAt[$from], $keyAt[$to])) {
                 // 実際の値の側にだけあるキー(期待した値の順に無い)
-                return '... (' . ($to - $from + 1) . ' 件' . $what . ')';
+                return '... (' . ($to - $from + 1) . ' entries' . $what . ')';
             }
             $name = $isProperties ? fn ($k) => '->' . self::propertyName($k, $shadowed) : fn ($k) => '[' . self::keyText($k) . ']';
-            return '... (' . ($from === $to ? $name($keyAt[$from]) : $name($keyAt[$from]) . ' 〜 ' . $name($keyAt[$to])) . ' ' . $what . ')';
+            return '... (' . ($from === $to ? $name($keyAt[$from]) : $name($keyAt[$from]) . ' – ' . $name($keyAt[$to])) . $what . ')';
         };
         $gap = function (int $from, int $to) use (&$E, &$A, $pad, $stopPos, $range): void {
             $cut = $stopPos === null ? $to + 1 : max($from, $stopPos);
             if ($cut > $from) {
-                $E[] = $A[] = $pad . $range($from, min($cut, $to + 1) - 1, 'は同じ');
+                $E[] = $A[] = $pad . $range($from, min($cut, $to + 1) - 1, ' unchanged');
             }
             if ($to >= $cut) {
-                $E[] = $A[] = $pad . $range($cut, $to, 'は比べていません');
+                $E[] = $A[] = $pad . $range($cut, $to, ' not compared');
             }
         };
         $prev = -1;
@@ -576,7 +576,7 @@ final class DifferenceView
             $x = $hasE ? $pad . $label($ke) . $this->cell($cE[$ke]) . ',' : null;
             $y = $hasA ? $pad . $label($ka) . $this->cell($cA[$ka]) . ',' : null;
             if (isset($marked[$o]) && $x === $y) {
-                $y .= ' /* 違いを含む(別の場所で表示) */';
+                $y .= ' /* differs (shown separately) */';
             }
             if ($x !== null) {
                 $E[] = $x;
@@ -589,7 +589,7 @@ final class DifferenceView
             $gap($prev + 1, ($isList ? $n : $nE) - 1);
         }
         if ($stop !== null && $stop[1]) {
-            $E[] = $A[] = $pad . ($isProperties ? '... (実際の側にだけあるプロパティは比べていません)' : '... (実際の側にだけあるキーは比べていません)');
+            $E[] = $A[] = $pad . ($isProperties ? '... (properties present only in actual were not compared)' : '... (keys present only in actual were not compared)');
         }
     }
 
@@ -642,22 +642,22 @@ final class DifferenceView
     {
         [$same, $na, $nb] = $trimmed;
         $range = static fn (int $from, int $count): string
-            => $count === 1 ? "[{$from}]" : "[{$from}] 〜 [" . ($from + $count - 1) . ']';
+            => $count === 1 ? "[{$from}]" : "[{$from}] – [" . ($from + $count - 1) . ']';
         $line = static function (?string $expected, ?string $actual, string $what) use ($pad): string {
             if ($expected === null) {
-                return "{$pad}... (このリストの実際の側の {$actual}{$what})";
+                return "{$pad}... (list, actual: {$actual}{$what})";
             }
             if ($actual === null || $actual === $expected) {
-                return "{$pad}... (このリストの {$expected}{$what})";
+                return "{$pad}... (list: {$expected}{$what})";
             }
-            return "{$pad}... (このリストの {$expected}{$what}。実際の側では {$actual})";
+            return "{$pad}... (list: {$expected}{$what}; actual: {$actual})";
         };
         if ($same > 0) {
-            $E[] = $A[] = $line($range($na - $same, $same), $range($nb - $same, $same), ' は同じ');
+            $E[] = $A[] = $line($range($na - $same, $same), $range($nb - $same, $same), ' unchanged');
         }
         $restE = $na - $same;
         $restA = $nb - $same;
-        $E[] = $A[] = $line($restE > 0 ? $range(0, $restE) : null, $restA > 0 ? $range(0, $restA) : null, ' は比べていません');
+        $E[] = $A[] = $line($restE > 0 ? $range(0, $restE) : null, $restA > 0 ? $range(0, $restA) : null, ' not compared');
     }
 
     /**
@@ -754,7 +754,7 @@ final class DifferenceView
      */
     private static function lineNumber(int $number): string
     {
-        return '/* ' . $number . ' 行目 */ ';
+        return '/* line ' . $number . ' */ ';
     }
 
     /**
@@ -792,7 +792,7 @@ final class DifferenceView
     }
 
     /**
-     * 省いた行 `$from` 〜 `$to`(1 から数える行の位置)の1行。それぞれの値の中の行番号で書く。
+     * 省いた行 `$from` – `$to`(1 から数える行の位置)の1行。それぞれの値の中の行番号で書く。
      *
      * @param list<string> $E
      * @param list<string> $A
@@ -803,10 +803,10 @@ final class DifferenceView
         $name = fn ($i) => (string) ($i + 1);
         $cut = $stopLine === null ? $to + 1 : max($from, $stopLine);
         if ($cut > $from) {
-            $E[] = $A[] = $pad . self::gapLine($from - 1, min($cut, $to + 1) - 2, $na, $nb, $shift, $name, 'は同じ', ' 行目');
+            $E[] = $A[] = $pad . self::gapLine($from - 1, min($cut, $to + 1) - 2, $na, $nb, $shift, $name, ' unchanged', 'lines ');
         }
         if ($to >= $cut) {
-            $E[] = $A[] = $pad . self::gapLine($cut - 1, $to - 1, $na, $nb, $shift, $name, 'は比べていません', ' 行目');
+            $E[] = $A[] = $pad . self::gapLine($cut - 1, $to - 1, $na, $nb, $shift, $name, ' not compared', 'lines ');
         }
     }
 }

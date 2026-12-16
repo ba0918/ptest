@@ -29,7 +29,7 @@ fn functions_with_the_same_name_are_a_duplicate_with_both_locations() {
         problems[0].locations,
         vec![at("tests/a.php", 3), at("tests/b.php", 4)]
     );
-    assert!(problems[0].message.contains("名前空間"), "{problems:?}");
+    assert!(problems[0].message.contains("namespace"), "{problems:?}");
 }
 
 #[test]

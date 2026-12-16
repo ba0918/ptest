@@ -97,7 +97,7 @@ pub fn run(
     // を出すので、ビルドしない
     if answer.loaded() {
         if Some(answer.version()) != extension::required_version() {
-            return Err(vec![Problem::english(
+            return Err(vec![Problem::without_location(
                 ProblemKind::Extension,
                 format!(
                     "The settings of the configured php ({}) already load the ptest extension of version {}, but this ptest requires version {}. Replace that extension with the one of version {}, or remove the setting that loads it.",
@@ -172,7 +172,7 @@ fn create_template(root: &Path) -> Result<ConfigAction, Vec<Problem>> {
         Ok(()) => Ok(ConfigAction::Created),
         // 同時に動いた別の ptest setup が先に作った
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(ConfigAction::Unchanged),
-        Err(error) => Err(vec![Problem::english(
+        Err(error) => Err(vec![Problem::without_location(
             ProblemKind::Internal,
             format!(
                 "Cannot write the template of {} ({error}). Check that the project root is writable.",
@@ -194,7 +194,7 @@ fn output_target(
 ) -> Result<PathBuf, Problem> {
     use std::os::unix::fs::MetadataExt;
     let usage = |reason: &str| {
-        Problem::english(
+        Problem::without_location(
             ProblemKind::Usage,
             format!(
                 "--output {} {reason}. Give the path of the file to place the ptest extension in, such as .ptest/share/ptest.so.",
@@ -294,7 +294,7 @@ fn resolve(path: &Path) -> Option<PathBuf> {
 
 /// 拡張をビルドできなかった問題。
 fn failure(message: String) -> Problem {
-    Problem::english(ProblemKind::Build, message)
+    Problem::without_location(ProblemKind::Build, message)
 }
 
 /// 拡張をビルドして、設定の `php` で読み込めることを確かめてから、`target` に置く。

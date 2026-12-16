@@ -131,7 +131,7 @@ impl Share {
                 return Err(Problem::new(
                     ProblemKind::Locked,
                     format!(
-                        "このプロジェクトでは、別の計装する実行(--coverage か --affected の ptest run、ptest mutate、ptest fuzz)が動いています({} を使っています)。その実行が終わってから、もう一度実行してください。",
+                        "Another instrumented run (ptest run with --coverage or --affected, ptest mutate or ptest fuzz) is active in this project (using {}). Retry when it finishes.",
                         path_text(&display(root, &dir))
                     ),
                     Vec::new(),
@@ -298,7 +298,7 @@ fn unwritable(root: &Path, path: &Path, error: &io::Error) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "別のプロセスと分け合うファイルを {} に置けません({error})。{PTEST_DIR}/ に書き込めるか確認してください。",
+            "Cannot write shared process files to {} ({error}). Check write permissions on {PTEST_DIR}/.",
             path_text(&display(root, path))
         ),
         Vec::new(),
@@ -317,28 +317,27 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
             let who = names
                 .iter()
                 .map(|name| match name.as_str() {
-                    LOCAL_SHARE => "同じマシンの php".to_owned(),
-                    name => format!("コンテナ {name} の php"),
+                    LOCAL_SHARE => "local PHP".to_owned(),
+                    name => format!("PHP in container {name}"),
                 })
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(", ");
             // 拡張は、その php が動く所で ptest setup で置き直す(コンテナの中では --output で、マウントした
             // .ptest/share/ に置く)。[[containers]] の名前は、同じマシンの php -S などにも付けられ、どちらかを
             // 区別できないので、両方の直し方を書く
             let mut fixes = Vec::new();
             if names.iter().any(|name| name == LOCAL_SHARE) {
-                fixes.push("同じマシンの php では ptest setup を実行し".to_owned());
+                fixes.push("run ptest setup for local PHP".to_owned());
             }
             if names.iter().any(|name| name != LOCAL_SHARE) {
                 fixes.push(
-                    "コンテナの php では、そのコンテナの中で ptest setup --output .ptest/share/ptest.so を実行し(同じマシンで動かしている php -S などなら ptest setup を実行し)"
+                    "run ptest setup --output .ptest/share/ptest.so inside the container (or ptest setup for a local server such as php -S)"
                         .to_owned(),
                 );
             }
             format!(
-                "{who} の記録が、今回の計装と違います。その php に今の ptest の拡張と ptest.share を付けて起動し直してください。\
-                 拡張のバージョンが本体と違うなら、{}、拡張を置き直してから、その php(サーバー)を起動し直してください。{during}",
-                fixes.join("、")
+                "Data from {who} does not match the current instrumentation. Restart PHP with the current ptest extension and ptest.share. If the extension version differs, {}, replace the extension and restart PHP or the server.{during}",
+                fixes.join(", ")
             )
         }
         ProcessProblem::Missing { targets, servers } => {
@@ -346,36 +345,31 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .iter()
                 .map(|target| match target.as_str() {
                     "" if servers.is_empty() => {
-                        "process_headers() の値を付けたリクエストを受けたサーバー".to_owned()
+                        "the server receiving a request with process_headers()".to_owned()
                     }
                     "" => format!(
-                        "process_headers() の値を付けたリクエストを受けた {} のサーバー",
-                        servers.join(" か ")
+                        "the server on {} receiving a request with process_headers()",
+                        servers.join(" or ")
                     ),
-                    LOCAL_SHARE => "php_args() の値を付けて起動した同じマシンの php".to_owned(),
+                    LOCAL_SHARE => "local PHP started with php_args()".to_owned(),
                     name => {
-                        format!("php_args('{name}') の値を付けて起動したコンテナ {name} の php")
+                        format!("PHP in container {name} started with php_args('{name}')")
                     }
                 })
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(", ");
             format!(
-                "{who} から、記録が返ってきませんでした。そのサーバーかプロセスが ptest の拡張と ptest.share を付けて動いているか\
-                 (サーバーは php -S で動いているか。php-fpm などは対象外です)を確かめ、起動し直してから、もう一度実行して\
-                 ください。php_args() と process_headers() は、値を送るプロセスかリクエスト1つにつき、送る直前に1回だけ\
-                 呼んでください。{during}"
+                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
             )
         }
         ProcessProblem::Single(names) => {
             let who = names
                 .iter()
-                .map(|name| format!("コンテナ {name} の php -S"))
+                .map(|name| format!("php -S in container {name}"))
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(", ");
             format!(
-                "{who} がプロセス 1 つで動いています。止まらなくなった mutant がそのプロセスを使い続けると、以後の mutant を\
-                 正しく判定できないので、mutant を実行せずに止めました。PHP_CLI_SERVER_WORKERS を 2 以上にして起動し直して\
-                 ください。{during}"
+                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. Restart with PHP_CLI_SERVER_WORKERS set to at least 2.{during}"
             )
         }
     }

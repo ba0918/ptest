@@ -526,7 +526,7 @@ fn too_many_lines(file: &SourceFile) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "計装の対象のファイルの行数の合計が、ptest の扱える数({} 行)を超えました({} で超えました)。sources を絞ってください。",
+            "Source line count exceeds the ptest limit ({} lines) at {}. Narrow sources.",
             u32::MAX,
             crate::problem::path_text(&file.path)
         ),
@@ -538,7 +538,7 @@ fn thread_problem(error: &str) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "計装に使うスレッドを作れませんでした({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+            "Cannot create an instrumentation thread ({error}). Check memory and process limits (e.g. ulimit)."
         ),
         Vec::new(),
     )
@@ -593,7 +593,7 @@ mod tests {
 
         for allowed in [1, 3, 8] {
             let done = on_threads_spawning(eight, sources.len(), work, |n| n < allowed).unwrap();
-            assert_eq!(done, one_thread, "作れたスレッド {allowed}");
+            assert_eq!(done, one_thread, "threads created: {allowed}");
         }
         assert!(on_threads_spawning(eight, sources.len(), work, |_| false).is_err());
     }

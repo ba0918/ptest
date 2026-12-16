@@ -63,14 +63,14 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
             .mul_f64((frame.total - frame.done) as f64 / frame.done as f64);
         tail.push_str(&format!("  {}", style::remaining_text(left)));
     }
-    tail.push_str(&format!("  ワーカー {}", frame.workers));
+    tail.push_str(&format!("  workers {}", frame.workers));
     let spinner = SPINNER[frame.tick % SPINNER.len()].to_string();
     let good = format!("{} {}", frame.good.0, frame.good.1);
     let bad = format!("{} {}", frame.bad.0, frame.bad.1);
     let rest = format!(" {}/{}  {good}  {bad}  {tail}", frame.done, frame.total);
     // 端末の幅に収まるよう、バーを縮める。短すぎるバーは出さない
     // バーの後ろの空白と、最後の列(書くと折り返す端末がある)の分を空ける
-    let room = cols.saturating_sub(style::width(&format!(" {spinner} 実行中 {rest}")) + 2);
+    let room = cols.saturating_sub(style::width(&format!(" {spinner} Running {rest}")) + 2);
     let width = if room < BAR_MIN { 0 } else { room.min(BAR) };
     let full = (frame.done.min(frame.total) * width)
         .checked_div(frame.total)
@@ -85,7 +85,7 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
         )
     };
     let header = format!(
-        " {} 実行中 {bar}{}/{}  {}  {}  {}",
+        " {} Running {bar}{}/{}  {}  {}  {}",
         paint.cyan(&spinner),
         frame.done,
         frame.total,
@@ -113,7 +113,7 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
     if hidden > 0 && room >= 2 {
         lines.push(format!(
             "     {}",
-            paint.gray(&format!("他に {hidden} 件を実行中"))
+            paint.gray(&format!("{hidden} more running"))
         ));
     }
     lines
@@ -443,8 +443,8 @@ mod tests {
             tick: 0,
             done: 10,
             total: 40,
-            good: (9, "成功"),
-            bad: (1, "失敗"),
+            good: (9, "passed"),
+            bad: (1, "failed"),
             elapsed: Duration::from_millis(2_000),
             workers: running.len(),
             running,
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(
             lines,
             [format!(
-                " ◐ 実行中 {}{} 10/40  9 成功  1 失敗  2.0s  残り約 6s  ワーカー 0",
+                " ◐ Running {}{} 10/40  9 passed  1 failed  2.0s  ETA 6s  workers 0",
                 "━".repeat(7),
                 "━".repeat(23)
             )]
@@ -478,7 +478,7 @@ mod tests {
     fn the_bar_shrinks_to_fit_a_narrow_terminal_and_lines_wider_than_it_are_cut() {
         let plain = Paint { color: false };
         let header = |cols| frame_lines(plain, &frame(vec![]), (24, cols)).remove(0);
-        let without_bar = " ◐ 実行中 10/40  9 成功  1 失敗  2.0s  残り約 6s  ワーカー 0";
+        let without_bar = " ◐ Running 10/40  9 passed  1 failed  2.0s  ETA 6s  workers 0";
         let fitted = header(80);
         let width = crate::style::width(&fitted);
         assert!(
@@ -510,6 +510,6 @@ mod tests {
         let running = vec![(Duration::ZERO, "x"); 8];
         let lines = frame_lines(Paint { color: false }, &frame(running), (6, 120));
         assert_eq!(lines.len(), 5);
-        assert_eq!(lines[4], "     他に 5 件を実行中");
+        assert_eq!(lines[4], "     5 more running");
     }
 }

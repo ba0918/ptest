@@ -48,7 +48,7 @@ pub(super) fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
         (ChildEnd::Done, None) => failed_result(
             simple_failure(
                 FailureKind::Crash,
-                "テストを実行した子が、結果を返さずに終わりを返しました".to_owned(),
+                "Test child process reported completion without a result".to_owned(),
             ),
             Vec::new(),
             ran.elapsed,
@@ -57,7 +57,7 @@ pub(super) fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
             simple_failure(
                 FailureKind::Timeout,
                 format!(
-                    "テストの実行時間が、上限時間({})を超えたので、テストを実行した子のプロセスを止めました",
+                    "Stopped the test child process because the test exceeded the time limit ({})",
                     duration_text(limit)
                 ),
             ),
@@ -76,7 +76,7 @@ pub(super) fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
             failed_result(
                 simple_failure(
                     FailureKind::Crash,
-                    format!("テストを実行した子のプロセスが、結果を返さずに終わりました({status})"),
+                    format!("Test child process exited without a result ({status})"),
                 ),
                 output.clone(),
                 ran.elapsed,
@@ -88,9 +88,9 @@ pub(super) fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
 /// 子の終了の状態の説明。
 pub(super) fn exit_text(exited: Option<i64>, signal: Option<i64>) -> String {
     match (exited, signal) {
-        (Some(code), _) => format!("終了コード {code}"),
-        (None, Some(signal)) => format!("シグナル {signal} で終了"),
-        (None, None) => "終了の状態は不明".to_owned(),
+        (Some(code), _) => format!("exit code {code}"),
+        (None, Some(signal)) => format!("terminated by signal {signal}"),
+        (None, None) => "unknown exit status".to_owned(),
     }
 }
 
@@ -118,9 +118,9 @@ pub(super) fn failure_kind(ran: &ForkRun) -> FailureKind {
 
 pub(super) fn duration_text(limit: Duration) -> String {
     if limit.subsec_millis() == 0 {
-        format!("{} 秒", limit.as_secs())
+        format!("{}s", limit.as_secs())
     } else {
-        format!("{:.3} 秒", limit.as_secs_f64())
+        format!("{:.3}s", limit.as_secs_f64())
     }
 }
 
@@ -153,7 +153,7 @@ pub(super) fn read_batch(
     for reply in &ran.replies {
         match reply {
             Reply::Result(_) | Reply::Unrecoverable { .. } if executed.len() >= count => {
-                return Err("指示したテストより多くの結果を返しました");
+                return Err("returned more results than requested");
             }
             Reply::Result(result) => {
                 if !result.failures.is_empty() {
@@ -194,7 +194,7 @@ pub(super) fn read_batch(
             },
             executed,
         )),
-        ChildEnd::Done => Err("テストの結果を返さずに終わりを返しました"),
+        ChildEnd::Done => Err("reported completion without a test result"),
         ChildEnd::TimedOut { .. } | ChildEnd::Crashed { .. } => {
             // 作り直しを求めた後に止まったなら、その結果を返したテスト(次のテストは始まっていない)
             let at = if restart {

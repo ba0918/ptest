@@ -123,8 +123,7 @@ pub enum Found {
 }
 
 /// テストが php のスレッドを作ったときに、実行ごとに1回、標準エラー出力に出す行。
-pub const THREAD_LINE: &str = "ptest: テストが php のスレッドを作りました。最初のスレッドの外で実行されたコードは、\
-     カバレッジと mutant の判定に入りません\n";
+pub const THREAD_LINE: &str = "ptest: a test created a PHP thread. Code executed outside the initial thread is excluded from coverage and mutant evaluation.\n";
 
 /// 拡張が php を止めたときの fatal error の説明の始まり(`<始まり><パス> cannot be used (<理由>)...`)。
 const FATAL: &[u8] = b"ptest: the instrumented code of ";
@@ -327,13 +326,13 @@ fn path_of(report: &[u8]) -> &[u8] {
 /// 計装済みのコードを読めなかった(理由が `unreadable`)か、内容が違った(`mismatch`)ときの説明。
 fn unavailable_message(report: &[u8]) -> Vec<u8> {
     let what = if report.starts_with(b"mismatch\0") {
-        "が、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)"
+        "differs from what ptest wrote (modified or corrupted during the run)"
     } else {
-        "を読めません(ptest が書いた計装済みのコードが、実行の途中で消されたか壊れました)"
+        "cannot be read (deleted or corrupted during the run)"
     };
-    let mut message = "計装の対象のファイル ".as_bytes().to_vec();
+    let mut message = "Instrumented code for ".as_bytes().to_vec();
     message.extend_from_slice(path_of(report));
-    message.extend_from_slice(format!(" の計装済みのコード{what}").as_bytes());
+    message.extend_from_slice(format!(" {what}").as_bytes());
     message
 }
 
@@ -361,7 +360,7 @@ mod tests {
     fn lines_of_the_extension_are_taken_out_of_stderr_whatever_the_path_contains_and_however_it_is_split()
      {
         let text: &[u8] = b"before\nptest-extension: unavailable mismatch 12:/a b\nc:d.php\nafter ptest-extension: x\n";
-        let expected_message = "計装の対象のファイル /a b\nc:d.php の計装済みのコードが、ptest が書いたものと違います(ptest が書いた計装済みのコードが、実行の途中で書き換えられたか壊れました)";
+        let expected_message = "Instrumented code for /a b\nc:d.php differs from what ptest wrote (modified or corrupted during the run)";
         for split in 0..=text.len() {
             let mut filter = MarkFilter::default();
             let (mut out, mut found) = filter.feed(&text[..split]);
@@ -515,7 +514,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(unavailable_in_fatal(message).unwrap()).unwrap(),
-            "計装の対象のファイル /p/src/a.php の計装済みのコードを読めません(ptest が書いた計装済みのコードが、実行の途中で消されたか壊れました)"
+            "Instrumented code for /p/src/a.php cannot be read (deleted or corrupted during the run)"
         );
         assert_eq!(
             unavailable_in_fatal(b"Fatal error: Cannot redeclare f()"),

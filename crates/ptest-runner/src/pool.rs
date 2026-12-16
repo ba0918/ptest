@@ -683,7 +683,7 @@ impl Driver<'_> {
             None => {
                 for failure in failures {
                     let line = format!(
-                        "ptest: php ワーカー {} で、テストの外で前のテストのデストラクタが失敗しました。どのテストの結果にもなっていません: {}\n",
+                        "ptest: a destructor from a previous test failed outside a test in PHP worker {}. No test result includes this failure: {}\n",
                         self.number,
                         String::from_utf8_lossy(&failure.message)
                     );
@@ -789,7 +789,9 @@ impl Driver<'_> {
                 Ok(reply) => {
                     result.failures.push(simple_failure(
                         FailureKind::Crash,
-                        format!("php ワーカーが、省いた循環参照の回収の指示に、結果でない返事をしました: {reply:?}"),
+                        format!(
+                            "Unexpected PHP worker reply to deferred cycle collection: {reply:?}"
+                        ),
                     ));
                     *live = None;
                 }
@@ -807,7 +809,7 @@ impl Driver<'_> {
                     result.failures.push(simple_failure(
                         FailureKind::Timeout,
                         format!(
-                            "テストの後に持ち越した循環参照の回収が、上限時間({})を超えたので、php ワーカーを止めました",
+                            "Stopped the PHP worker because deferred cycle collection exceeded the time limit ({})",
                             seconds(self.timeout)
                         ),
                     ));
@@ -821,7 +823,9 @@ impl Driver<'_> {
                 Err(error) => {
                     result.failures.push(simple_failure(
                         FailureKind::Crash,
-                        format!("php ワーカーに、省いた循環参照の回収を行わせられませんでした: {error:?}"),
+                        format!(
+                            "Cannot run deferred cycle collection in the PHP worker: {error:?}"
+                        ),
                     ));
                     *live = None;
                 }
@@ -917,7 +921,7 @@ impl Driver<'_> {
                 };
                 campaign.begin(&request.function, rounds).map_err(|error| {
                     self.stopped(None, StopReason::Unrecoverable(format!(
-                        "{} の入力を .ptest/fuzz/ から読み込めません({error})。保存データと読み取り権限を確認してください。",
+                        "Cannot read inputs for {} from .ptest/fuzz/ ({error}). Check saved data and read permissions.",
                         request.function
                     ).into_bytes()))
                 })?;
@@ -1058,7 +1062,7 @@ impl Driver<'_> {
                 let mut stopped = self.stopped(
                     None,
                     StopReason::BootstrapFailed {
-                        detail: format!("php ワーカーが終わりました({})", exit_status_text(status))
+                        detail: format!("PHP worker exited ({})", exit_status_text(status))
                             .into_bytes(),
                         place: None,
                     },
@@ -1074,7 +1078,7 @@ impl Driver<'_> {
                     None,
                     StopReason::BootstrapFailed {
                         detail: format!(
-                            "上限時間({})を超えたので、php ワーカーを止めました",
+                            "Stopped the PHP worker after exceeding the time limit ({})",
                             seconds(self.timeout)
                         )
                         .into_bytes(),
@@ -1355,7 +1359,7 @@ impl Driver<'_> {
                         failure: simple_failure(
                             FailureKind::Load,
                             format!(
-                                "テストファイルの読み込み中に、php ワーカーが終わりました({})",
+                                "PHP worker exited while loading a test file ({})",
                                 exit_status_text(status)
                             ),
                         ),
@@ -1370,7 +1374,7 @@ impl Driver<'_> {
                     return Ok(Loaded::Failed(Unloaded {
                         failure: simple_failure(
                             FailureKind::Load,
-                            "テストファイルの読み込み中に、php ワーカーの返事を読めなかったので、本体がワーカーを止めました"
+                            "Stopped the PHP worker because its reply was unreadable while loading a test file"
                                 .to_owned(),
                         ),
                         deferred: current.worker.deferred(),
@@ -1385,7 +1389,7 @@ impl Driver<'_> {
                         failure: simple_failure(
                             FailureKind::Load,
                             format!(
-                                "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
+                                "Stopped the PHP worker because loading a test file exceeded the time limit ({})",
                                 seconds(self.timeout)
                             ),
                         ),
@@ -1564,12 +1568,12 @@ impl Driver<'_> {
                     .quit_within(self.timeout, &|| self.stopping(), &|| self.halted());
                 let line = match quit {
                     Ok(Quit::Limit) => Some(format!(
-                        "ptest: #[Isolated] のテスト {} のプロセスが、結果を返した後、上限時間({})のうちに終わらなかったので止めました\n",
+                        "ptest: stopped the #[Isolated] test process for {} because it did not exit within the time limit ({}) after returning a result\n",
                         request.function,
                         seconds(self.timeout)
                     )),
                     Ok(Quit::Hurried) => Some(format!(
-                        "ptest: --fail-fast で止まった後、#[Isolated] のテスト {} のプロセスが 1 秒のうちに終わらなかったので止めました\n",
+                        "ptest: stopped the #[Isolated] test process for {} because it did not exit within 1 second after --fail-fast\n",
                         request.function
                     )),
                     Ok(Quit::Ended | Quit::Abandoned) | Err(_) => None,
@@ -1595,8 +1599,7 @@ impl Driver<'_> {
     /// 結果にもならない。
     fn lost_skipped(&self, config: &PoolConfig) {
         let line = format!(
-            "ptest: php ワーカー {} が、テストの後の循環参照の回収を省いたまま終わりました。省いたテストが残した\
-             オブジェクトのデストラクタの失敗と出力は、あっても報告されません\n",
+            "ptest: PHP worker {} exited with deferred cycle collection pending. Destructor failures and output from objects left by those tests will not be reported.\n",
             self.number
         );
         config.worker.output.write(self.number, line.as_bytes());
@@ -1673,7 +1676,7 @@ impl Driver<'_> {
                     let Some(campaign) = self.fuzz else {
                         return Err(mismatch(
                             progress,
-                            "探索中ではないのに次の入力を求められました".to_owned(),
+                            "input requested outside a fuzz run".to_owned(),
                         ));
                     };
                     let input = campaign.input(&request.function, choices, &hits, discarded);
@@ -1818,27 +1821,26 @@ impl Driver<'_> {
 
 /// 上限時間の表し方。
 fn seconds(limit: Duration) -> String {
-    format!("{} 秒", limit.as_secs())
+    format!("{}s", limit.as_secs())
 }
 
 /// ワーカーの終了の状態の説明。
 fn exit_status_text(status: Option<ExitStatus>) -> String {
     match status.map(|s| (s.code(), s.signal())) {
-        Some((Some(code), _)) => format!("終了コード {code}"),
-        Some((None, Some(signal))) => format!("シグナル {signal} で終了"),
-        Some((None, None)) => "終了の状態は不明".to_owned(),
-        None => "接続が切れた後も終わらなかったので、本体が止めました".to_owned(),
+        Some((Some(code), _)) => format!("exit code {code}"),
+        Some((None, Some(signal))) => format!("terminated by signal {signal}"),
+        Some((None, None)) => "unknown exit status".to_owned(),
+        None => "stopped by ptest after failing to exit on disconnect".to_owned(),
     }
 }
 
 /// 循環参照の回収を省いたまま終わったワーカーの失敗の説明に足す文。
-const SKIPPED_LOST: &str = "。このワーカーは、前のテストの後の循環参照の回収を、時間がかかり何も回収しなかったので省いて\
-     いました。それらのテストが残したオブジェクトのデストラクタの失敗と出力は、あっても報告されません";
+const SKIPPED_LOST: &str = ". This worker deferred cycle collection after previous tests because it was slow and collected nothing. Destructor failures and output from objects left by those tests will not be reported.";
 
 /// テストの実行中にワーカーが終わった。
 fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
     let mut message = format!(
-        "php ワーカーが、結果を返さずに終わりました({})",
+        "PHP worker exited without a result ({})",
         exit_status_text(status)
     );
     if deferred {
@@ -1851,7 +1853,7 @@ fn crash_failure(status: Option<ExitStatus>, deferred: bool) -> Failure {
 /// テストの実行中にワーカーから届いたものを、返事として読めなかったので、本体がワーカーを止めた。
 fn unreadable_failure(deferred: bool) -> Failure {
     let mut message =
-        "php ワーカーの返事を読めなかったので、本体がワーカーを止めました(テストがワーカーの接続に書いたなど)"
+        "Stopped the PHP worker because its reply was unreadable (a test may have written to the worker connection)"
             .to_owned();
     if deferred {
         message.push_str(SKIPPED_LOST);
@@ -1864,7 +1866,7 @@ pub(crate) fn provider_timeout_failure(limit: Duration) -> Failure {
     simple_failure(
         FailureKind::Data,
         format!(
-            "#[CasesFrom] の関数の呼び出しが、上限時間({})を超えたので、php ワーカーを止めました",
+            "Stopped the PHP worker because the #[CasesFrom] provider exceeded the time limit ({})",
             seconds(limit)
         ),
     )
@@ -1876,7 +1878,7 @@ pub(crate) fn recall_timeout_failure(limit: Duration) -> Failure {
     simple_failure(
         FailureKind::Data,
         format!(
-            "ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが、上限時間({})を超えたので、php ワーカーを止めました",
+            "Stopped the PHP worker because calling the #[CasesFrom] provider again after restart exceeded the time limit ({})",
             seconds(limit)
         ),
     )
@@ -1903,13 +1905,13 @@ mod tests {
     fn exit_status_is_described_by_its_code_or_its_signal() {
         assert_eq!(
             exit_status_text(Some(ExitStatus::from_raw(3 << 8))),
-            "終了コード 3"
+            "exit code 3"
         );
         assert_eq!(
             exit_status_text(Some(ExitStatus::from_raw(9))),
-            "シグナル 9 で終了"
+            "terminated by signal 9"
         );
-        assert!(exit_status_text(None).contains("止めました"));
+        assert!(exit_status_text(None).contains("stopped"));
     }
 
     /// `dir` に、テスト関数 `t`(`dir` にファイル `{name}.started` を書き、30 秒眠ってから成功する)を

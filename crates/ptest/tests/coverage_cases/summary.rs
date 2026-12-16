@@ -235,7 +235,7 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
         let plain = text(project, &[]);
         let counts_of = |text: &str| {
             text.lines()
-                .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+                .position(|l| l.contains(" passed  ") && l.contains(" failed  "))
                 .unwrap_or_else(|| panic!("{text}"))
         };
         let (counts, plain_counts) = (counts_of(&stdout), counts_of(&plain));
@@ -253,6 +253,6 @@ fn text_summary_has_a_line_of_coverage_after_the_counts() {
             plain.lines().skip(plain_counts + 1).collect::<Vec<_>>()[..],
             "{stdout}{plain}"
         );
-        assert!(!plain.contains("カバレッジ"), "--coverage なしには出ない");
+        assert!(!plain.contains("Coverage:"), "--coverage なしには出ない");
     }
 }

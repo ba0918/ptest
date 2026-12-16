@@ -85,7 +85,7 @@ impl Candidates {
                 continue;
             }
             let ran = ran.ok_or_else(|| internal(format!(
-                "通過記録を取る実行で成功したテスト {} の結果に、実行した mutant の演算子の記録がありません(ptest の不具合です)。",
+                "Test {} passed during the baseline run but has no record of executed mutant operators (ptest bug).",
                 test.unit.id
             )))?;
             for_selected(&mut operators, &ran, |(key, units)| {

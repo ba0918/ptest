@@ -191,7 +191,7 @@ fn text_after_fail_fast_shows_the_tests_not_run() {
 
     let (stdout, _, code) = text(&project, &["--fail-fast", "--workers", "1"]);
 
-    assert!(stdout.contains("2 未実行"), "{stdout}");
+    assert!(stdout.contains("2 not run"), "{stdout}");
     assert_eq!(code, Some(1));
 }
 

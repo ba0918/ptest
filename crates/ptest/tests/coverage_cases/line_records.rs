@@ -91,7 +91,7 @@ fn source_code_that_a_signal_handler_runs_while_the_lines_are_sent_does_not_brea
         covered.stderr
     );
     assert!(
-        !covered.stderr.contains("作り直しました"),
+        !covered.stderr.contains("restarted PHP worker"),
         "{}",
         covered.stderr
     );

@@ -71,7 +71,7 @@ fn plain_after_counts(project: &Project) -> Vec<String> {
     let (_, plain, _) = project.execute(plain, &[]);
     plain
         .lines()
-        .skip_while(|l| !(l.contains(" 件  ") && l.contains(" 成功")))
+        .skip_while(|l| !(l.contains(" passed  ") && l.contains(" failed  ")))
         .skip(1)
         .map(str::to_owned)
         .collect()
@@ -146,7 +146,7 @@ fn text_without_holes_shows_the_count_of_files_but_no_command() {
     let lines: Vec<&str> = stdout.lines().collect();
     let counts = lines
         .iter()
-        .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+        .position(|l| l.contains(" passed  ") && l.contains(" failed  "))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(lines.len() > counts + 2, "{stdout}");
     // 件数の行の後は、穴の無いファイル 2 個の行、カバレッジの割合の行の順
@@ -204,7 +204,7 @@ fn command_to_see_the_holes_runs_in_a_shell_with_a_source_path_that_has_a_space(
 
     let command = stdout
         .lines()
-        .find_map(|l| l.split_once("通っていない位置: ").map(|(_, c)| c))
+        .find_map(|l| l.split_once("Uncovered locations: ").map(|(_, c)| c))
         .unwrap_or_else(|| panic!("{stdout}"));
     let arguments = command
         .strip_prefix("ptest ")
@@ -311,7 +311,7 @@ fn files_left_out_of_the_instrumentation_are_not_counted_as_files_without_holes(
     let lines: Vec<&str> = stdout.lines().collect();
     let counts = lines
         .iter()
-        .position(|l| l.contains(" 件  ") && l.contains(" 成功"))
+        .position(|l| l.contains(" passed  ") && l.contains(" failed  "))
         .unwrap_or_else(|| panic!("{stdout}"));
     assert!(lines.len() > counts + 1, "{stdout}");
     // 穴の無いファイルは src/full.php の 1 個

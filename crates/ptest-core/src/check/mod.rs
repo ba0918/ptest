@@ -208,14 +208,14 @@ fn nothing_selected(selection: &Selection<'_>) -> Problem {
     let mut given = Vec::new();
     if !selection.paths.is_empty() {
         let paths: Vec<String> = selection.paths.iter().map(|p| path_text(p)).collect();
-        given.push(format!("パス {}", paths.join("、")));
+        given.push(format!("path {}", paths.join(", ")));
     }
     if let Some(filter) = selection.filter {
         given.push(format!("--filter {filter}"));
     }
     let message = format!(
-        "{} に当たるテストがありません。パスか --filter を直してください(--filter は ID の一部を、大文字と小文字を区別して照合します)。",
-        given.join(" と ")
+        "No tests match {}. Check the path or --filter (--filter matches a case-sensitive substring of the test ID).",
+        given.join(" and ")
     );
     Problem::new(ProblemKind::Filter, message, Vec::new())
 }
@@ -250,7 +250,7 @@ fn syntax_problems(discovery: &Discovery) -> Vec<Problem> {
 /// 読めなかったディレクトリの構文エラー。
 pub(crate) fn walk_problem(error: &WalkError) -> Problem {
     let message = format!(
-        "ディレクトリ {} を読めません({})。読み取りの権限を確認してください。",
+        "Cannot read directory {} ({}). Check read permissions.",
         path_text(&error.path),
         error.message
     );
@@ -265,7 +265,7 @@ pub(crate) fn content_problem(file: &DiscoveredFile) -> Option<Problem> {
         FileContent::Syntax(error) => Problem::new(
             ProblemKind::Syntax,
             format!(
-                "{path} を解析できません({})。PHP の構文を直してください。",
+                "Cannot parse {path} ({}). Fix the PHP syntax.",
                 error.message
             ),
             vec![location(file, error.line)],
@@ -273,22 +273,18 @@ pub(crate) fn content_problem(file: &DiscoveredFile) -> Option<Problem> {
         FileContent::NotUtf8 { line } => Problem::new(
             ProblemKind::Syntax,
             format!(
-                "{path} は UTF-8 として正しくないバイトを含んでいます。ファイルを UTF-8 で保存してください。UTF-8 でないバイトが必要な文字列は、\\xE9 のようなエスケープで書いてください。"
+                "{path} contains invalid UTF-8. Save the file as UTF-8. Use escapes such as \\xE9 for non-UTF-8 bytes in strings."
             ),
             vec![location(file, *line)],
         ),
         FileContent::PathNotUtf8 => Problem::new(
             ProblemKind::Syntax,
-            format!(
-                "{path} のパスは UTF-8 として正しくありません。ファイル名とディレクトリ名を UTF-8 にしてください。"
-            ),
+            format!("Path {path} is not valid UTF-8. Use UTF-8 file and directory names."),
             vec![location(file, 1)],
         ),
         FileContent::Unreadable(error) => Problem::new(
             ProblemKind::Syntax,
-            format!(
-                "{path} を読めません({error})。読み取りの権限と、リンクならその先を確認してください。"
-            ),
+            format!("Cannot read {path} ({error}). Check read permissions and any symlink target."),
             vec![location(file, 1)],
         ),
     };
@@ -335,20 +331,20 @@ fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
                 let name = d.name;
                 let message = if d.in_tests == count {
                     format!(
-                        "{what} {name} が {count} か所で宣言されています。ファイルごとに名前空間を分けるか、名前を変えてください。"
+                        "{what} {name} is declared in {count} places. Use separate namespaces or rename the declarations."
                     )
                 } else {
                     format!(
-                        "{what} {name} が、テストのディレクトリと sources の {count} か所で宣言されています。どちらが先に読み込まれるかで、テストの結果が変わります。テストのディレクトリの側の名前空間を分けるか、名前を変えてください。"
+                        "{what} {name} is declared in {count} places across test directories and sources. Load order can affect test results. Use a separate namespace or rename the test declaration."
                     )
                 };
                 Problem::new(ProblemKind::DuplicateName, message, d.locations)
             })
             .collect::<Vec<_>>()
     };
-    let mut problems = duplicates("関数", functions);
+    let mut problems = duplicates("function", functions);
     problems.extend(duplicates(
-        "クラス、インターフェース、トレイト、enum の名前",
+        "class, interface, trait or enum name",
         class_likes,
     ));
     problems

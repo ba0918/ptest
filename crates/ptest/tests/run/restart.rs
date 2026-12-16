@@ -124,7 +124,7 @@ fn reply_of_a_worker_that_cannot_be_decoded_fails_the_running_test_at_once_and_t
         garbles["failures"][0]["message"]
             .as_str()
             .expect("文字列")
-            .contains("返事を読めなかった"),
+            .contains("reply was unreadable"),
         "{stdout}"
     );
     let summary = lines.last().expect("行がある");

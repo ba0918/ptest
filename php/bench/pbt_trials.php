@@ -15,7 +15,7 @@ declare(strict_types=1);
 // 引数に渡す)の両方で測る。
 
 if ($argc < 2) {
-    fwrite(STDERR, "使い方: php bench/pbt_trials.php <ptest の実行ファイル> [<設定の php に書くコマンド>]\n");
+    fwrite(STDERR, "Usage: php bench/pbt_trials.php <ptest-binary> [<php-command>]\n");
     exit(2);
 }
 $ptest = $argv[1];
@@ -56,18 +56,18 @@ for ($i = 0; $i < 16 && $work === null; $i++) {
     }
 }
 if ($work === null) {
-    fail('作業用のディレクトリを作れません');
+    fail('Cannot create working directory');
 }
 $best = [];
 foreach ($bodies as $kind => $body) {
     $root = "{$work}/{$kind}";
     if (!mkdir($root, 0700) || !mkdir("{$root}/tests", 0700)) {
-        fail("{$root} を作れません");
+        fail("Cannot create {$root}");
     }
     $config = $php === null ? '' : 'php = "' . addcslashes($php, '"\\') . "\"\n";
     if (file_put_contents("{$root}/ptest.toml", $config) === false
         || file_put_contents("{$root}/tests/BenchTest.php", $header . $body) === false) {
-        fail("{$root} にファイルを書けません");
+        fail("Cannot write a file in {$root}");
     }
     $times = [];
     for ($i = 0; $i < 5; $i++) {
@@ -76,7 +76,7 @@ foreach ($bodies as $kind => $body) {
         $code = proc_close($process);
         $times[] = (hrtime(true) - $start) / 1e6;
         if ($code !== 0) {
-            fail("{$kind} の実行が終了コード {$code} で終わりました");
+            fail("{$kind} exited with code {$code}");
         }
     }
     $best[$kind] = min($times);
@@ -84,9 +84,9 @@ foreach ($bodies as $kind => $body) {
 cleanUp($work);
 
 printf(
-    "pbt %.1f ms, plain %.1f ms (5 回の最小。php: %s)%s\n",
+    "pbt %.1f ms, plain %.1f ms (best of 5; php: %s)%s\n",
     $best['pbt'],
     $best['plain'],
-    $php ?? '既定',
-    $best['pbt'] <= $best['plain'] ? '' : '  PBT のテストの方が遅い',
+    $php ?? 'default',
+    $best['pbt'] <= $best['plain'] ? '' : '  Property tests are slower',
 );

@@ -440,8 +440,8 @@ fn text_report_shows_the_code_and_calls_the_listed_tests_those_that_went_the_oth
         "{stdout}"
     );
     for line in branch_lines {
-        assert!(line.contains("反対の側に進んだテスト"), "{stdout}");
-        assert!(!line.contains("通ったテスト"), "{stdout}");
+        assert!(line.contains("tests covering the other branch"), "{stdout}");
+        assert!(!line.contains("tests covering this branch"), "{stdout}");
     }
 }
 

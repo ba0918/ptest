@@ -7,41 +7,41 @@ use std::path::PathBuf;
 use ptest_core::problem::bytes_text;
 use ptest_runner::property::parse_seed;
 
-pub const USAGE: &str = "使い方:
-  ptest run [パス...] [--filter <文字列>] [--workers <数>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
-  ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
-  ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <数>] [--format <text|jsonl>]
-  ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>] [--workers <数>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
-  ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
-  ptest coverage <ファイルかディレクトリ>... [--format <text|jsonl>]
-  ptest setup [--output <ファイル>] [--format <text|jsonl>]
+pub const USAGE: &str = "Usage:
+  ptest run [path...] [--filter <string>] [--workers <count>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
+  ptest list [path...] [--filter <string>] [--format <text|jsonl>]
+  ptest fuzz [path...] [--filter <string>] [--duration <duration>] [--workers <count>] [--format <text|jsonl>]
+  ptest mutate [path...] [--id <mutant-id>]... [--since <commit>] [--workers <count>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
+  ptest accept <mutant-id>... --reason <reason> [--format <text|jsonl>]
+  ptest coverage <file-or-directory>... [--format <text|jsonl>]
+  ptest setup [--output <file>] [--format <text|jsonl>]
   ptest --help";
 
 /// `ptest --help` で、書式に続けて出すテストの書き方の一覧(ptest のライブラリの属性と関数)。
-pub const WRITING: &str = "テストの書き方(全部の引数は .ptest/lib/<版>/src/ の functions.php と attributes.php。名前空間は Ptest):
-  #[Test]                       テストにする関数に付ける。引数で表示名を付けられる
-  #[BeforeEach]                 同じファイルのテストの前に、テスト1件ごとに実行する関数に付ける
-  #[Cases([[引数...], ...])]    組ごとに引数を変えて繰り返す。キーが組の名前になる
-  #[CasesFrom('関数名')]        組の配列を返す関数から組を取る
-  #[Throws(クラス::class)]      テストがその例外(子クラスを含む)で終わることを確かめる
-  #[Skip('理由')]               実行しない
-  #[Isolated]                   新しいプロセスで実行する
-  #[Runs(回数)]                 PBT のテストで試す試行の数
-  assert_eq(期待, 実際)         等しい(配列のキーの順とオブジェクトの同一性は見ない)
-  assert_ne(期待, 実際)         assert_eq の意味で等しくない
-  assert_same(期待, 実際)       === で同じ(オブジェクトは同じインスタンス)
-  assert_true(値)               true である(=== true)
-  assert_false(値)              false である(=== false)
-  assert_null(値)               null である
-  assert_throws(クラス::class, fn)  fn がその例外を投げる。投げられた例外を返す
-  assert_no_exception()         例外が出ないことだけを確かめるテストで、検証を1つ数える
-  fail(メッセージ)              テストをそこで失敗にする
-  cleanup(fn)                   テストの後に実行する処理を登録する(登録の逆順に実行)
-  context(クラス::class)        テスト1件の間だけ有効なインスタンスを返す
-  検証の関数の最後の引数に、失敗したときのメッセージを渡せる(assert_no_exception と fail を除く)";
+pub const WRITING: &str = "Writing tests (Ptest namespace; see functions.php and attributes.php in .ptest/lib/<version>/src/ for full signatures):
+  #[Test]                         Mark a test function, optionally with a display name
+  #[BeforeEach]                   Run before each test in the same file
+  #[Cases([[args...], ...])]      Run once per argument list, using its key as the case name
+  #[CasesFrom('function')]        Get cases from a provider function
+  #[Throws(Exception::class)]     Expect this exception or a subclass
+  #[Skip('reason')]               Skip the test
+  #[Isolated]                     Run in a new process
+  #[Runs(count)]                  Set the trial count for a property test
+  assert_eq(expected, actual)     Compare values ignoring array key order and object identity
+  assert_ne(expected, actual)     Expect unequal values under assert_eq semantics
+  assert_same(expected, actual)   Require === (same instance for objects)
+  assert_true(value)              Require === true
+  assert_false(value)             Require === false
+  assert_null(value)              Require null
+  assert_throws(Type::class, fn)  Expect fn to throw this exception and return the exception
+  assert_no_exception()           Count an assertion when testing only for the absence of exceptions
+  fail(message)                   Fail the test immediately
+  cleanup(fn)                     Register a callback after the test (last registered runs first)
+  context(Type::class)            Return an instance scoped to this test
+  Assertions accept an optional final failure message, except assert_no_exception and fail";
 
 /// `ptest --help` で、テストの書き方の後に出す `--affected` の限界。
-pub const AFFECTED: &str = "--affected は、php_args() や process_headers() を付けずに動かした別のプロセスのコードと、常駐の CLI ワーカーで動くコードの変更を追えません。注意が出なくても、そのコードを使うテストは選ばれないことがあります。";
+pub const AFFECTED: &str = "--affected cannot track changes in other processes started without php_args() or process_headers(), or in long-running CLI workers. Tests that use this code may be omitted even without a warning.";
 
 /// 出力の形式(`--format`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,7 +190,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, UsageError> {
 
 fn parse_command(args: &[OsString]) -> Result<Command, String> {
     let Some((subcommand, rest)) = args.split_first() else {
-        return Err("サブコマンドがありません。".to_owned());
+        return Err("Missing subcommand.".to_owned());
     };
     if subcommand == "help" || subcommand == "--help" || subcommand == "-h" {
         return Ok(Command::Help);
@@ -225,8 +225,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         let seed = options.seed()?;
         if options.coverage && options.affected {
             return Err(
-                "--coverage と --affected は一緒に指定できません。どちらか一方にしてください。"
-                    .to_owned(),
+                "--coverage and --affected are mutually exclusive. Specify only one.".to_owned(),
             );
         }
         Ok(Command::Run(RunArgs {
@@ -266,14 +265,14 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             .map(|id| {
                 id.to_str().map(str::to_owned).ok_or_else(|| {
                     format!(
-                        "mutant の ID {} は UTF-8 として正しくありません。ptest mutate が出した mutant の ID を指定してください。",
+                        "Mutant ID {} is not valid UTF-8. Use an ID from ptest mutate.",
                         text(id.as_os_str())
                     )
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
         if ids.is_empty() {
-            return Err("記録する mutant の ID がありません。".to_owned());
+            return Err("Specify at least one mutant ID to accept.".to_owned());
         }
         Ok(Command::Accept(AcceptArgs {
             ids,
@@ -286,10 +285,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             return Ok(Command::Help);
         }
         if options.paths.is_empty() {
-            return Err(
-                "カバレッジを出すファイルかディレクトリがありません。sources の中のパスを指定してください。"
-                    .to_owned(),
-            );
+            return Err("Specify a file or directory under sources to show coverage.".to_owned());
         }
         Ok(Command::Coverage(CoverageArgs {
             paths: options.paths,
@@ -302,7 +298,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
         }
         if let Some(path) = options.paths.first() {
             return Err(format!(
-                "ptest setup は引数 {} を取りません。",
+                "ptest setup does not accept argument {}.",
                 text(path.as_os_str())
             ));
         }
@@ -311,7 +307,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             format: options.format,
         }))
     } else {
-        Err(format!("知らないサブコマンド {} です。", text(subcommand)))
+        Err(format!("Unknown subcommand: {}.", text(subcommand)))
     }
 }
 
@@ -351,10 +347,9 @@ impl Options {
     /// `--seed` と `--random-seed` から決めた seed の決め方。両方あれば誤り。
     fn seed(&self) -> Result<SeedOption, String> {
         match (self.seed, self.random_seed) {
-            (Some(_), true) => Err(
-                "--seed と --random-seed は一緒に指定できません。どちらか一方にしてください。"
-                    .to_owned(),
-            ),
+            (Some(_), true) => {
+                Err("--seed and --random-seed are mutually exclusive. Specify only one.".to_owned())
+            }
             (Some(seed), false) => Ok(SeedOption::Fixed(seed)),
             (None, true) => Ok(SeedOption::Random),
             (None, false) => Ok(SeedOption::Default),
@@ -377,14 +372,14 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
         let option = text(arg);
         let mut value = || {
             iter.next()
-                .ok_or_else(|| format!("{option} に値がありません。"))
+                .ok_or_else(|| format!("Missing value for {option}."))
         };
         match option.as_str() {
             "--id" if mutate => {
                 let value = value()?;
                 let id = value.to_str().ok_or_else(|| {
                     format!(
-                        "--id の値 {} は UTF-8 として正しくありません。ptest mutate が出した mutant の ID を指定してください。",
+                        "Invalid UTF-8 in --id value {}. Use a mutant ID from ptest mutate.",
                         text(value)
                     )
                 })?;
@@ -394,7 +389,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 let value = value()?;
                 let since = value.to_str().ok_or_else(|| {
                     format!(
-                        "--since の値 {} は UTF-8 として正しくありません。コミットを指定してください。",
+                        "Invalid UTF-8 in --since value {}. Specify a commit.",
                         text(value)
                     )
                 })?;
@@ -404,7 +399,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 let value = value()?;
                 let reason = value.to_str().ok_or_else(|| {
                     format!(
-                        "--reason の値 {} は UTF-8 として正しくありません。理由を UTF-8 で書いてください。",
+                        "Invalid UTF-8 in --reason value {}. Provide a UTF-8 reason.",
                         text(value)
                     )
                 })?;
@@ -418,7 +413,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
                     format!(
-                        "--filter の値 {} は UTF-8 として正しくありません。テストの ID の一部を UTF-8 で指定してください。",
+                        "Invalid UTF-8 in --filter value {}. Provide part of a test ID in UTF-8.",
                         text(value)
                     )
                 })?;
@@ -431,15 +426,14 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             "--format" => {
                 let value = value()?;
                 options.format = format_value(value).ok_or_else(|| {
-                    format!(
-                        "--format の値 {} は使えません。text か jsonl を指定してください。",
-                        text(value)
-                    )
+                    format!("Invalid --format value {}. Use text or jsonl.", text(value))
                 })?;
             }
             "--duration" if subcommand == Subcommand::Fuzz => {
-                options.duration = Some(value()?.to_str().and_then(seconds).ok_or_else(||
-                    "--duration は正の整数に s、m、h のどれかを付けて指定してください(例: 30s)。".to_owned())?);
+                options.duration = Some(value()?.to_str().and_then(seconds).ok_or_else(|| {
+                    "--duration must be a positive integer followed by s, m, or h (e.g. 30s)."
+                        .to_owned()
+                })?);
             }
             "--workers" if run || mutate || subcommand == Subcommand::Fuzz => {
                 let value = value()?;
@@ -448,7 +442,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                     .and_then(|v| v.parse::<NonZeroUsize>().ok())
                     .ok_or_else(|| {
                         format!(
-                            "--workers の値 {} は使えません。1 以上の整数を指定してください。",
+                            "Invalid --workers value {}. Use a positive integer.",
                             text(value)
                         )
                     })?;
@@ -458,7 +452,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 let value = value()?;
                 let seed = parse_seed(value.as_encoded_bytes()).ok_or_else(|| {
                     format!(
-                        "--seed の値 {} は seed の形ではありません。失敗の出力にある 16 桁の 16 進の seed を指定してください。",
+                        "Invalid --seed value {}. Use the 16-digit hexadecimal seed from the failure report.",
                         text(value)
                     )
                 })?;
@@ -470,7 +464,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             "--coverage" if run => options.coverage = true,
             "--affected" if run => options.affected = true,
             "--help" | "-h" => options.help = true,
-            _ => return Err(format!("知らないオプション {option} です。")),
+            _ => return Err(format!("Unknown option: {option}.")),
         }
     }
     Ok(options)

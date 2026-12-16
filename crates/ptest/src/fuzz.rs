@@ -26,9 +26,9 @@ fn rerun_text(saved: bool, command: &str) -> String {
     let note = if saved {
         ""
     } else {
-        "   反例を保存できなかったので、再実行しても同じ失敗が出るとは限りません。\n"
+        "   Could not save the counterexample. Rerunning may not reproduce this failure.\n"
     };
-    format!("{note}   再実行: {command}\n")
+    format!("{note}   Rerun: {command}\n")
 }
 
 pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
@@ -56,7 +56,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     if filtered && total == 0 {
         return Err(vec![Problem::new(
             ProblemKind::Filter,
-            "対象の PBT のテストがありません。パスと --filter を確認してください。".to_owned(),
+            "No matching property tests. Check the paths and --filter.".to_owned(),
             vec![],
         )]);
     }
@@ -93,7 +93,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     };
     let print = |s: &str| write_all(&mut std::io::stdout().lock(), s);
     if args.format == Format::Text {
-        print(&format!("探索対象 {total} 件、時間枠 {seconds}秒\n"));
+        print(&format!("Fuzz targets: {total}, time budget: {seconds}s\n"));
     }
     let mut stats = Stats::default();
     let paint = style::Paint { color: false };
@@ -121,7 +121,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     match args.format {
         Format::Jsonl => print(&(output::fuzz_summary(&summary, seconds, stats) + "\n")),
         Format::Text => print(&format!(
-            "成功 {} 件、失敗 {} 件、スキップ {} 件、未実行 {} 件\n試行 {} 回（うち破棄 {} 回）、保存したコーパス {} 件\n",
+            "{} passed, {} failed, {} skipped, {} not run\nTrials: {} ({} discarded), saved corpus entries: {}\n",
             summary.passed,
             summary.failed,
             summary.skipped,
@@ -154,15 +154,15 @@ mod tests {
     fn rerun_without_a_saved_counterexample_does_not_promise_the_same_failure() {
         assert_eq!(
             rerun_text(true, "ptest fuzz a.php"),
-            "   再実行: ptest fuzz a.php\n"
+            "   Rerun: ptest fuzz a.php\n"
         );
         let unsaved = rerun_text(false, "ptest fuzz a.php");
         assert!(
-            unsaved.contains("同じ失敗が出るとは限りません"),
+            unsaved.contains("may not reproduce this failure"),
             "{unsaved}"
         );
         assert!(
-            unsaved.ends_with("   再実行: ptest fuzz a.php\n"),
+            unsaved.ends_with("   Rerun: ptest fuzz a.php\n"),
             "{unsaved}"
         );
     }

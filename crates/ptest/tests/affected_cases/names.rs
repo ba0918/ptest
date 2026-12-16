@@ -321,8 +321,8 @@ fn the_text_line_counts_the_changed_functions_and_the_files_changed_outside_the_
         "RATE = 3",
     );
 
-    // 件数 2 のうち 1 件、変わった関数 1 個、関数の外が変わったファイル 1 個
-    assert_eq!(numbers_in_first_line(&project), vec![2, 1, 1, 1]);
+    // 実行 1 件、候補 2 件、変わった関数 1 個、関数の外が変わったファイル 1 個
+    assert_eq!(numbers_in_first_line(&project), vec![1, 2, 1, 1]);
 }
 
 #[test]

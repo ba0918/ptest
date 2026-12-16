@@ -40,7 +40,7 @@ pub fn scopes(root: &Path, test_dirs: &[PathBuf], paths: &[PathBuf]) -> (Vec<Sco
             problems.push(Problem::new(
                 ProblemKind::Filter,
                 format!(
-                    "指定したパス {} がありません。テストのディレクトリの中のファイルかディレクトリを指定してください。",
+                    "Path {} does not exist. Specify a file or directory under a test directory.",
                     path_text(path)
                 ),
                 Vec::new(),
@@ -58,9 +58,9 @@ pub fn scopes(root: &Path, test_dirs: &[PathBuf], paths: &[PathBuf]) -> (Vec<Sco
             problems.push(Problem::new(
                 ProblemKind::Filter,
                 format!(
-                    "指定したパス {} はテストのディレクトリ({})の外にあります。テストのディレクトリの中のファイルかディレクトリを指定してください。",
+                    "Path {} is outside the test directories ({}). Specify a file or directory under a test directory.",
                     path_text(path),
-                    names.join("、")
+                    names.join(", ")
                 ),
                 Vec::new(),
             ));

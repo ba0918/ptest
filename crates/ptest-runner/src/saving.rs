@@ -226,7 +226,7 @@ impl<'a> Saving<'a> {
             };
             added.push((at as u32, side));
         }
-        let entry = saved.tests.get_mut(id).expect("上で確かめた");
+        let entry = saved.tests.get_mut(id).expect("checked above");
         added.extend(entry.sides.iter().copied());
         added.sort_unstable();
         added.dedup();

@@ -70,7 +70,7 @@ final class Output
         self::$channel = $channel;
         $out = @fopen('php://fd/1', 'wb');
         if ($out === false) {
-            fwrite(STDERR, "ptest: 標準出力を複製できません\n");
+            fwrite(STDERR, "ptest: cannot duplicate stdout\n");
             exit(70);
         }
         self::$out = $out;
@@ -113,14 +113,14 @@ final class Output
             }
             $status = ob_get_status();
             if ((($status['flags'] ?? 0) & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
-                return "閉じられない出力バッファ({$status['name']})を開いたまま残しました";
+                return "A non-removable output buffer ({$status['name']}) was left open";
             }
             ob_end_flush();
             if (ob_get_level() >= $level) {
-                return "出力バッファ({$status['name']})を開いたまま残し、閉じられませんでした";
+                return "Could not close the output buffer ({$status['name']}) left open";
             }
         }
-        return self::relayOnTop() ? null : '出力バッファを数多く開いたまま残し、閉じきれませんでした';
+        return self::relayOnTop() ? null : 'Too many output buffers were left open to close them all';
     }
 
     /** テスト1件を始める。中継のバッファが一番上に無ければ開き、開始の区切りを書く。 */
@@ -179,16 +179,16 @@ final class Output
         $problems = [];
         $handlers = \ob_list_handlers();
         if (\count($handlers) !== self::$base + 1 || $handlers[self::$base] !== self::RELAY) {
-            $problems[] = 'テストの開始前より深い出力バッファが残っています(閉じられないバッファを開いたままにしていないかを確認してください)';
+            $problems[] = 'Extra output buffers remain after the test (check for non-removable buffers left open)';
         }
         // fd 1 は STDOUT が持つ(php の CLI は、STDOUT を fd 1 のまま開く)。テストが STDOUT を閉じると fd 1 も
         // 閉じ、その後に開いたファイルが fd 1 になる。STDOUT が開いている間は、fd 1 の出力先を直接見る
         $stat = \is_resource(STDOUT) ? \fstat(STDOUT) : false;
         if ($stat === false || $stat['dev'] !== self::$device || $stat['ino'] !== self::$inode) {
-            $problems[] = 'ワーカーの標準出力が、起動時と同じ出力先ではなくなりました(STDOUT を閉じていないかを確認してください)';
+            $problems[] = 'Worker stdout no longer points to its original destination (check whether STDOUT was closed)';
         }
         if (\headers_sent()) {
-            $problems[] = 'PHP が「ヘッダーは送信済み」の状態になりました(ptest の出力バッファを閉じた後に出力していないかを確認してください)';
+            $problems[] = 'PHP reports headers already sent (check for output after closing the ptest output buffer)';
         }
         return $problems;
     }

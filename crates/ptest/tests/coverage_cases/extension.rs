@@ -97,7 +97,7 @@ fn error_without_the_extension_names_the_operation_but_not_the_extension_directo
             assert!(message.contains(part), "{operation}: {part}: {message}");
         }
         assert!(
-            !message.contains("--coverage には") || operation == "ptest run --coverage",
+            !message.contains("--coverage requires") || operation == "ptest run --coverage",
             "{message}"
         );
     }

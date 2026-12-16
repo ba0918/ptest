@@ -146,7 +146,7 @@ fn read_regular(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "通常のファイルではありません",
+            "not a regular file",
         ));
     }
     fs::read(path)

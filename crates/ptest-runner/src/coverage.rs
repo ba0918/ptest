@@ -105,7 +105,7 @@ pub fn prepare(setup: &Setup<'_>) -> Result<Prepared, Problem> {
         Problem::new(
             ProblemKind::Internal,
             format!(
-                "計装済みのコードを {} に書けません({error})。{PTEST_DIR}/ に書き込めるか確認してください。",
+                "Cannot write instrumented code to {} ({error}). Check write permissions on {PTEST_DIR}/.",
                 path_text(&display(setup.root, path))
             ),
             Vec::new(),
@@ -217,7 +217,7 @@ fn records(plan: &CoveragePlan) -> Result<u32, Problem> {
         return Err(Problem::new(
             ProblemKind::Internal,
             format!(
-                "計装の対象のファイルの行数と分岐の記録の数の合計({largest})が、ptest の拡張の扱える数({})を超えました。sources を絞ってください。",
+                "The combined line and branch count ({largest}) exceeds the ptest extension limit ({}). Narrow sources.",
                 MAX_RECORDS - 1
             ),
             Vec::new(),
@@ -226,7 +226,7 @@ fn records(plan: &CoveragePlan) -> Result<u32, Problem> {
     u32::try_from(records).map_err(|_| {
         Problem::new(
             ProblemKind::Internal,
-            "通過記録の置き場の長さを決められません。".to_owned(),
+            "Cannot determine coverage buffer size.".to_owned(),
             Vec::new(),
         )
     })

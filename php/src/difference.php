@@ -929,7 +929,7 @@ final class Difference
             }
             $tail = $s . $tail;
         }
-        return $j < $i ? $head . $tail : $head . '/* ' . ($j - $i + 1) . ' 段を省略 */' . $tail;
+        return $j < $i ? $head . $tail : $head . '/* ' . ($j - $i + 1) . ' levels omitted */' . $tail;
     }
 
     /** 段 `$i` の種類: 'k' 配列の要素、'p' プロパティ、's' 組み込みのクラスの状態。 */

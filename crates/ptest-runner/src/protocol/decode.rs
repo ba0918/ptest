@@ -287,8 +287,8 @@ fn late_sides(bytes: &Value) -> Result<Vec<(u64, u32)>, ProtocolError> {
         .map(|side| {
             let (epoch, key) = side.split_at(8);
             (
-                u64::from_le_bytes(epoch.try_into().expect("8 バイト")),
-                u32::from_le_bytes(key.try_into().expect("4 バイト")),
+                u64::from_le_bytes(epoch.try_into().expect("8 bytes")),
+                u32::from_le_bytes(key.try_into().expect("4 bytes")),
             )
         })
         .collect())

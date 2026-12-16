@@ -24,7 +24,7 @@ final class Draw
         $min ??= PHP_INT_MIN;
         $max ??= PHP_INT_MAX;
         if ($min > $max) {
-            throw new \InvalidArgumentException("int() の最小({$min})が最大({$max})より大きくなっています");
+            throw new \InvalidArgumentException("int() minimum ({$min}) exceeds maximum ({$max})");
         }
         $this->choices->open();
         $value = $this->choices->int($min, $max);
@@ -38,10 +38,10 @@ final class Draw
         $min ??= -PHP_FLOAT_MAX;
         $max ??= PHP_FLOAT_MAX;
         if (!is_finite($min) || !is_finite($max)) {
-            throw new \InvalidArgumentException('float() の最小と最大は、有限の値にしてください(NaN と無限大は使えません)');
+            throw new \InvalidArgumentException('float() bounds must be finite (no NaN or infinity)');
         }
         if ($min > $max) {
-            throw new \InvalidArgumentException("float() の最小({$min})が最大({$max})より大きくなっています");
+            throw new \InvalidArgumentException("float() minimum ({$min}) exceeds maximum ({$max})");
         }
         $this->choices->open();
         $value = $this->choices->float($min, $max, $special);
@@ -97,7 +97,7 @@ final class Draw
         $from = $min === null ? 0 : $min->getTimestamp() + ((int) $min->format('u') > 0 ? 1 : 0);
         $to = $max === null ? 4133980799 : $max->getTimestamp();
         if ($from > $to) {
-            throw new \InvalidArgumentException('dateTime() の範囲に、秒の単位の時刻がありません(最小が最大より後になっています)');
+            throw new \InvalidArgumentException('dateTime() range contains no whole second (minimum is after maximum)');
         }
         $this->choices->open();
         $value = (new \DateTimeImmutable('@' . $this->choices->int($from, $to)))->setTimezone(new \DateTimeZone('UTC'));
@@ -136,7 +136,7 @@ final class Draw
     public function choice(array $candidates, ?string $label = null): mixed
     {
         if ($candidates === []) {
-            throw new \InvalidArgumentException('choice() の候補が空です。候補を1つ以上渡してください');
+            throw new \InvalidArgumentException('choice() requires at least one candidate');
         }
         $this->choices->open();
         $values = array_values($candidates);

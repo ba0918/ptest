@@ -70,7 +70,7 @@ fn symbol(op: BinaryOp) -> &'static str {
         LessOrEqual => "<=",
         Greater => ">",
         GreaterOrEqual => ">=",
-        _ => unreachable!("置き換えの表に無い演算子: {op:?}"),
+        _ => unreachable!("operator missing from replacement table: {op:?}"),
     }
 }
 
@@ -488,11 +488,11 @@ pub fn check_paths(
         .filter_map(|path| {
             let message = match std::fs::canonicalize(root.join(path)) {
                 Err(_) => format!(
-                    "パス {} が存在しません。sources の中のファイルかディレクトリを指定してください。",
+                    "Path {} does not exist. Specify a file or directory under sources.",
                     path_text(path)
                 ),
                 Ok(real) if !sources.iter().any(|source| real.starts_with(source)) => format!(
-                    "パス {} は sources の外にあります。sources の中のファイルかディレクトリを指定してください。",
+                    "Path {} is outside sources. Specify a file or directory under sources.",
                     path_text(path)
                 ),
                 Ok(_) => return None,
@@ -566,7 +566,7 @@ pub fn select(
         return Err(Problem::new(
             ProblemKind::Filter,
             format!(
-                "mutant {id} は今のソースにありません。ptest mutate --format jsonl が出した id を指定してください。"
+                "Mutant {id} does not exist in the current source. Use an id from ptest mutate --format jsonl."
             ),
             Vec::new(),
         ));

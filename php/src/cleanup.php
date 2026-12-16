@@ -31,7 +31,7 @@ final class Cleanup
     {
         Cycles::outsideBegin();
         self::guarded($step, static function (\Throwable $error): void {
-            fwrite(STDERR, 'ptest: テストの引数にならなかった組の値を捨てるときに、例外が投げられました: ' . Trace::describe($error) . "\n");
+            fwrite(STDERR, 'ptest: exception while discarding unused case arguments: ' . Trace::describe($error) . "\n");
         });
         Cycles::outsideEnd();
     }

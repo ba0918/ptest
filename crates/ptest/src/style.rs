@@ -146,7 +146,7 @@ pub fn duration_text(duration: Duration) -> String {
         format!("{secs:.1} s")
     } else {
         let whole = duration.as_secs();
-        format!("{} 分 {} 秒", whole / 60, whole % 60)
+        format!("{}m {}s", whole / 60, whole % 60)
     }
 }
 
@@ -165,9 +165,9 @@ pub fn short_duration(duration: Duration) -> String {
 pub fn remaining_text(duration: Duration) -> String {
     let secs = duration.as_secs_f64().ceil();
     if secs < 60.0 {
-        format!("残り約 {secs:.0}s")
+        format!("ETA {secs:.0}s")
     } else {
-        format!("残り約 {:.0} 分", (secs / 60.0).ceil())
+        format!("ETA {:.0}m", (secs / 60.0).ceil())
     }
 }
 
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn plain_paint_leaves_the_text_as_it_is() {
-        assert_eq!(Paint { color: false }.red_bold("失敗"), "失敗");
+        assert_eq!(Paint { color: false }.red_bold("failed"), "failed");
         assert_eq!(Paint { color: true }.red("x"), "\u{1b}[31mx\u{1b}[0m");
     }
 
@@ -201,10 +201,10 @@ mod tests {
     fn durations_switch_units_at_a_second_and_a_minute() {
         assert_eq!(duration_text(Duration::from_micros(87_300)), "87.3 ms");
         assert_eq!(duration_text(Duration::from_millis(5_100)), "5.1 s");
-        assert_eq!(duration_text(Duration::from_secs(134)), "2 分 14 秒");
+        assert_eq!(duration_text(Duration::from_secs(134)), "2m 14s");
         assert_eq!(short_duration(Duration::from_millis(2_400)), "2.4s");
         assert_eq!(short_duration(Duration::from_secs(65)), "1m05s");
-        assert_eq!(remaining_text(Duration::from_millis(2_100)), "残り約 3s");
-        assert_eq!(remaining_text(Duration::from_secs(61)), "残り約 2 分");
+        assert_eq!(remaining_text(Duration::from_millis(2_100)), "ETA 3s");
+        assert_eq!(remaining_text(Duration::from_secs(61)), "ETA 2m");
     }
 }

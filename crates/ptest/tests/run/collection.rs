@@ -56,7 +56,7 @@ fn destructor_run_by_outside_code_that_fills_the_root_buffer(place: &str, destru
 fn ended_while_skipping(stderr: &str) -> Vec<&str> {
     stderr
         .lines()
-        .filter(|l| l.contains("省いた") && l.contains("報告されません"))
+        .filter(|l| l.contains("deferred") && l.contains("will not be reported"))
         .collect()
 }
 
@@ -107,7 +107,7 @@ fn destructor_left_while_collections_are_skipped_surfaces_at_the_last_test_of_th
                 let output = last["output"].as_str().expect("出力がある");
                 assert!(output.contains("from destructor"), "{output}");
                 assert!(
-                    output.contains("省いて") && output.contains("T\\A\\leaves"),
+                    output.contains("deferred") && output.contains("T\\A\\leaves"),
                     "{output}"
                 );
             }
@@ -172,7 +172,7 @@ fn summary_says_collections_were_skipped_when_the_run_skipped_boundary_collectio
 
     let (lines, code, stderr) = project.jsonl_with_env(&["--workers", "1"], &SKIP_COLLECTIONS);
 
-    assert!(stderr.contains("省きました"), "{stderr}");
+    assert!(stderr.contains("deferred cycle collection"), "{stderr}");
     assert_eq!(summary(&lines)["collections_skipped"], true, "{lines:?}");
     assert_eq!(code, Some(0));
 }
@@ -189,7 +189,7 @@ fn summary_says_collections_were_not_skipped_in_an_ordinary_run() {
 
     let (lines, code, stderr) = project.jsonl_with_stderr(&["--workers", "1"]);
 
-    assert!(!stderr.contains("省きました"), "{stderr}");
+    assert!(!stderr.contains("deferred cycle collection"), "{stderr}");
     assert_eq!(summary(&lines)["collections_skipped"], false, "{lines:?}");
     assert_eq!(code, Some(0));
 }
@@ -213,8 +213,8 @@ fn one_slow_collection_that_collected_nothing_does_not_start_skipping() {
     let leaves = test_line(&lines, "T\\A\\leaves");
     assert_eq!(kinds(leaves), vec!["cleanup"], "{leaves}");
     let message = leaves["failures"][0]["message"].as_str().expect("文字列");
-    assert!(!message.contains("省いて"), "{message}");
-    assert!(!stderr.contains("省き"), "{stderr}");
+    assert!(!message.contains("deferred"), "{message}");
+    assert!(!stderr.contains("deferred cycle collection"), "{stderr}");
     assert_eq!(code, Some(1));
 }
 
@@ -325,7 +325,7 @@ fn crash_while_collections_are_skipped_says_that_destructors_left_earlier_did_no
     let message = crashes["failures"][0]["message"]
         .as_str()
         .expect("message は文字列");
-    assert!(message.contains("省いて"), "{message}");
+    assert!(message.contains("deferred"), "{message}");
     assert_eq!(code, Some(1));
 }
 
@@ -343,7 +343,10 @@ fn run_where_collections_are_skipped_says_so_once_on_stderr() {
     let (lines, code, stderr) =
         project.jsonl_with_env(&["--verbose", "--workers", "2"], &SKIP_COLLECTIONS);
 
-    let notices: Vec<&str> = stderr.lines().filter(|l| l.contains("省き")).collect();
+    let notices: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("deferred cycle collection"))
+        .collect();
     assert_eq!(notices.len(), 1, "{stderr}");
     assert_eq!(consistent_summary(&lines)["passed"], 5);
     assert_eq!(code, Some(0));
@@ -355,7 +358,7 @@ fn run_where_collections_are_cheap_says_nothing_about_skipping() {
 
     let (_, code, stderr) = project.jsonl_with_stderr(&["--verbose", "--workers", "1"]);
 
-    assert!(!stderr.contains("省き"), "{stderr}");
+    assert!(!stderr.contains("deferred cycle collection"), "{stderr}");
     assert_eq!(code, Some(0));
 }
 
@@ -486,7 +489,7 @@ fn test_without_assertions_that_collects_cycles_while_collections_are_skipped_is
     let message = collects["failures"][0]["message"]
         .as_str()
         .expect("message は文字列");
-    assert!(!message.contains("省いて"), "{message}");
+    assert!(!message.contains("deferred"), "{message}");
     assert_eq!(code, Some(1));
 }
 

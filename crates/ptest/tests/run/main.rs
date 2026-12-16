@@ -376,7 +376,7 @@ fn assert_no_absolute_root(project: &Project, lines: &[Value]) {
 /// 省いた回収の後に表に出た失敗の説明に、省いたことと、省いた範囲の最初のテストが書かれていること。
 fn assert_names_skipped_range(message: &Value, first: &str) {
     let message = message.as_str().expect("message は文字列");
-    assert!(message.contains("省いて"), "{message}");
+    assert!(message.contains("deferred"), "{message}");
     assert!(message.contains(first), "{message}");
 }
 

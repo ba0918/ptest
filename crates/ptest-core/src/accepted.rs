@@ -35,44 +35,41 @@ pub fn load(root: &Path) -> Result<Vec<Record>, Problem> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(problem(format!(
-                "確認済みの記録のファイル {FILE} を読めません({error})。読める権限があるか確認してください。"
+                "Cannot read accepted mutant records from {FILE} ({error}). Check read permissions."
             )));
         }
     };
     let malformed = |detail: &str| {
         problem(format!(
-            "確認済みの記録のファイル {FILE} の形が正しくありません({detail})。ptest accept が書いた形に直すか、正しくない記録を消してください。"
+            "Invalid accepted mutant records in {FILE} ({detail}). Restore the format written by ptest accept or remove invalid records."
         ))
     };
-    let text = String::from_utf8(bytes).map_err(|_| malformed("UTF-8 ではありません"))?;
+    let text = String::from_utf8(bytes).map_err(|_| malformed("not valid UTF-8"))?;
     let table = DeTable::parse(&text).map_err(|error| malformed(&error.to_string()))?;
     let mut records = Vec::new();
     for (key, value) in table.get_ref() {
         if key.get_ref().as_ref() != "accepted" {
-            return Err(malformed(&format!("知らないキー {}", key.get_ref())));
+            return Err(malformed(&format!("unknown key {}", key.get_ref())));
         }
         let DeValue::Array(items) = value.get_ref() else {
-            return Err(malformed("accepted は表の並びではありません"));
+            return Err(malformed("accepted must be an array of tables"));
         };
         for item in items {
             let DeValue::Table(entry) = item.get_ref() else {
-                return Err(malformed("accepted の要素が表ではありません"));
+                return Err(malformed("each accepted entry must be a table"));
             };
             let mut id = None;
             let mut reason = None;
             let mut function_hash = None;
             for (key, value) in entry {
                 let DeValue::String(text) = value.get_ref() else {
-                    return Err(malformed(&format!(
-                        "{} が文字列ではありません",
-                        key.get_ref()
-                    )));
+                    return Err(malformed(&format!("{} must be a string", key.get_ref())));
                 };
                 let slot = match key.get_ref().as_ref() {
                     "id" => &mut id,
                     "reason" => &mut reason,
                     "function_hash" => &mut function_hash,
-                    other => return Err(malformed(&format!("知らないキー {other}"))),
+                    other => return Err(malformed(&format!("unknown key {other}"))),
                 };
                 *slot = Some(text.to_string());
             }
@@ -82,7 +79,7 @@ pub fn load(root: &Path) -> Result<Vec<Record>, Problem> {
                     reason,
                     function_hash,
                 }),
-                _ => return Err(malformed("id、reason、function_hash のどれかがありません")),
+                _ => return Err(malformed("missing id, reason or function_hash")),
             }
         }
     }
@@ -112,8 +109,8 @@ pub fn render(records: &[Record]) -> String {
     let mut sorted: Vec<&Record> = records.iter().collect();
     sorted.sort_by(|a, b| a.id.as_bytes().cmp(b.id.as_bytes()));
     let mut text = String::from(
-        "# ptest accept が書く、killed にできないと確認した mutant の記録。\n\
-         # 記録を消すときは、その [[accepted]] から次の [[accepted]] の前までを消す。\n",
+        "# Mutants recorded by ptest accept as impossible to kill.\n\
+         # To remove a record, delete its entire [[accepted]] table.\n",
     );
     for record in sorted {
         text.push_str(&format!(
@@ -132,7 +129,7 @@ pub fn save(root: &Path, records: &[Record]) -> Result<(), Problem> {
     let temporary: PathBuf = root.join(format!(".{FILE}.{}.tmp", std::process::id()));
     let unwritable = |error: std::io::Error| {
         problem(format!(
-            "確認済みの記録のファイル {FILE} を書けません({error})。プロジェクトのルートに書き込めるか確認してください。"
+            "Cannot write accepted mutant records to {FILE} ({error}). Check write permissions on the project root."
         ))
     };
     let written = std::fs::File::create(&temporary)

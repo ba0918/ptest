@@ -77,7 +77,7 @@ fn text_of<'a>(text: &'a str, id: &str) -> &'a str {
 /// text 形式の部分の、差分の行(`- 期待` と `+ 実際` の見出しの行の後から、空行の前まで)。行の頭の字下げを除く。
 fn diff_of(part: &str) -> Vec<String> {
     part.lines()
-        .skip_while(|l| l.trim() != "+ 実際")
+        .skip_while(|l| l.trim() != "+ Actual")
         .skip(1)
         .take_while(|l| !l.trim().is_empty())
         .map(|l| l.strip_prefix("   ").unwrap_or(l).to_owned())
@@ -167,7 +167,7 @@ fn text_shows_the_line_diff_without_the_whole_values() {
     for id in ["nested", "property"] {
         let part = text_of(&text, id);
         assert!(
-            !part.contains("- 期待 ") && !part.contains("+ 実際 "),
+            !part.contains("- Expected ") && !part.contains("+ Actual "),
             "{part}"
         );
     }
@@ -229,7 +229,7 @@ fn the_81st_of_100_items_and_the_deepest_of_12_levels_are_shown_with_their_place
         diff_of(text_of(&text, "long")),
         vec![
             "  [",
-            "    ... ([0] 〜 [76] は同じ)",
+            "    ... ([0] – [76] unchanged)",
             "    77,",
             "    78,",
             "    79,",
@@ -238,7 +238,7 @@ fn the_81st_of_100_items_and_the_deepest_of_12_levels_are_shown_with_their_place
             "    81,",
             "    82,",
             "    83,",
-            "    ... ([84] 〜 [99] は同じ)",
+            "    ... ([84] – [99] unchanged)",
             "  ]",
         ],
         "{text}"
@@ -356,7 +356,10 @@ fn a_differing_item_deep_in_a_long_list_is_shown_with_its_index() {
             1000 + i
         )
     };
-    let mut expected = vec!["  [".to_owned(), "    ... ([0] 〜 [183] は同じ)".to_owned()];
+    let mut expected = vec![
+        "  [".to_owned(),
+        "    ... ([0] – [183] unchanged)".to_owned(),
+    ];
     expected.extend((184..187).map(context));
     expected.extend(
         [
@@ -365,7 +368,7 @@ fn a_differing_item_deep_in_a_long_list_is_shown_with_its_index() {
             "-     'name' => 'O\\'Brien',",
             "+     'name' => 'O\\'brien',",
             "      'tags' => [",
-            "        ... ([0] 〜 [3] は同じ)",
+            "        ... ([0] – [3] unchanged)",
             "        4,",
             "        5,",
             "        6,",
@@ -379,7 +382,7 @@ fn a_differing_item_deep_in_a_long_list_is_shown_with_its_index() {
         .map(str::to_owned),
     );
     expected.extend((188..191).map(context));
-    expected.extend(["    ... ([191] 〜 [299] は同じ)", "  ]"].map(str::to_owned));
+    expected.extend(["    ... ([191] – [299] unchanged)", "  ]"].map(str::to_owned));
     assert_eq!(
         diff_of(text_of(&text, "records_changed")),
         expected,
@@ -400,7 +403,7 @@ fn an_item_on_one_side_of_a_list_is_shown_with_its_index_on_that_side() {
         diff_of(text_of(&text, "added")),
         vec![
             "  [",
-            "    ... ([0] 〜 [1] は同じ)",
+            "    ... ([0] – [1] unchanged)",
             "    'c',",
             "    'd',",
             "    'e',",
@@ -452,7 +455,7 @@ fn an_item_missing_from_a_list_is_one_difference_without_the_actual_side() {
         diff_of(text_of(&text, "records_missing")),
         vec![
             "  [",
-            "    ... ([0] 〜 [496] は同じ)",
+            "    ... ([0] – [496] unchanged)",
             "    ['id' => 497, 'name' => 'n497'],",
             "    ['id' => 498, 'name' => 'n498'],",
             "    ['id' => 499, 'name' => 'n499'],",
@@ -460,7 +463,7 @@ fn an_item_missing_from_a_list_is_one_difference_without_the_actual_side() {
             "    ['id' => 501, 'name' => 'n501'],",
             "    ['id' => 502, 'name' => 'n502'],",
             "    ['id' => 503, 'name' => 'n503'],",
-            "    ... ([504] 〜 [999] は同じ。実際の側では [503] 〜 [998])",
+            "    ... ([504] – [999] unchanged; actual: [503] – [998])",
             "  ]",
         ],
         "{text}"
@@ -498,12 +501,11 @@ fn items_of_a_long_list_of_wide_records_left_when_the_budget_runs_out_are_not_sh
 
     let part = diff_of(text_of(&text, "wide_out_of_budget"));
     assert!(
-        part.iter()
-            .any(|l| l.contains("は比べていません。実際の側では [")),
+        part.iter().any(|l| l.contains("not compared; actual: [")),
         "{part:?}"
     );
     assert!(
-        part.contains(&"    ... (['z'] は比べていません)".to_owned()),
+        part.contains(&"    ... (['z'] not compared)".to_owned()),
         "{part:?}"
     );
 }
@@ -567,8 +569,8 @@ fn multi_line_strings_are_compared_by_line() {
         vec![
             "  one",
             "  two",
-            "- /* 3 行目 */ three",
-            "+ /* 3 行目 */ THREE",
+            "- /* line 3 */ three",
+            "+ /* line 3 */ THREE",
             "  four",
             "  five"
         ],
@@ -581,8 +583,8 @@ fn multi_line_strings_are_compared_by_line() {
             "    'body' => <<<",
             "      one",
             "      two",
-            "-     /* 3 行目 */ three",
-            "+     /* 3 行目 */ THREE",
+            "-     /* line 3 */ three",
+            "+     /* line 3 */ THREE",
             "    >>>",
             "  ]",
         ],
@@ -610,46 +612,46 @@ fn differing_lines_of_a_long_multi_line_string_are_shown_with_their_line_numbers
     assert_eq!(
         diff_of(text_of(&text, "changed")),
         vec![
-            "  ... (1 〜 261 行目は同じ)",
+            "  ... (lines 1 – 261 unchanged)",
             "  1834 ok",
             "  1841 ok",
             "  1848 ok",
-            "- /* 265 行目 */ 1855 ok",
-            "+ /* 265 行目 */ 1855 NG",
+            "- /* line 265 */ 1855 ok",
+            "+ /* line 265 */ 1855 NG",
             "  1862 ok",
             "  1869 ok",
             "  1876 ok",
-            "  ... (269 〜 300 行目は同じ)",
+            "  ... (lines 269 – 300 unchanged)",
         ],
         "{text}"
     );
     assert_eq!(
         diff_of(text_of(&text, "removed")),
         vec![
-            "  ... (1 〜 146 行目は同じ)",
+            "  ... (lines 1 – 146 unchanged)",
             "  1029 ok",
             "  1036 ok",
             "  1043 ok",
-            "- /* 150 行目 */ 1050 ok",
+            "- /* line 150 */ 1050 ok",
             "  1057 ok",
             "  1064 ok",
             "  1071 ok",
-            "  ... (154 〜 300 行目は同じ。実際の側では 153 〜 299 行目)",
+            "  ... (lines 154 – 300 unchanged; actual: lines 153 – 299)",
         ],
         "{text}"
     );
     assert_eq!(
         diff_of(text_of(&text, "added")),
         vec![
-            "  ... (1 〜 146 行目は同じ)",
+            "  ... (lines 1 – 146 unchanged)",
             "  1029 ok",
             "  1036 ok",
             "  1043 ok",
-            "+ /* 150 行目 */ 1050 ok",
+            "+ /* line 150 */ 1050 ok",
             "  1057 ok",
             "  1064 ok",
             "  1071 ok",
-            "  ... (153 〜 299 行目は同じ。実際の側では 154 〜 300 行目)",
+            "  ... (lines 153 – 299 unchanged; actual: lines 154 – 300)",
         ],
         "{text}"
     );
@@ -693,7 +695,7 @@ fn control_characters_in_lines_are_escaped_in_the_text_output() {
         );
     }
     assert!(
-        changed_lines(text_of(&text, "crlf")).contains(&"- /* 1 行目 */ a\\r".to_owned()),
+        changed_lines(text_of(&text, "crlf")).contains(&"- /* line 1 */ a\\r".to_owned()),
         "{text}"
     );
 }
@@ -759,12 +761,12 @@ fn the_search_stops_after_50_differences_and_says_so() {
     assert_eq!(many["differences_stopped"], true, "{many}");
     let part = diff_of(text_of(&text, "many"));
     assert!(
-        part.contains(&"    ... (['k50'] 〜 ['k59'] は比べていません)".to_owned()),
+        part.contains(&"    ... (['k50'] – ['k59'] not compared)".to_owned()),
         "{part:?}"
     );
     assert_eq!(
         part.last().map(String::as_str),
-        Some("50 件以上の違い。ここから後は比べていません"),
+        Some("At least 50 differences. Comparison stopped here."),
         "{part:?}"
     );
 
@@ -772,7 +774,7 @@ fn the_search_stops_after_50_differences_and_says_so() {
     assert_eq!(exactly["differences"].as_array().map(Vec::len), Some(50));
     assert!(exactly.get("differences_stopped").is_none(), "{exactly}");
     assert!(
-        !text_of(&text, "exactly_50").contains("比べていません"),
+        !text_of(&text, "exactly_50").contains("not compared"),
         "{text}"
     );
 
@@ -825,13 +827,11 @@ fn a_list_whose_equal_tail_cannot_be_removed_within_the_budget_is_one_difference
     assert_eq!(failure["differences_stopped"], true, "{failure}");
     let part = diff_of(text_of(&text, "deep_tail"));
     assert!(
-        part.contains(
-            &"    ... (このリストの [0] 〜 [1] は比べていません。実際の側では [0])".to_owned()
-        ),
+        part.contains(&"    ... (list: [0] – [1] not compared; actual: [0])".to_owned()),
         "{part:?}"
     );
     assert!(
-        part.contains(&"    ... (['z'] は比べていません)".to_owned()),
+        part.contains(&"    ... (['z'] not compared)".to_owned()),
         "{part:?}"
     );
 }
@@ -903,7 +903,7 @@ fn differing_values_after_the_writing_limit_are_written_short_in_the_same_form_i
         "最初の違いは今の規則で書く: {}",
         head(&differences[0].to_string())
     );
-    let short = |d: &Value| d["expected"] == "[/* 2 件 */]";
+    let short = |d: &Value| d["expected"] == "[/* 2 items */]";
     assert!(
         short(&differences[49]),
         "{}",
@@ -911,7 +911,7 @@ fn differing_values_after_the_writing_limit_are_written_short_in_the_same_form_i
     );
     assert_eq!(
         differences[49]["actual"],
-        "\\stdClass::__set_state([/* 省略 */])",
+        "\\stdClass::__set_state([/* omitted */])",
         "{}",
         head(&differences[49].to_string())
     );
@@ -923,7 +923,7 @@ fn differing_values_after_the_writing_limit_are_written_short_in_the_same_form_i
     for (i, difference) in differences.iter().enumerate() {
         assert_eq!(
             short(difference),
-            expected[i] == "[/* 2 件 */]",
+            expected[i] == "[/* 2 items */]",
             "[{i}]: {} / {}",
             head(&difference.to_string()),
             head(&expected[i])

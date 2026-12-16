@@ -206,11 +206,11 @@ impl Config {
             bootstrap: None,
             extension: None,
             workers: cpu_count,
-            timeout_secs: NonZeroU64::new(60).expect("60 は 0 でない"),
+            timeout_secs: NonZeroU64::new(60).expect("60 is nonzero"),
             fail_on_warning: true,
             mutate_conditions: true,
             spin: Spin::Auto,
-            pbt_runs: NonZeroU64::new(100).expect("100 は 0 でない"),
+            pbt_runs: NonZeroU64::new(100).expect("100 is nonzero"),
             affected_watch: Vec::new(),
             containers: Vec::new(),
         }
@@ -252,7 +252,7 @@ pub fn load_for(
         }
         Err(error) => {
             let message = format!(
-                "{CONFIG_FILE} を読めません({error})。読み取りの権限と、リンクならその先を確認してください。"
+                "Cannot read {CONFIG_FILE} ({error}). Check read permissions and any symlink target."
             );
             return Err(vec![Problem::new(ProblemKind::Config, message, Vec::new())]);
         }
@@ -261,7 +261,7 @@ pub fn load_for(
         root,
         &config.tests,
         Key::Tests,
-        "テスト",
+        "test",
         &written,
     ));
     if purpose != Purpose::Plain {
@@ -269,7 +269,7 @@ pub fn load_for(
             root,
             &config.sources,
             Key::Sources,
-            "計装の対象",
+            "source",
             &written,
         ));
     }
@@ -300,13 +300,13 @@ fn missing_dirs(
     label: &str,
     written: &Written,
 ) -> Vec<Problem> {
-    dirs
-        .iter()
+    dirs.iter()
         .filter(|dir| !root.join(dir).is_dir())
         .map(|dir| {
             let message = format!(
-                "{label}のディレクトリ {} がありません。ディレクトリを作るか、{CONFIG_FILE} の {} を直してください。",
-                dir.display(), key.name()
+                "Missing {label} directory {}. Create it or correct {} in {CONFIG_FILE}.",
+                dir.display(),
+                key.name()
             );
             Problem::new(ProblemKind::Config, message, written.location(key))
         })
@@ -320,7 +320,7 @@ fn check_extension(root: &Path, config: &Config, written: &Written) -> Option<Pr
         return None;
     }
     let message = format!(
-        "ptest の拡張のファイル {} がありません。拡張のファイルを置くか、{CONFIG_FILE} の extension を直すか、extension の指定を外してください。",
+        "Missing ptest extension file {}. Install it or correct or remove extension in {CONFIG_FILE}.",
         extension.display()
     );
     Some(Problem::new(
@@ -336,7 +336,7 @@ fn check_bootstrap(root: &Path, bootstrap: &Path, written: &Written) -> Option<P
         return None;
     }
     let message = format!(
-        "準備ファイル {} がありません。ファイルを作るか、{CONFIG_FILE} の bootstrap を直してください。",
+        "Missing bootstrap file {}. Create it or correct bootstrap in {CONFIG_FILE}.",
         bootstrap.display()
     );
     Some(Problem::new(
@@ -368,7 +368,7 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
         Ok(table) => table,
         Err(error) => {
             let message = format!(
-                "{CONFIG_FILE} は TOML として正しくありません({})。TOML の書き方を直してください。",
+                "Invalid TOML in {CONFIG_FILE} ({}). Fix the TOML syntax.",
                 error.message().trim_end()
             );
             let locations = error
@@ -387,8 +387,8 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
         let Some(known) = Key::from_name(name) else {
             let names: Vec<&str> = Key::ALL.iter().map(|key| key.name()).collect();
             let message = format!(
-                "{CONFIG_FILE} に知らない項目 {name} があります。項目名を直すか、削除してください。使える項目は {} です。",
-                names.join("、")
+                "{CONFIG_FILE}: unknown key {name}. Correct or remove it. Valid keys: {}.",
+                names.join(", ")
             );
             problems.push(Problem::new(
                 ProblemKind::Config,
@@ -408,7 +408,7 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
             continue;
         }
         if let Err(expected) = apply_value(&mut config, known, value.get_ref()) {
-            let message = format!("{CONFIG_FILE} の {name} は、{expected}で書いてください。");
+            let message = format!("{CONFIG_FILE}: {name} must be {expected}.");
             problems.push(Problem::new(
                 ProblemKind::Config,
                 message,
@@ -422,37 +422,37 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
 /// 項目1つの値を `config` に入れる。型や範囲が違えば、期待する値の説明を返す。
 fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(), &'static str> {
     match key {
-        Key::Tests => config.tests = string_array(value).ok_or("文字列の配列")?,
-        Key::Sources => config.sources = string_array(value).ok_or("文字列の配列")?,
-        Key::Php => config.php = string(value).ok_or("文字列")?.to_owned(),
+        Key::Tests => config.tests = string_array(value).ok_or("an array of strings")?,
+        Key::Sources => config.sources = string_array(value).ok_or("an array of strings")?,
+        Key::Php => config.php = string(value).ok_or("a string")?.to_owned(),
         Key::Bootstrap => {
-            config.bootstrap = Some(PathBuf::from(string(value).ok_or("文字列")?));
+            config.bootstrap = Some(PathBuf::from(string(value).ok_or("a string")?));
         }
         Key::Extension => {
-            config.extension = Some(PathBuf::from(string(value).ok_or("文字列")?));
+            config.extension = Some(PathBuf::from(string(value).ok_or("a string")?));
         }
         Key::Workers => {
             config.workers = positive_integer(value)
                 .and_then(|n| NonZeroUsize::try_from(n).ok())
-                .ok_or("1 以上の整数")?;
+                .ok_or("a positive integer")?;
         }
         Key::Timeout => {
-            config.timeout_secs = positive_integer(value).ok_or("1 以上の整数(秒)")?;
+            config.timeout_secs = positive_integer(value).ok_or("a positive integer (seconds)")?;
         }
         Key::PbtRuns => {
-            config.pbt_runs = positive_integer(value).ok_or("1 以上の整数")?;
+            config.pbt_runs = positive_integer(value).ok_or("a positive integer")?;
         }
         Key::FailOnWarning => match value {
             DeValue::Boolean(b) => config.fail_on_warning = *b,
-            _ => return Err("真偽値(true か false)"),
+            _ => return Err("a boolean (true or false)"),
         },
         Key::MutateConditions => match value {
             DeValue::Boolean(b) => config.mutate_conditions = *b,
-            _ => return Err("真偽値(true か false)"),
+            _ => return Err("a boolean (true or false)"),
         },
         Key::AffectedWatch => {
             config.affected_watch = string_array(value)
-                .ok_or("文字列の配列")?
+                .ok_or("an array of strings")?
                 .into_iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
@@ -462,7 +462,7 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         Key::Spin => {
             config.spin = string(value)
                 .and_then(Spin::from_name)
-                .ok_or("\"auto\"、\"on\"、\"off\" のどれか")?;
+                .ok_or("one of \"auto\", \"on\" or \"off\"")?;
         }
     }
     Ok(())
@@ -482,16 +482,15 @@ fn read_containers(
     };
     let DeValue::Array(items) = value.get_ref() else {
         let message =
-            format!("{CONFIG_FILE} の containers は、[[containers]] の表の配列で書いてください。");
+            format!("{CONFIG_FILE}: containers must be an array of [[containers]] tables.");
         return Err(vec![problem(value.span().start, message)]);
     };
     let mut containers: Vec<Container> = Vec::new();
     let mut problems = Vec::new();
     for item in items {
         let DeValue::Table(table) = item.get_ref() else {
-            let message = format!(
-                "{CONFIG_FILE} の containers は、[[containers]] の表の配列で書いてください。"
-            );
+            let message =
+                format!("{CONFIG_FILE}: containers must be an array of [[containers]] tables.");
             problems.push(problem(item.span().start, message));
             continue;
         };
@@ -507,7 +506,7 @@ fn read_containers(
                 ("name", DeValue::String(text)) => name = Some((text.to_string(), offset)),
                 ("share", DeValue::String(text)) if text.is_empty() => problems.push(problem(
                     offset,
-                    format!("{CONFIG_FILE} の [[containers]] の share が空です。そのプロセスから見える .ptest/share のパスを書いてください。"),
+                    format!("{CONFIG_FILE}: empty share in [[containers]]. Specify the path to .ptest/share as seen by the process."),
                 )),
                 ("share", DeValue::String(text)) => share = Some(PathBuf::from(text.as_ref())),
                 ("paths", DeValue::Table(mapping)) => {
@@ -526,7 +525,7 @@ fn read_containers(
                                 if !inside.is_absolute() {
                                     problems.push(problem(
                                         offset,
-                                        format!("{CONFIG_FILE} の [[containers]] の paths の {} の先 {} が、絶対パスではありません。そのプロセスの中のパスを、絶対パスで書いてください。", host.display(), inside.display()),
+                                        format!("{CONFIG_FILE}: [[containers]] paths maps {} to a relative path {}. Use an absolute path inside the process.", host.display(), inside.display()),
                                     ));
                                 }
                             }
@@ -534,21 +533,21 @@ fn read_containers(
                         }
                         None => problems.push(problem(
                             offset,
-                            format!("{CONFIG_FILE} の [[containers]] の paths は、ホストのパスからそのプロセスの中のパス(文字列)への表で書いてください。"),
+                            format!("{CONFIG_FILE}: [[containers]] paths must be a table mapping host paths to paths inside the process (strings)."),
                         )),
                     }
                 }
                 (field @ ("name" | "share"), _) => problems.push(problem(
                     offset,
-                    format!("{CONFIG_FILE} の [[containers]] の {field} は、文字列で書いてください。"),
+                    format!("{CONFIG_FILE}: [[containers]] {field} must be a string."),
                 )),
                 ("paths", _) => problems.push(problem(
                     offset,
-                    format!("{CONFIG_FILE} の [[containers]] の paths は、ホストのパスからそのプロセスの中のパス(文字列)への表で書いてください。"),
+                    format!("{CONFIG_FILE}: [[containers]] paths must be a table mapping host paths to paths inside the process (strings)."),
                 )),
                 (other, _) => problems.push(problem(
                     offset,
-                    format!("{CONFIG_FILE} の [[containers]] に知らない項目 {other} があります。項目名を直すか、削除してください。使える項目は name、share、paths です。"),
+                    format!("{CONFIG_FILE}: unknown key {other} in [[containers]]. Correct or remove it. Valid keys: name, share, paths."),
                 )),
             }
         }
@@ -557,7 +556,7 @@ fn read_containers(
             if !written.iter().any(|field| field == "name") {
                 problems.push(problem(
                     start,
-                    format!("{CONFIG_FILE} の [[containers]] に name がありません。name を書いてください。"),
+                    format!("{CONFIG_FILE}: missing name in [[containers]]. Specify a name."),
                 ));
             }
             continue;
@@ -566,7 +565,7 @@ fn read_containers(
             if !written.iter().any(|field| field == "share") {
                 problems.push(problem(
                     start,
-                    format!("{CONFIG_FILE} の [[containers]] の {name} に share がありません。そのプロセスから見える .ptest/share のパスを書いてください。"),
+                    format!("{CONFIG_FILE}: missing share for [[containers]] {name}. Specify the path to .ptest/share as seen by the process."),
                 ));
             }
             continue;
@@ -574,21 +573,21 @@ fn read_containers(
         if name == LOCAL_SHARE {
             problems.push(problem(
                 name_offset,
-                format!("{CONFIG_FILE} の [[containers]] の name に {LOCAL_SHARE} は使えません(同じマシンの子プロセスのための名前です)。別の名前にしてください。"),
+                format!("{CONFIG_FILE}: [[containers]] name {LOCAL_SHARE} is reserved for local child processes. Choose another name."),
             ));
             continue;
         }
         if !usable_directory_name(&name) {
             problems.push(problem(
                 name_offset,
-                format!("{CONFIG_FILE} の [[containers]] の name {name:?} は、ディレクトリの名前に使えません。/ と NUL を含まない、. と .. でない名前にしてください。"),
+                format!("{CONFIG_FILE}: invalid [[containers]] directory name {name:?}. Names must not contain / or NUL or equal '.' or '..'."),
             ));
             continue;
         }
         if containers.iter().any(|known| known.name == name) {
             problems.push(problem(
                 name_offset,
-                format!("{CONFIG_FILE} の [[containers]] の name {name} が重なっています。名前を1つずつ別にしてください。"),
+                format!("{CONFIG_FILE}: duplicate [[containers]] name {name}. Use unique names."),
             ));
             continue;
         }

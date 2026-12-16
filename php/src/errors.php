@@ -166,7 +166,7 @@ final class Errors
             set_error_handler(self::$base, self::HANDLED);
             return self::$found && $removed
                 ? null
-                : 'テストの後に、ptest のエラーハンドラを外しきれませんでした(ハンドラを ' . self::REMOVE_LIMIT . ' 個以上残していないかを確認してください)';
+                : 'Could not remove all ptest error handlers after the test (check whether ' . self::REMOVE_LIMIT . ' or more handlers were left installed)';
         }
         $atLower = self::removeDownTo($lower, $failed);
         if ($atLower) {
@@ -174,13 +174,13 @@ final class Errors
         }
         unset($lower);
         if (!self::$found || !$atLower) {
-            return '準備ファイルが設定したエラーハンドラを、テストの開始前の状態に戻せませんでした(テストが、ptest のエラーハンドラを全て外したため)';
+            return 'Could not restore the bootstrap error handler because the test removed all ptest error handlers';
         }
         if (!self::$seenUpper) {
-            return '準備ファイルが設定したエラーハンドラを、テストの開始前の状態に戻せませんでした(テストが、ptest のエラーハンドラを外したため)';
+            return 'Could not restore the bootstrap error handler because the test removed the ptest error handler';
         }
         if (get_error_handler() !== $remembered) {
-            return '準備ファイルが設定したエラーハンドラを、テストの開始前の状態に戻せませんでした(テストの開始前のハンドラが、別のハンドラに替わっていたため)';
+            return 'Could not restore the bootstrap error handler because the original handler was replaced';
         }
         return null;
     }

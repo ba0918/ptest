@@ -77,9 +77,9 @@ final class Export
         try {
             $this->export($value, 0);
         } catch (\Throwable $error) {
-            return get_debug_type($value) . ' /* 文字列にできません: ' . self::name($error::class) . ' */';
+            return get_debug_type($value) . ' /* cannot convert to string: ' . self::name($error::class) . ' */';
         }
-        return $this->full ? $this->text . ' /* 長さの上限に達したので、以降を省略 */' : $this->text;
+        return $this->full ? $this->text . ' /* length limit reached; remainder omitted */' : $this->text;
     }
 
     /**
@@ -365,8 +365,8 @@ final class Export
     private static function notes(int $before, int $after): array
     {
         return [
-            $before > 0 ? '/* 先頭の ' . $before . ' バイトを省略 */ ' : '',
-            $after > 0 ? ' /* 後ろの ' . $after . ' バイトを省略 */' : '',
+            $before > 0 ? '/* first ' . $before . ' bytes omitted */ ' : '',
+            $after > 0 ? ' /* last ' . $after . ' bytes omitted */' : '',
         ];
     }
 
@@ -445,7 +445,7 @@ final class Export
             return;
         }
         if ($depth >= self::MAX_DEPTH || $this->spent()) {
-            $this->emit('[/* ' . $total . ' 件 */]');
+            $this->emit('[/* ' . $total . ' items */]');
             return;
         }
         if ($this->work !== null) {
@@ -463,7 +463,7 @@ final class Export
                 $this->emit(', ');
             }
             if ($written === self::MAX_ITEMS) {
-                $this->emit('/* 他 ' . ($total - self::MAX_ITEMS) . ' 件 */');
+                $this->emit('/* ' . ($total - self::MAX_ITEMS) . ' more */');
                 $noted = true;
                 break;
             }
@@ -475,7 +475,7 @@ final class Export
             $written++;
         }
         if ($total > $written && !$noted) {
-            $this->emit(', /* 他 ' . ($total - $written) . ' 件 */');
+            $this->emit(', /* ' . ($total - $written) . ' more */');
         }
         $this->emit(']');
     }
@@ -488,7 +488,7 @@ final class Export
     {
         $text = self::dateText($value);
         if ($text instanceof \Throwable) {
-            return $class . ' /* 日時を読めません: ' . $text::class . ' */';
+            return $class . ' /* cannot read date and time: ' . $text::class . ' */';
         }
         [$date, $time, $zone] = explode(' ', $text, 3);
         return 'new ' . $class . "('{$date} {$time}', new \\DateTimeZone('{$zone}'))";
@@ -550,7 +550,7 @@ final class Export
                 return [[], 0, '', self::date($value, $class)];
             }
             $text = self::dateText($value);
-            $properties = ['format()' => $text instanceof \Throwable ? '日時を読めません: ' . $text::class : $text] + $properties;
+            $properties = ['format()' => $text instanceof \Throwable ? 'cannot read date and time: ' . $text::class : $text] + $properties;
             $count++;
         } else {
             $state = ObjectState::builtin($value);
@@ -558,7 +558,7 @@ final class Export
                 $properties = ['__serialize()' => $state] + $properties;
                 $count++;
             } elseif ($state === false) {
-                $note = " /* 中身を読めないクラス。インスタンス #{$id} */";
+                $note = " /* opaque class; instance #{$id} */";
             }
         }
         return [$properties, $count, $note, null];
@@ -576,23 +576,23 @@ final class Export
             $function = new \ReflectionFunction($value);
             $where = $function->getFileName() === false
                 ? ''
-                : $function->getFileName() . ':' . $function->getStartLine() . '、';
-            $this->emit('function () { /* ' . $where . 'インスタンス #' . spl_object_id($value) . ' */ }');
+                : $function->getFileName() . ':' . $function->getStartLine() . ', ';
+            $this->emit('function () { /* ' . $where . 'instance #' . spl_object_id($value) . ' */ }');
             return;
         }
         $id = spl_object_id($value);
         if (isset($this->path[$id])) {
-            $this->emit($class . ' /* 循環 */');
+            $this->emit($class . ' /* cycle */');
             return;
         }
         if ($depth >= self::MAX_DEPTH || $this->spent()) {
-            $this->emit($class . '::__set_state([/* 省略 */])');
+            $this->emit($class . '::__set_state([/* omitted */])');
             return;
         }
         try {
             ObjectState::initialize($value);
         } catch (\Throwable $error) {
-            $this->emit($class . ' /* lazy object を初期化できません: ' . self::name($error::class) . ' */');
+            $this->emit($class . ' /* cannot initialize lazy object: ' . self::name($error::class) . ' */');
             return;
         }
         if (self::$contents !== null && isset(self::$contents[$id])) {

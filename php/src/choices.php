@@ -100,7 +100,7 @@ final class Choices
     public function open(): void
     {
         if ($this->closed) {
-            throw new \LogicException('Draw は、それを受け取った試行の中でだけ使えます。試行が終わった後に保存した Draw から値を取ることはできません');
+            throw new \LogicException('Draw is only valid during the trial that received it. A saved Draw cannot be used after the trial ends');
         }
     }
 
@@ -300,10 +300,10 @@ final class Choices
     public static function lengths(string $function, int $min, int $max): void
     {
         if ($min < 0 || $max < 0) {
-            throw new \InvalidArgumentException("{$function}() の長さは 0 以上にしてください(最小 {$min}、最大 {$max})");
+            throw new \InvalidArgumentException("{$function}() requires nonnegative lengths (min {$min}, max {$max})");
         }
         if ($min > $max) {
-            throw new \InvalidArgumentException("{$function}() の長さの最小({$min})が最大({$max})より大きくなっています");
+            throw new \InvalidArgumentException("{$function}() minimum length ({$min}) exceeds maximum ({$max})");
         }
     }
 
@@ -383,6 +383,6 @@ final class Discarded extends \Error
 {
     public function __construct()
     {
-        parent::__construct('assume() の条件に合わない試行を捨てました');
+        parent::__construct('Trial discarded because assume() was false');
     }
 }

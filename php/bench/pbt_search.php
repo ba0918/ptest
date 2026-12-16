@@ -28,7 +28,7 @@ function measure(string $name, Closure $generate, Closure $fails, int|string $mi
             $found++;
             $trials += $i + 1;
             if ($generate(Choices::replay($input->used)->draw()) !== $value) {
-                throw new RuntimeException("再現できません: {$name} seed={$seed} index={$i}");
+                throw new RuntimeException("Cannot reproduce: {$name} seed={$seed} index={$i}");
             }
             $try = static function (array $prefix, array $best) use ($generate, $fails, &$value, &$attempts): ?array {
                 $attempts++;

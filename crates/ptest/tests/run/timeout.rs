@@ -121,7 +121,7 @@ fn test_over_the_time_limit_while_collections_are_skipped_explains_that_in_its_t
     let loops = test_line(&lines, "T\\A\\loops");
     assert_eq!(kinds(loops), vec!["timeout"]);
     let message = loops["failures"][0]["message"].as_str().expect("文字列");
-    assert!(message.contains("省いて"), "{message}");
+    assert!(message.contains("deferred"), "{message}");
     assert_eq!(code, Some(1));
 }
 
@@ -141,7 +141,7 @@ fn collection_carried_over_past_the_last_test_that_does_not_end_adds_a_timeout_t
     let last = test_line(&lines, "T\\A\\last");
     assert_eq!(kinds(last), vec!["timeout"], "{last}");
     let message = last["failures"][0]["message"].as_str().expect("文字列");
-    assert!(message.contains("持ち越した"), "{message}");
+    assert!(message.contains("deferred"), "{message}");
     assert_eq!(consistent_summary(&lines)["failed"], 1);
     assert_eq!(code, Some(1));
 }
@@ -166,7 +166,7 @@ fn test_file_whose_load_does_not_end_is_a_load_failure_of_each_test_and_the_next
         let line = test_line(&lines, id);
         assert_eq!(kinds(line), vec!["load"], "{line}");
         let message = line["failures"][0]["message"].as_str().expect("文字列");
-        assert!(message.contains("上限時間"), "{message}");
+        assert!(message.contains("time limit"), "{message}");
     }
     assert_eq!(test_line(&lines, "T\\B\\passes")["status"], "passed");
     assert_eq!(code, Some(1));
@@ -190,7 +190,7 @@ fn bootstrap_that_does_not_end_stops_the_run_with_a_bootstrap_error() {
         serde_json::json!([{"file": "tests/bootstrap.php", "line": 1}])
     );
     let message = lines[0]["message"].as_str().expect("文字列");
-    assert!(message.contains("上限時間"), "{message}");
+    assert!(message.contains("time limit"), "{message}");
     assert_eq!(code, Some(2));
 }
 
@@ -208,7 +208,7 @@ fn cases_from_function_that_does_not_end_is_a_data_failure_of_the_test_without_a
     let from = test_line(&lines, "T\\A\\from");
     assert_eq!(kinds(from), vec!["data"], "{from}");
     let message = from["failures"][0]["message"].as_str().expect("文字列");
-    assert!(message.contains("上限時間"), "{message}");
+    assert!(message.contains("time limit"), "{message}");
     assert_eq!(test_line(&lines, "T\\A\\next")["status"], "passed");
     assert_eq!(consistent_summary(&lines)["total"], 2);
     assert_eq!(code, Some(1));
@@ -259,7 +259,7 @@ fn remaining_cases_are_data_failures_when_calling_the_function_again_does_not_en
         let line = test_line(&lines, id);
         assert_eq!(kinds(line), vec!["data"], "{line}");
         let message = line["failures"][0]["message"].as_str().expect("文字列");
-        assert!(message.contains("上限時間"), "{message}");
+        assert!(message.contains("time limit"), "{message}");
     }
     assert_eq!(consistent_summary(&lines)["total"], 3);
     assert_eq!(code, Some(1));
@@ -301,7 +301,7 @@ fn cases_from_function_over_the_time_limit_while_collections_are_skipped_explain
     assert_eq!(kinds(from), vec!["data"], "{from}");
     let message = from["failures"][0]["message"].as_str().expect("文字列");
     assert!(
-        message.contains("上限時間") && message.contains("省いて"),
+        message.contains("time limit") && message.contains("deferred"),
         "{message}"
     );
     assert_eq!(code, Some(1));

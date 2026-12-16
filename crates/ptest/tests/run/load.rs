@@ -31,7 +31,7 @@ fn bootstrap_that_fails_stops_the_run_with_one_bootstrap_error_at_where_it_faile
             3,
             "abstract method",
         ),
-        ("exit", "exit(3);", 1, "終了コード 3"),
+        ("exit", "exit(3);", 1, "exit code 3"),
     ] {
         let project = project_with_bootstrap(bootstrap);
 
@@ -86,7 +86,7 @@ fn text_error_of_a_bootstrap_that_throws_does_not_repeat_the_output_already_on_s
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(stderr.matches("bootstrap says").count(), 1, "{stderr}");
-    assert!(stderr.contains("エラー[bootstrap]"), "{stderr}");
+    assert!(stderr.contains("error[bootstrap]"), "{stderr}");
     assert!(stderr.contains("準備ファイルの例外"), "{stderr}");
 }
 
@@ -119,7 +119,7 @@ fn every_test_of_a_file_that_fails_to_load_is_a_load_failure_and_the_next_file_r
             "throw new \\RuntimeException('読み込みの例外');",
             "読み込みの例外",
         ),
-        ("exit", "exit(3);", "終了コード 3"),
+        ("exit", "exit(3);", "exit code 3"),
         (
             "fatal",
             "interface I { function m(); }\nclass C implements I {}",
@@ -279,7 +279,7 @@ fn file_that_fails_to_load_while_collections_are_skipped_explains_that_on_its_fi
     let one = test_line(&lines, "T\\B\\one");
     assert_eq!(kinds(one), vec!["load"]);
     let message = one["failures"][0]["message"].as_str().expect("文字列");
-    assert!(message.contains("省いて"), "{message}");
+    assert!(message.contains("deferred"), "{message}");
     assert_eq!(kinds(test_line(&lines, "T\\B\\two")), vec!["load"]);
     assert_eq!(consistent_summary(&lines)["total"], 5);
     assert_eq!(code, Some(1));

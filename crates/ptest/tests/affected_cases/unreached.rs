@@ -54,7 +54,7 @@ fn changing_a_function_run_only_in_another_process_selects_nothing_but_names_it(
     let (code, text) = project.run_text(&["--affected"]);
     assert_eq!(code, Some(0), "{text}");
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    assert!(lines[0].contains("影響のあるテスト"), "{text}");
+    assert!(lines[0].contains("Affected tests"), "{text}");
     assert!(lines[1].contains("Shop\\Invoice::tax"), "{text}");
     assert!(lines[1].contains('1'), "{text}");
 }

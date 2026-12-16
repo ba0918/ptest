@@ -23,7 +23,7 @@ pub(super) fn accept(args: &AcceptArgs) -> CommandResult {
     let Some(reason) = args.reason.as_deref().filter(|r| !r.is_empty()) else {
         return Err(vec![Problem::new(
             ProblemKind::Usage,
-            "--reason に、killed にできないと判断した理由を書いてください。",
+            "Use --reason to explain why the mutant cannot be killed.",
             Vec::new(),
         )]);
     };
@@ -103,7 +103,7 @@ fn mutant_of(
     let mutations = &target
         .mutations
         .as_ref()
-        .expect("選んだ mutant のファイルは mutant の一覧を持つ")
+        .expect("selected mutants belong to files with a mutant list")
         .0;
     (&mutations.mutants[chosen.mutant], target)
 }
@@ -162,7 +162,7 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
     if !cfg!(unix) {
         let problem = Problem::new(
             ProblemKind::Usage,
-            "ptest mutate は fork ができる OS(Linux、macOS など)でだけ使えます。",
+            "ptest mutate requires an OS with fork support (e.g. Linux or macOS).",
             Vec::new(),
         );
         return Err(vec![problem]);

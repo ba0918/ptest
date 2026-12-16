@@ -231,7 +231,7 @@ impl Shared<'_> {
             .left_hits(self.options.process.records)
             .map_err(|error| {
                 self.abort(internal(format!(
-                    "php ワーカー {} の読み込み中の通過記録を復元できません({error})。",
+                    "Cannot restore load-time coverage for PHP worker {} ({error}).",
                     worker.number()
                 )));
             })
@@ -388,7 +388,7 @@ fn start_session<'a>(
     let listener = Listener::new().map_err(|error| {
         Problem::new(
             ProblemKind::Internal,
-            format!("php ワーカーとの接続を待つソケットを作れません({error})。"),
+            format!("Cannot create a listening socket for PHP workers ({error})."),
             Vec::new(),
         )
     })?;
@@ -573,7 +573,7 @@ impl Parent<'_> {
                 Some(loaded) => loaded,
                 None => {
                     shared.abort(internal(format!(
-                        "php ワーカー {number} がありません(ptest の不具合です)。"
+                        "Missing PHP worker {number} (ptest bug)."
                     )));
                     return None;
                 }
@@ -633,7 +633,7 @@ fn started_or_abort(shared: &Shared<'_>, number: usize, files: &[usize]) -> Opti
         Ok(loaded) => Some(loaded),
         Err(Unloadable { failure, .. }) => {
             shared.abort(internal(format!(
-                "通過記録を取る実行で読み込めたテストファイルを、起動した php ワーカー {number} が読み込めませんでした: {}",
+                "PHP worker {number} could not load a test file that loaded during the baseline run: {}",
                 bytes_text(&failure.message)
             )));
             None
@@ -754,7 +754,7 @@ fn run_mutant(
             Ok(read) => read,
             Err(problem) => {
                 shared.abort(internal(format!(
-                    "php ワーカー {number} の子が、{problem}。実行中のテスト: {}。",
+                    "PHP worker {number} child: {problem}. Running test: {}.",
                     units[0].id
                 )));
                 worker.kill();
@@ -887,7 +887,7 @@ fn unavailable_problem(paths: &Paths, message: &[u8]) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "{}。計装されないままのコードでは mutant を判定できないので、実行を中止しました。",
+            "{}. Aborted because mutants cannot be evaluated with uninstrumented code.",
             bytes_text(&paths.relative_in(message))
         ),
         Vec::new(),
@@ -948,8 +948,8 @@ fn start_loaded(
         }
         Err(WorkerError::Exited { status, output }) => {
             let detail = format!(
-                "php ワーカーが終わりました({})",
-                status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
+                "PHP worker exited ({})",
+                status.map_or_else(|| "unknown".to_owned(), |s| s.to_string())
             );
             let mut problem = bootstrap_problem(shared, detail.as_bytes(), None);
             problem.output = bytes_text(&output);
@@ -958,7 +958,7 @@ fn start_loaded(
         }
         Err(WorkerError::TimedOut) => {
             let detail = format!(
-                "上限時間({})を超えたので、php ワーカーを止めました",
+                "Stopped the PHP worker after exceeding the time limit ({})",
                 duration_text(timeout)
             );
             shared.abort(bootstrap_problem(shared, detail.as_bytes(), None));
@@ -966,7 +966,7 @@ fn start_loaded(
         }
         Ok(reply) => {
             shared.abort(internal(format!(
-                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+                "Unexpected reply from PHP worker {number} ({reply:?})."
             )));
             worker.kill();
             return None;
@@ -1009,8 +1009,8 @@ fn start_loaded(
                     failure: simple_failure(
                         FailureKind::Load,
                         format!(
-                            "テストファイルの読み込み中に、php ワーカーが終わりました({})",
-                            status.map_or_else(|| "不明".to_owned(), |s| s.to_string())
+                            "PHP worker exited while loading a test file ({})",
+                            status.map_or_else(|| "unknown".to_owned(), |s| s.to_string())
                         ),
                     ),
                     hits: shared.recover_hits(&mut worker)?,
@@ -1021,7 +1021,7 @@ fn start_loaded(
                     failure: simple_failure(
                         FailureKind::Load,
                         format!(
-                            "テストファイルの読み込みが、上限時間({})を超えたので、php ワーカーを止めました",
+                            "Stopped the PHP worker because loading a test file exceeded the time limit ({})",
                             duration_text(timeout)
                         ),
                     ),
@@ -1030,7 +1030,7 @@ fn start_loaded(
             }
             Ok(reply) => {
                 shared.abort(internal(format!(
-                    "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+                    "Unexpected reply from PHP worker {number} ({reply:?})."
                 )));
                 worker.kill();
                 return None;
@@ -1072,7 +1072,7 @@ fn sockets_of(shared: &Shared<'_>, worker: &mut Worker) -> Option<Option<i64>> {
         Ok(Reply::Sockets { count }) => Some(count),
         Ok(reply) => {
             shared.abort(internal(format!(
-                "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+                "Unexpected reply from PHP worker {number} ({reply:?})."
             )));
             worker.kill();
             None
@@ -1095,7 +1095,7 @@ fn connected_now(shared: &Shared<'_>, before: Option<i64>, worker: &mut Worker) 
             if !shared.unchecked.swap(true, Ordering::Relaxed) {
                 shared.notify(
                     "connection_check_unavailable",
-                    "開いた接続を調べられない環境なので(/proc/self/fd を読めない)、fork の前に開いたままの接続を調べずに実行しました。"
+                    "Skipped the check for open connections before fork because /proc/self/fd is unreadable."
                         .to_owned(),
                     Vec::new(),
                 );
@@ -1278,7 +1278,7 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
         .running
         .map(|running| {
             format!(
-                "実行中のテスト: {}。",
+                " Running test: {}.",
                 shared.files[running.file].tests[running.test].id
             )
         })
@@ -1295,12 +1295,12 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
         StopReason::Coverage(message) => unavailable_problem(&shared.paths, message),
         StopReason::Process(problem) => crate::share::process_problem(problem, &during),
         StopReason::Mismatch(message) | StopReason::Unrecoverable(message) => {
-            internal(format!("{}。{during}", bytes_text(message)))
+            internal(format!("{}.{during}", bytes_text(message)))
         }
         StopReason::Unexpected(reply) => internal(format!(
-            "php ワーカー {number} が予期しない返事をしました({reply})。{during}"
+            "Unexpected reply from PHP worker {number} ({reply}).{during}"
         )),
-        StopReason::Requested => internal("実行を中止しました。".to_owned()),
+        StopReason::Requested => internal("Run aborted.".to_owned()),
     };
     problem.output = stopped
         .output
@@ -1398,7 +1398,7 @@ fn fork_requests(
             if let Some(problem) = process_in_child(&ran, mutant) {
                 shared.abort(crate::share::process_problem(
                     problem,
-                    &format!("実行中のテスト: {}。", running(&ran)),
+                    &format!(" Running test: {}.", running(&ran)),
                 ));
                 worker.kill();
                 return None;
@@ -1461,7 +1461,7 @@ fn mismatch_problem(during: &str, ran: &ForkRun) -> Option<Problem> {
         _ => None,
     })?;
     Some(internal(format!(
-        "{}。実行中のテスト: {during}。",
+        "{}. Running test: {during}.",
         bytes_text(message)
     )))
 }
@@ -1491,7 +1491,7 @@ fn switching_problem(
         })
         .unwrap_or_else(|| mutant.to_string());
     Some(internal(format!(
-        "mutant {id} を有効にした子で、拡張がその演算子を見つけられず、php を止めました(ptest の不具合です): {}。実行中のテスト: {during}。",
+        "The extension stopped PHP because it could not find the operator in the child running mutant {id} (ptest bug): {}. Running test: {during}.",
         bytes_text(message)
     )))
 }
@@ -1520,7 +1520,7 @@ fn internal(message: String) -> Problem {
 
 fn thread_problem(error: &std::io::Error) -> Problem {
     internal(format!(
-        "テストの実行に使うスレッドを作れませんでした({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+        "Cannot create a test thread ({error}). Check memory and process limits (e.g. ulimit)."
     ))
 }
 
@@ -1544,7 +1544,7 @@ fn bootstrap_problem(
     Problem::new(
         ProblemKind::Bootstrap,
         format!(
-            "準備ファイル {} の読み込みに失敗しました: {}",
+            "Failed to load bootstrap file {}: {}",
             path_text(&bootstrap),
             bytes_text(&shared.paths.relative_in(detail))
         ),
@@ -1558,13 +1558,13 @@ fn worker_problem(number: usize, error: &WorkerError) -> Problem {
             let hint = if is_resource_limit(error) {
                 RESOURCE_LIMIT_HINT
             } else {
-                "ptest.toml の php を確認してください。"
+                "Check the php setting in ptest.toml."
             };
-            internal(format!("php ワーカーを起動できません({error})。{hint}"))
+            internal(format!("Cannot start PHP worker ({error}). {hint}"))
         }
         WorkerError::Thread(error) => thread_problem(error),
         other => internal(format!(
-            "php ワーカー {number} とのやり取りを続けられませんでした({other:?})。"
+            "Lost communication with PHP worker {number} ({other:?})."
         )),
     }
 }
@@ -1572,21 +1572,21 @@ fn worker_problem(number: usize, error: &WorkerError) -> Problem {
 fn fork_problem(number: usize, error: &ForkError) -> Problem {
     match error {
         ForkError::ForkFailed(errno) => internal(format!(
-            "php ワーカー {number} が、テストを実行する子を fork できませんでした({})。{RESOURCE_LIMIT_HINT}",
+            "PHP worker {number} could not fork a test child process ({}). {RESOURCE_LIMIT_HINT}",
             std::io::Error::from_raw_os_error(i32::try_from(*errno).unwrap_or(0))
         )),
         ForkError::WaitFailed(errno) => internal(format!(
-            "php ワーカー {number} が、テストを実行した子を回収できませんでした({})。{RESOURCE_LIMIT_HINT}",
+            "PHP worker {number} could not reap the test child process ({}). {RESOURCE_LIMIT_HINT}",
             std::io::Error::from_raw_os_error(i32::try_from(*errno).unwrap_or(0))
         )),
         ForkError::Unexpected(reply) => internal(format!(
-            "php ワーカー {number} が予期しない返事をしました({reply:?})。"
+            "Unexpected reply from PHP worker {number} ({reply:?})."
         )),
         ForkError::Listener(error) => internal(format!(
-            "php ワーカー {number} がテストを実行する子の接続を、待ち受けられませんでした({error})。"
+            "PHP worker {number} could not listen for a test child connection ({error})."
         )),
         ForkError::Worker(error) => internal(format!(
-            "php ワーカー {number} が、mutant の実行の間に終わりました({error:?})。"
+            "PHP worker {number} exited during mutation testing ({error:?})."
         )),
     }
 }

@@ -390,7 +390,7 @@ fn run_stopped_by_an_isolated_process_does_not_wait_the_time_limit_for_it_to_end
         started.elapsed()
     );
     assert_eq!(of_type(&lines, "error").len(), 1, "{lines:?}");
-    assert!(!stderr.contains("結果を返した後"), "{stderr}");
+    assert!(!stderr.contains("after returning a result"), "{stderr}");
     assert_eq!(code, Some(2));
 }
 
@@ -418,7 +418,7 @@ fn fail_fast_does_not_wait_the_time_limit_for_an_isolated_process_to_end() {
         started.elapsed()
     );
     assert!(!ran(&project, "after"));
-    assert!(!stderr.contains("結果を返した後"), "{stderr}");
+    assert!(!stderr.contains("after returning a result"), "{stderr}");
     assert_counts(&lines, 1, 1, 0, 1);
     assert_eq!(code, Some(1));
 }

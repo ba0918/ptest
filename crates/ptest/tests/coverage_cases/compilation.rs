@@ -112,6 +112,6 @@ fn instrumented_copy_that_php_cannot_compile_while_the_original_can_stops_the_ru
     let error = stopped(&run);
     assert_eq!(error["locations"][0]["file"], "src/twice.php", "{error}");
     let message = error["message"].as_str().expect("文字列");
-    assert!(message.contains("計装"), "{message}");
+    assert!(message.contains("instrument"), "{message}");
     run.assert_no_ptest_paths();
 }

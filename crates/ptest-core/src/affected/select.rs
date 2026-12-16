@@ -163,7 +163,7 @@ fn incompatible(now: &Version, saved: &Saved, used: &BTreeSet<&str>) -> Option<S
         let version = &saved.versions[*name];
         if version.ptest != now.ptest {
             return Some(format!(
-                "保存したカバレッジを取った ptest の版 {} が、今の版 {} と違います",
+                "saved coverage uses ptest {}, but the current version is {}",
                 version.ptest, now.ptest
             ));
         }
@@ -172,7 +172,7 @@ fn incompatible(now: &Version, saved: &Saved, used: &BTreeSet<&str>) -> Option<S
         let version = &saved.versions[*name];
         if minor(&version.php).is_none() || minor(&version.php) != minor(&now.php) {
             return Some(format!(
-                "保存したカバレッジを取った PHP の版 {} が、今の版 {} と minor 版まで同じではありません",
+                "saved coverage uses PHP {}, which differs from {} in major or minor version",
                 version.php, now.php
             ));
         }
@@ -190,7 +190,7 @@ fn incompatible(now: &Version, saved: &Saved, used: &BTreeSet<&str>) -> Option<S
         }
     }
     if let Some(path) = changed_watch {
-        return Some(format!("見張るファイル {} が変わりました", path_text(path)));
+        return Some(format!("watched file {} changed", path_text(path)));
     }
     None
 }
@@ -231,14 +231,14 @@ pub fn select(
         return full(reason);
     }
     if !candidates.is_empty() && used.is_empty() {
-        return full("保存したカバレッジがありません".to_owned());
+        return full("no saved coverage".to_owned());
     }
     // 準備ファイルの記録は、テストの版ごとに、その版を取った実行のものを使う
     if bootstrap
         && !candidates.is_empty()
         && used.iter().any(|name| !saved.bootstrap.contains_key(*name))
     {
-        return full("準備ファイルの読み込みで通った行が保存されていません".to_owned());
+        return full("no saved coverage for bootstrap loading".to_owned());
     }
     let diffs: BTreeMap<&str, Diff> = used
         .iter()
@@ -246,7 +246,7 @@ pub fn select(
         .collect();
     if let Some(path) = diffs.values().filter_map(|d| d.nameless.as_ref()).min() {
         return full(format!(
-            "名前を宣言していないファイル {} の関数の外が変わりました",
+            "code outside functions changed in {} without named declarations",
             path_text(path)
         ));
     }
@@ -329,7 +329,7 @@ pub fn select(
         }
     }
     if by_bootstrap && selected.iter().all(|s| *s) {
-        return full("準備ファイルの読み込み中に通った関数が変わりました".to_owned());
+        return full("a function executed during bootstrap loading changed".to_owned());
     }
     let functions: HashSet<(&PathBuf, &String)> = diffs
         .values()

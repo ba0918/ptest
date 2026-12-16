@@ -312,7 +312,7 @@ foreach ($files as $file) {
         .ok_or_else(|| {
             let mut text = output.stdout.clone();
             text.extend_from_slice(&output.stderr);
-            Problem::english(
+            Problem::without_location(
                 ProblemKind::Php,
                 format!(
                     "The configured php ({php}) did not tell its settings files ({}): {}",
@@ -378,37 +378,44 @@ pub(crate) fn check_with(
     if !found.loaded {
         problems.push(problem(match &source {
             Source::Config(file) => format!(
-                "ptest.toml の extension のファイル {} を、設定の php が ptest の拡張として読み込めません。設定の php で読み込める、この ptest と同じバージョンの拡張に入れ替えるか、extension の指定を外してください。",
+                "The configured PHP cannot load {} from ptest.toml as the ptest extension. Install a compatible extension matching this ptest version or remove the extension setting.",
                 file.display()
             ),
             Source::Default(file) => format!(
-                "既定の置き場所の ptest の拡張 {} を、設定の php が読み込めません。ptest setup を実行して、作り直してください。",
+                "The configured PHP cannot load the default ptest extension {}. Run ptest setup to rebuild it.",
                 file.display()
             ),
             // 拡張のディレクトリのパスとビルドのコマンドは書かない
             Source::Settings | Source::ExtensionDir => format!(
-                "{operation} には ptest の拡張が要りますが、設定の php に入っていません。ptest setup を実行してください。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。"
+                "{operation} requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list and ptest coverage work without the extension."
             ),
         }));
     } else if Some(found.version.as_str()) != required_version() {
-        let required = required_version().unwrap_or("(不明)");
+        let required = required_version().unwrap_or("(unknown)");
         let message = match &source {
             Source::Default(file) => format!(
-                "既定の置き場所の ptest の拡張 {} のバージョン {} が、この ptest が求める {required} と違います。ptest setup を実行して、作り直してください。",
+                "The default ptest extension {} has version {}, but ptest requires {required}. Run ptest setup to rebuild it.",
                 file.display(),
                 found.version
             ),
             Source::Config(file) => replace_message(
                 &found.version,
                 required,
-                &format!("ptest.toml の extension のファイル {}", file.display()),
+                &format!(
+                    "the extension file {} specified in ptest.toml",
+                    file.display()
+                ),
             ),
-            Source::ExtensionDir => {
-                replace_message(&found.version, required, "php の拡張のディレクトリの拡張")
-            }
-            Source::Settings => {
-                replace_message(&found.version, required, "php の設定で読み込んでいる拡張")
-            }
+            Source::ExtensionDir => replace_message(
+                &found.version,
+                required,
+                "the extension in the PHP extension directory",
+            ),
+            Source::Settings => replace_message(
+                &found.version,
+                required,
+                "the extension loaded by the PHP configuration",
+            ),
         };
         problems.push(problem(message));
     }
@@ -424,7 +431,7 @@ pub(crate) fn check_with(
 /// `ptest setup` では直らない所から読み込まれた拡張の、バージョンが違うときの文。`place` はその拡張の場所。
 fn replace_message(version: &str, required: &str, place: &str) -> String {
     format!(
-        "設定の php に入っている ptest の拡張のバージョン {version} が、この ptest が求める {required} と違います。{place}を、この ptest と同じバージョンのものに入れ替えるか、その読み込みの指定を外してください。"
+        "The configured PHP has ptest extension version {version}, but ptest requires {required}. Replace {place} with the matching version or disable loading it."
     )
 }
 
@@ -445,13 +452,13 @@ pub(crate) fn unusable(answer: &Answer) -> Vec<Problem> {
     let mut problems = Vec::new();
     if answer.sapi != "cli" {
         problems.push(problem(format!(
-            "設定の php は CLI の php ではありません(PHP_SAPI が {})。CLI 以外の php では、設定に関わらず OPcache が働き、計装済みコードが次の実行に残るので、--coverage に使えません。CLI の php を ptest.toml の php に指定してください。",
+            "The configured PHP is not the CLI (PHP_SAPI: {}). Non-CLI PHP can retain instrumented code in OPcache across runs regardless of CLI settings and cannot be used with --coverage. Set php in ptest.toml to the PHP CLI.",
             answer.sapi
         )));
     }
     if answer.opcache {
         problems.push(problem(
-            "設定の php は、CLI で OPcache を有効にしています(opcache.enable_cli)。OPcache は、コンパイルした計装済みコードを元のファイルのパスの名前で覚えるので、--coverage では使えません。php の設定で opcache.enable_cli を無効にしてください。".to_owned(),
+            "The configured PHP enables CLI OPcache (opcache.enable_cli). OPcache caches instrumented code under the original path and is incompatible with --coverage. Disable opcache.enable_cli in PHP settings.".to_owned(),
         ));
     }
     problems
@@ -468,7 +475,7 @@ fn ask(php: &str, root: &Path, load: Option<&OsStr>) -> Result<Answer, Vec<Probl
         let mut text = output.stdout.clone();
         text.extend_from_slice(&output.stderr);
         vec![problem(format!(
-            "ptest の拡張を確かめる問い合わせに、設定の php が答えませんでした({}): {}",
+            "The configured PHP did not respond to the ptest extension check ({}): {}",
             output.status,
             bytes_text(text.trim_ascii())
         ))]
@@ -494,14 +501,14 @@ fn query(php: &str, root: &Path, load: Option<&OsStr>) -> io::Result<std::proces
 /// 拡張を確かめるために、設定の `php` のコマンドを起動できなかった問題。資源の制限で起動できなかったのなら、
 /// 設定の誤りと思わせないように、制限の確認を勧める。
 fn spawn_problem(php: &str, error: &io::Error) -> Problem {
-    let hint = if is_resource_limit(error) {
-        RESOURCE_LIMIT_HINT
-    } else {
-        ""
-    };
-    problem(format!(
-        "ptest の拡張を確かめるために、設定の php のコマンド {php} を起動できません({error})。{hint}"
-    ))
+    let mut message = format!(
+        "Cannot start the configured PHP command {php} to check the ptest extension ({error})."
+    );
+    if is_resource_limit(error) {
+        message.push(' ');
+        message.push_str(RESOURCE_LIMIT_HINT);
+    }
+    problem(message)
 }
 
 /// 問い合わせの答えを読む。最後の印の後に、欄が足りていなければ `None`。
@@ -545,7 +552,7 @@ mod tests {
             assert_eq!(
                 problem.message,
                 format!(
-                    "ptest の拡張を確かめるために、設定の php のコマンド php を起動できません({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                    "Cannot start the configured PHP command php to check the ptest extension ({error}). Check memory and process limits (e.g. ulimit)."
                 )
             );
         }
@@ -561,7 +568,7 @@ mod tests {
         assert_eq!(
             problem.message,
             format!(
-                "ptest の拡張を確かめるために、設定の php のコマンド php を起動できません({error})。"
+                "Cannot start the configured PHP command php to check the ptest extension ({error})."
             )
         );
     }

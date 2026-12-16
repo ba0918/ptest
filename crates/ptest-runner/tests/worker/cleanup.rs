@@ -398,6 +398,6 @@ fn destructor_that_makes_a_new_cycle_on_every_collection_is_a_harness_failure_th
     );
     let harness = &breeds.failures[1];
     assert_eq!(harness.place, None, "{harness:?}");
-    assert!(message(harness).contains("循環参照の回収"), "{harness:?}");
+    assert!(message(harness).contains("cycle collection"), "{harness:?}");
     session.quit();
 }

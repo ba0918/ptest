@@ -23,7 +23,7 @@ function assert_eq(mixed $expected, mixed $actual, string $message = ''): void
 {
     Runtime::countAssertion();
     if (!Equality::equals($expected, $actual)) {
-        $message = Runtime::withMessage('assert_eq: 2つの値が等しくありません', $message);
+        $message = Runtime::withMessage('assert_eq: values are not equal', $message);
         if (!Runtime::$details) {
             Runtime::failAssertion($message);
         }
@@ -44,7 +44,7 @@ function assert_ne(mixed $expected, mixed $actual, string $message = ''): void
     Runtime::countAssertion();
     if (Equality::equals($expected, $actual)) {
         Runtime::failAssertion(
-            Runtime::withMessage('assert_ne: 2つの値が等しくなっています', $message),
+            Runtime::withMessage('assert_ne: values are equal', $message),
             Export::value($expected),
             Export::value($actual),
         );
@@ -56,8 +56,8 @@ function assert_same(mixed $expected, mixed $actual, string $message = ''): void
     Runtime::countAssertion();
     if ($expected !== $actual) {
         $what = is_object($expected) && is_object($actual)
-            ? 'assert_same: 2つが同じインスタンスではありません'
-            : 'assert_same: 2つの値が === で同じではありません';
+            ? 'assert_same: objects are not the same instance'
+            : 'assert_same: values are not identical (===)';
         Runtime::failAssertion(Runtime::withMessage($what, $message), Export::value($expected), Export::value($actual));
     }
 }
@@ -66,7 +66,7 @@ function assert_true(mixed $value, string $message = ''): void
 {
     Runtime::countAssertion();
     if ($value !== true) {
-        Runtime::failAssertion(Runtime::withMessage('assert_true: 値が true ではありません: ' . Export::value($value), $message));
+        Runtime::failAssertion(Runtime::withMessage('assert_true: expected true, got ' . Export::value($value), $message));
     }
 }
 
@@ -74,7 +74,7 @@ function assert_false(mixed $value, string $message = ''): void
 {
     Runtime::countAssertion();
     if ($value !== false) {
-        Runtime::failAssertion(Runtime::withMessage('assert_false: 値が false ではありません: ' . Export::value($value), $message));
+        Runtime::failAssertion(Runtime::withMessage('assert_false: expected false, got ' . Export::value($value), $message));
     }
 }
 
@@ -82,7 +82,7 @@ function assert_null(mixed $value, string $message = ''): void
 {
     Runtime::countAssertion();
     if ($value !== null) {
-        Runtime::failAssertion(Runtime::withMessage('assert_null: 値が null ではありません: ' . Export::value($value), $message));
+        Runtime::failAssertion(Runtime::withMessage('assert_null: expected null, got ' . Export::value($value), $message));
     }
 }
 
@@ -106,11 +106,11 @@ function assert_throws(string $class, callable $callable, string $message = ''):
             return $error;
         }
         Runtime::failAssertion(Runtime::withMessage(
-            "assert_throws: {$class} を期待しましたが、" . Internal\Trace::describe($error) . ' が投げられました',
+            "assert_throws: expected {$class}, got " . Internal\Trace::describe($error),
             $message,
         ));
     }
-    Runtime::failAssertion(Runtime::withMessage("assert_throws: {$class} を期待しましたが、何も投げられませんでした", $message));
+    Runtime::failAssertion(Runtime::withMessage("assert_throws: expected {$class}, but nothing was thrown", $message));
 }
 
 function assert_no_exception(): void

@@ -22,7 +22,7 @@ pub fn lookalike_problems(discovery: &Discovery) -> Vec<Problem> {
         }) {
             let name = lookalike.kind.name();
             let message = format!(
-                "属性 {} は ptest の #[{name}] ではありません({} に解決されます)。ptest の属性なら、ファイルに use Ptest\\{name}; を書くか、#[\\Ptest\\{name}] と書いてください。",
+                "Attribute {} is not ptest's #[{name}] (it resolves to {}). Add use Ptest\\{name}; or write #[\\Ptest\\{name}].",
                 lookalike.class, lookalike.class
             );
             problems.push(Problem::new(
@@ -43,9 +43,9 @@ pub fn unknown_ptest_problems(discovery: &Discovery) -> Vec<Problem> {
     for (file, facts) in parsed(discovery) {
         for unknown in &facts.unknown_ptest {
             let message = format!(
-                "属性 {} は ptest の属性ではありません。Ptest の名前空間の属性は {} だけです。属性の名前を直してください。",
+                "Unknown ptest attribute {}. The Ptest namespace supports only {}. Correct the attribute name.",
                 unknown.class,
-                names.join("、")
+                names.join(", ")
             );
             problems.push(Problem::new(
                 ProblemKind::Attribute,

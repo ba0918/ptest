@@ -54,7 +54,7 @@ pub fn report_lines(report: &FileReport) -> String {
 
 fn stale_message(function: &str) -> String {
     format!(
-        "{function} は保存したカバレッジを取った後に変わったので、中の位置を出していません。ptest run --affected で記録を新しくしてください。"
+        "Locations omitted because {function} changed since coverage was recorded. Run ptest run --affected to refresh coverage."
     )
 }
 
@@ -65,7 +65,7 @@ pub fn coverage_notice_line(missing: usize) -> String {
 
 fn notice_message(missing: usize) -> String {
     format!(
-        "使える保存したカバレッジの無いテストが {missing} 件あります。そのテストの通った所は数えていません。ptest run --coverage で取り直してください。"
+        "Tests without usable saved coverage: {missing}. Their coverage is excluded. Run ptest run --coverage to refresh it."
     )
 }
 
@@ -89,7 +89,7 @@ pub fn report_text(report: &FileReport) -> String {
             Item::Stale { line, function } => {
                 text.push_str(&format!("  {line:>5}  {}\n", stale_message(function)));
             }
-            Item::Line(line) => text.push_str(&format!("  {line:>5}  行を通っていない\n")),
+            Item::Line(line) => text.push_str(&format!("  {line:>5}  uncovered line\n")),
             Item::Side {
                 branch,
                 side,
@@ -97,7 +97,7 @@ pub fn report_text(report: &FileReport) -> String {
                 code,
             } => {
                 let mut line = format!(
-                    "  {:>5}  {} の{}側を通っていない(桁 {})  {code}",
+                    "  {:>5}  {} branch not covered: {} (column {})  {code}",
                     branch.line,
                     branch.kind.name(),
                     side_text(side_name(branch.kind, *side)),
@@ -105,7 +105,7 @@ pub fn report_text(report: &FileReport) -> String {
                 );
                 if let Some((ids, total)) = tests {
                     line.push_str(&format!(
-                        "  反対の側に進んだテスト {total} 件: {}",
+                        "  tests covering the other branch ({total}): {}",
                         ids.join(", ")
                     ));
                 }
@@ -125,15 +125,15 @@ pub fn coverage_notice_text(missing: usize) -> String {
 /// text 形式の側の言い方。
 fn side_text(side: &str) -> &'static str {
     match side {
-        "true" => "真の",
-        "false" => "偽の",
-        "entered" => "入った",
-        "not_entered" => "入らなかった",
-        "matched" => "一致した",
-        "not_matched" => "一致しなかった",
-        "not_null" => " null 以外の",
-        "null" => " null の",
-        "evaluated" => "右側を評価した",
-        _ => "右側を評価しない",
+        "true" => "true",
+        "false" => "false",
+        "entered" => "entered",
+        "not_entered" => "not entered",
+        "matched" => "matched",
+        "not_matched" => "not matched",
+        "not_null" => "non-null",
+        "null" => "null",
+        "evaluated" => "right operand evaluated",
+        _ => "right operand not evaluated",
     }
 }

@@ -37,7 +37,7 @@ pub fn lint_sources(
         LintFailure::Unfinished { status, output, .. } => Problem::new(
             ProblemKind::Internal,
             format!(
-                "ソースの構文の確認(php -n -l)を行えませんでした(php が {status} で終わり、全てのファイルの判定を出しませんでした)。php の出力: {}",
+                "Source syntax check (php -n -l) failed: PHP exited with {status} without reporting on every file. PHP output: {}",
                 bytes_text(output.trim_ascii())
             ),
             Vec::new(),
@@ -182,18 +182,18 @@ impl LintFailure {
                 }
                 let text = crate::paths::Paths::new(setup.root).relative_in(&text);
                 let cause = if signal {
-                    "php がシグナルで止められました(メモリやプロセスの資源の制限、外からの停止など)。"
+                    "PHP was terminated by a signal (resource limits or external termination)."
                 } else if text.windows(6).any(|w| w.eq_ignore_ascii_case(b"memory")) {
-                    "php がメモリを使い切りました。"
+                    "PHP ran out of memory."
                 } else {
-                    "ptest.toml の php を確認してください。"
+                    "Check the php setting in ptest.toml."
                 };
                 let mut message = format!(
-                    "計装済みのコードの構文の確認(php -n -l)を行えませんでした(php が {status} で終わり、全てのファイルの判定を出しませんでした)。{cause}"
+                    "Instrumented code syntax check (php -n -l) failed: PHP exited with {status} without reporting on every file. {cause}"
                 );
                 let shown = bytes_text(text.trim_ascii());
                 if !shown.is_empty() {
-                    message.push_str(&format!(" php の出力: {shown}"));
+                    message.push_str(&format!(" PHP output: {shown}"));
                 }
                 Problem::new(ProblemKind::Internal, message, Vec::new())
             }
@@ -207,13 +207,11 @@ fn lint_spawn_problem(error: &io::Error) -> Problem {
     let hint = if is_resource_limit(error) {
         RESOURCE_LIMIT_HINT
     } else {
-        "ptest.toml の php を確認してください。"
+        "Check the php setting in ptest.toml."
     };
     Problem::new(
         ProblemKind::Internal,
-        format!(
-            "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。{hint}"
-        ),
+        format!("Cannot start PHP to check instrumented code syntax (php -n -l) ({error}). {hint}"),
         Vec::new(),
     )
 }
@@ -308,16 +306,14 @@ fn broken_problem(
         .collect();
     let line = line_of(&reason);
     let mut message = format!(
-        "計装の対象のファイル {} の計装済みのコードを、php がコンパイルできません(元のファイルはコンパイルできるので、ptest の計装の誤りです): {}",
+        "PHP cannot compile instrumented code for {}. The original compiles, indicating a ptest instrumentation bug: {}",
         path_text(&target.path),
         bytes_text(&reason)
     );
     if others > 0 {
-        message.push_str(&format!(
-            "(ほかに {others} ファイルもコンパイルできませんでした)"
-        ));
+        message.push_str(&format!(" ({others} other files also failed to compile)"));
     }
-    message.push('。');
+    message.push('.');
     let locations = line
         .map(|line| {
             vec![Location {
@@ -385,7 +381,7 @@ mod tests {
             assert_eq!(
                 problem.message,
                 format!(
-                    "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                    "Cannot start PHP to check instrumented code syntax (php -n -l) ({error}). Check memory and process limits (e.g. ulimit)."
                 )
             );
         }
@@ -401,7 +397,7 @@ mod tests {
         assert_eq!(
             problem.message,
             format!(
-                "計装済みのコードの構文の確認(php -n -l)のために、php を起動できません({error})。ptest.toml の php を確認してください。"
+                "Cannot start PHP to check instrumented code syntax (php -n -l) ({error}). Check the php setting in ptest.toml."
             )
         );
     }

@@ -315,8 +315,8 @@ function with_param(#[Test] int $a): void {}
             (AttrKind::Test, Target::Method, 5),
             (AttrKind::Test, Target::Closure, 7),
             (AttrKind::Test, Target::Closure, 8),
-            (AttrKind::Skip, Target::Other("クラス"), 9),
-            (AttrKind::Test, Target::Other("引数"), 10),
+            (AttrKind::Skip, Target::Other("class"), 9),
+            (AttrKind::Test, Target::Other("parameter"), 10),
         ]
     );
 }

@@ -130,7 +130,7 @@ final class Runtime
     {
         if (self::$test === null || self::$test->releasing) {
             throw new \LogicException(
-                "{$function} はテストの中(#[BeforeEach] の関数、テスト本体、片付け)でだけ呼べます"
+                "{$function} can only be called inside a test (#[BeforeEach], test body or cleanup)"
             );
         }
         return self::$test;

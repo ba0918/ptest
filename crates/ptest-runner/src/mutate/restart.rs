@@ -113,7 +113,7 @@ pub(super) fn restart_warm(
         if causes.is_empty() {
             let Some(mut worker) = worker else {
                 shared.abort(internal(format!(
-                    "php ワーカー {number} を起動し直せませんでした(ptest の不具合です)。"
+                    "Cannot restart PHP worker {number} (ptest bug)."
                 )));
                 return None;
             };
@@ -163,7 +163,7 @@ pub(super) fn restart_warm(
             .any(|cause| matches!(cause, Replacement::Unknown));
         if (tested && !excluded_more) || (unknown && causeless) {
             shared.abort(internal(format!(
-                "php ワーカー {number} を起動し直すたびに、同じところで止まりました(ptest の不具合です)。"
+                "PHP worker {number} stopped at the same point after each restart (ptest bug)."
             )));
             return None;
         }

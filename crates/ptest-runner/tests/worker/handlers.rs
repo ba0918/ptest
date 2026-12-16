@@ -266,7 +266,7 @@ fn handler_operations_that_remove_a_ptest_handler_with_a_bootstrap_handler_resta
         assert!(
             reason
                 .as_deref()
-                .is_some_and(|r| r.contains("エラーハンドラ")),
+                .is_some_and(|r| r.contains("error handler")),
             "{name}: {operates:?}"
         );
         session.quit();

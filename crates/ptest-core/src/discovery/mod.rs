@@ -175,7 +175,7 @@ fn thread_problem(error: &std::io::Error) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
-            "ファイルの解析に使うスレッドを作れませんでした({error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+            "Cannot create a parser thread ({error}). Check memory and process limits (e.g. ulimit)."
         ),
         Vec::new(),
     )

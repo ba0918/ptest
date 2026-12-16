@@ -305,7 +305,7 @@ fn buffer_that_cannot_be_closed_left_by_the_bootstrap_is_a_load_failure() {
         panic!("{reply:?}");
     };
     assert!(
-        String::from_utf8_lossy(&message).contains("閉じられない出力バッファ"),
+        String::from_utf8_lossy(&message).contains("non-removable output buffer"),
         "{}",
         String::from_utf8_lossy(&message)
     );
@@ -338,7 +338,7 @@ fn buffer_that_cannot_be_closed_left_by_a_cases_from_function_cannot_be_continue
 
     let replies = session.run_until_unrecoverable(from("each", "rows"));
 
-    assert!(replies.contains("閉じられない出力バッファ"), "{replies}");
+    assert!(replies.contains("non-removable output buffer"), "{replies}");
     session.worker.kill();
 }
 
@@ -374,7 +374,7 @@ fn buffer_that_cannot_be_closed_left_by_a_test_is_a_harness_failure_with_its_con
             "{flags}: {leaves:?}"
         );
         assert!(
-            message(&leaves.failures[1]).contains("出力バッファ"),
+            message(&leaves.failures[1]).contains("output buffer"),
             "{leaves:?}"
         );
         assert_eq!(leaves.output, b"stuck", "{flags}");
@@ -399,7 +399,7 @@ fn output_written_after_the_test_closes_the_ptest_buffer_is_still_its_output_and
         vec![FailureKind::Assertion, FailureKind::Harness]
     );
     assert!(
-        message(&result.failures[1]).contains("ヘッダー"),
+        message(&result.failures[1]).contains("headers"),
         "{result:?}"
     );
     assert_eq!(result.output, b"beforeafter");
@@ -538,7 +538,7 @@ fn test_that_closes_stdout_or_replaces_it_with_a_file_is_a_harness_failure_with_
             "{leave}: {closes:?}"
         );
         assert!(
-            message(&closes.failures[0]).contains("標準出力"),
+            message(&closes.failures[0]).contains("stdout"),
             "{closes:?}"
         );
         assert_eq!(closes.output, b"before after", "{leave}");

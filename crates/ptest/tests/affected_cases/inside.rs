@@ -193,7 +193,7 @@ fn summary_and_text_line_tell_the_candidates_the_selected_and_the_reason_for_a_f
         .lines()
         .find(|l| !l.trim().is_empty())
         .expect("行がある");
-    assert!(first.contains("影響のあるテスト"), "{text}");
+    assert!(first.contains("Affected tests"), "{text}");
     assert!(first.contains('2') && first.contains('1'), "{text}");
 
     fs::remove_dir_all(project.root().join(".ptest/coverage")).expect("消せる");
@@ -214,7 +214,7 @@ fn summary_and_text_line_tell_the_candidates_the_selected_and_the_reason_for_a_f
         .lines()
         .find(|l| !l.trim().is_empty())
         .expect("行がある");
-    assert!(first.contains("影響のあるテスト"), "{text}");
+    assert!(first.contains("Affected tests"), "{text}");
     assert!(text.contains(&reason), "{text}");
 }
 
@@ -377,7 +377,7 @@ fn affected_tells_no_coverage_percentage() {
 
     let (code, text) = project.run_text(&["--affected"]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(!text.contains("カバレッジ:"), "{text}");
+    assert!(!text.contains("Coverage:"), "{text}");
 }
 
 #[test]

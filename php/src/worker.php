@@ -166,10 +166,10 @@ final class Worker
                     self::fork($message);
                     break;
                 case 'quit':
-                    Cycles::outside('ワーカーが終わる前');
+                    Cycles::outside('before worker exit');
                     return false;
                 default:
-                    fwrite(STDERR, "ptest: 知らない指示 {$message['type']} が届きました\n");
+                    fwrite(STDERR, "ptest: unknown command {$message['type']}\n");
                     exit(70);
             }
         }
@@ -238,7 +238,7 @@ final class Worker
         self::$channel->send(['type' => 'forked', 'pid' => $pid]);
         $reap = self::$channel->receive();
         if ($reap['type'] !== 'reap') {
-            fwrite(STDERR, "ptest: 子の回収の指示の代わりに {$reap['type']} が届きました\n");
+            fwrite(STDERR, "ptest: expected a reap command, got {$reap['type']}\n");
             exit(70);
         }
         $status = wait($pid);
@@ -351,7 +351,7 @@ final class Worker
             // 本体は、先に送った知らせから、このテストを異常終了の失敗にする(`crash` は本体だけが作る種別)
             $outcome['failures'][] = [
                 'kind' => 'harness',
-                'message' => '別のプロセスから、記録が返ってきませんでした(mutant がそのプロセスを止めたかもしれません)',
+                'message' => 'No data returned by another process (the mutant may have stopped it)',
             ];
             return;
         }
@@ -391,7 +391,7 @@ final class Worker
         // その失敗を本体に渡す(本体は、このワーカーの前の結果に足し、新しいワーカーで読み込み直す)
         $failure = Runtime::exceptionFailure('cleanup', $error);
         // 読み込んだファイルは呼び出しの履歴に出る。説明には、出力の形にしていない絶対パスを書かない
-        $failure['message'] = "次のテストファイルの読み込みが、例外で止まりました: {$failure['message']}{$note}";
+        $failure['message'] = "Exception while loading the next test file: {$failure['message']}{$note}";
         self::$channel->send([
             'type' => 'load_failed',
             'failure' => $load,

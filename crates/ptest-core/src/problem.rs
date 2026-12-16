@@ -73,8 +73,6 @@ pub struct Problem {
     /// 実行を中止したときに、止まったプロセスが最後に出していた内容。無ければ空。標準エラー出力には
     /// もう出ているので、text 形式では繰り返さない。
     pub output: String,
-    /// `ptest setup` に固有の、英語で書いた問題か。text 形式の行頭も英語にする。
-    pub english: bool,
 }
 
 /// 出力に書くパスの文字列。UTF-8 として正しくないバイトは、1バイトずつ `\xHH` で表す。
@@ -102,22 +100,16 @@ impl Problem {
             message: message.into(),
             locations,
             output: String::new(),
-            english: false,
         }
     }
 
-    /// `ptest setup` に固有の、英語で書いた問題。
-    pub fn english(kind: ProblemKind, message: impl Into<String>) -> Self {
-        Self {
-            english: true,
-            ..Self::new(kind, message, Vec::new())
-        }
+    pub fn without_location(kind: ProblemKind, message: impl Into<String>) -> Self {
+        Self::new(kind, message, Vec::new())
     }
 }
 
 /// 資源の制限で php を起動できなかったときに、設定の php の代わりに確認を勧めること。
-pub const RESOURCE_LIMIT_HINT: &str =
-    "メモリやプロセスの資源の制限(ulimit など)を確認してください。";
+pub const RESOURCE_LIMIT_HINT: &str = "Check memory and process limits (e.g. ulimit).";
 
 /// Linux の errno。本体は libc に依存しないので、値で持つ。
 const EAGAIN: i32 = 11;

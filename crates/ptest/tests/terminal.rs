@@ -78,26 +78,26 @@ fn run_on_a_terminal_shows_the_counts_and_each_workers_test_and_then_removes_the
 
     let text = ran.text();
     for expected in [
-        "実行中",
+        "Running",
         "/7",
-        " 成功",
-        " 失敗",
-        "残り約",
-        "ワーカー 2",
+        " passed",
+        " failed",
+        "ETA",
+        "workers 2",
         "T\\F0\\t",
     ] {
         assert!(text.contains(expected), "{expected}: {text:?}");
     }
     // 経過時間(`1.2s` の形)の後に、残り時間の目安
-    assert!(text.contains("s  残り約 "), "{text:?}");
+    assert!(text.contains("s  ETA "), "{text:?}");
     let screen = ran.screen();
     assert!(
         !screen
             .iter()
-            .any(|l| l.contains("実行中") || l.contains("T\\F0\\t")),
+            .any(|l| l.contains("Running") || l.contains("T\\F0\\t")),
         "{screen:#?}"
     );
-    assert!(screen.iter().any(|l| l.contains("7 件")), "{screen:#?}");
+    assert!(screen.iter().any(|l| l.contains("7 tests")), "{screen:#?}");
     assert_eq!(ran.status.code(), Some(1));
 }
 
@@ -119,7 +119,7 @@ fn worker_lines_that_do_not_fit_the_terminal_height_are_counted_instead() {
 
     let text = ran.text();
     assert!(ran.most_rewritten() <= 5, "{text:?}");
-    assert!(text.contains("他に 5 件を実行中"), "{text:?}");
+    assert!(text.contains("5 more running"), "{text:?}");
 }
 
 #[test]
@@ -129,9 +129,9 @@ fn verbose_lines_on_a_terminal_are_kept_above_the_rewritten_lines() {
     let ran = project.on_terminal(&["run", "--workers", "2", "--verbose"], 24);
 
     let screen = ran.screen();
-    let passed = screen.iter().filter(|l| l.contains("成功  T\\F")).count();
+    let passed = screen.iter().filter(|l| l.contains("passed  T\\F")).count();
     assert_eq!(passed, 6, "{screen:#?}");
-    assert!(!screen.iter().any(|l| l.contains("実行中")), "{screen:#?}");
+    assert!(!screen.iter().any(|l| l.contains("Running")), "{screen:#?}");
 }
 
 const MUTATED: &str = "<?php\n// 2\nfunction add($a, $b) {\n    return $a + $b;\n}\n// 6\nfunction big($a) {\n    return $a > 10;\n}\n// 10\n// 11\n";
@@ -180,17 +180,17 @@ fn mutate_on_a_terminal_shows_the_counts_and_each_workers_mutant_and_then_the_co
 
     let text = ran.text();
     for expected in [
-        "実行中",
+        "Running",
         "/3",
         " killed",
         " survived",
-        "ワーカー 2",
+        "workers 2",
         "src/lib.php:4  + → -",
     ] {
         assert!(text.contains(expected), "{expected}: {text:?}");
     }
     let screen = ran.screen();
-    assert!(!screen.iter().any(|l| l.contains("実行中")), "{screen:#?}");
+    assert!(!screen.iter().any(|l| l.contains("Running")), "{screen:#?}");
     let head = screen
         .iter()
         .position(|l| l.contains("✗ survived") && l.contains("src/lib.php:8"))
@@ -388,9 +388,9 @@ fn timeless<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
         .iter()
         .map(|line| {
             let line = line.as_ref().trim_end();
-            match line.split_once("ワーカー ") {
+            match line.split_once("workers ") {
                 Some((before, workers)) => format!(
-                    "{} ワーカー {workers}",
+                    "{} workers {workers}",
                     before.rsplit_once("   ").map_or(before, |(head, _)| head)
                 ),
                 None => line.to_owned(),
@@ -414,12 +414,12 @@ fn run_without_a_terminal_has_the_same_lines_in_the_same_order_without_colours_o
     let stdout = piped(project.command(&["run"]));
 
     assert!(
-        !stdout.contains('\u{1b}') && !stdout.contains('\r') && !stdout.contains("実行中"),
+        !stdout.contains('\u{1b}') && !stdout.contains('\r') && !stdout.contains("Running"),
         "{stdout:?}"
     );
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(timeless(&lines), timeless(&screen), "{stdout}");
-    for expected in ["tests/A.php", "assert_eq", "➜", "out", "他の 1 ファイル"] {
+    for expected in ["tests/A.php", "assert_eq", "➜", "out", "1 other file"] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");
     }
 }
@@ -432,7 +432,7 @@ fn mutate_without_a_terminal_has_the_same_lines_in_the_same_order_without_colour
     let stdout = piped(project.mutate_command(&[]));
 
     assert!(
-        !stdout.contains('\u{1b}') && !stdout.contains('\r') && !stdout.contains("実行中"),
+        !stdout.contains('\u{1b}') && !stdout.contains('\r') && !stdout.contains("Running"),
         "{stdout:?}"
     );
     let lines: Vec<&str> = stdout.lines().collect();
@@ -441,7 +441,7 @@ fn mutate_without_a_terminal_has_the_same_lines_in_the_same_order_without_colour
         "survived  src/lib.php:8",
         "-   8 │     return $a > 10;",
         "+   8 │     return $a >= 10;",
-        "mutant 3 件",
+        "mutants: 3",
     ] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");
     }

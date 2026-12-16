@@ -64,7 +64,7 @@ pub fn setup_line(done: &ptest_core::setup::Setup) -> String {
             },
         }),
     };
-    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings always serialize to JSON")
 }
 
 /// 実行前のエラー1件を、JSONL の `error` の行にする(改行なし)。
@@ -75,7 +75,7 @@ pub fn error_line(problem: &Problem) -> String {
         &problem.message
     } else {
         combined = format!(
-            "{}\nワーカーが最後に出した内容:\n{}",
+            "{}\nLast worker output:\n{}",
             problem.message, problem.output
         );
         &combined
@@ -86,7 +86,7 @@ pub fn error_line(problem: &Problem) -> String {
         message,
         locations: problem.locations.iter().map(location_line).collect(),
     };
-    serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings and integers always serialize to JSON")
 }
 
 #[derive(Serialize)]
@@ -116,7 +116,7 @@ pub fn test_line(test: &SelectedTest) -> String {
         skip_reason: test.skip_reason.as_deref(),
         cases_from: test.cases_from.as_deref(),
     };
-    serde_json::to_string(&line).expect("文字列と整数と真偽値だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings, integers and booleans always serialize to JSON")
 }
 
 #[derive(Serialize)]
@@ -252,7 +252,7 @@ fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
 
 /// `ptest run` のテスト1件の結果を、JSONL の `test` の行にする(改行なし)。
 pub fn run_test_line(outcome: &TestOutcome) -> String {
-    serde_json::to_string(&test_result(outcome)).expect("テスト結果は JSON にできる")
+    serde_json::to_string(&test_result(outcome)).expect("test results serialize to JSON")
 }
 
 fn test_result(outcome: &TestOutcome) -> RunTestLine<'_> {
@@ -365,7 +365,7 @@ pub fn file_line(file: &FileCoverage) -> String {
         branches_covered: file.branches_covered,
         branches_percent: tenths(file.branches_covered, file.branches_total),
     };
-    serde_json::to_string(&line).expect("ファイルの割合は JSON にできる")
+    serde_json::to_string(&line).expect("file coverage ratios serialize to JSON")
 }
 
 /// `--coverage` の実行の、通っていない所が残るファイルの `file` の行(1行ずつ改行を付ける)。
@@ -381,7 +381,7 @@ pub fn file_lines(summary: &Summary) -> String {
 /// 集計を、JSONL の `summary` の行にする(改行なし)。
 /// `--affected` のときは、`affected` に選んだ結果を足す。
 pub fn summary_line(summary: &Summary, affected: Option<&Affected>) -> String {
-    serde_json::to_string(&counts(summary, affected)).expect("集計は JSON にできる")
+    serde_json::to_string(&counts(summary, affected)).expect("summaries serialize to JSON")
 }
 
 fn counts<'a>(summary: &Summary, affected: Option<&'a Affected>) -> SummaryLine<'a> {
@@ -437,5 +437,5 @@ pub fn deprecation_line(deprecation: &Deprecation) -> String {
         line: deprecation.location.as_ref().map(|l| l.line),
         id: deprecation.id.as_deref(),
     };
-    serde_json::to_string(&line).expect("文字列と整数だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings and integers always serialize to JSON")
 }

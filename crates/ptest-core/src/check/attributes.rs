@@ -61,28 +61,26 @@ fn check_attribute(found: &mut Found<'_>, attribute: &AttributeFact) {
         found.add(
             &[attribute.line],
             format!(
-                "#[{name}] の引数が、書ける式ではありません({reason})。ptest はソースから値を読むので、文字列や配列をそのまま書いてください。"
+                "Unsupported argument expression for #[{name}] ({reason}). ptest reads values from source; use literal strings or arrays."
             ),
         );
     }
     let what = match attribute.target {
         Target::Function(_) => return,
-        Target::Method => "メソッド",
-        Target::Closure => "クロージャ",
+        Target::Method => "method",
+        Target::Closure => "closure",
         Target::Other(what) => what,
     };
     let message = match attribute.kind {
-        AttrKind::Test | AttrKind::BeforeEach => format!(
-            "#[{name}] は関数にだけ付けられます({what}には付けられません)。名前空間かファイルの最上位に宣言した関数に付けてください。"
-        ),
+        AttrKind::Test | AttrKind::BeforeEach => {
+            format!("#[{name}] requires a top-level function in a file or namespace, not a {what}.")
+        }
         AttrKind::Cases
         | AttrKind::CasesFrom
         | AttrKind::Throws
         | AttrKind::Skip
         | AttrKind::Isolated
-        | AttrKind::Runs => format!(
-            "#[{name}] は #[Test] の付いた関数にだけ付けられます({what}には付けられません)。#[Test] の関数に付けてください。"
-        ),
+        | AttrKind::Runs => format!("#[{name}] requires a function marked #[Test], not a {what}."),
     };
     found.add(&[attribute.line], message);
 }
@@ -103,7 +101,7 @@ fn check_function(found: &mut Found<'_>, function: &FunctionFact, attributes: &[
             found.add(
                 &lines(&same),
                 format!(
-                    "同じ関数に #[{}] が {} 個付いています。1つにしてください。",
+                    "Found #[{}] {} times on one function. Keep only one.",
                     kind.name(),
                     same.len()
                 ),
@@ -117,7 +115,7 @@ fn check_function(found: &mut Found<'_>, function: &FunctionFact, attributes: &[
             found.add(
                 &[attribute.line],
                 format!(
-                    "#[{}] は、ファイルの最上位か名前空間の直下に宣言した関数にだけ付けられます。ブロックや関数の本体の外に関数を移してください。",
+                    "#[{}] requires a top-level function in a file or namespace. Move the function outside any block or function body.",
                     attribute.kind.name()
                 ),
             );
@@ -133,7 +131,7 @@ fn check_function(found: &mut Found<'_>, function: &FunctionFact, attributes: &[
                 found.add(
                     &[attribute.line],
                     format!(
-                        "#[{}] は #[Test] の付いた関数にだけ付けられます。{} に #[Test] を付けるか、#[{}] を削除してください。",
+                        "#[{}] requires a function marked #[Test]. Add #[Test] to {} or remove #[{}].",
                         attribute.kind.name(),
                         function.qualified_name,
                         attribute.kind.name()
@@ -154,7 +152,7 @@ fn check_before_each(
         found.add(
             &[before_each.line],
             format!(
-                "{} に #[Test] と #[BeforeEach] の両方が付いています。どちらか一方にしてください。",
+                "{} has both #[Test] and #[BeforeEach]. Keep only one.",
                 function.qualified_name
             ),
         );
@@ -163,7 +161,7 @@ fn check_before_each(
         found.add(
             &[before_each.line],
             format!(
-                "#[BeforeEach] の関数 {} は引数を取れません。引数を削除してください。",
+                "#[BeforeEach] function {} cannot take arguments. Remove the parameters.",
                 function.qualified_name
             ),
         );
@@ -171,7 +169,7 @@ fn check_before_each(
     if !found.file.is_test_file() {
         found.add(
             &[before_each.line],
-            "#[Test] の関数が無いファイルに #[BeforeEach] があります。#[BeforeEach] は同じファイルのテストにだけ掛かるので、テストのあるファイルに移すか、削除してください。".to_owned(),
+            "#[BeforeEach] has no #[Test] functions in this file. It only applies within the same file. Move it to a test file or remove it.".to_owned(),
         );
     }
 }
@@ -188,7 +186,7 @@ fn check_test(
     if let (Some(_), Some(cases_from)) = (cases, cases_from) {
         found.add(
             &[cases_from.line],
-            "1つのテストに #[Cases] と #[CasesFrom] の両方が付いています。どちらか一方にしてください。".to_owned(),
+            "A test cannot have both #[Cases] and #[CasesFrom]. Keep only one.".to_owned(),
         );
     }
     if let Some(skip) = first(AttrKind::Skip)
@@ -197,7 +195,7 @@ fn check_test(
     {
         found.add(
             &[skip.line],
-            "#[Skip] に理由がありません。#[Skip('理由')] のように、スキップする理由を書いてください。".to_owned(),
+            "#[Skip] requires a reason. Use #[Skip('reason')].".to_owned(),
         );
     }
     if let Some(cases) = cases
@@ -218,7 +216,7 @@ fn check_test(
         found.add(
             &[test.line],
             format!(
-                "テスト関数 {} は引数を取りますが、#[Cases] も #[CasesFrom] もありません。組を渡すか、引数を削除してください。",
+                "Test function {} takes arguments but has neither #[Cases] nor #[CasesFrom]. Supply cases or remove the parameters.",
                 function.qualified_name
             ),
         );
@@ -235,7 +233,7 @@ fn check_pbt(found: &mut Found<'_>, function: &FunctionFact, attributes: &[&Attr
                 found.add(
                     &[attribute.line],
                     format!(
-                        "PBT のテスト {name} に #[{}] が付いています。PBT のテストは値を Draw から取るので、組は渡せません。#[{}] を削除するか、Draw の引数を削除してください。",
+                        "Property test {name} has #[{}]. Property tests draw values from Draw instead of taking cases. Remove #[{}] or the Draw parameter.",
                         kind.name(),
                         kind.name()
                     ),
@@ -246,7 +244,7 @@ fn check_pbt(found: &mut Found<'_>, function: &FunctionFact, attributes: &[&Attr
         found.add(
             &[function.line],
             format!(
-                "テスト関数 {name} は、Ptest\\Draw の他にも引数を取ります。PBT のテストの引数は Draw $d の1つだけにし、他の値は Draw から取ってください。"
+                "Test function {name} takes extra parameters besides Ptest\\Draw. Use only Draw $d and draw other values from it."
             ),
         );
     }
@@ -257,7 +255,7 @@ fn check_pbt(found: &mut Found<'_>, function: &FunctionFact, attributes: &[&Attr
         found.add(
             &[runs.line],
             format!(
-                "#[Runs] は PBT のテスト(Ptest\\Draw の引数1つを受け取るテスト関数)にだけ付けられます。{name} に #[Runs] は効かないので、削除してください。"
+                "#[Runs] only applies to property tests with a single Ptest\\Draw parameter. Remove #[Runs] from {name}."
             ),
         );
     }
@@ -266,7 +264,7 @@ fn check_pbt(found: &mut Found<'_>, function: &FunctionFact, attributes: &[&Attr
     {
         found.add(
             &[runs.line],
-            format!("#[Runs] の数が {count} です。試行の数は 1 以上の整数で書いてください。"),
+            format!("Invalid #[Runs] count {count}. Use a positive integer."),
         );
     }
 }
@@ -274,12 +272,12 @@ fn check_pbt(found: &mut Found<'_>, function: &FunctionFact, attributes: &[&Attr
 /// `#[Cases]` の組の誤り(0件、キーの重複、要素の数)。
 fn case_problems(cases: &[CaseFact], function: &FunctionFact) -> Vec<String> {
     if cases.is_empty() {
-        return vec!["#[Cases] に組が1つもありません。組を1つ以上書いてください。".to_owned()];
+        return vec!["#[Cases] requires at least one case.".to_owned()];
     }
     let mut messages = Vec::new();
     for key in repeated_keys(cases) {
         messages.push(format!(
-            "#[Cases] の組のキー {key} が重複しています。PHP は同じキーの組を1つにまとめるので、キーが重ならないように直してください。"
+            "Duplicate #[Cases] key {key}. PHP merges cases with identical keys. Use unique keys."
         ));
     }
     for (position, case) in cases.iter().enumerate() {
@@ -287,13 +285,13 @@ fn case_problems(cases: &[CaseFact], function: &FunctionFact) -> Vec<String> {
         let too_many = !function.variadic && case.elements > function.params;
         if too_few || too_many {
             messages.push(format!(
-                "#[Cases] の {} 番目の組の要素は {} 個ですが、{} の引数は必須が {} 個、全部で {} 個です。組の要素の数を引数に合わせてください。",
+                "#[Cases] case {} has {} elements, but {} takes {} required parameters and {} total. Match the case size to the parameters.",
                 position + 1,
                 case.elements,
                 function.qualified_name,
                 function.required_params,
                 if function.variadic {
-                    "可変長".to_owned()
+                    "variadic".to_owned()
                 } else {
                     function.params.to_string()
                 },
@@ -340,45 +338,45 @@ fn repeated_keys(cases: &[CaseFact]) -> Vec<String> {
 /// 引数が書ける式でない理由の説明。
 fn arg_error_text(kind: AttrKind, error: ArgError) -> String {
     match error {
-        ArgError::Named => "属性の引数に名前は付けられません".to_owned(),
-        ArgError::Spread => "属性の引数に展開や参照は使えません".to_owned(),
+        ArgError::Named => "named attribute arguments are not supported".to_owned(),
+        ArgError::Spread => "attribute arguments cannot use unpacking or references".to_owned(),
         ArgError::Count => match kind {
-            AttrKind::Test => "#[Test] に渡せる引数は表示名の1つだけです".to_owned(),
-            AttrKind::Skip => "#[Skip] に渡せる引数は理由の1つだけです".to_owned(),
+            AttrKind::Test => "#[Test] accepts only a display name".to_owned(),
+            AttrKind::Skip => "#[Skip] accepts only a reason".to_owned(),
             AttrKind::CasesFrom => {
-                "#[CasesFrom] には、組を返す関数の名前を1つ渡してください".to_owned()
+                "#[CasesFrom] requires one function name that provides cases".to_owned()
             }
-            AttrKind::Throws => "#[Throws] には、例外のクラス名を1つ渡してください".to_owned(),
-            AttrKind::Cases => "#[Cases] には、組の配列を1つ渡してください".to_owned(),
+            AttrKind::Throws => "#[Throws] requires one exception class name".to_owned(),
+            AttrKind::Cases => "#[Cases] requires one array of cases".to_owned(),
             AttrKind::BeforeEach | AttrKind::Isolated => {
-                format!("#[{}] は引数を取りません", kind.name())
+                format!("#[{}] takes no arguments", kind.name())
             }
-            AttrKind::Runs => "#[Runs] には、試行の数を1つ渡してください".to_owned(),
+            AttrKind::Runs => "#[Runs] requires one trial count".to_owned(),
         },
         ArgError::NotString => {
-            "表示名、理由、関数名は、文字列をそのまま書いてください(定数や式は使えません)"
+            "use string literals for display names, reasons and function names, not constants or expressions"
                 .to_owned()
         }
         ArgError::NotClassName => {
-            "#[Throws] の引数は、クラス名::class の形で書いてください".to_owned()
+            "use ClassName::class for #[Throws]".to_owned()
         }
         ArgError::CasesNotArray => {
-            "#[Cases] の引数は、組の配列をそのまま書いてください(定数や式は使えません)".to_owned()
+            "#[Cases] requires an array literal, not a constant or expression".to_owned()
         }
-        ArgError::CasesSpread => "#[Cases] の組の一覧に、展開や参照は使えません".to_owned(),
-        ArgError::CaseKey => "組のキーは、文字列か整数をそのまま書いてください".to_owned(),
+        ArgError::CasesSpread => "#[Cases] does not support unpacking or references in the case list".to_owned(),
+        ArgError::CaseKey => "case keys must be string or integer literals".to_owned(),
         ArgError::CaseNotArray => {
-            "組は配列をそのまま書いてください(定数や式は使えません)".to_owned()
+            "each case must be an array literal, not a constant or expression".to_owned()
         }
-        ArgError::CaseSpread => "組の中に、展開や参照は使えません".to_owned(),
+        ArgError::CaseSpread => "cases cannot contain unpacking or references".to_owned(),
         ArgError::NotUtf8 => {
-            "表示名、理由、関数名、組のキーは、エスケープを解釈した後の値も UTF-8 として正しい文字列で書いてください".to_owned()
+            "display names, reasons, function names and case keys must be valid UTF-8 after escape processing".to_owned()
         }
         ArgError::NotInteger => {
-            "#[Runs] の引数は、整数をそのまま書いてください(定数、式、文字列は使えません)".to_owned()
+            "#[Runs] requires an integer literal, not a constant, expression or string".to_owned()
         }
         ArgError::CaseElementKey => {
-            "組の要素にキーは書けません。キーを付けずに、引数の順に並べてください".to_owned()
+            "case elements cannot have keys. List values in parameter order".to_owned()
         }
     }
 }

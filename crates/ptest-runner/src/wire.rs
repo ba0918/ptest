@@ -245,7 +245,7 @@ impl Reader<'_> {
 pub fn write_message(out: &mut impl Write, value: &Value) -> io::Result<()> {
     let body = value.encode();
     let length = u32::try_from(body.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "メッセージが大きすぎる"))?;
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "message too large"))?;
     out.write_all(&length.to_be_bytes())?;
     out.write_all(&body)?;
     out.flush()
@@ -262,28 +262,29 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
     let length = u32::from_be_bytes(length);
     let invalid = |reason: &str| io::Error::new(io::ErrorKind::InvalidData, reason.to_owned());
     let body_length = usize::try_from(length & !(HITS_FOLLOW | LATE_FOLLOW))
-        .map_err(|_| invalid("長さを扱えない"))?;
+        .map_err(|_| invalid("unsupported length"))?;
     if body_length > MAX_BODY {
-        return Err(invalid("内容が長すぎる"));
+        return Err(invalid("payload too long"));
     }
     let mut body = vec![0; body_length];
     input.read_exact(&mut body)?;
-    let mut value = Value::decode(&body).map_err(|e| invalid(&format!("読めない内容: {e:?}")))?;
+    let mut value =
+        Value::decode(&body).map_err(|e| invalid(&format!("unreadable payload: {e:?}")))?;
     // 最上位のビットが立っていれば、内容の後に通過記録が、長さの付いたかたまりの並びで続き、長さ 0 で終わる。
     // 2番目のビットも立っていれば、その後に、後で決まった分岐の側が同じ形で続く
     if length & HITS_FOLLOW != 0 {
         let hits = read_pieces(input, MAX_HITS_PIECE, 4)
-            .map_err(|e| with_reason(e, "通過記録のかたまりの長さが正しくない"))?;
-        let late =
-            if length & LATE_FOLLOW != 0 {
-                Some(read_pieces(input, MAX_LATE_PIECE, LATE_SIZE).map_err(|e| {
-                    with_reason(e, "後で決まった分岐の側のかたまりの長さが正しくない")
-                })?)
-            } else {
-                None
-            };
+            .map_err(|e| with_reason(e, "invalid coverage block length"))?;
+        let late = if length & LATE_FOLLOW != 0 {
+            Some(
+                read_pieces(input, MAX_LATE_PIECE, LATE_SIZE)
+                    .map_err(|e| with_reason(e, "invalid deferred branch block length"))?,
+            )
+        } else {
+            None
+        };
         let Value::Array(entries) = &mut value else {
-            return Err(invalid("通過記録の付いた内容が配列でない"));
+            return Err(invalid("payload with coverage is not an array"));
         };
         entries.push((Key::Str(b"hits".to_vec()), Value::Str(hits)));
         if let Some(late) = late {
@@ -291,7 +292,7 @@ pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
         }
     } else if length & LATE_FOLLOW != 0 {
         return Err(invalid(
-            "通過記録の無い内容に、後で決まった分岐の側が続いている",
+            "deferred branches follow a payload without coverage",
         ));
     }
     Ok(Some(value))

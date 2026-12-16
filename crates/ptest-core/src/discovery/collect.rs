@@ -234,7 +234,9 @@ pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError
     if !source.contains("<?") {
         return Err(SyntaxError {
             line: 1,
-            message: "開始タグ <?php がありません。このファイルは PHP のコードとして読まれないので、先頭に <?php を書いてください".to_owned(),
+            message:
+                "missing opening tag <?php. Add <?php at the start so PHP reads this file as code"
+                    .to_owned(),
             cause: SyntaxCause::NoOpenTag,
         });
     }
@@ -315,7 +317,7 @@ fn first_import_collision(imports: &[Import], names: &[Declared]) -> Option<Synt
             };
             if found.as_ref().is_none_or(|(first, _)| offset < *first) {
                 let message = format!(
-                    "{} {} の名前が、use で取り込んだ {} の名前 {} と重なっていて、PHP がこのファイルをコンパイルできません。宣言の名前を変えるか、取り込みに別の名前を付けてください",
+                    "{} {} conflicts with imported {} {}. PHP cannot compile this file. Rename the declaration or alias the import",
                     declared.what, declared.qualified_name, import.target, import.local
                 );
                 found = Some((
@@ -505,7 +507,7 @@ pub(crate) fn too_deep(line: u32) -> SyntaxError {
     SyntaxError {
         line,
         message:
-            "式や文の入れ子、または演算や呼び出しのつながりが深すぎます。式を分けて書いてください"
+            "expressions, statements or call chains are nested too deeply. Split the expression"
                 .to_owned(),
         cause: SyntaxCause::TooDeep,
     }
@@ -515,7 +517,9 @@ pub(crate) fn too_deep(line: u32) -> SyntaxError {
 pub(crate) fn short_open_tag(line: u32) -> SyntaxError {
     SyntaxError {
         line,
-        message: "PHP のコードの外に短い開始タグ <? があります。php の short_open_tag の設定によってはコードとして読まれるので、<?php と書いてください".to_owned(),
+        message:
+            "short opening tag <? outside PHP code depends on short_open_tag. Use <?php instead"
+                .to_owned(),
         cause: SyntaxCause::ShortOpenTag,
     }
 }
@@ -612,7 +616,7 @@ impl Collector<'_> {
             .rposition(|p| p.default.is_none() && !p.variadic)
             .map_or(0, |last| last + 1);
         let line = self.keyword_line(stmt, function.name, TokenKind::Function);
-        self.declare(NameKind::Function, "関数", &name, stmt.span.start, line);
+        self.declare(NameKind::Function, "function", &name, stmt.span.start, line);
         let is_draw = |hint: &TypeHint<'_, '_>| self.is_draw(hint);
         let draws = function.params.len() == 1
             && function.params.iter().all(|param| {
@@ -670,9 +674,9 @@ impl Collector<'_> {
         };
         let offset = stmt.span.start;
         let (what, keyword) = match kind {
-            ClassLikeKind::Class => ("クラス", TokenKind::Class),
-            ClassLikeKind::Interface => ("インターフェース", TokenKind::Interface),
-            ClassLikeKind::Trait => ("トレイト", TokenKind::Trait),
+            ClassLikeKind::Class => ("class", TokenKind::Class),
+            ClassLikeKind::Interface => ("interface", TokenKind::Interface),
+            ClassLikeKind::Trait => ("trait", TokenKind::Trait),
             ClassLikeKind::Enum => ("enum", TokenKind::Enum_),
         };
         let keyword_line = self.keyword_line(stmt, ident, keyword);
@@ -818,21 +822,17 @@ impl Collector<'_> {
                 if let Some(name) = class.name {
                     self.record_class_like(ClassLikeKind::Class, stmt, name);
                 }
-                self.within(Target::Other("クラス"), false, |this| {
-                    walk_stmt(this, stmt)
-                })
+                self.within(Target::Other("class"), false, |this| walk_stmt(this, stmt))
             }
             StmtKind::Interface(interface) => {
                 self.record_class_like(ClassLikeKind::Interface, stmt, interface.name);
-                self.within(Target::Other("インターフェース"), false, |this| {
+                self.within(Target::Other("interface"), false, |this| {
                     walk_stmt(this, stmt)
                 })
             }
             StmtKind::Trait(declaration) => {
                 self.record_class_like(ClassLikeKind::Trait, stmt, declaration.name);
-                self.within(Target::Other("トレイト"), false, |this| {
-                    walk_stmt(this, stmt)
-                })
+                self.within(Target::Other("trait"), false, |this| walk_stmt(this, stmt))
             }
             StmtKind::Enum(declaration) => {
                 self.record_class_like(ClassLikeKind::Enum, stmt, declaration.name);
@@ -842,11 +842,13 @@ impl Collector<'_> {
                 let line = self.line(stmt.span.start);
                 for item in items.iter() {
                     if let Some(name) = item.name.as_str() {
-                        self.declare(NameKind::Const, "定数", name, stmt.span.start, line);
+                        self.declare(NameKind::Const, "constant", name, stmt.span.start, line);
                         self.facts.constants.push(name.to_owned());
                     }
                 }
-                self.within(Target::Other("定数"), false, |this| walk_stmt(this, stmt))
+                self.within(Target::Other("constant"), false, |this| {
+                    walk_stmt(this, stmt)
+                })
             }
             StmtKind::If(_)
             | StmtKind::While(_)
@@ -873,7 +875,7 @@ impl Collector<'_> {
                 self.within(Target::Closure, true, |this| walk_expr(this, expr))
             }
             ExprKind::AnonymousClass(_) => {
-                self.within(Target::Other("無名クラス"), false, |this| {
+                self.within(Target::Other("anonymous class"), false, |this| {
                     walk_expr(this, expr)
                 })
             }
@@ -910,13 +912,11 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             ClassMemberKind::Method(_) => {
                 self.within(Target::Method, true, |this| walk_class_member(this, member))
             }
-            ClassMemberKind::Property(_) => {
-                self.within(Target::Other("プロパティ"), false, |this| {
-                    walk_class_member(this, member)
-                })
-            }
+            ClassMemberKind::Property(_) => self.within(Target::Other("property"), false, |this| {
+                walk_class_member(this, member)
+            }),
             ClassMemberKind::ClassConst(_) => {
-                self.within(Target::Other("クラス定数"), false, |this| {
+                self.within(Target::Other("class constant"), false, |this| {
                     walk_class_member(this, member)
                 })
             }
@@ -929,16 +929,14 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
             EnumMemberKind::Method(_) => {
                 self.within(Target::Method, true, |this| walk_enum_member(this, member))
             }
-            EnumMemberKind::Case(_) => self.within(Target::Other("enum の case"), false, |this| {
+            EnumMemberKind::Case(_) => self.within(Target::Other("enum case"), false, |this| {
                 walk_enum_member(this, member)
             }),
-            EnumMemberKind::Property(_) => {
-                self.within(Target::Other("プロパティ"), false, |this| {
-                    walk_enum_member(this, member)
-                })
-            }
+            EnumMemberKind::Property(_) => self.within(Target::Other("property"), false, |this| {
+                walk_enum_member(this, member)
+            }),
             EnumMemberKind::ClassConst(_) => {
-                self.within(Target::Other("クラス定数"), false, |this| {
+                self.within(Target::Other("class constant"), false, |this| {
                     walk_enum_member(this, member)
                 })
             }
@@ -947,13 +945,13 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
     }
 
     fn visit_property_hook(&mut self, hook: &PropertyHook<'arena, 'src>) -> ControlFlow<TooDeep> {
-        self.within(Target::Other("プロパティフック"), true, |this| {
+        self.within(Target::Other("property hook"), true, |this| {
             walk_property_hook(this, hook)
         })
     }
 
     fn visit_param(&mut self, param: &Param<'arena, 'src>) -> ControlFlow<TooDeep> {
-        self.within(Target::Other("引数"), false, |this| {
+        self.within(Target::Other("parameter"), false, |this| {
             walk_param(this, param)
         })
     }
@@ -971,7 +969,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Collector<'_> {
                 .targets
                 .last()
                 .copied()
-                .unwrap_or(Target::Other("関数以外"));
+                .unwrap_or(Target::Other("non-function declaration"));
             let fact = AttributeFact {
                 kind,
                 target,

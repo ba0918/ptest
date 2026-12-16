@@ -160,7 +160,7 @@ fn middle_snake<T: PartialEq>(
             k += 2;
         }
     }
-    unreachable!("最短の差分の長さは n + m を超えない")
+    unreachable!("shortest edit distance cannot exceed n + m")
 }
 
 #[cfg(test)]
@@ -198,7 +198,7 @@ mod tests {
                 }
                 Op::Removed(x) => {
                     assert_eq!(x, i, "{a:?} {b:?} {ops:?}");
-                    assert!(!previous_added, "Removed が Added の後にある: {ops:?}");
+                    assert!(!previous_added, "Removed follows Added: {ops:?}");
                     i += 1;
                     changes += 1;
                 }

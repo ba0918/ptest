@@ -53,7 +53,7 @@ pub fn inspect(php: &str, root: &Path) -> Result<PhpFacts, Problem> {
         .map_err(|error| spawn_problem(php, &error))?;
     if !output.status.success() {
         return Err(unavailable(format!(
-            "バージョンの問い合わせが失敗しました: {}",
+            "version check failed: {}",
             output.status
         )));
     }
@@ -71,22 +71,22 @@ pub(crate) fn parse(php: &str, stdout: &[u8]) -> Result<PhpFacts, Problem> {
             version: version.trim().to_owned(),
         }),
         Some(Err(TooOld)) => Err(unavailable(format!(
-            "バージョン {} は 8.5 より古いです",
+            "version {} is older than 8.5",
             version.trim()
         ))),
         None => Err(unavailable(format!(
-            "バージョンとして読めない出力です: 「{}」",
+            "cannot parse version output: '{}'",
             version.trim()
         ))),
     }
 }
 
 /// 設定の `php` が使えないときに勧めること。
-const CONFIG_HINT: &str = "PHP 8.5 以降のコマンドを、ptest.toml の php に指定してください。";
+const CONFIG_HINT: &str = "Set php in ptest.toml to PHP 8.5 or later.";
 
 /// 設定の `php` のコマンドが使えない問題。`reason` は使えない理由、`hint` は利用者に勧めること。
 fn php_problem(php: &str, reason: &str, hint: &str) -> Problem {
-    let message = format!("設定の php のコマンド {php} が使えません({reason})。{hint}");
+    let message = format!("Cannot use the configured PHP command {php} ({reason}). {hint}");
     Problem::new(ProblemKind::Php, message, Vec::new())
 }
 
@@ -98,7 +98,7 @@ fn spawn_problem(php: &str, error: &io::Error) -> Problem {
     } else {
         CONFIG_HINT
     };
-    php_problem(php, &format!("起動できません: {error}"), hint)
+    php_problem(php, &format!("cannot start: {error}"), hint)
 }
 
 /// 問い合わせの答えを、バージョンと Xdebug の有効なモードに分ける。モードの行が無ければ、モードは空。
@@ -191,7 +191,7 @@ mod tests {
             assert_eq!(
                 problem.message,
                 format!(
-                    "設定の php のコマンド php が使えません(起動できません: {error})。メモリやプロセスの資源の制限(ulimit など)を確認してください。"
+                    "Cannot use the configured PHP command php (cannot start: {error}). Check memory and process limits (e.g. ulimit)."
                 )
             );
         }
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(
             problem.message,
             format!(
-                "設定の php のコマンド php が使えません(起動できません: {error})。PHP 8.5 以降のコマンドを、ptest.toml の php に指定してください。"
+                "Cannot use the configured PHP command php (cannot start: {error}). Set php in ptest.toml to PHP 8.5 or later."
             )
         );
     }

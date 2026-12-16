@@ -50,17 +50,20 @@ fn text_lists_only_the_files_with_a_failure_or_a_skip_and_counts_the_rest() {
     let line_of = |path: &str| stdout.lines().find(|l| l.contains(path));
     let failed = line_of("tests/A.php").unwrap_or_else(|| panic!("{stdout}"));
     assert!(
-        failed.contains("2 件") && failed.contains("✗ 1"),
+        failed.contains("2 tests") && failed.contains("✗ 1"),
         "{stdout}"
     );
     let skipped = line_of("tests/B.php").unwrap_or_else(|| panic!("{stdout}"));
     assert!(
-        skipped.contains("2 件") && skipped.contains("○ 1"),
+        skipped.contains("2 tests") && skipped.contains("○ 1"),
         "{stdout}"
     );
     assert!(line_of("tests/C.php").is_none(), "{stdout}");
     assert!(line_of("tests/D.php").is_none(), "{stdout}");
-    assert!(stdout.contains("他の 2 ファイルは全て成功"), "{stdout}");
+    assert!(
+        stdout.contains("All tests passed in 2 other files"),
+        "{stdout}"
+    );
     assert_eq!(code, Some(1));
 }
 
@@ -114,7 +117,7 @@ fn text_without_the_file_of_the_failure_place_shows_the_place_without_code() {
 
     assert!(stdout.contains("at tests/helper.inc:2"), "{stdout}");
     assert!(!stdout.contains("│ <?php"), "{stdout}");
-    assert!(stdout.contains("失敗"), "{stdout}");
+    assert!(stdout.contains("failed"), "{stdout}");
     assert_eq!(code, Some(1));
 }
 

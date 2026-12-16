@@ -68,7 +68,7 @@ final class TestFunction
     public function run(Channel $channel): bool
     {
         if (!function_exists($this->function)) {
-            $channel->send(['type' => 'mismatch', 'message' => "テスト関数 {$this->function} が宣言されていません"]);
+            $channel->send(['type' => 'mismatch', 'message' => "Test function {$this->function} is not declared"]);
             return true;
         }
         switch ($this->cases['kind']) {
@@ -153,7 +153,7 @@ final class TestFunction
             // 組の値を作れなかった。対象の組を1件ずつ、データの準備の失敗にする
             Cycles::forget($error);
             $failure = Runtime::exceptionFailure('data', $error);
-            $failure['message'] = '#[Cases] の組の値を作れません: ' . $failure['message'] . Cycles::outsideEnd();
+            $failure['message'] = 'Cannot construct #[Cases] values: ' . $failure['message'] . Cycles::outsideEnd();
             foreach ($selected as $index) {
                 $this->sendUnrun($channel, $index, $failure, 0);
             }
@@ -165,7 +165,7 @@ final class TestFunction
         if (!$matches) {
             $channel->send([
                 'type' => 'mismatch',
-                'message' => "{$this->function} の #[Cases] の組のキーが、本体がソースから読んだものと違います",
+                'message' => "#[Cases] keys for {$this->function} differ from the keys ptest read from source",
             ]);
             return true;
         }
@@ -234,11 +234,11 @@ final class TestFunction
         }
         if (isset($cases['failure'])) {
             $failure = $cases['failure'];
-            $failure['message'] = 'ワーカーを作り直した後の #[CasesFrom] の関数の呼び直しが失敗しました: ' . $failure['message'];
+            $failure['message'] = 'Calling the #[CasesFrom] provider again after worker restart failed: ' . $failure['message'];
         } elseif ($cases['labels'] !== $labels) {
             $failure = [
                 'kind' => 'data',
-                'message' => 'ワーカーを作り直した後に呼び直した #[CasesFrom] の関数が、前と違うキーの並びの組を返しました',
+                'message' => 'The #[CasesFrom] provider returned a different key sequence after worker restart',
             ] + $cases['place'];
         } else {
             $failure = null;
@@ -284,7 +284,7 @@ final class TestFunction
         if ($cases['labels'] !== $labels) {
             $failure = [
                 'kind' => 'data',
-                'message' => '#[CasesFrom] の関数が、組の一覧を得たときと違うキーの並びの組を返しました',
+                'message' => 'The #[CasesFrom] provider returned a different key sequence than during case discovery',
             ] + $cases['place'];
             Cleanup::discardValue($cases);
             $this->sendUnrun($channel, $case, $failure, 0);
@@ -322,9 +322,9 @@ final class TestFunction
                 // 場所は、組を受け取るテスト関数
                 $failure = [
                     'kind' => 'data',
-                    'message' => "組の要素の数({$count})が、テスト関数の引数(必須 "
-                        . $reflection->getNumberOfRequiredParameters() . '、全部で '
-                        . $reflection->getNumberOfParameters() . ')に合いません',
+                    'message' => "Case size ({$count}) does not match the test parameters (required: "
+                        . $reflection->getNumberOfRequiredParameters() . ', total: '
+                        . $reflection->getNumberOfParameters() . ')',
                     'file' => (string) $reflection->getFileName(),
                     'line' => (int) $reflection->getStartLine(),
                 ];
@@ -497,15 +497,15 @@ final class TestFunction
     /** 回収が決まった回数の中で終わらなかったことの説明。 */
     private static function unfinished(): string
     {
-        return '循環参照の回収が ' . Cycles::ROUNDS . ' 回で終わりませんでした(デストラクタが、'
-            . '回収のたびに新しい循環参照を作っていないかを確認してください)' . Cycles::note();
+        return 'The cycle collection did not finish after ' . Cycles::ROUNDS . ' rounds (check whether a destructor creates new cycles '
+            . 'during each collection)' . Cycles::note();
     }
 
     /** @param list<string> $problems */
     private static function harnessMessage(array $problems): string
     {
-        return 'テストが、ptest の仕組みを元どおりにできない状態を残したので、php ワーカーを'
-            . '作り直しました: ' . implode('。', $problems);
+        return 'The test left ptest in an unrecoverable state. '
+            . 'Restarted the PHP worker: ' . implode('. ', $problems);
     }
 
     /**
@@ -581,7 +581,7 @@ final class TestFunction
         Runtime::end();
 
         if ($problems === [] && $setupPassed && $this->throws === null && $test->assertions === 0 && $test->failures === [] && !$choices?->discarded) {
-            $test->record(['kind' => 'no_assertion', 'message' => '検証の関数を1回も呼ばずに終わりました']);
+            $test->record(['kind' => 'no_assertion', 'message' => 'Test finished without calling an assertion']);
         }
         if ($problems !== []) {
             $test->record(['kind' => 'harness', 'message' => self::harnessMessage($problems)]);
@@ -759,10 +759,10 @@ final class TestFunction
             }
         }
         if ($thrown === null) {
-            $test->record(['kind' => 'exception', 'message' => "#[Throws] の {$this->throws} を期待しましたが、何も投げられませんでした"]);
+            $test->record(['kind' => 'exception', 'message' => "#[Throws] expected {$this->throws}, but nothing was thrown"]);
         } elseif (!$thrown instanceof $this->throws) {
             $failure = Runtime::exceptionFailure('exception', $thrown);
-            $failure['message'] = "#[Throws] の {$this->throws} を期待しましたが、別の例外が投げられました: " . $failure['message'];
+            $failure['message'] = "#[Throws] expected {$this->throws}, but a different exception was thrown: " . $failure['message'];
             $test->record($failure);
         }
     }

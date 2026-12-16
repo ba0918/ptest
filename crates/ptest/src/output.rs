@@ -23,12 +23,7 @@ use crate::style::{self, Paint};
 
 /// 実行前のエラー1件を、text 形式にする(末尾に改行を含む)。
 pub fn error_text(problem: &Problem) -> String {
-    let label = if problem.english {
-        "error"
-    } else {
-        "エラー"
-    };
-    let mut text = format!("{label}[{}]: {}\n", problem.kind.as_str(), problem.message);
+    let mut text = format!("error[{}]: {}\n", problem.kind.as_str(), problem.message);
     for location in &problem.locations {
         text.push_str(&format!(
             "  --> {}:{}\n",
@@ -43,20 +38,23 @@ pub fn error_text(problem: &Problem) -> String {
 pub fn test_text(test: &SelectedTest) -> String {
     let mut text = format!("{}  ({}:{})\n", test.id, path_text(&test.file), test.line);
     if test.name != test.id {
-        text.push_str(&format!("    表示名: {}\n", test.name));
+        text.push_str(&format!("    Display name: {}\n", test.name));
     }
     if !test.before_each.is_empty() {
-        text.push_str(&format!("    前準備: {}\n", test.before_each.join(", ")));
+        text.push_str(&format!(
+            "    Before each: {}\n",
+            test.before_each.join(", ")
+        ));
     }
     if test.isolated {
-        text.push_str("    #[Isolated]: 別プロセスで実行する\n");
+        text.push_str("    #[Isolated]: run in a separate process\n");
     }
     if let Some(reason) = &test.skip_reason {
-        text.push_str(&format!("    スキップ: {reason}\n"));
+        text.push_str(&format!("    Skipped: {reason}\n"));
     }
     if let Some(function) = &test.cases_from {
         text.push_str(&format!(
-            "    #[CasesFrom]: {function}(組は実行時に決まる)\n"
+            "    #[CasesFrom]: {function} (cases determined at runtime)\n"
         ));
     }
     text
@@ -106,7 +104,7 @@ pub fn files_text(paint: Paint, files: &[FileCount]) -> String {
         text.push_str(&format!(
             " {mark} {}{}",
             style::pad(&file.path, columns),
-            paint.gray(&format!("{} 件", file.tests))
+            paint.gray(&test_count(file.tests))
         ));
         if file.failed > 0 {
             text.push_str(&format!("  {}", paint.red(&format!("✗ {}", file.failed))));
@@ -121,19 +119,25 @@ pub fn files_text(paint: Paint, files: &[FileCount]) -> String {
     }
     let rest = files.len() - shown.len();
     if rest > 0 {
-        let line = if shown.is_empty() {
-            format!("{rest} ファイルは全て成功")
-        } else {
-            format!("他の {rest} ファイルは全て成功")
-        };
+        let other = if shown.is_empty() { "" } else { "other " };
+        let files = if rest == 1 { "file" } else { "files" };
+        let line = format!("All tests passed in {rest} {other}{files}");
         text.push_str(&format!(" {}\n", paint.gray(&line)));
     }
     text
 }
 
+fn test_count(count: usize) -> String {
+    if count == 1 {
+        "1 test".to_owned()
+    } else {
+        format!("{count} tests")
+    }
+}
+
 /// 失敗の詳細の前に置く区切り(前後の空行を含む)。
 pub fn failures_rule(paint: Paint) -> String {
-    let head = "── 失敗 ";
+    let head = "── Failure ";
     let rule = "─".repeat(RULE_COLUMNS.saturating_sub(style::width(head)));
     format!("\n{}\n", paint.red_bold(&format!("{head}{rule}")))
 }
@@ -147,11 +151,11 @@ pub fn repeated_test_text(
     isolated: bool,
 ) -> String {
     let what = if isolated {
-        "mutant が無くても、子の中で失敗しました"
+        "failed in the child even without a mutant"
     } else {
-        "mutant が無くても、親が1回実行した後の子の中で失敗しました"
+        "failed in the child even without a mutant after one run in the parent"
     };
-    let mut text = failed_heading(paint, outcome, Some("2回目に失敗"));
+    let mut text = failed_heading(paint, outcome, Some("failed on repeat"));
     text.push_str(&format!("   {}\n", paint.gray(what)));
     text.push_str(&failure_details(paint, sources, outcome));
     text
@@ -176,7 +180,7 @@ fn failed_heading(paint: Paint, outcome: &TestOutcome, label: Option<&str>) -> S
     if outcome.name != outcome.id && !outcome.id.ends_with(&format!("\\{}", outcome.name)) {
         text.push_str(&format!(
             "   {}\n",
-            paint.gray(&format!("表示名: {}", outcome.name))
+            paint.gray(&format!("Display name: {}", outcome.name))
         ));
     }
     text
@@ -191,10 +195,10 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
             text.push_str(&diff_lines(paint, differences));
         }
         if let Some(expected) = &failure.expected {
-            text.push_str(&value_lines(paint, "- 期待 ", expected, true));
+            text.push_str(&value_lines(paint, "- Expected ", expected, true));
         }
         if let Some(actual) = &failure.actual {
-            text.push_str(&value_lines(paint, "+ 実際 ", actual, false));
+            text.push_str(&value_lines(paint, "+ Actual ", actual, false));
         }
         if let Some(location) = &failure.location {
             text.push_str(&format!(
@@ -210,7 +214,7 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
             }
         }
         if let Some(trace) = failure.trace.as_ref().filter(|t| !t.is_empty()) {
-            text.push_str(&format!("\n   {}\n", paint.gray("呼び出しの履歴")));
+            text.push_str(&format!("\n   {}\n", paint.gray("Stack trace")));
             for frame in trace {
                 text.push_str(&format!(
                     "   {}\n",
@@ -225,7 +229,7 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
         }
     }
     if let Some(output) = &outcome.output {
-        text.push_str(&format!("\n   {}\n", paint.gray("テストの標準出力")));
+        text.push_str(&format!("\n   {}\n", paint.gray("Test stdout")));
         for line in output.lines() {
             text.push_str(&format!("   {} {line}\n", paint.gray("│")));
         }
@@ -250,7 +254,7 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: Option<u64>) -> Stri
             text.push_str(&format!(
                 "\n   {}\n",
                 paint.gray(&format!(
-                    "最小反例({} 件目の試行、縮小 {} 回)",
+                    "Minimal counterexample (trial {}, shrinks: {})",
                     property.runs, property.shrinks
                 ))
             ));
@@ -275,7 +279,7 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: Option<u64>) -> Stri
             let runs = outcome
                 .property
                 .as_ref()
-                .map(|p| format!("({} 件目の試行)", p.runs))
+                .map(|p| format!(" (trial {})", p.runs))
                 .unwrap_or_default();
             text.push_str(&format!(
                 "\n   {}\n",
@@ -286,7 +290,7 @@ fn property_text(paint: Paint, outcome: &TestOutcome, seed: Option<u64>) -> Stri
     let Some(seed) = seed else { return text };
     text.push_str(&format!(
         "   {} ptest run {} --filter {} --seed {}\n",
-        paint.gray("再現:"),
+        paint.gray("Reproduce:"),
         shell_word(&path_argument(&path_text(&outcome.file))),
         shell_word(&outcome.id),
         seed_text(seed)
@@ -375,12 +379,12 @@ const DIFF_LINES: usize = 1000;
 fn diff_lines(paint: Paint, differences: &Differences<String>) -> String {
     let expected = &differences.expected_lines;
     let actual = &differences.actual_lines;
-    let mut rows = vec![paint.green("- 期待"), paint.red("+ 実際")];
+    let mut rows = vec![paint.green("- Expected"), paint.red("+ Actual")];
     let room = DIFF_LINES - rows.len() - usize::from(differences.stopped);
     let ops = line_diff::diff(expected, actual);
     for (index, op) in ops.iter().enumerate() {
         if index + 1 == room && ops.len() > room {
-            rows.push(paint.gray("... (以降の行は省略)"));
+            rows.push(paint.gray("... (remaining lines omitted)"));
             break;
         }
         rows.push(match *op {
@@ -391,7 +395,7 @@ fn diff_lines(paint: Paint, differences: &Differences<String>) -> String {
     }
     if differences.stopped {
         rows.push(paint.gray(&format!(
-            "{} 件以上の違い。ここから後は比べていません",
+            "At least {} differences. Comparison stopped here.",
             differences.entries.len()
         )));
     }
@@ -471,11 +475,11 @@ pub fn test_status_text(paint: Paint, outcome: &TestOutcome) -> String {
         Status::Skipped | Status::NotRun => paint.yellow("○"),
     };
     let label = match outcome.status {
-        Status::Passed => "成功",
-        Status::Failed => "失敗",
-        Status::Skipped => "スキップ",
-        Status::NotRun => "未実行",
-        Status::FailsWhenRepeated => "2回目に失敗",
+        Status::Passed => "passed",
+        Status::Failed => "failed",
+        Status::Skipped => "skipped",
+        Status::NotRun => "not run",
+        Status::FailsWhenRepeated => "failed on repeat",
     };
     match &outcome.skip_reason {
         Some(reason) => format!(
@@ -510,10 +514,10 @@ pub fn deprecation_text(paint: Paint, deprecation: &Deprecation) -> String {
 /// 行と分岐の割合(通った数と分母)を、`行 80.0% (4/5)  分岐 50.0% (2/4)` の形にする。分母が 0 なら「対象なし」。
 pub fn ratios_text(lines: (u64, u64), branches: (u64, u64)) -> String {
     let ratio = |(covered, total): (u64, u64)| match run::percent_tenths(covered, total) {
-        None => "対象なし".to_owned(),
+        None => "no targets".to_owned(),
         Some(tenths) => format!("{}.{}% ({covered}/{total})", tenths / 10, tenths % 10),
     };
-    format!("行 {}  分岐 {}", ratio(lines), ratio(branches))
+    format!("lines {}  branches {}", ratio(lines), ratio(branches))
 }
 
 /// 集計を text 形式にする(前に空行、末尾に改行を含む)。`sources` は設定の `sources` で、穴のあるファイルが
@@ -522,13 +526,13 @@ pub fn summary_text(paint: Paint, summary: &Summary, sources: &[std::path::PathB
     let duration = std::time::Duration::from_secs_f64(summary.duration_ms.max(0.0) / 1000.0);
     let mut text = format!(
         "\n {}  {}  {}  {}  {}   {}\n",
-        paint.bold(&format!("{} 件", summary.total)),
-        paint.green(&format!("{} 成功", summary.passed)),
-        paint.red_bold(&format!("{} 失敗", summary.failed)),
-        paint.yellow(&format!("{} スキップ", summary.skipped)),
-        paint.gray(&format!("{} 未実行", summary.not_run)),
+        paint.bold(&test_count(summary.total)),
+        paint.green(&format!("{} passed", summary.passed)),
+        paint.red_bold(&format!("{} failed", summary.failed)),
+        paint.yellow(&format!("{} skipped", summary.skipped)),
+        paint.gray(&format!("{} not run", summary.not_run)),
         paint.gray(&format!(
-            "{}  ワーカー {}",
+            "{}  workers {}",
             style::duration_text(duration),
             summary.workers
         ))
@@ -547,12 +551,12 @@ pub fn summary_text(paint: Paint, summary: &Summary, sources: &[std::path::PathB
         }
         if coverage.complete_files > 0 {
             text.push_str(&format!(
-                " 穴の無いファイル {} 個(通っていない行も分岐の側も無い)\n",
+                " Fully covered files: {} (no uncovered lines or branches)\n",
                 coverage.complete_files
             ));
         }
         let line = format!(
-            "カバレッジ: {}",
+            "Coverage: {}",
             ratios_text(
                 (coverage.lines_covered, coverage.lines_total),
                 (coverage.branches_covered, coverage.branches_total)
@@ -565,13 +569,13 @@ pub fn summary_text(paint: Paint, summary: &Summary, sources: &[std::path::PathB
                 command.push(' ');
                 command.push_str(&shell_word(&path_argument(&path_text(source))));
             }
-            text.push_str(&format!(" 通っていない位置: {command}\n"));
+            text.push_str(&format!(" Uncovered locations: {command}\n"));
         }
     }
     text.push_str(&format!(
         " {}\n",
         paint.gray(&format!(
-            "deprecation {}  失敗にしなかった warning と notice {}",
+            "deprecations: {}  non-fatal warnings and notices: {}",
             summary.deprecations, summary.warnings
         ))
     ));
@@ -598,11 +602,11 @@ mod tests {
 
             let lines: Vec<&str> = text.lines().collect();
             assert_eq!(lines.len(), DIFF_LINES, "{stopped}");
-            assert_eq!(&lines[..3], ["   - 期待", "   + 実際", "   - e0,"]);
+            assert_eq!(&lines[..3], ["   - Expected", "   + Actual", "   - e0,"]);
             if stopped {
                 assert_eq!(
                     lines[lines.len() - 1],
-                    "   0 件以上の違い。ここから後は比べていません"
+                    "   At least 0 differences. Comparison stopped here."
                 );
             }
         }
@@ -613,6 +617,6 @@ mod tests {
         let text = diff_lines(Paint { color: false }, &differences(10, 0, false));
 
         assert_eq!(text.lines().count(), 12);
-        assert!(!text.contains("省略"), "{text}");
+        assert!(!text.contains("omitted"), "{text}");
     }
 }

@@ -40,7 +40,7 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
         line_type: "summary",
         summary,
     };
-    serde_json::to_string(&line).expect("数だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("counts always serialize to JSON")
 }
 
 /// `ptest mutate` の集計の text の行(前に空行、末尾に改行を含む)。
@@ -48,7 +48,7 @@ pub fn mutate_summary_text(paint: Paint, summary: &MutateSummary) -> String {
     let duration = std::time::Duration::from_millis(summary.duration_ms);
     format!(
         "\n {}  {}  {}  {}  {}\n {}\n",
-        paint.bold(&format!("mutant {} 件", summary.mutants)),
+        paint.bold(&format!("mutants: {}", summary.mutants)),
         paint.green(&format!("{} killed", summary.killed)),
         paint.red_bold(&format!("{} survived", summary.survived)),
         paint.gray(&format!(
@@ -57,7 +57,7 @@ pub fn mutate_summary_text(paint: Paint, summary: &MutateSummary) -> String {
         )),
         paint.yellow(&format!("{} no_tests", summary.no_tests)),
         paint.gray(&format!(
-            "失敗したテスト {}  2回目に失敗するテスト {}   {}  ワーカー {}",
+            "failed tests: {}  failed on repeat: {}   {}  workers {}",
             summary.tests_failed,
             summary.tests_fail_when_repeated,
             style::duration_text(duration),
@@ -125,7 +125,7 @@ pub fn mutant_line(mutant: &MutantLine) -> String {
         line_type: "mutant",
         mutant,
     };
-    serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings and numbers always serialize to JSON")
 }
 
 /// mutant 1件の text の行(末尾に空行を含む)。`with_code` なら、mutant のある行の前後のコードを `source`
@@ -162,25 +162,25 @@ pub fn mutant_text(
         }
     }
     let mut notes = vec![if mutant.tests_total == 0 {
-        "通るテストが無い".to_owned()
+        "no covering tests".to_owned()
     } else {
         format!(
-            "テスト {} 件: {}",
+            "tests ({}): {}",
             mutant.tests_total,
             listed(&mutant.tests, mutant.tests_total)
         )
     }];
     if mutant.also_in_load {
-        notes.push("読み込みの間にも実行される行".to_owned());
+        notes.push("also executed during loading".to_owned());
     }
     if mutant.unexecuted {
-        notes.push("判定に使えるテストの結果が無い".to_owned());
+        notes.push("no usable test results".to_owned());
     }
     if let (Some(tests), Some(total)) =
         (&mutant.tests_not_reaching, mutant.tests_not_reaching_total)
     {
         notes.push(format!(
-            "子の中で演算子を実行しなかったテスト {total} 件: {}",
+            "tests that did not execute the operator in the child ({total}): {}",
             listed(tests, total)
         ));
     }
@@ -199,7 +199,7 @@ pub fn mutant_text(
 fn listed(tests: &[String], total: usize) -> String {
     let mut text = tests.join(", ");
     if total > tests.len() {
-        text.push_str(&format!(" 他 {} 件", total - tests.len()));
+        text.push_str(&format!(" and {} more", total - tests.len()));
     }
     text
 }
@@ -291,8 +291,8 @@ fn is_name_byte(b: u8) -> bool {
 pub fn record_text(paint: Paint, id: &str, reason: &str, state: &str) -> String {
     format!(
         " {}  {id}\n   {}\n",
-        paint.yellow(&format!("○ 確認済みの記録 {state}")),
-        paint.gray(&format!("理由: {reason}"))
+        paint.yellow(&format!("○ Accepted mutant record: {state}")),
+        paint.gray(&format!("Reason: {reason}"))
     )
 }
 
@@ -325,7 +325,7 @@ pub fn record_line(id: &str, reason: &str, state: &str) -> String {
         reason,
         state,
     };
-    serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings always serialize to JSON")
 }
 
 #[derive(Serialize)]
@@ -345,7 +345,7 @@ pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
         message: &notice.message,
         locations: notice.locations.iter().map(location_line).collect(),
     };
-    serde_json::to_string(&line).expect("文字列と数だけを持つ値は、常に JSON にできる")
+    serde_json::to_string(&line).expect("strings and numbers always serialize to JSON")
 }
 
 #[cfg(test)]

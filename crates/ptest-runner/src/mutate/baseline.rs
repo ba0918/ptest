@@ -32,7 +32,7 @@ pub(super) fn record_baseline(
     for result in finished {
         let Some(parent) = result else {
             return Err(internal(
-                "php ワーカーの通過記録を取得できませんでした。".to_owned(),
+                "Cannot retrieve coverage from the PHP worker.".to_owned(),
             ));
         };
         recorded.extend(parent.tests);
@@ -42,7 +42,7 @@ pub(super) fn record_baseline(
             let Some(connected) = connected_now(shared, parent.before, &mut worker) else {
                 finish_phase(shared, report)?;
                 return Err(internal(
-                    "php ワーカーとのやり取りを続けられませんでした。".to_owned(),
+                    "Lost communication with the PHP worker.".to_owned(),
                 ));
             };
             Some(Loaded { worker, connected })
@@ -359,7 +359,7 @@ fn record_isolated(
                             ChildEnd::Crashed { exited, signal, .. } => simple_failure(
                                 FailureKind::Data,
                                 format!(
-                                    "作り直した後の #[CasesFrom] の関数を呼び直している間に、テストを実行した子のプロセスが終わりました({})",
+                                    "Test child process exited while calling the #[CasesFrom] provider again after restart ({})",
                                     exit_text(*exited, *signal)
                                 ),
                             ),
@@ -548,7 +548,7 @@ impl ParentHooks for Recorder<'_, '_> {
                 .shared
                 .abort(crate::share::process_problem(&problem, "")),
             Ok(reply) => self.shared.abort(internal(format!(
-                "読み込み中の通過記録に予期しない返事がありました({reply:?})。"
+                "Unexpected reply for load-time coverage ({reply:?})."
             ))),
             Err(error) => self.shared.abort(worker_problem(worker.number(), &error)),
         }

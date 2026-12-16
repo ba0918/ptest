@@ -16,7 +16,7 @@ pub const PTEST_DIR: &str = ".ptest";
 pub(crate) fn reject_link(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_symlink() => Err(io::Error::other(format!(
-            "{} がシンボリックリンクです",
+            "{} is a symlink",
             path_text(path)
         ))),
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -77,7 +77,7 @@ impl ExportError {
         Problem::new(
             ProblemKind::Internal,
             format!(
-                "PHP 側のライブラリを {} に書き出せません({})。{PTEST_DIR}/ に書き込めるか確認してください。",
+                "Cannot write the PHP library to {} ({}). Check write permissions on {PTEST_DIR}/.",
                 path_text(&self.path),
                 self.source
             ),
@@ -210,7 +210,7 @@ fn write_files(dir: &Path) -> Result<(), ExportError> {
         let path = dir.join(relative);
         let parent = path
             .parent()
-            .expect("ディレクトリの下のファイルには親がある");
+            .expect("a file under a directory has a parent");
         fs::create_dir_all(parent)
             .and_then(|()| fs::write(&path, content))
             .map_err(|source| ExportError {

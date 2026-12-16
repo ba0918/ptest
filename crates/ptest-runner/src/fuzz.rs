@@ -25,7 +25,7 @@ fn check_size(bytes: u64) -> io::Result<()> {
     if bytes > INPUT_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "探索の保存データが 64 MiB を超えています",
+            "Saved fuzz data exceeds 64 MiB",
         ));
     }
     Ok(())
@@ -91,7 +91,7 @@ impl Campaign<'_> {
         step(
             searches
                 .get_mut(id)
-                .expect("試行中の探索は結果が届くまで保持する"),
+                .expect("active fuzz targets are retained until results arrive"),
         )
     }
 
@@ -152,7 +152,7 @@ impl Reporter for Results<'_> {
                         self.error = Some(Problem::new(
                             ProblemKind::Internal,
                             format!(
-                                "{} の入力を .ptest/fuzz/ に保存できません({error})。書き込み権限を確認してください。",
+                                "Cannot save input for {} in .ptest/fuzz/ ({error}). Check write permissions.",
                                 outcome.id
                             ),
                             vec![],
@@ -324,7 +324,7 @@ impl Search {
         if !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "探索の保存先が通常のファイルではありません",
+                "Fuzz data path is not a regular file",
             ));
         }
         check_size(meta.len())?;
@@ -342,7 +342,7 @@ impl Search {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "テストの ID または保存した入力が不正です",
+                "Invalid test ID or saved input",
             ));
         }
         Ok(Self::new(failure, corpus))

@@ -129,7 +129,7 @@ mod tests {
         for allowed in [0, 1, 7] {
             let done = each_spawning(8, 50, &|i| i * i, |n| n < allowed);
 
-            assert_eq!(done, expected, "作れたスレッド {allowed}");
+            assert_eq!(done, expected, "threads created: {allowed}");
         }
     }
 

@@ -303,10 +303,8 @@ impl Limited {
         tail.drain(..skip);
         let omitted = total - head.len() - tail.len();
         head.extend_from_slice(
-            format!(
-                "\n…(ptest: テストの出力が 1 MiB を超えたので、ここで {omitted} バイトを省きました)…\n"
-            )
-            .as_bytes(),
+            format!("\n…(ptest: test output exceeded 1 MiB; omitted {omitted} bytes here)…\n")
+                .as_bytes(),
         );
         head.extend(tail);
         head
@@ -518,7 +516,7 @@ mod tests {
         let mut limited = Limited::new();
         let half = OUTPUT_LIMIT / 2;
         let mut bytes = vec![b'h'; half];
-        bytes.extend(vec![b'm'; 100]);
+        bytes.extend(vec![b'Z'; 100]);
         bytes.extend(vec![b't'; half]);
 
         for chunk in bytes.chunks(4096) {
@@ -528,9 +526,9 @@ mod tests {
 
         assert!(output.starts_with(&vec![b'h'; half]), "先頭が残っていない");
         assert!(output.ends_with(&vec![b't'; half]), "末尾が残っていない");
-        assert!(!output.contains(&b'm'));
+        assert!(!output.contains(&b'Z'));
         let text = String::from_utf8_lossy(&output);
-        assert!(text.contains("100 バイトを省きました"), "{}", output.len());
+        assert!(text.contains("omitted 100 bytes"), "{}", output.len());
     }
 
     #[test]
@@ -562,7 +560,7 @@ mod tests {
         let output = splitter.take_finished().expect("終わっている");
 
         assert!(output.len() < OUTPUT_LIMIT + 200, "{}", output.len());
-        assert!(String::from_utf8_lossy(&output).contains("バイトを省きました"));
+        assert!(String::from_utf8_lossy(&output).contains("bytes here"));
     }
 
     #[test]

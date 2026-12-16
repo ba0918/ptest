@@ -400,7 +400,7 @@ pub fn not_a_target(path: &Path) -> Problem {
     Problem::new(
         problem::ProblemKind::Filter,
         format!(
-            "ファイル {} は計装の対象ではありません(.php でない、計装しない、または php がコンパイルできないファイル)。sources の中の計装の対象のファイルかディレクトリを指定してください。",
+            "File {} is not eligible for instrumentation (not a .php file, excluded or not compilable by PHP). Specify an eligible file or directory under sources.",
             problem::path_text(path)
         ),
         Vec::new(),

@@ -22,7 +22,7 @@ use ptest_core::php_version::{SyntaxVersion, syntax_version_of};
 fn main() -> ExitCode {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let [input, output] = args.as_slice() else {
-        eprintln!("使い方: instrument <入力のディレクトリ> <出力のディレクトリ>");
+        eprintln!("Usage: instrument <input-dir> <output-dir>");
         return ExitCode::from(2);
     };
     let syntax = match syntax_version_of("php", input) {
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("実行できません: {error}");
+            eprintln!("Cannot run instrument: {error}");
             ExitCode::from(2)
         }
     }
@@ -82,7 +82,7 @@ fn instrument_tree(
         .and_then(|bytes| {
             let keys = space.reserve(line_count(&bytes)).map_err(|error| {
                 format!(
-                    ": 記録のキーが 32 ビットに収まりません(それまでの行数 {}、このファイルの行数 {})",
+                    ": Coverage key exceeds 32 bits (previous lines: {}, lines in this file: {})",
                     error.reserved, error.lines
                 )
             })?;
@@ -116,7 +116,7 @@ fn instrument_tree(
     }
     writeln!(
         out,
-        "合計: {written} ファイル、通過記録 {lines} 行、失敗 {failures} ファイル、{} ミリ秒",
+        "Total: files written: {written}, lines tracked: {lines}, failed files: {failures}, {} ms",
         started.elapsed().as_millis()
     )?;
     Ok(failures == 0)
@@ -171,7 +171,7 @@ mod tests {
         // a.php は 5 行なので、b.php の基準の番号は 5
         assert_eq!(lines[..2], ["a.php\t0\t1", "sub/b.php\t5\t2"]);
         assert!(
-            lines[2].starts_with("合計: 2 ファイル、通過記録 3 行、失敗 0 ファイル"),
+            lines[2].starts_with("Total: files written: 2, lines tracked: 3, failed files: 0"),
             "{out}"
         );
         let written = fs::read_to_string(output.path().join("sub/b.php")).expect("書き出してある");
@@ -212,7 +212,7 @@ mod tests {
         // 解析できない broken.php(5 行)にも範囲を予約した後なので、基準の番号は 5
         assert!(out.starts_with("good.php\t5\t1\n"), "{out}");
         assert!(
-            out.contains("合計: 1 ファイル、通過記録 1 行、失敗 2 ファイル"),
+            out.contains("Total: files written: 1, lines tracked: 1, failed files: 2"),
             "{out}"
         );
         assert!(output.path().join("good.php").exists());

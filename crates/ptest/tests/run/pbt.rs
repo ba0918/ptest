@@ -1034,11 +1034,11 @@ fn the_text_output_shows_the_counterexample_the_trial_the_shrinks_and_the_comman
     assert!(stdout.contains("x = 500"), "{stdout}");
     assert!(stdout.contains("tests/p.php:7 = false"), "{stdout}");
     assert!(
-        stdout.contains(&format!("{} 件目", property["runs"])),
+        stdout.contains(&format!("trial {}", property["runs"])),
         "{stdout}"
     );
     assert!(
-        stdout.contains(&format!("縮小 {} 回", property["shrinks"])),
+        stdout.contains(&format!("shrinks: {}", property["shrinks"])),
         "{stdout}"
     );
     assert!(

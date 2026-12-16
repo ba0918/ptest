@@ -88,7 +88,7 @@ pub fn run(args: &CoverageArgs) -> CommandResult {
     if records.used == 0 {
         return Err(vec![Problem::new(
             ProblemKind::NoCoverage,
-            "今見つかるテストに、使える保存したカバレッジがありません。ptest run --coverage で取ってください。"
+            "No usable saved coverage for the discovered tests. Run ptest run --coverage to collect it."
                 .to_owned(),
             Vec::new(),
         )]);

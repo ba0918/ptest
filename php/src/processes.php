@@ -103,9 +103,9 @@ namespace Ptest\Internal {
         public static function args(?string $container): array
         {
             if ($container !== null && !in_array($container, self::$settings['names'], true)) {
-                $names = self::$settings['names'] === [] ? 'ありません' : 'は ' . implode('、', self::$settings['names']) . ' です';
+                $names = self::$settings['names'] === [] ? 'none' : implode(', ', self::$settings['names']);
                 throw new \InvalidArgumentException(
-                    "php_args() に渡した名前 {$container} は、ptest.toml の [[containers]] にありません(書いてある名前{$names})。名前を直すか、[[containers]] に足してください。"
+                    "Unknown container {$container} passed to php_args() (configured names: {$names}). Correct the name or add it to [[containers]] in ptest.toml."
                 );
             }
             if (!isset(self::$settings['run'])) {

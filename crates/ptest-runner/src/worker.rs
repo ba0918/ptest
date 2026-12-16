@@ -569,10 +569,10 @@ impl Worker {
             .process
             .hits_file
             .as_ref()
-            .ok_or_else(|| io::Error::other("通過記録のファイルがありません"))?;
+            .ok_or_else(|| io::Error::other("coverage file missing"))?;
         let bytes = std::fs::read(file)?;
         if bytes.len() as u64 != u64::from(records) + 1 {
-            return Err(io::Error::other("通過記録の長さが一致しません"));
+            return Err(io::Error::other("coverage length mismatch"));
         }
         Ok(bytes
             .iter()

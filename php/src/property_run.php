@@ -73,7 +73,7 @@ final class PropertyRun
                 if ($outcome['failures'] === []) {
                     $outcome['failures'][] = [
                         'kind' => 'harness',
-                        'message' => 'テストの境界で ptest の仕組みを元どおりにできず、php ワーカーを作り直すことになったので、残りの試行を続けられませんでした: ' . $outcome['handler'],
+                        'message' => 'Cannot continue trials because ptest could not restore state after the test and had to restart the PHP worker: ' . $outcome['handler'],
                     ];
                 }
                 $outcome['property'] = self::property($run, 0, []);
@@ -104,8 +104,8 @@ final class PropertyRun
                     $outcome['failures'][] = [
                         'kind' => 'data',
                         'message' => $nothing
-                            ? '値を1つも取らずに assume() で試行を捨てました。条件に合う入力を作れません'
-                            : "assume() で捨てた試行が、試行の数({$runs})の 10 倍に達しました。条件に合う入力が少なすぎます",
+                            ? 'assume() discarded a trial before any value was drawn. Cannot generate valid inputs'
+                            : "assume() discarded 10 times the trial count ({$runs}). Too few inputs satisfy the condition",
                     ];
                     break;
                 }

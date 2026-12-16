@@ -144,11 +144,7 @@ fn walk(
                     aliases: Vec::new(),
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => found.push(unreadable(
-                    root,
-                    path,
-                    "通常のファイルではありません".to_owned(),
-                )),
+                Ok(_) => found.push(unreadable(root, path, "not a regular file".to_owned())),
                 Err(error) => found.push(unreadable(root, path, error.to_string())),
             }
         }

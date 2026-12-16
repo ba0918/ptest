@@ -184,7 +184,7 @@ impl Progress {
                 Ok(false)
             }
             (Source::None | Source::Listed { .. } | Source::From { .. }, _) => {
-                Err("組の一覧が、来るはずのない場面で届きました".to_owned())
+                Err("unexpected case list".to_owned())
             }
         }
     }
@@ -193,7 +193,7 @@ impl Progress {
     pub(super) fn result(&mut self, case: Option<usize>) -> Result<(), String> {
         if self.pending.front() != Some(&case) {
             return Err(format!(
-                "頼んだ内容と合わない結果が届きました(組: {case:?}、まだ結果の無い組: {:?})",
+                "result does not match request (case: {case:?}, pending cases: {:?})",
                 self.pending
             ));
         }
@@ -233,7 +233,7 @@ impl Progress {
             Ok(())
         } else {
             Err(format!(
-                "結果が揃わないまま、テストの終わりが届きました(まだ結果の無い組: {:?})",
+                "test completed with missing results (pending cases: {:?})",
                 self.pending
             ))
         }

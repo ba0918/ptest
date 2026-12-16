@@ -290,7 +290,7 @@ fn earlier_reason_to_stop_the_run_is_shown_rather_than_a_later_failure_to_save()
         .expect("文字列")
         .to_owned();
     assert!(message.contains("src/lines.php"), "{message}");
-    assert!(!message.contains("保存できません"), "{message}");
+    assert!(!message.contains("Cannot save"), "{message}");
     assert!(
         fs::metadata(project.root().join(".ptest/coverage")).is_ok_and(|m| m.is_file()),
         "保存も失敗する状態だった"
@@ -563,8 +563,8 @@ fn run_that_cannot_write_the_coverage_before_or_during_the_tests_stops_with_exit
         );
 
     for (project, named) in [
-        (&before, "カバレッジの置き場所"),
-        (&read_only, "カバレッジの置き場所"),
+        (&before, "coverage storage"),
+        (&read_only, "coverage storage"),
         (&during, "tests/A.php"),
     ] {
         let run = project.run(&["--coverage", "--workers", "1"], &[]);
@@ -572,9 +572,9 @@ fn run_that_cannot_write_the_coverage_before_or_during_the_tests_stops_with_exit
         let error = stopped(&run);
         assert_eq!(error["kind"], "internal", "{error}");
         let message = error["message"].as_str().expect("文字列");
-        assert!(message.contains("カバレッジ"), "{message}");
+        assert!(message.contains("coverage"), "{message}");
         assert!(message.contains(named), "{message}");
-        if named == "カバレッジの置き場所" {
+        if named == "coverage storage" {
             // テストを始める前に止まる
             assert!(
                 !run.lines.iter().any(|l| l["type"] == "test"),

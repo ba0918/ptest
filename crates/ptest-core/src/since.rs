@@ -30,7 +30,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Problem> {
         .output()
         .map_err(|error| {
             problem(format!(
-                "--since の差分を取るための git を実行できません({error})。git をインストールして PATH に置いてください。"
+                "Cannot run git to compute the --since diff ({error}). Install git and add it to PATH."
             ))
         })?;
     if output.status.success() {
@@ -47,7 +47,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, Problem> {
 pub fn changes(root: &Path, commit: &str) -> Result<HashMap<PathBuf, Changed>, Problem> {
     let top = git(root, &["rev-parse", "--show-toplevel"]).map_err(|p| {
         problem(format!(
-            "プロジェクトのルートが git のリポジトリの中にないので、--since の差分を取れません({})。git のリポジトリの中で実行するか、--since を外してください。",
+            "Cannot compute the --since diff because the project root is outside a git repository ({}). Run inside a repository or omit --since.",
             p.message
         ))
     })?;
@@ -63,7 +63,7 @@ pub fn changes(root: &Path, commit: &str) -> Result<HashMap<PathBuf, Changed>, P
     )
     .map_err(|_| {
         problem(format!(
-            "--since のコミット {commit} がありません。コミットのハッシュ、ブランチ、タグを指定してください(浅い取得なら、履歴を取得してください)。"
+            "Cannot find --since commit {commit}. Specify a commit hash, branch or tag. For a shallow clone, fetch the missing history."
         ))
     })?;
     let hash = String::from_utf8_lossy(&hash).trim().to_owned();

@@ -655,7 +655,7 @@ function report(mixed $expected, mixed $actual): array
 {
     $difference = Difference::of($expected, $actual);
     if ($difference === null) {
-        throw new \LogicException('差分を作らない値');
+        throw new \LogicException('Value produces no diff');
     }
     $entries = DifferenceView::entries($difference);
     [$e, $a] = DifferenceView::lines($difference);
@@ -697,7 +697,7 @@ register_shutdown_function(static function () use (&$row, &$stage): void {
 if ($mode === 'same') {
     $source = shell_exec('git -C ' . escapeshellarg(__DIR__) . ' show 2eb5c42:php/src/equality.php');
     if (!is_string($source) || !str_contains($source, 'namespace Ptest\Internal;')) {
-        throw new \RuntimeException('変更の前の Equality を読めません');
+        throw new \RuntimeException('Cannot read the previous version of Equality');
     }
     $file = tempnam(sys_get_temp_dir(), 'equality-before');
     file_put_contents($file, str_replace('namespace Ptest\Internal;', 'namespace PtestBench\Before;', $source));
@@ -712,7 +712,7 @@ if ($mode === 'same') {
         foreach ($r % 2 === 0 ? $runs : array_reverse($runs) as $name => $equals) {
             $t = hrtime(true);
             if (!$equals()) {
-                throw new \LogicException('等しい版が等しくない');
+                throw new \LogicException('Expected equal variants differ');
             }
             $best[$name] = min($best[$name], hrtime(true) - $t);
         }

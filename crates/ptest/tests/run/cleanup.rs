@@ -221,11 +221,11 @@ fn test_that_removes_the_ptest_handler_with_a_bootstrap_handler_passes_and_the_w
         );
         let reasons: Vec<&str> = stderr
             .lines()
-            .filter(|l| l.contains("作り直しました"))
+            .filter(|l| l.contains("restarted PHP worker"))
             .collect();
         assert_eq!(reasons.len(), 1, "{name}: {stderr}");
         assert!(reasons[0].contains("T\\A\\removes"), "{name}: {stderr}");
-        assert!(reasons[0].contains("エラーハンドラ"), "{name}: {stderr}");
+        assert!(reasons[0].contains("error handler"), "{name}: {stderr}");
         // 作り直したワーカーは、準備ファイルを読み込み直す
         assert_eq!(
             fs::read_to_string(project.dir.path().join("starts")).expect("準備ファイルが書いた"),
@@ -246,7 +246,12 @@ fn text_shows_the_harness_failure_with_its_explanation() {
 
     let (stdout, _, code) = text(&project, &[]);
 
-    for expected in ["T\\A\\leaves", "harness", "出力バッファ", "作り直しました"] {
+    for expected in [
+        "T\\A\\leaves",
+        "harness",
+        "output buffer",
+        "Restarted the PHP worker",
+    ] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");
     }
     assert_eq!(code, Some(1));

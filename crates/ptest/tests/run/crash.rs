@@ -77,10 +77,7 @@ fn test_that_writes_tens_of_mib_has_its_output_cut_down_and_the_run_goes_on() {
         .as_str()
         .expect("output がある");
     assert!(output.len() <= 1024 * 1024 + 200, "{}", output.len());
-    assert!(
-        output.contains("バイトを省きました"),
-        "省いたことが書かれていない"
-    );
+    assert!(output.contains("bytes here"), "省いたことが書かれていない");
     // UTF-8 として正しくないバイトは \xHH で表されるので、文字の途中で切っていれば現れる
     assert!(!output.contains("\\x"), "文字の途中で切れている");
     assert!(output.starts_with('あ') && output.ends_with('a'));
@@ -107,7 +104,7 @@ fn crash_line_has_a_duration_and_the_exit_status_but_no_place() {
         "{failure}"
     );
     let message = failure["message"].as_str().expect("message は文字列");
-    assert!(message.contains("終了コード 4"), "{message}");
+    assert!(message.contains("exit code 4"), "{message}");
 }
 
 #[test]
@@ -123,7 +120,7 @@ fn test_killed_by_a_signal_is_a_crash_whose_message_names_the_signal() {
     let crashed = test_line(&lines, "T\\A\\killed");
     assert_eq!(kinds(crashed), vec!["crash"]);
     let message = crashed["failures"][0]["message"].as_str().expect("文字列");
-    assert!(message.contains("シグナル 9"), "{message}");
+    assert!(message.contains("signal 9"), "{message}");
     assert_eq!(test_line(&lines, "T\\A\\after")["status"], "passed");
     assert_eq!(code, Some(1));
 }

@@ -38,7 +38,7 @@ final class CaseProvider
         }
         $left = Output::settle();
         if ($left !== null) {
-            $channel->send(['type' => 'unrecoverable', 'message' => "#[CasesFrom] の関数が、{$left}"]);
+            $channel->send(['type' => 'unrecoverable', 'message' => "#[CasesFrom] provider: {$left}"]);
             return null;
         }
         return $cases;
@@ -53,7 +53,7 @@ final class CaseProvider
     {
         $provider = self::resolve($test, $name);
         if ($provider === null) {
-            return ['failure' => ['kind' => 'data', 'message' => "#[CasesFrom] の関数 {$name} が見つかりません"]];
+            return ['failure' => ['kind' => 'data', 'message' => "#[CasesFrom] provider {$name} not found"]];
         }
         // 組の誤りの場所は、組を返した関数
         $function = new \ReflectionFunction($provider);
@@ -70,12 +70,12 @@ final class CaseProvider
         try {
             $data = $provider();
             if (!is_array($data) && !$data instanceof \Traversable) {
-                $failure = $fail("#[CasesFrom] の関数 {$provider} が、配列でも繰り返せるものでもない値(" . get_debug_type($data) . ')を返しました');
+                $failure = $fail("#[CasesFrom] provider {$provider} must return an iterable, got " . get_debug_type($data) . ' instead');
             } else {
                 $position = 0;
                 foreach ($data as $key => $row) {
                     if (!is_array($row)) {
-                        $failure = $fail("#[CasesFrom] の関数 {$provider} の組 {$position} が配列ではありません(" . get_debug_type($row) . ')');
+                        $failure = $fail("#[CasesFrom] provider {$provider} case {$position} must be an array, got " . get_debug_type($row));
                         break;
                     }
                     // 位置だけなら重複しない。文字列のキーが初めて現れたら、それまでの位置も含めて調べる。
@@ -87,7 +87,7 @@ final class CaseProvider
                     }
                     if ($seen !== null) {
                         if (isset($seen[$label])) {
-                            $failure = $fail("#[CasesFrom] の関数 {$provider} が、同じキー {$label} の組を2回返しました");
+                            $failure = $fail("#[CasesFrom] provider {$provider} returned duplicate key {$label}");
                             break;
                         }
                         $seen[$label] = true;
@@ -104,7 +104,7 @@ final class CaseProvider
         } catch (\Throwable $error) {
             Cycles::forget($error);
             $failure = Runtime::exceptionFailure('data', $error);
-            $failure['message'] = "#[CasesFrom] の関数 {$provider} が例外を投げました: " . $failure['message'];
+            $failure['message'] = "#[CasesFrom] provider {$provider} threw an exception: " . $failure['message'];
             $failure = ['failure' => $failure];
         }
         if ($failure !== null) {
@@ -117,7 +117,7 @@ final class CaseProvider
             return $failure;
         }
         if ($rows === []) {
-            return $fail("#[CasesFrom] の関数 {$provider} が組を1つも返しませんでした");
+            return $fail("#[CasesFrom] provider {$provider} returned no cases");
         }
         $place = ['file' => (string) $function->getFileName(), 'line' => (int) $function->getStartLine()];
         return ['labels' => $labels, 'rows' => $rows, 'place' => $place];

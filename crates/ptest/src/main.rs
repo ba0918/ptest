@@ -78,9 +78,8 @@ fn main() -> ExitCode {
 /// プロジェクトのルート(カレントディレクトリ)。取得できなければ設定の誤り。
 fn project_root() -> Result<PathBuf, Problem> {
     std::env::current_dir().map_err(|error| {
-        let message = format!(
-            "カレントディレクトリを取得できません({error})。プロジェクトのルートで実行してください。"
-        );
+        let message =
+            format!("Cannot get the current directory ({error}). Run ptest from the project root.");
         Problem::new(ProblemKind::Config, message, Vec::new())
     })
 }
@@ -113,8 +112,7 @@ fn run_list(args: &ListArgs) -> CommandResult {
 fn tell_short_tag_files(files: &[PathBuf]) {
     if let Some(first) = files.first() {
         let line = format!(
-            "ptest: PHP のコードの外に短い開始タグ <? があるファイル {} 件を計装しませんでした(最初のファイル: {})。\
-             そのファイルの行は、カバレッジと mutant の対象になりません\n",
+            "ptest: skipped instrumentation for {} files with short opening tags <? outside PHP code (first file: {}). These files are excluded from coverage and mutation testing.\n",
             files.len(),
             ptest_core::problem::path_text(first)
         );
@@ -172,9 +170,14 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     let terminal = args.format == Format::Text && std::io::stdout().is_terminal();
     let paint = style::Paint { color: terminal };
     let watching = terminal.then(|| Arc::new(Watching::default()));
-    let live = watching
-        .clone()
-        .map(|w| Arc::new(live::Live::start(paint, ("成功", "失敗"), w, Vec::new())));
+    let live = watching.clone().map(|w| {
+        Arc::new(live::Live::start(
+            paint,
+            ("passed", "failed"),
+            w,
+            Vec::new(),
+        ))
+    });
     let options = RunOptions {
         root: &root,
         config: &plan.config,

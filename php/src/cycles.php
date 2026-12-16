@@ -344,11 +344,11 @@ final class Cycles
             return;
         }
         if ($output !== '') {
-            $problems[] = '出力 ' . \strlen($output) . ' バイト(この行の後に続けます)';
+            $problems[] = 'output: ' . \strlen($output) . ' bytes (below)';
         }
-        \fwrite(STDERR, "ptest: {$range}で省いていた循環参照の回収を、テストの外({$when})で行ったところ、"
-            . 'デストラクタの失敗か出力がありました。どのテストの結果にもなっていません: '
-            . \implode('。', $problems) . "\n" . $output);
+        \fwrite(STDERR, "ptest: deferred cycle collection {$range} ran outside a test ({$when}) and triggered "
+            . 'a destructor failure or output. No test result includes it: '
+            . \implode('. ', $problems) . "\n" . $output);
     }
 
     /** 直前の回収が、省いた範囲の後に行ったものなら、その説明。そうでなければ空。 */
@@ -370,8 +370,8 @@ final class Cycles
         Runtime::$deferred = $note;
         $done = Output::bracketed(
             static fn (): bool => self::rounds($failed, \hrtime(true)),
-            "[ptest: 以下は、{$range}で省いていた循環参照の回収で動いたデストラクタの出力です。このテストか、それらのテストが残したオブジェクトのものかもしれません]\n",
-            "\n[ptest: 以上が、省いていた回収で動いたデストラクタの出力です]\n",
+            "[ptest: destructor output from deferred cycle collection {$range}. It may come from objects left by this test or those tests]\n",
+            "\n[ptest: end of destructor output from deferred cycle collection]\n",
         );
         Runtime::$deferred = null;
         self::$first = null;
@@ -384,15 +384,15 @@ final class Cycles
     private static function range(): string
     {
         return self::$count === 1
-            ? 'テスト ' . self::$first . ' の後'
-            : 'テスト ' . self::$first . ' から ' . self::$latest . ' までの ' . self::$count . ' 件の後';
+            ? 'after test ' . self::$first
+            : 'after test ' . self::$first . ' through ' . self::$latest . ' (' . self::$count . ' tests)';
     }
 
     /** 回収を省いた後に表に出た失敗の説明に足す文。 */
     private static function describe(): string
     {
-        return '(ptest は、' . self::range() . 'で、循環参照の回収を、時間がかかり何も回収しなかったので省いていました。'
-            . 'これは、このテストか、それらのテストが残したオブジェクトのデストラクタで起きたものかもしれません)';
+        return ' (ptest deferred cycle collection ' . self::range() . ' because it was slow and collected nothing. '
+            . 'This failure may come from a destructor of an object left by this test or those tests.)';
     }
 
     /**

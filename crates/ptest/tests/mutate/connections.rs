@@ -137,6 +137,6 @@ fn allow_inherited_connections_is_an_unknown_item_like_any_other() {
             .mutate(&[]);
         run.assert_error("config");
         let message = run.of_type("error")[0]["message"].as_str().expect("文字列");
-        assert!(message.contains("知らない項目"), "{item}: {message}");
+        assert!(message.contains("unknown key"), "{item}: {message}");
     }
 }

@@ -36,7 +36,7 @@ final class Channel
         $context = stream_context_create(['socket' => ['tcp_nodelay' => true]]);
         $socket = @stream_socket_client("tcp://{$address}", $code, $message, 30, STREAM_CLIENT_CONNECT, $context);
         if ($socket === false) {
-            fwrite(STDERR, "ptest: 本体に接続できません({$address}: {$message})\n");
+            fwrite(STDERR, "ptest: cannot connect to ptest ({$address}: {$message})\n");
             exit(70);
         }
         stream_set_blocking($socket, true);
@@ -113,7 +113,7 @@ final class Channel
         $length = unpack('N', $this->read(4))[1];
         $message = unserialize($this->read($length), ['allowed_classes' => false]);
         if (!is_array($message)) {
-            fwrite(STDERR, "ptest: 本体から読めないメッセージが届きました\n");
+            fwrite(STDERR, "ptest: received an unreadable message from ptest\n");
             exit(70);
         }
         return $message;
@@ -185,10 +185,10 @@ final class Hits
     public static function check(int $records): ?string
     {
         if (!class_exists(Coverage::class, false)) {
-            return 'php ワーカーに、ptest の拡張が通過記録の置き場を用意していません(拡張が読み込まれていないか、対応表を受け取っていません)';
+            return 'The ptest extension did not allocate a coverage buffer in the PHP worker (extension not loaded or map not received)';
         }
         if (strlen(Coverage::$hits) !== $records) {
-            return 'php ワーカーの通過記録の置き場の長さが、本体が渡したものと違います';
+            return 'PHP worker coverage buffer length differs from the length requested by ptest';
         }
         return null;
     }

@@ -51,7 +51,7 @@ pub fn choose(root: &Path, plan: &RunPlan, always: &Always) -> (Vec<RunFile>, Af
     let current = plan
         .current
         .as_ref()
-        .expect("--affected の計画には今の内容がある");
+        .expect("an --affected plan includes current content");
     let mut candidates = Vec::new();
     let mut counted = 0;
     for file in &plan.files {
@@ -132,7 +132,8 @@ fn narrowed(files: &[RunFile], mut selected: &[bool]) -> Vec<RunFile> {
                     let mut test = test.clone();
                     if let RunCases::Listed { selected, .. } = &mut test.cases {
                         let mut choices = choices.iter();
-                        selected.retain(|_| *choices.next().expect("組ごとに選択結果がある"));
+                        selected
+                            .retain(|_| *choices.next().expect("each case has a selection result"));
                     }
                     Some(test)
                 })
@@ -164,14 +165,14 @@ fn grouped(number: usize) -> String {
 /// text 形式で、テストの結果より前に出す1行(改行付き)。
 pub fn text_line(affected: &Affected) -> String {
     let detail = match &affected.full_reason {
-        Some(reason) => format!("全件を実行: {reason}"),
+        Some(reason) => format!("running all tests: {reason}"),
         None => format!(
-            "変わった関数 {} 個、関数の外が変わったファイル {} 個",
+            "changed functions: {}; files with changes outside functions: {}",
             affected.changed_functions, affected.changed_files
         ),
     };
     let mut text = format!(
-        " 影響のあるテスト: {} 件のうち {} 件を実行({detail})\n",
+        " Affected tests: running {1} of {0} ({detail})\n",
         grouped(affected.candidates),
         grouped(affected.selected)
     );
@@ -179,12 +180,12 @@ pub fn text_line(affected: &Affected) -> String {
         let shown = &affected.unreached[..affected.unreached.len().min(SHOWN_UNREACHED)];
         let rest = affected.unreached.len() - shown.len();
         let more = if rest > 0 {
-            format!(" ほか {rest} 個")
+            format!(" and {rest} more")
         } else {
             String::new()
         };
         text.push_str(&format!(
-            " 注意: どのテストも通っていない関数が変わりました({} 個): {}{more}\n       php_args() や process_headers() を付けずに動かした別のプロセスのコード、常駐の CLI ワーカーのコード、テストの無いコードは、全件を実行するまで確かめられません。\n",
+            " Warning: changed functions not covered by any test ({}): {}{more}\n       Run all tests to check changes in processes without php_args() or process_headers(), long-running CLI workers, and untested code.\n",
             affected.unreached.len(),
             shown.join(", ")
         ));
@@ -224,7 +225,7 @@ mod tests {
             "Shop\\Invoice::tax",
             "php_args()",
             "process_headers()",
-            "常駐の CLI ワーカー",
+            "long-running CLI workers",
         ] {
             assert!(text.contains(name), "{name}: {text}");
         }
