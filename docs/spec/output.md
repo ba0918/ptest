@@ -67,6 +67,7 @@
 - 最後に `summary` の行を1つ出す。
 - [実行前のエラー](test-run.md#実行前のエラー)のときは、`error` の行を問題1件につき1つ出し、`summary` は出さない。
 - [実行を中止](test-run.md#実行の中止)したときは、それまでの `test` の行に続けて `error` の行を1つ出し、`summary` は出さない。
+- [`ptest setup`](install.md#ptest-setup) は、成功したときに `setup` の行を1つだけ出す。`test` と `summary` の行は出さない。
 
 ### test の行
 
@@ -160,12 +161,20 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 
 `--verbose` を付けると、deprecation 1件につき `deprecation` の行(`type`、`message`、`file`、`line`、それが出たテストの `id`)も出す。テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で出た deprecation では `id` を省く。同じ内容の deprecation が複数回出たら、出た回数だけ数える。
 
+### setup の行
+
+| 項目 | 型 | 内容 |
+|---|---|---|
+| `type` | 文字列 | `"setup"` |
+| `extension` | オブジェクト | `path`(拡張を置いたファイル。プロジェクトのルートからの相対パス。`--output` ではその値)と `action`(ビルドして置いたら `"built"`、合うものがあって何もしなかったら `"unchanged"`) |
+| `config` | オブジェクト | `--output` を付けないときだけ。`path`(`"ptest.toml"`)と `action`(ひな形を作ったら `"created"`、既にあって触らなかったら `"unchanged"`) |
+
 ### error の行
 
 | 項目 | 型 | 内容 |
 |---|---|---|
 | `type` | 文字列 | `"error"` |
-| `kind` | 文字列 | `"config"`、`"php"`、`"extension"`、`"syntax"`、`"duplicate_name"`、`"attribute"`、`"filter"`、`"usage"`、`"locked"` のどれか([実行前のエラー](test-run.md#実行前のエラー)の表の順に対応)。[実行の中止](test-run.md#実行の中止)では、準備ファイルの失敗が `"bootstrap"`、[別のプロセスの計装の食い違い](processes.md#計装の食い違い)と[記録が返ってこなかったこと](processes.md#記録が返ってこないとき)が `"process"`、本体が続けられなくなった場合が `"internal"`。`ptest mutate` と `ptest accept` だけが出す値は、mutation の[実行前のエラー](mutation.md#実行前のエラー)と[実行の中止](mutation.md#実行の中止)にある |
+| `kind` | 文字列 | `"config"`、`"php"`、`"extension"`、`"build"`、`"syntax"`、`"duplicate_name"`、`"attribute"`、`"filter"`、`"usage"`、`"locked"` のどれか([実行前のエラー](test-run.md#実行前のエラー)の表の順に対応)。[実行の中止](test-run.md#実行の中止)では、準備ファイルの失敗が `"bootstrap"`、[別のプロセスの計装の食い違い](processes.md#計装の食い違い)と[記録が返ってこなかったこと](processes.md#記録が返ってこないとき)が `"process"`、本体が続けられなくなった場合が `"internal"`。`ptest mutate` と `ptest accept` だけが出す値は、mutation の[実行前のエラー](mutation.md#実行前のエラー)と[実行の中止](mutation.md#実行の中止)にある |
 | `message` | 文字列 | 問題の説明と直し方。[実行の中止](test-run.md#実行の中止)では、止まった php のプロセスが最後に出していた内容があれば、説明の後に付ける(その内容は標準エラー出力にも出ている。text 形式では、説明に付けない) |
 | `locations` | 配列 | 関係する場所。要素は `file` と `line` を持つ。場所が無ければ空 |
 
