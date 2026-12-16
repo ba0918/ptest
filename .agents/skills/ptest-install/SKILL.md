@@ -1,6 +1,6 @@
 ---
 name: ptest-install
-description: PHP のテストランナー ptest を、利用者のプロジェクトで使える状態にする。本体(静的リンクのバイナリ)を GitHub Releases か mise で手元の Linux か Docker のイメージに入れ、プロジェクトのルートで ptest setup を実行して ptest の拡張を置き、最後に ptest run --coverage が動くことを確かめる。テストがコンテナの中の php や常駐の php -S のサーバーにつなぐプロジェクトでは、そのコンテナの中で ptest setup --output .ptest/share/ptest.so を実行し、ptest.toml の [[containers]] とサーバーの起動の仕方を利用者に示してから変える。Linux の x86_64 と aarch64 に対応する。「ptest を入れて」「ptest をこのプロジェクトで使えるようにして」「ptest を Docker のイメージに入れて」「ptest を更新して」と頼まれたときに使う。プロジェクトのテストを書くことは含めない。
+description: PHP のテストランナー ptest を、利用者のプロジェクトで使える状態にする。本体(静的リンクのバイナリ)を GitHub Releases か mise で手元の Linux か Docker のイメージに入れ、プロジェクトのルートで ptest setup を実行して ptest の拡張を置き、最後に ptest run --coverage が動くことを確かめる。テストがコンテナの中の php や常駐の php -S のサーバーにつなぐプロジェクトでは、コンテナの php 用の拡張をそのコンテナの中で ptest setup --output .ptest/share/ptest.so を実行して置き(同じマシンの php -S には ptest setup が置いた拡張を渡す)、ptest.toml の [[containers]] とサーバーの起動の仕方を利用者に示してから変える。Linux の x86_64 と aarch64 に対応する。「ptest を入れて」「ptest をこのプロジェクトで使えるようにして」「ptest を Docker のイメージに入れて」「ptest を更新して」と頼まれたときに使う。プロジェクトのテストを書くことは含めない。
 ---
 
 # ptest を入れる
