@@ -85,6 +85,14 @@ pub fn run(
     if !unusable.is_empty() {
         return Err(unusable);
     }
+    // php の設定ファイル、拡張のディレクトリ、ptest.toml には書き込まないので、それを指す --output は、ビルドする
+    // 前に引数の誤りにする
+    let output_target = match output {
+        Some(output) => {
+            Some(output_target(&config.php, root, &answer, output).map_err(|p| vec![p])?)
+        }
+        None => None,
+    };
     // php の設定で読み込み済みなら、置いても使われず、読み込みの確認で同じ拡張を2回読み込ませると php が warning
     // を出すので、ビルドしない
     if answer.loaded() {
@@ -114,8 +122,8 @@ pub fn run(
             notices: vec![Notice::LoadedBySettings],
         });
     }
-    if let Some(output) = output {
-        build(&config.php, root, &root.join(output)).map_err(|p| vec![p])?;
+    if let (Some(output), Some(target)) = (output, output_target) {
+        build(&config.php, root, &target).map_err(|p| vec![p])?;
         return Ok(Setup {
             config,
             extension: Placed {
@@ -172,6 +180,92 @@ fn create_template(root: &Path) -> Result<ConfigAction, Vec<Problem>> {
             ),
         )]),
     }
+}
+
+/// `--output` の値 `output` を、拡張を置くファイルの絶対パスにする。ファイルを指さない値(空、`/`、既にある
+/// ディレクトリなど)と、`ptest setup` が書き込まないもの(プロジェクトの `ptest.toml`、設定の php の拡張の
+/// ディレクトリの中、php が読み込む設定ファイル)を指す値は、引数の誤りにする。
+fn output_target(
+    php: &str,
+    root: &Path,
+    answer: &extension::Answer,
+    output: &Path,
+) -> Result<PathBuf, Problem> {
+    let usage = |reason: &str| {
+        Problem::english(
+            ProblemKind::Usage,
+            format!(
+                "--output {} {reason}. Give the path of the file to place the ptest extension in, such as .ptest/share/ptest.so.",
+                path_text(output)
+            ),
+        )
+    };
+    let target = resolve(&root.join(output))
+        .filter(|target| !output.as_os_str().is_empty() && target.file_name().is_some())
+        .ok_or_else(|| usage("does not name a file"))?;
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
+        return Err(usage("is a directory"));
+    }
+    if resolve(&root.join(config::CONFIG_FILE)).as_ref() == Some(&target) {
+        return Err(usage(&format!(
+            "is the {} of the project, which ptest setup does not write",
+            config::CONFIG_FILE
+        )));
+    }
+    let extension_dir = answer.extension_dir();
+    if !extension_dir.is_empty()
+        && resolve(&root.join(extension_dir)).is_some_and(|dir| target.starts_with(dir))
+    {
+        return Err(usage(
+            "is inside the extension directory of the configured php, which ptest setup does not write",
+        ));
+    }
+    let ini_files = extension::ini_files(php, root)?;
+    if ini_files
+        .iter()
+        .any(|file| resolve(&root.join(file)).as_ref() == Some(&target))
+    {
+        return Err(usage(
+            "is a settings file that the configured php reads, which ptest setup does not write",
+        ));
+    }
+    Ok(target)
+}
+
+/// 絶対パス `path` の、最後の要素より前の、あるディレクトリをリンクを辿った実際のパスにし、`.` と `..` を除いた
+/// パス。最後の要素はリンクでも辿らない(置くときは、名前の変更でその場所を置き換えるため)。最後の要素が無ければ
+/// `None`。無いディレクトリ(`ptest setup` が作る)は、リンクを含まないので、`..` は1つ前の要素を外すことになる。
+fn resolve(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut components: Vec<Component> = path.components().collect();
+    while components.last() == Some(&Component::CurDir) {
+        components.pop();
+    }
+    let last = match components.pop()? {
+        Component::Normal(name) => name,
+        _ => return None,
+    };
+    let mut resolved = PathBuf::new();
+    let mut real = true;
+    for component in components {
+        match component {
+            Component::Prefix(_) | Component::RootDir => resolved.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                if real {
+                    match fs::canonicalize(&resolved) {
+                        Ok(canonical) => resolved = canonical,
+                        Err(_) => real = false,
+                    }
+                }
+            }
+        }
+    }
+    Some(resolved.join(last))
 }
 
 /// 拡張をビルドできなかった問題。

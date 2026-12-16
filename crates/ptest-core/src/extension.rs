@@ -152,6 +152,11 @@ impl Answer {
         &self.version
     }
 
+    /// php の拡張のディレクトリ(`extension_dir` の値。相対パスは php を起動したディレクトリから)。
+    pub(crate) fn extension_dir(&self) -> &str {
+        &self.extension_dir
+    }
+
     /// php の種類の名前。拡張を読み込めるかどうかを分ける条件(php のモジュールの API の番号、スレッド対応、
     /// デバッグ、CPU、libc)から作る。既定の置き場所の、php の種類ごとのディレクトリの名前に使う。
     pub(crate) fn kind(&self) -> String {
@@ -237,6 +242,55 @@ pub(crate) fn probe(php: &str, root: &Path) -> Result<(PhpFacts, Answer), Vec<Pr
 pub(crate) fn loads_current(php: &str, root: &Path, file: &Path) -> bool {
     ask(php, root, Some(&load_value(root, Some(file))))
         .is_ok_and(|answer| answer.loaded && Some(answer.version.as_str()) == required_version())
+}
+
+/// 設定の `php` が読み込む設定ファイル(`php_ini_loaded_file()` と `php_ini_scanned_files()`)。`ptest setup`
+/// が、それを書き換えないために使う。
+pub(crate) fn ini_files(php: &str, root: &Path) -> Result<Vec<PathBuf>, Problem> {
+    const INI_QUERY: &str = r#"$files = [];
+if (function_exists('php_ini_loaded_file') && is_string(php_ini_loaded_file())) {
+    $files[] = php_ini_loaded_file();
+}
+if (function_exists('php_ini_scanned_files') && is_string(php_ini_scanned_files())) {
+    foreach (explode(',', php_ini_scanned_files()) as $file) {
+        $files[] = trim($file);
+    }
+}
+echo "\0ptest-ini-files\0";
+foreach ($files as $file) {
+    if ($file !== '') {
+        echo $file, "\0";
+    }
+}"#;
+    const INI_MARK: &[u8] = b"\0ptest-ini-files\0";
+    let output = Command::new(php)
+        .arg("-r")
+        .arg(INI_QUERY)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| spawn_problem(php, &error))?;
+    let at = output
+        .stdout
+        .windows(INI_MARK.len())
+        .rposition(|w| w == INI_MARK)
+        .ok_or_else(|| {
+            let mut text = output.stdout.clone();
+            text.extend_from_slice(&output.stderr);
+            Problem::english(
+                ProblemKind::Php,
+                format!(
+                    "The configured php ({php}) did not tell its settings files ({}): {}",
+                    output.status,
+                    bytes_text(text.trim_ascii())
+                ),
+            )
+        })?;
+    Ok(output.stdout[at + INI_MARK.len()..]
+        .split(|&b| b == 0)
+        .filter(|file| !file.is_empty())
+        .map(|file| PathBuf::from(bytes_text(file)))
+        .collect())
 }
 
 /// 設定の `php` を `root` で起動して、拡張を使えるかを確かめる。使えなければ、当たった条件ごとの問題を返す。

@@ -805,3 +805,90 @@ fn setup_tells_on_standard_error_of_jsonl_that_extension_of_ptest_toml_is_used_i
     without.assert_success();
     assert_eq!(without.stderr, "");
 }
+
+/// `--output` で usage のエラーになり、何も作らず、`destination` を書き換えなかったことを確かめて、エラーの文を返す。
+fn assert_output_is_refused(
+    project: &Project,
+    out: &Out,
+    destination: &Path,
+    before: &[u8],
+) -> String {
+    let (kind, message) = error_of(out);
+    assert_eq!(kind, "usage", "{message}");
+    assert!(!has_japanese(&message), "{message}");
+    assert_eq!(fs::read(destination).expect("読める"), before);
+    assert!(!project.root().join(".ptest").exists());
+    message
+}
+
+#[test]
+fn setup_with_output_at_ptest_toml_is_a_usage_error_that_leaves_it_as_it_is() {
+    let project = Project::new();
+    project.file("ptest.toml", "timeout = 30\n");
+    let destination = project.root().join("ptest.toml");
+
+    for output in ["ptest.toml", "./ptest.toml", "tests/../ptest.toml"] {
+        let out = project.setup(&["--output", output, "--format", "jsonl"]);
+
+        assert_output_is_refused(&project, &out, &destination, b"timeout = 30\n");
+    }
+}
+
+#[test]
+fn setup_with_output_inside_the_extension_directory_of_php_is_a_usage_error() {
+    let project = Project::new();
+    let extension_dir = php_answer("echo ini_get('extension_dir');");
+    let before = php_installation();
+    let output = Path::new(&extension_dir).join("ptest.so");
+
+    let out = project.setup(&[
+        "--output",
+        output.to_str().expect("UTF-8"),
+        "--format",
+        "jsonl",
+    ]);
+
+    let (kind, message) = error_of(&out);
+    assert_eq!(kind, "usage", "{message}");
+    assert_eq!(php_installation(), before);
+}
+
+#[test]
+fn setup_with_output_at_an_ini_file_that_php_scans_is_a_usage_error_that_leaves_it_as_it_is() {
+    let project = Project::new();
+    let scan = project.tools.path().join("conf.d");
+    fs::create_dir_all(&scan).expect("作れる");
+    let ini = scan.join("zz-settings.ini");
+    fs::write(&ini, "memory_limit = 256M\n").expect("書ける");
+    let scan_dir = format!(":{}", scan.display());
+
+    let out = project.setup_with(
+        &[
+            "--output",
+            ini.to_str().expect("UTF-8"),
+            "--format",
+            "jsonl",
+        ],
+        project.path(),
+        &[("PHP_INI_SCAN_DIR", scan_dir.as_str())],
+    );
+
+    assert_output_is_refused(&project, &out, &ini, b"memory_limit = 256M\n");
+}
+
+#[test]
+fn setup_with_output_that_names_no_file_is_a_usage_error_that_writes_nothing() {
+    let project = Project::new();
+    fs::create_dir(project.root().join("existing")).expect("作れる");
+
+    for output in ["", ".", "/", "existing", "existing/"] {
+        let before = everything_in(&project);
+
+        let out = project.setup(&["--output", output, "--format", "jsonl"]);
+
+        let (kind, message) = error_of(&out);
+        assert_eq!(kind, "usage", "{output:?}: {message}");
+        assert!(!has_japanese(&message), "{message}");
+        assert_eq!(everything_in(&project), before, "{output:?}");
+    }
+}
