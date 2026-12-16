@@ -323,14 +323,15 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("、");
             // 拡張は、その php が動く所で ptest setup で置き直す(コンテナの中では --output で、マウントした
-            // .ptest/share/ に置く)
+            // .ptest/share/ に置く)。[[containers]] の名前は、同じマシンの php -S などにも付けられ、どちらかを
+            // 区別できないので、両方の直し方を書く
             let mut fixes = Vec::new();
             if names.iter().any(|name| name == LOCAL_SHARE) {
                 fixes.push("同じマシンの php では ptest setup を実行し".to_owned());
             }
             if names.iter().any(|name| name != LOCAL_SHARE) {
                 fixes.push(
-                    "コンテナの php では、そのコンテナの中で ptest setup --output .ptest/share/ptest.so を実行し"
+                    "コンテナの php では、そのコンテナの中で ptest setup --output .ptest/share/ptest.so を実行し(同じマシンで動かしている php -S などなら ptest setup を実行し)"
                         .to_owned(),
                 );
             }
@@ -421,8 +422,14 @@ mod tests {
         let container = process_reason(&ProcessProblem::Mismatch(vec!["api".to_owned()]), "");
         let local = process_reason(&ProcessProblem::Mismatch(vec![LOCAL_SHARE.to_owned()]), "");
 
+        // [[containers]] の名前は、コンテナの php か、同じマシンの php -S などかを区別できないので、両方を書く
         assert!(
-            container.contains("api") && container.contains("ptest setup --output"),
+            container.contains("api")
+                && container.contains("ptest setup --output")
+                && container
+                    .split("ptest setup")
+                    .skip(1)
+                    .any(|rest| !rest.starts_with(" --output")),
             "{container}"
         );
         assert!(
