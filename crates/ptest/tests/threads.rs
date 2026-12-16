@@ -403,17 +403,21 @@ fn lines(stdout: &str) -> Vec<Value> {
         .collect()
 }
 
-/// JSONL の `test` の行を、ID ごとに、時間とワーカーを除いて。
+/// `--verbose` を付けた実行の JSONL の `test` の行を、ID ごとに、時間とワーカーと行番号を除いて(行番号は、2つの
+/// プロジェクトのテストファイルで違う)。比べる意味が無くならないよう、行が無ければ失敗させる。
 fn results(out: &Out) -> BTreeMap<String, Value> {
-    lines(&out.stdout)
+    let results: BTreeMap<String, Value> = lines(&out.stdout)
         .into_iter()
         .filter(|l| l["type"] == "test")
         .map(|mut l| {
             l["duration_ms"] = Value::Null;
             l["worker"] = Value::Null;
+            l["line"] = Value::Null;
             (l["id"].as_str().expect("ID").to_owned(), l)
         })
-        .collect()
+        .collect();
+    assert!(!results.is_empty(), "{}{}", out.stdout, out.stderr);
+    results
 }
 
 /// JSONL の `summary` の行の、時間、ワーカーの数、カバレッジの割合を除いたもの。
@@ -451,7 +455,7 @@ fn coverage_of_the_first_thread_is_the_same_as_without_threads_and_code_run_only
         return;
     }
     let without = Project::new(false);
-    let plain = without.ptest(&["run", "--coverage", "--format", "jsonl"]);
+    let plain = without.ptest(&["run", "--coverage", "--verbose", "--format", "jsonl"]);
     assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
     let main = without.report("src/Main.php");
     let in_thread = without.report("src/InThread.php");
@@ -460,7 +464,7 @@ fn coverage_of_the_first_thread_is_the_same_as_without_threads_and_code_run_only
 
     let with = Project::new(true);
     for _ in 0..3 {
-        let threaded = with.ptest(&["run", "--coverage", "--format", "jsonl"]);
+        let threaded = with.ptest(&["run", "--coverage", "--verbose", "--format", "jsonl"]);
 
         assert_eq!(
             threaded.code,
@@ -555,8 +559,8 @@ fn a_run_that_loads_the_extension_tells_once_that_a_test_started_a_thread_and_no
         return;
     }
     for args in [
-        &["run", "--coverage", "--format", "jsonl"][..],
-        &["run", "--affected", "--format", "jsonl"][..],
+        &["run", "--coverage", "--verbose", "--format", "jsonl"][..],
+        &["run", "--affected", "--verbose", "--format", "jsonl"][..],
     ] {
         let plain = Project::new(false).ptest(args);
         let threaded = Project::new(true).ptest(args);
