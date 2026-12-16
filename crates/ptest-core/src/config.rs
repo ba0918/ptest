@@ -262,7 +262,7 @@ fn check_extension(root: &Path, config: &Config, written: &Written) -> Option<Pr
         return None;
     }
     let message = format!(
-        "ptest の拡張のファイル {} がありません。ext/ をビルドした ptest.so を置くか、{CONFIG_FILE} の extension を直してください。",
+        "ptest の拡張のファイル {} がありません。拡張のファイルを置くか、{CONFIG_FILE} の extension を直すか、extension の指定を外してください。",
         extension.display()
     );
     Some(Problem::new(

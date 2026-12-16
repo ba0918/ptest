@@ -244,48 +244,66 @@ pub(crate) fn check_with(
         Some(answer) => answer,
         None => ask(php, root, None)?,
     };
-    // 読み込まれていなければ、拡張のディレクトリか設定の extension のファイルを、読み込みの指定を足して確かめる。
-    // 読み込まれていれば足さない(同じ拡張を2回読み込ませると、php が warning を出す)
-    let value = load_value(root, file);
+    // 読み込まれていなければ、拡張を探す順に、設定の extension のファイル、既定の置き場所のファイル、拡張の
+    // ディレクトリの ptest のうち最初に当てはまったものを、読み込みの指定を足して確かめる。読み込まれていれば
+    // 足さない(同じ拡張を2回読み込ませると、php が warning を出す)
+    let default = default_location(&first);
+    let source = if first.loaded {
+        Source::Settings
+    } else if let Some(file) = file {
+        Source::Config(file.to_path_buf())
+    } else if root.join(&default).is_file() {
+        Source::Default(default)
+    } else {
+        Source::ExtensionDir
+    };
+    let value = match &source {
+        Source::Config(file) | Source::Default(file) => load_value(root, Some(file)),
+        Source::Settings | Source::ExtensionDir => load_value(root, None),
+    };
     let loading = if first.loaded {
         None
     } else {
         Some(ask(php, root, Some(&value))?)
     };
     let found = loading.as_ref().unwrap_or(&first);
-    let mut problems = Vec::new();
-    if first.zts {
-        problems.push(problem(
-            "設定の php は、スレッド対応版(ZTS)です。--coverage は、スレッド対応版の php に対応していません。スレッド対応でない php を ptest.toml の php に指定してください。".to_owned(),
-        ));
-    }
-    if first.sapi != "cli" {
-        problems.push(problem(format!(
-            "設定の php は CLI の php ではありません(PHP_SAPI が {})。CLI 以外の php では、設定に関わらず OPcache が働き、計装済みコードが次の実行に残るので、--coverage に使えません。CLI の php を ptest.toml の php に指定してください。",
-            first.sapi
-        )));
-    }
-    if first.opcache {
-        problems.push(problem(
-            "設定の php は、CLI で OPcache を有効にしています(opcache.enable_cli)。OPcache は、コンパイルした計装済みコードを元のファイルのパスの名前で覚えるので、--coverage では使えません。php の設定で opcache.enable_cli を無効にしてください。".to_owned(),
-        ));
-    }
-    match required_version() {
-        _ if !found.loaded && let Some(file) = file => problems.push(problem(format!(
-            "ptest.toml の extension のファイル {} を、設定の php が ptest の拡張として読み込めません。この ptest と同じリポジトリの ext/ を、設定の php でビルドしたものか確認してください。",
-            file.display()
-        ))),
-        // 拡張のディレクトリのパスとビルドのコマンドは書かない。入れ方は、拡張をプロジェクトの中に置いて設定に
-        // 書く形だけである
-        _ if !found.loaded => problems.push(problem(format!(
-            "{operation} には ptest の拡張が要りますが、設定の php に入っていません。ptest.toml の extension に ptest.so のパスを書いてください。ビルドの手順はスキル ptest-install にあります。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。"
-        ))),
-        Some(required) if found.version == required => {}
-        required => problems.push(problem(format!(
-            "設定の php に入っている ptest の拡張のバージョン {} が、この ptest が求める {} と違います。この ptest と同じリポジトリの ext/ をビルドし直して、入れ替えてください。",
-            found.version,
-            required.unwrap_or("(不明)")
-        ))),
+    let mut problems = unusable(&first);
+    if !found.loaded {
+        problems.push(problem(match &source {
+            Source::Config(file) => format!(
+                "ptest.toml の extension のファイル {} を、設定の php が ptest の拡張として読み込めません。設定の php で読み込める、この ptest と同じバージョンの拡張に入れ替えるか、extension の指定を外してください。",
+                file.display()
+            ),
+            Source::Default(file) => format!(
+                "既定の置き場所の ptest の拡張 {} を、設定の php が読み込めません。ptest setup を実行して、作り直してください。",
+                file.display()
+            ),
+            // 拡張のディレクトリのパスとビルドのコマンドは書かない
+            Source::Settings | Source::ExtensionDir => format!(
+                "{operation} には ptest の拡張が要りますが、設定の php に入っていません。ptest setup を実行してください。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。"
+            ),
+        }));
+    } else if Some(found.version.as_str()) != required_version() {
+        let required = required_version().unwrap_or("(不明)");
+        let message = match &source {
+            Source::Default(file) => format!(
+                "既定の置き場所の ptest の拡張 {} のバージョン {} が、この ptest が求める {required} と違います。ptest setup を実行して、作り直してください。",
+                file.display(),
+                found.version
+            ),
+            Source::Config(file) => replace_message(
+                &found.version,
+                required,
+                &format!("ptest.toml の extension のファイル {}", file.display()),
+            ),
+            Source::ExtensionDir => {
+                replace_message(&found.version, required, "php の拡張のディレクトリの拡張")
+            }
+            Source::Settings => {
+                replace_message(&found.version, required, "php の設定で読み込んでいる拡張")
+            }
+        };
+        problems.push(problem(message));
     }
     if problems.is_empty() {
         Ok(ExtensionUse {
@@ -294,6 +312,47 @@ pub(crate) fn check_with(
     } else {
         Err(problems)
     }
+}
+
+/// `ptest setup` では直らない所から読み込まれた拡張の、バージョンが違うときの文。`place` はその拡張の場所。
+fn replace_message(version: &str, required: &str, place: &str) -> String {
+    format!(
+        "設定の php に入っている ptest の拡張のバージョン {version} が、この ptest が求める {required} と違います。{place}を、この ptest と同じバージョンのものに入れ替えるか、その読み込みの指定を外してください。"
+    )
+}
+
+/// 拡張がどこから読み込まれるか。拡張を探す順に並べてある。
+enum Source {
+    /// 利用者の php の設定で、既に読み込まれている。
+    Settings,
+    /// 設定の `extension` のファイル。
+    Config(PathBuf),
+    /// 既定の置き場所のファイル(プロジェクトのルートからの相対パス)。
+    Default(PathBuf),
+    /// php の拡張のディレクトリの `ptest`。
+    ExtensionDir,
+}
+
+/// 設定の `php` が、拡張を使えない php である(スレッド対応版、CLI 以外、CLI で OPcache が有効)問題。
+pub(crate) fn unusable(answer: &Answer) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    if answer.zts {
+        problems.push(problem(
+            "設定の php は、スレッド対応版(ZTS)です。--coverage は、スレッド対応版の php に対応していません。スレッド対応でない php を ptest.toml の php に指定してください。".to_owned(),
+        ));
+    }
+    if answer.sapi != "cli" {
+        problems.push(problem(format!(
+            "設定の php は CLI の php ではありません(PHP_SAPI が {})。CLI 以外の php では、設定に関わらず OPcache が働き、計装済みコードが次の実行に残るので、--coverage に使えません。CLI の php を ptest.toml の php に指定してください。",
+            answer.sapi
+        )));
+    }
+    if answer.opcache {
+        problems.push(problem(
+            "設定の php は、CLI で OPcache を有効にしています(opcache.enable_cli)。OPcache は、コンパイルした計装済みコードを元のファイルのパスの名前で覚えるので、--coverage では使えません。php の設定で opcache.enable_cli を無効にしてください。".to_owned(),
+        ));
+    }
+    problems
 }
 
 fn problem(message: String) -> Problem {
@@ -493,10 +552,28 @@ mod tests {
         assert_eq!(problems[0].kind, ProblemKind::Extension);
         let message = &problems[0].message;
         assert!(message.contains("ptest run --coverage"), "{message}");
-        assert!(message.contains("extension"), "{message}");
-        assert!(message.contains("ptest-install"), "{message}");
+        assert!(message.contains("ptest setup"), "{message}");
+        assert!(!message.contains("ptest-install"), "{message}");
         // php の拡張のディレクトリは書かない
         assert!(!message.contains("/usr/lib/php/ext"), "{message}");
+    }
+
+    #[test]
+    fn file_in_the_default_location_that_cannot_be_loaded_tells_to_run_setup_and_nothing_after_it_is_tried()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = ["1", version(), "0", "cli", "0", "/x"];
+        // 拡張のディレクトリの ptest(`-d extension=ptest`)なら読み込める php
+        let php = fake_php(dir.path(), &NOT_LOADED, &loaded);
+        let answer = parse(&fs::read(dir.path().join("plain")).unwrap()).unwrap();
+        let default = dir.path().join(default_location(&answer));
+        fs::create_dir_all(default.parent().unwrap()).unwrap();
+        fs::write(&default, "not an extension").unwrap();
+
+        let problems = check(&php, dir.path(), None, "ptest run --coverage").unwrap_err();
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].message.contains("ptest setup"), "{problems:?}");
     }
 
     #[test]

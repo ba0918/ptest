@@ -66,9 +66,7 @@ fn php_without_the_extension_stops_coverage_before_the_run_and_tells_how_to_inst
     let covered = project.coverage();
     let plain = project.plain();
 
-    assert_extension_error(&covered, "ptest-install");
-    let message = covered.lines[0]["message"].as_str().expect("文字列");
-    assert!(message.contains("extension"), "{message}");
+    assert_extension_error(&covered, "ptest setup");
     assert!(!project.root().join(".ptest/instrumented").exists());
     plain.assert_passed(1);
 }
@@ -95,7 +93,7 @@ fn error_without_the_extension_names_the_operation_but_not_the_extension_directo
         assert_extension_error(&run, operation);
         let message = run.lines[0]["message"].as_str().expect("文字列");
         assert!(!message.contains(directory), "{message}");
-        for part in ["extension", "ptest-install", "ptest list", "ptest coverage"] {
+        for part in ["ptest setup", "ptest list", "ptest coverage"] {
             assert!(message.contains(part), "{operation}: {part}: {message}");
         }
         assert!(

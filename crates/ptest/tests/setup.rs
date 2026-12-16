@@ -60,10 +60,11 @@ impl Project {
         self.dir.path()
     }
 
-    fn file(&self, relative: &str, text: &str) {
+    fn file(&self, relative: &str, text: &str) -> &Self {
         let path = self.root().join(relative);
         fs::create_dir_all(path.parent().expect("親がある")).expect("作れる");
         fs::write(path, text).expect("書ける");
+        self
     }
 
     /// 起動する ptest の `PATH`。`PTEST_PHP_CONFIG` があれば、それを指す `php-config` を先に置く。
@@ -97,6 +98,43 @@ impl Project {
             stdout: String::from_utf8(output.stdout).expect("UTF-8"),
             stderr: String::from_utf8(output.stderr).expect("UTF-8"),
         }
+    }
+
+    /// `src/twice.php` と、それを使うテスト 1 件を置く。
+    fn with_a_test(self) -> Self {
+        self.file(
+            "src/twice.php",
+            "<?php\nfunction twice(int $n): int\n{\n    return $n * 2;\n}\n",
+        );
+        self.file(
+            "tests/TwiceTest.php",
+            "<?php\nnamespace T;\nuse Ptest\\Test;\nuse function Ptest\\assert_eq;\n\
+             #[Test] function twice_doubles(): void { require_once __DIR__ . '/../src/twice.php'; assert_eq(4, \\twice(2)); }\n",
+        );
+        self
+    }
+
+    /// プロジェクトのルートで `ptest` に `args` と `--format jsonl` を付けて実行する。`env` を環境に足す。
+    fn ptest(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
+        let output = Command::new(env!("CARGO_BIN_EXE_ptest"))
+            .args(args)
+            .args(["--format", "jsonl"])
+            .current_dir(self.root())
+            .env("PATH", self.path())
+            .env("XDEBUG_MODE", "off")
+            .envs(env.iter().copied())
+            .output()
+            .expect("ptest を起動できる");
+        Out {
+            code: output.status.code(),
+            stdout: String::from_utf8(output.stdout).expect("UTF-8"),
+            stderr: String::from_utf8(output.stderr).expect("UTF-8"),
+        }
+    }
+
+    /// `ptest run --coverage --format jsonl`。
+    fn coverage(&self) -> Out {
+        self.ptest(&["run", "--coverage"], &[])
     }
 
     /// `.ptest/ext/` の下のファイル(ディレクトリを除く)。
@@ -279,4 +317,126 @@ fn setup_with_an_argument_or_an_option_of_another_command_is_a_usage_error() {
         assert_eq!(out.lines()[0]["kind"], "usage", "{args:?}");
         assert!(project.placed().is_empty(), "{args:?}");
     }
+}
+
+/// 実行前のエラーの行 1 つで終わったことを確かめて、その `kind` と `message` を返す。
+fn error_of(out: &Out) -> (String, String) {
+    assert_eq!(out.code, Some(2), "{}{}", out.stdout, out.stderr);
+    let lines = out.lines();
+    assert_eq!(lines.len(), 1, "{}", out.stdout);
+    assert_eq!(lines[0]["type"], "error", "{}", out.stdout);
+    (
+        lines[0]["kind"].as_str().expect("文字列").to_owned(),
+        lines[0]["message"].as_str().expect("文字列").to_owned(),
+    )
+}
+
+/// 検査のためのコマンド(`tests/fixtures/`)。
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+#[test]
+fn coverage_runs_with_the_extension_that_setup_placed_without_extension_in_ptest_toml() {
+    let project = Project::new().with_a_test();
+    project.setup(&[]).assert_success();
+
+    let out = project.coverage();
+
+    out.assert_success();
+    let lines = out.lines();
+    let summary = lines.last().expect("行がある");
+    assert_eq!(summary["passed"], 1, "{}", out.stdout);
+    assert!(
+        summary["coverage"]["lines_covered"].as_u64() > Some(0),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn coverage_without_the_extension_tells_to_run_setup_and_builds_nothing() {
+    let project = Project::new().with_a_test();
+
+    let out = project.coverage();
+
+    let (kind, message) = error_of(&out);
+    assert_eq!(kind, "extension");
+    assert!(message.contains("ptest setup"), "{message}");
+    assert!(!message.contains("ptest-install"), "{message}");
+    assert!(project.placed().is_empty());
+}
+
+#[test]
+fn coverage_with_an_extension_of_another_version_in_the_default_location_tells_to_run_setup() {
+    let project = Project::new().with_a_test();
+    project.setup(&[]).assert_success();
+    let placed = project.placed().remove(0);
+    fs::copy(another_version::extension_of_another_version(), &placed).expect("写せる");
+
+    let stale = project.coverage();
+
+    let (kind, message) = error_of(&stale);
+    assert_eq!(kind, "extension");
+    assert!(message.contains("ptest setup"), "{message}");
+    project.setup(&[]).assert_success();
+    project.coverage().assert_success();
+}
+
+#[test]
+fn extension_of_ptest_toml_is_used_before_the_default_location() {
+    let project = Project::new().with_a_test();
+    project.setup(&[]).assert_success();
+    project.file(
+        "ptest.toml",
+        &format!(
+            "extension = '{}'\n",
+            another_version::extension_of_another_version().display()
+        ),
+    );
+
+    let other = project.coverage();
+
+    let (kind, message) = error_of(&other);
+    assert_eq!(kind, "extension");
+    assert!(
+        message.contains(another_version::OTHER_VERSION),
+        "{message}"
+    );
+    assert!(!message.contains("ptest setup"), "{message}");
+
+    project.file("ptest.toml", "extension = 'missing/ptest.so'\n");
+
+    let missing = project.coverage();
+
+    let (kind, message) = error_of(&missing);
+    assert_eq!(kind, "config");
+    assert!(message.contains("missing/ptest.so"), "{message}");
+}
+
+#[test]
+fn extension_of_another_version_loaded_by_the_php_settings_is_not_fixed_by_setup() {
+    let project = Project::new().with_a_test();
+    project.file(
+        "ptest.toml",
+        &format!("php = '{}'\n", fixture("php-with-ptest").display()),
+    );
+    let other = another_version::extension_of_another_version()
+        .display()
+        .to_string();
+
+    let out = project.ptest(
+        &["run", "--coverage"],
+        &[("PTEST_TEST_EXTENSION", other.as_str())],
+    );
+
+    let (kind, message) = error_of(&out);
+    assert_eq!(kind, "extension");
+    assert!(
+        message.contains(another_version::OTHER_VERSION),
+        "{message}"
+    );
+    assert!(!message.contains("ptest setup"), "{message}");
 }
