@@ -12,7 +12,8 @@ use std::process::{Command, Stdio};
 use crate::php_version::{self, PhpFacts};
 use crate::problem::{Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit};
 
-/// 拡張のヘッダ。バージョンを書く場所は、ここだけである。
+/// 拡張のヘッダ。拡張のバージョンは、ここに書いた値である。正本は `Cargo.toml` の `[workspace.package]` の
+/// `version` で、一致はリポジトリのテストが確かめる。
 const HEADER: &str = include_str!("../../../ext/php_ptest.h");
 
 /// 答えの前に出す印。読み込めなかった拡張の warning が、答えより前に標準出力に出ることがある。

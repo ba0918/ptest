@@ -1,6 +1,6 @@
 [package]
 name = "ptest-runner"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -10,7 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-ptest-core = { version = "0.1.0", path = "../ptest-core" }
+ptest-core = { path = "../ptest-core" }
 serde_json = "1.0.154"
 
 [target.'cfg(unix)'.dependencies]

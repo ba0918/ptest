@@ -5,6 +5,8 @@ exclude = ["poc"]
 resolver = "3"
 
 [workspace.package]
+# ptest のバージョンの正本。拡張のヘッダ、apm.yml、変更履歴の見出しは、この値に従う(crates/ptest/tests/version.rs)
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 publish = false
