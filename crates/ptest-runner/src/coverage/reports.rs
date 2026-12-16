@@ -39,9 +39,10 @@ impl Drop for Reading {
     }
 }
 
-/// [`Reports::settle`] が、読み終えたかを確かめる回数と間隔。ワーカーが終わった後に出力を読み終えるのを待つ
-/// のと同じく、テストが残したプロセスがパイプを持っていて読み終わらなくても、過ぎたら待たずに進む。
-const SETTLE_STEPS: usize = 40;
+/// [`Reports::settle`] が待つ上限。ワーカーが終わった後に出力を読み終えるのを待つのと同じく、テストが残した
+/// プロセスがパイプを持っていて読み終わらなくても、過ぎたら待たずに進む。
+const SETTLE_WAIT: Duration = Duration::from_millis(200);
+/// 読み終えたかを確かめる間隔。
 const SETTLE_PAUSE: Duration = Duration::from_millis(5);
 
 impl PartialEq for Reports {
@@ -76,13 +77,17 @@ impl Reports {
 
     /// 標準エラー出力を読むスレッドが全て読み終えるのを、少しだけ待つ。
     pub fn settle(&self) {
-        for step in 0..=SETTLE_STEPS {
-            if self.0.readers.load(Ordering::SeqCst) == 0 {
+        self.settle_within(SETTLE_WAIT);
+    }
+
+    /// 標準エラー出力を読むスレッドが全て読み終えるのを、`limit` の間まで待つ。
+    fn settle_within(&self, limit: Duration) {
+        let started = std::time::Instant::now();
+        while self.0.readers.load(Ordering::SeqCst) != 0 {
+            if started.elapsed() >= limit {
                 return;
             }
-            if step < SETTLE_STEPS {
-                std::thread::sleep(SETTLE_PAUSE);
-            }
+            std::thread::sleep(SETTLE_PAUSE);
         }
     }
 
@@ -421,7 +426,7 @@ mod tests {
             worker.thread_found();
             drop(reading);
         });
-        run.settle();
+        run.settle_within(std::time::Duration::from_secs(60));
 
         assert!(run.thread());
         reader.join().expect("読み手のスレッドが終わる");

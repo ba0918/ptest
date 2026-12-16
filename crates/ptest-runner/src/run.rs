@@ -438,6 +438,12 @@ pub(crate) fn execute(
                 .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
             _ => state.stopped_problem(&job_files, &stopped),
         });
+        // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを、知らせを読む前に読み終えるのを待つ
+        if ran.is_err()
+            && let Some(reports) = &reports
+        {
+            reports.settle();
+        }
         // 実行を中止するときも、それまでに結果が出たテストの分は保存する
         let saved = match state.saving.as_mut() {
             Some(saving) => match saving.finish() {
@@ -473,10 +479,6 @@ pub(crate) fn execute(
             Ok(())
         };
         if let Some(reports) = &reports {
-            // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを読み終えるのを待つ
-            if ran.is_err() {
-                reports.settle();
-            }
             tell_skipped(reports, &paths, options.output.as_ref());
             // テストが fork した子や、結果を返した後のワーカーの php を、拡張が止めていた
             if ran.is_ok()
