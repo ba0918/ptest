@@ -1,7 +1,7 @@
 # テストの書き方
 
 本文の注意(`assert_eq` と `assert_same`、例外の確認の仕方)に加えて、テストを書くときに知っておくこと。
-検証の関数と属性の全体は `.ptest/lib/<版>/src/functions.php` と `attributes.php` にある。
+検証の関数と属性の全体は `.ptest/lib/current/src/functions.php` と `attributes.php` にある。
 
 ## テストの形
 
