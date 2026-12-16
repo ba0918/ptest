@@ -13,6 +13,9 @@ RUN set -eux; \
     docker-php-ext-install pcntl
 
 # The toolchain version comes from rust-toolchain.toml (scripts/in-image.sh passes it).
+# rustup-init is pinned by version and SHA-256. The toolchain, its components and the musl target are pinned by the
+# Rust release number only: a numbered release is never republished, and rustup checks every component against the
+# SHA-256 sums in that release's manifest, so the number fixes what is installed.
 ARG RUST_TOOLCHAIN
 ARG RUSTUP_VERSION=1.29.3
 ENV RUSTUP_HOME=/usr/local/rustup \
