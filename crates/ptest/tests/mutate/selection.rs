@@ -135,6 +135,7 @@ fn filters_by_path_and_id_combine() {
         &source,
         ptest_core::php_version::SyntaxVersion::Php85,
         "src/math.php",
+        true,
     )
     .expect("解析できる")
     .mutants[0]

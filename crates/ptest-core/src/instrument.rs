@@ -377,7 +377,7 @@ impl Instrumenter {
         syntax: SyntaxVersion,
         keys: &FileKeys,
     ) -> Result<Instrumented, InstrumentError> {
-        instrument_walking(source, syntax, keys, None).map(|(instrumented, _)| instrumented)
+        instrument_walking(source, syntax, keys, None, false).map(|(instrumented, _)| instrumented)
     }
 
     /// `source` を解析して、埋め込むものを決める(キーはまだ決めない)。`branches` なら、分岐の記録も埋め込む。
@@ -388,7 +388,7 @@ impl Instrumenter {
         syntax: SyntaxVersion,
         branches: bool,
     ) -> Result<Analyzed, InstrumentError> {
-        analyze_walking(source, syntax, None, branches).map(|(analyzed, _)| analyzed)
+        analyze_walking(source, syntax, None, branches, false).map(|(analyzed, _)| analyzed)
     }
 
     /// [`instrument_mutating`] と同じ計装を、このスレッドの上で行う。
@@ -399,8 +399,10 @@ impl Instrumenter {
         keys: &FileKeys,
         path: &str,
         first: u64,
+        conditions: bool,
     ) -> Result<MutationInstrumented, InstrumentError> {
-        let (instrumented, found) = instrument_walking(source, syntax, keys, Some(first))?;
+        let (instrumented, found) =
+            instrument_walking(source, syntax, keys, Some(first), conditions)?;
         Ok(MutationInstrumented {
             instrumented,
             mutations: crate::mutation::build(source, path, &found),
@@ -413,8 +415,9 @@ impl Instrumenter {
         source: &[u8],
         syntax: SyntaxVersion,
         path: &str,
+        conditions: bool,
     ) -> Result<crate::mutation::Mutations, SyntaxError> {
-        let found = walk::analyze(source, syntax, None, false)?.found;
+        let found = walk::analyze(source, syntax, None, false, conditions)?.found;
         Ok(crate::mutation::build(source, path, &found))
     }
 }
@@ -466,12 +469,13 @@ impl Analyzed {
 }
 
 /// 解析する。`switching` が `Some(最初の番号)` なら、mutant の切り替えも埋め込む。`branches` なら、分岐の記録も
-/// 埋め込む。歩いて見つけた mutant の場所と関数も返す。
+/// 埋め込む。歩いて見つけた mutant の場所と関数も返す。`conditions` なら、条件の mutant も作る。
 fn analyze_walking(
     source: &[u8],
     syntax: SyntaxVersion,
     switching: Option<u64>,
     branches: bool,
+    conditions: bool,
 ) -> Result<(Analyzed, Found), InstrumentError> {
     let walk::Plan {
         insertions,
@@ -481,7 +485,8 @@ fn analyze_walking(
         branches: found_branches,
         probes,
         excluded,
-    } = walk::analyze(source, syntax, switching, branches).map_err(InstrumentError::Syntax)?;
+    } = walk::analyze(source, syntax, switching, branches, conditions)
+        .map_err(InstrumentError::Syntax)?;
     recorded.sort_unstable();
     recorded.dedup();
     statements.sort_unstable();
@@ -502,12 +507,13 @@ fn analyze_walking(
 }
 
 /// 計装する。`switching` が `Some(最初の番号)` なら、mutant の切り替えも埋め込む。歩いて見つけた mutant の
-/// 場所と関数も返す。分岐の記録は埋め込まない。
+/// 場所と関数も返す。分岐の記録は埋め込まない。`conditions` なら、条件の mutant も作る。
 fn instrument_walking(
     source: &[u8],
     syntax: SyntaxVersion,
     keys: &FileKeys,
     switching: Option<u64>,
+    conditions: bool,
 ) -> Result<(Instrumented, Found), InstrumentError> {
     // 範囲より長いソースのキーは、後ろのファイルのキーと重なる
     let lines = line_count(source);
@@ -517,7 +523,7 @@ fn instrument_walking(
             reserved: keys.lines,
         });
     }
-    let (analyzed, found) = analyze_walking(source, syntax, switching, false)?;
+    let (analyzed, found) = analyze_walking(source, syntax, switching, false, conditions)?;
     Ok((analyzed.apply(source, keys)?, found))
 }
 
@@ -834,16 +840,17 @@ pub struct MutationInstrumented {
     pub mutations: crate::mutation::Mutations,
 }
 
-/// `source` に、通過記録と mutant の切り替えの両方を埋め込む。
+/// `source` に、通過記録と mutant の切り替えの両方を埋め込む。`conditions` なら、条件の mutant も作る。
 pub fn instrument_mutating(
     source: &[u8],
     syntax: SyntaxVersion,
     keys: &FileKeys,
     path: &str,
     first: u64,
+    conditions: bool,
 ) -> Result<MutationInstrumented, InstrumentError> {
     with_instrumenter(|instrumenter| {
-        instrumenter.instrument_mutating(source, syntax, keys, path, first)
+        instrumenter.instrument_mutating(source, syntax, keys, path, first, conditions)
     })
     .map_err(|error| InstrumentError::Thread(error.to_string()))?
 }

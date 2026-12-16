@@ -1061,7 +1061,8 @@ fn source_longer_than_its_reserved_range_is_an_error() {
             SyntaxVersion::Php85,
             &short,
             "f.php",
-            1
+            1,
+            true
         ),
         Err(expected)
     );

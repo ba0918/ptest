@@ -175,14 +175,15 @@ pub struct Mutations {
     pub functions: Vec<Function>,
 }
 
-/// `source`(プロジェクトのルートからの相対パス `path` のファイル)の mutant と関数の一覧。
-/// 解析は、深い入れ子でもスタックが尽きないように、専用のスレッドで行う。
+/// `source`(プロジェクトのルートからの相対パス `path` のファイル)の mutant と関数の一覧。`conditions` なら、
+/// 条件の mutant も作る。解析は、深い入れ子でもスタックが尽きないように、専用のスレッドで行う。
 pub fn mutations(
     source: &[u8],
     syntax: SyntaxVersion,
     path: &str,
+    conditions: bool,
 ) -> Result<Mutations, InstrumentError> {
-    with_instrumenter(|instrumenter| instrumenter.mutations(source, syntax, path))
+    with_instrumenter(|instrumenter| instrumenter.mutations(source, syntax, path, conditions))
         .map_err(|error| InstrumentError::Thread(error.to_string()))?
         .map_err(InstrumentError::Syntax)
 }

@@ -361,6 +361,7 @@ fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives()
             &file_keys,
             &name,
             mutants.len() as u64 + 1,
+            true,
         )
         .expect("計装できる");
         mutants.extend(result.mutations.mutants);

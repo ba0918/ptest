@@ -3,6 +3,7 @@
 mod abort;
 mod accept;
 mod baseline;
+mod conditions;
 mod connections;
 mod extension;
 mod fork;
@@ -275,6 +276,7 @@ fn run_switched_with(php: fn(&[&str]) -> String, source: &str, script: &str) -> 
         &keys,
         "lib.php",
         1,
+        true,
     )
     .expect("計装できる");
     let instrumented = dir.path().join("lib.instrumented.php");
@@ -424,6 +426,7 @@ impl Project {
             &source,
             ptest_core::php_version::SyntaxVersion::Php85,
             "src/calc.php",
+            true,
         )
         .expect("解析できる")
         .mutants[0]

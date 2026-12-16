@@ -210,7 +210,14 @@ pub fn plan(
                 let path = files[index].path.to_string_lossy();
                 Outcome::Instrumented(
                     instrumenter
-                        .instrument_mutating(bytes, syntax, keys, &path, *first)
+                        .instrument_mutating(
+                            bytes,
+                            syntax,
+                            keys,
+                            &path,
+                            *first,
+                            config.mutate_conditions,
+                        )
                         .map(|result| {
                             let mutations = Some((result.mutations, *first));
                             (

@@ -9,7 +9,7 @@ fn list(source: &str) -> Mutations {
 }
 
 fn list_at(source: &str, path: &str) -> Mutations {
-    match mutations(source.as_bytes(), SyntaxVersion::Php85, path) {
+    match mutations(source.as_bytes(), SyntaxVersion::Php85, path, true) {
         Ok(result) => result,
         Err(error) => panic!("解析できる: {error:?}"),
     }
@@ -203,13 +203,51 @@ class C {
 }
 
 #[test]
+fn without_conditions_and_and_or_have_no_mutant_and_no_switch() {
+    let source = "<?php\nfunction f($a, $b) {\n    return $a && $b + 1;\n}\n";
+    let listed =
+        mutations(source.as_bytes(), SyntaxVersion::Php85, "src/a.php", false).expect("解析できる");
+    assert_eq!(pairs(&listed.mutants), vec![pair("+", "-")]);
+    let keys = KeySpace::new()
+        .reserve(line_count(source.as_bytes()))
+        .expect("予約できる");
+    let result = ptest_core::instrument::instrument_mutating(
+        source.as_bytes(),
+        SyntaxVersion::Php85,
+        &keys,
+        "src/a.php",
+        1,
+        false,
+    )
+    .expect("計装できる");
+    assert_eq!(result.mutations, listed);
+    let text = String::from_utf8(result.instrumented.source).expect("UTF-8");
+    assert!(condition_numbers(&text).is_empty(), "{text}");
+    assert_eq!(switch_numbers(&text), vec![1]);
+}
+
+#[test]
 fn a_file_has_no_more_mutants_than_bytes_even_with_conditions_packed_tight() {
     // mutant の番号は、ファイルごとにバイト数の分だけ取る
-    for body in ["1<1&&1<1", "1<1&&1<1&&1<1", "1&&1", "1<1==1<1||1<1==1<1", "f(1&&1)||1"] {
+    for body in [
+        "1<1&&1<1",
+        "1<1&&1<1&&1<1",
+        "1&&1",
+        "1<1==1<1||1<1==1<1",
+        "f(1&&1)||1",
+    ] {
         let source = format!("<?php function f(){{return {body};}}");
         let count = list(&source).mutants.len();
-        assert!(count <= source.len(), "{body}: {count} 件、{} バイト", source.len());
-        assert!(count <= body.len(), "{body}: {count} 件、{} バイト", body.len());
+        assert!(
+            count <= source.len(),
+            "{body}: {count} 件、{} バイト",
+            source.len()
+        );
+        assert!(
+            count <= body.len(),
+            "{body}: {count} 件、{} バイト",
+            body.len()
+        );
     }
 }
 
@@ -450,7 +488,7 @@ fn a_change_of_a_byte_that_is_not_utf8_changes_the_id_and_the_function_hash() {
         let mut source = b"<?php\nfunction f($a) {\n    return $a == \"".to_vec();
         source.push(byte);
         source.extend_from_slice(b"\";\n}\n");
-        mutations(&source, SyntaxVersion::Php85, "src/a.php").expect("解析できる")
+        mutations(&source, SyntaxVersion::Php85, "src/a.php", true).expect("解析できる")
     };
     let (before, after) = (of(0xff), of(0xfe));
     assert_ne!(before.mutants[0].id, after.mutants[0].id);
@@ -546,6 +584,7 @@ fn mutating(source: &str, first: u64) -> ptest_core::instrument::MutationInstrum
         &keys,
         "src/a.php",
         first,
+        true,
     )
     .unwrap_or_else(|error| panic!("計装できる: {error:?}"))
 }
@@ -679,7 +718,7 @@ fn switching_does_not_change_the_lines_of_the_records() {
 #[test]
 fn bytes_that_are_not_utf8_before_an_operator_do_not_shift_it() {
     let source = b"<?php\nfunction f($a) {\n    $s = '\x80\x81';\n    return $a + 1;\n}\n";
-    let result = mutations(source, SyntaxVersion::Php85, "src/a.php").expect("解析できる");
+    let result = mutations(source, SyntaxVersion::Php85, "src/a.php", true).expect("解析できる");
     assert_eq!(pairs(&result.mutants), vec![pair("+", "-")]);
     assert_eq!(result.mutants[0].original, "$a + 1");
 }

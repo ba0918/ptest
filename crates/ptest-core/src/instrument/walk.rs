@@ -35,17 +35,20 @@ pub(super) struct Plan {
     pub(super) excluded: bool,
 }
 
+/// `conditions` なら、条件の mutant も作る。
 pub(super) fn analyze(
     source: &[u8],
     syntax: SyntaxVersion,
     switching: Option<u64>,
     branches: bool,
+    conditions: bool,
 ) -> Result<Plan, SyntaxError> {
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
     let result = parse(&arena, &text, syntax)?;
     let mut walker = Walker::new(&text, &result.source_map);
     walker.switching = switching;
+    walker.conditions = conditions;
     walker.embed = branches && switching.is_none();
     if let ControlFlow::Break(TooDeep { offset }) = walker.statements(&result.program.stmts) {
         return Err(too_deep(line_of(&result.source_map, offset)));
@@ -115,6 +118,8 @@ struct Walker<'a> {
     anonymous: [u32; 3],
     /// mutant の切り替えを埋め込むなら、次の mutant の番号。
     switching: Option<u64>,
+    /// 条件の mutant を作るか。
+    conditions: bool,
     /// アロー関数の中にいる深さ。
     arrow: usize,
     /// 分岐の記録を埋め込むか。
@@ -151,6 +156,7 @@ impl<'a> Walker<'a> {
             named: false,
             anonymous: [0; 3],
             switching: None,
+            conditions: false,
             arrow: 0,
             embed: false,
             wraps: 0,
@@ -954,8 +960,10 @@ impl Walker<'_> {
                 continue;
             };
             if is_logical(binary.op) {
-                for operand in [binary.left, binary.right] {
-                    self.condition_site(operand, line, unit);
+                if self.conditions {
+                    for operand in [binary.left, binary.right] {
+                        self.condition_site(operand, line, unit);
+                    }
                 }
                 continue;
             }
