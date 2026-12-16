@@ -35,7 +35,8 @@ struct SetupLine {
     #[serde(rename = "type")]
     line_type: &'static str,
     extension: SetupItem,
-    config: SetupItem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config: Option<SetupItem>,
 }
 
 #[derive(Serialize)]
@@ -55,13 +56,13 @@ pub fn setup_line(done: &ptest_core::setup::Setup) -> String {
                 ptest_core::setup::Action::Unchanged => "unchanged",
             },
         },
-        config: SetupItem {
+        config: done.config_file.map(|action| SetupItem {
             path: ptest_core::config::CONFIG_FILE.to_owned(),
-            action: match done.config_file {
+            action: match action {
                 ptest_core::setup::ConfigAction::Created => "created",
                 ptest_core::setup::ConfigAction::Unchanged => "unchanged",
             },
-        },
+        }),
     };
     serde_json::to_string(&line).expect("文字列だけを持つ値は、常に JSON にできる")
 }

@@ -9,9 +9,12 @@ use crate::{CommandResult, cpu_count, output, project_root, write_all};
 
 pub(crate) fn run(args: &SetupArgs) -> CommandResult {
     let root = project_root().map_err(|p| vec![p])?;
-    let done = setup::run(&root, cpu_count())?;
-    // PHPStan と IDE が、ptest setup の直後から .ptest/lib/current でライブラリを読めるようにする
-    ptest_runner::library::export(&root).map_err(|e| vec![e.problem()])?;
+    let done = setup::run(&root, cpu_count(), args.output.as_deref())?;
+    // PHPStan と IDE が、ptest setup の直後から .ptest/lib/current でライブラリを読めるようにする。--output
+    // では、そのファイルの他に何も作らない
+    if args.output.is_none() {
+        ptest_runner::library::export(&root).map_err(|e| vec![e.problem()])?;
+    }
     let text = match args.format {
         Format::Jsonl => output::setup_line(&done) + "\n",
         Format::Text => setup_text(&done),
@@ -30,10 +33,11 @@ fn setup_text(done: &setup::Setup) -> String {
         }
     };
     text.push_str(match done.config_file {
-        ConfigAction::Created => {
+        Some(ConfigAction::Created) => {
             "Created ptest.toml with every setting commented out at its default value.\n"
         }
-        ConfigAction::Unchanged => "Left the existing ptest.toml as it is.\n",
+        Some(ConfigAction::Unchanged) => "Left the existing ptest.toml as it is.\n",
+        None => "",
     });
     text
 }

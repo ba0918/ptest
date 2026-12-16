@@ -340,9 +340,14 @@ fn jsonl_output_of_setup_is_one_setup_line_with_the_placed_extension() {
 #[test]
 fn setup_with_an_argument_or_an_option_of_another_command_is_a_usage_error() {
     let project = Project::new();
-    for args in [&["foo"][..], &["--filter", "x"], &["--coverage"]] {
-        let mut all = args.to_vec();
-        all.extend(["--format", "jsonl"]);
+    for args in [
+        &["foo"][..],
+        &["--filter", "x"],
+        &["--coverage"],
+        &["--output"],
+    ] {
+        let mut all = vec!["--format", "jsonl"];
+        all.extend(args);
 
         let out = project.setup(&all);
 
@@ -644,4 +649,72 @@ fn setup_points_current_at_the_library() {
     project.setup(&[]).assert_success();
 
     assert_current_points_at_the_library(&project);
+}
+
+/// プロジェクトの中の全てのファイルとディレクトリ(ルートからの相対パス)。
+fn everything_in(project: &Project) -> Vec<PathBuf> {
+    fn walk(root: &Path, dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("読める") {
+            let path = entry.expect("読める").path();
+            found.push(path.strip_prefix(root).expect("ルートの下").to_path_buf());
+            if fs::symlink_metadata(&path).expect("読める").is_dir() {
+                walk(root, &path, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(project.root(), project.root(), &mut found);
+    found.sort();
+    found
+}
+
+#[test]
+fn setup_with_output_creates_only_that_file_and_its_parents() {
+    let project = Project::new();
+    let before = everything_in(&project);
+
+    let out = project.setup(&["--output", ".ptest/share/ptest.so"]);
+
+    out.assert_success();
+    let added: Vec<PathBuf> = everything_in(&project)
+        .into_iter()
+        .filter(|path| !before.contains(path))
+        .collect();
+    assert_eq!(
+        added,
+        [".ptest", ".ptest/share", ".ptest/share/ptest.so"].map(PathBuf::from)
+    );
+    assert_eq!(
+        loaded_version(&project.root().join(".ptest/share/ptest.so")),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
+fn setup_with_output_replaces_an_existing_file() {
+    let project = Project::new();
+    project.file("out/ptest.so", "not an extension");
+
+    let out = project.setup(&["--output", "out/ptest.so"]);
+
+    out.assert_success();
+    assert_eq!(
+        loaded_version(&project.root().join("out/ptest.so")),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
+fn jsonl_output_of_setup_with_output_has_the_given_path_and_no_config() {
+    let project = Project::new();
+
+    let out = project.setup(&["--output", "out/ptest.so", "--format", "jsonl"]);
+
+    out.assert_success();
+    let lines = out.lines();
+    assert_eq!(lines.len(), 1, "{}", out.stdout);
+    assert_eq!(lines[0]["type"], "setup");
+    assert_eq!(lines[0]["extension"]["path"], "out/ptest.so");
+    assert_eq!(lines[0]["extension"]["action"], "built");
+    assert!(lines[0].get("config").is_none(), "{}", out.stdout);
 }

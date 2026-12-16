@@ -55,18 +55,35 @@ pub enum ConfigAction {
 pub struct Setup {
     pub config: Config,
     pub extension: Placed,
-    /// `ptest.toml` について、したこと。
-    pub config_file: ConfigAction,
+    /// `ptest.toml` について、したこと。`--output` を付けたときは `None`(ひな形を作らない)。
+    pub config_file: Option<ConfigAction>,
 }
 
-/// プロジェクトのルート `root` で `ptest setup` を行う。`cpu_count` は設定の `workers` の既定値。
-pub fn run(root: &Path, cpu_count: NonZeroUsize) -> Result<Setup, Vec<Problem>> {
+/// プロジェクトのルート `root` で `ptest setup` を行う。`cpu_count` は設定の `workers` の既定値。`output`
+/// (`--output` の値。相対パスはプロジェクトのルートから)があれば、拡張を既定の置き場所でなくそのファイルに置き、
+/// 合うかどうかを見ずにビルドして置き換える。そのときは `ptest.toml` のひな形を作らない。
+pub fn run(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    output: Option<&Path>,
+) -> Result<Setup, Vec<Problem>> {
     let config = config::load(root, cpu_count)?;
     let (_facts, answer) = extension::probe(&config.php, root)?;
     // 拡張を使えない php では、ビルドできても使えないので、ビルドしない
     let unusable = extension::unusable(&answer);
     if !unusable.is_empty() {
         return Err(unusable);
+    }
+    if let Some(output) = output {
+        build(&config.php, root, &root.join(output)).map_err(|p| vec![p])?;
+        return Ok(Setup {
+            config,
+            extension: Placed {
+                path: output.to_path_buf(),
+                action: Action::Built,
+            },
+            config_file: None,
+        });
     }
     let relative = extension::default_location(&answer);
     let target = root.join(&relative);
@@ -76,7 +93,7 @@ pub fn run(root: &Path, cpu_count: NonZeroUsize) -> Result<Setup, Vec<Problem>> 
         build(&config.php, root, &target).map_err(|p| vec![p])?;
         Action::Built
     };
-    let config_file = create_template(root)?;
+    let config_file = Some(create_template(root)?);
     Ok(Setup {
         config,
         extension: Placed {
