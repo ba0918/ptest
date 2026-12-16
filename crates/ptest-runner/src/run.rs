@@ -19,7 +19,7 @@ use ptest_core::problem::{
     Location, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit, path_text,
 };
 
-use crate::coverage::{self, Reports, Setup};
+use crate::coverage::{self, Reports, Setup, THREAD_LINE};
 use crate::library::{self, PTEST_DIR};
 use crate::paths::Paths;
 use crate::pool::{self, Event, FileJob, Flow, JobTest, PoolConfig, Running, StopReason, Stopped};
@@ -438,6 +438,12 @@ pub(crate) fn execute(
                 .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
             _ => state.stopped_problem(&job_files, &stopped),
         });
+        // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを、知らせを読む前に読み終えるのを待つ
+        if ran.is_err()
+            && let Some(reports) = &reports
+        {
+            reports.settle();
+        }
         // 実行を中止するときも、それまでに結果が出たテストの分は保存する
         let saved = match state.saving.as_mut() {
             Some(saving) => match saving.finish() {
@@ -531,9 +537,13 @@ pub(crate) fn execute(
     })
 }
 
-/// 計装の対象のファイルが、利用者の stream wrapper かフィルタを通して読まれて、計装されないまま実行されていたら、
-/// そのことを標準エラー出力に1行出す(実行ごとに1回)。
+/// テストが php のスレッドを作っていたら、そのことを標準エラー出力に1行出す。計装の対象のファイルが、利用者の
+/// stream wrapper かフィルタを通して読まれて、計装されないまま実行されていたら、そのことも1行出す。どちらも実行
+/// ごとに1回。
 fn tell_skipped(reports: &Reports, paths: &Paths, output: &dyn OutputSink) {
+    if reports.thread() {
+        output.write(0, THREAD_LINE.as_bytes());
+    }
     let Some(file) = reports.wrapper() else {
         return;
     };

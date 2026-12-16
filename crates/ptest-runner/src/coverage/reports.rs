@@ -1,5 +1,7 @@
 //! ptest の拡張が標準エラー出力に書く通知の読み取り。
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 /// ptest の拡張が計装済みのコードに差し替えなかったことの、実行全体の知らせ。全てのワーカーで共有する。
 ///
@@ -9,6 +11,12 @@ use std::sync::{Arc, OnceLock};
 /// - 利用者の stream wrapper かフィルタを通して読まれ、計装されないまま実行されたファイル(`wrapper_found`)。
 ///   拡張は、プロセスごとに最初のファイルを書く。カバレッジが足りないことの知らせで、テストの結果には関わらない。
 /// - 計装済みのコードを使えなかったこと(`unavailable_found`)。拡張は、行を書いてから、その場で php を止める。
+/// - テストが php のスレッドを作ったこと(`thread_found`)。拡張は、最初のスレッドでないスレッドでリクエストが
+///   始まると、プロセスごとに1回書く。そのスレッドで実行されたコードは記録に入らないことの知らせで、テストの
+///   結果には関わらない。
+///
+/// 実行がエラーで終わるときは、止めたワーカーの標準エラー出力を読むスレッドが、知らせの行をまだ読んでいない
+/// ことがある。知らせを読む前に [`Reports::settle`] で、読み終えるのを少し待つ。
 #[derive(Debug, Clone, Default)]
 pub struct Reports(Arc<FirstReports>);
 
@@ -16,7 +24,26 @@ pub struct Reports(Arc<FirstReports>);
 struct FirstReports {
     wrapper: OnceLock<Vec<u8>>,
     unavailable: OnceLock<Vec<u8>>,
+    thread: OnceLock<()>,
+    /// 標準エラー出力を読み終えていないスレッドの数。
+    readers: AtomicUsize,
 }
+
+/// 標準エラー出力を読むスレッドが、読み終えるまで持つもの。手放すと、読み終えたことになる。
+#[derive(Debug)]
+pub(crate) struct Reading(Reports);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        (self.0).0.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// [`Reports::settle`] が待つ上限。ワーカーが終わった後に出力を読み終えるのを待つのと同じく、テストが残した
+/// プロセスがパイプを持っていて読み終わらなくても、過ぎたら待たずに進む。
+const SETTLE_WAIT: Duration = Duration::from_millis(200);
+/// 読み終えたかを確かめる間隔。
+const SETTLE_PAUSE: Duration = Duration::from_millis(5);
 
 impl PartialEq for Reports {
     fn eq(&self, other: &Reports) -> bool {
@@ -35,6 +62,38 @@ impl Reports {
     /// 計装済みのコードを使えなかったことの説明を覚える(最初のものだけ)。
     pub fn unavailable_found(&self, message: Vec<u8>) {
         let _ = self.0.unavailable.set(message);
+    }
+
+    /// テストが php のスレッドを作ったことを覚える。
+    pub fn thread_found(&self) {
+        let _ = self.0.thread.set(());
+    }
+
+    /// ワーカーの標準エラー出力を読み始める。読み終えたら、返したものを手放す。
+    pub(crate) fn reading(&self) -> Reading {
+        self.0.readers.fetch_add(1, Ordering::SeqCst);
+        Reading(self.clone())
+    }
+
+    /// 標準エラー出力を読むスレッドが全て読み終えるのを、少しだけ待つ。
+    pub fn settle(&self) {
+        self.settle_within(SETTLE_WAIT);
+    }
+
+    /// 標準エラー出力を読むスレッドが全て読み終えるのを、`limit` の間まで待つ。
+    fn settle_within(&self, limit: Duration) {
+        let started = std::time::Instant::now();
+        while self.0.readers.load(Ordering::SeqCst) != 0 {
+            if started.elapsed() >= limit {
+                return;
+            }
+            std::thread::sleep(SETTLE_PAUSE);
+        }
+    }
+
+    /// テストが php のスレッドを作ったか。
+    pub fn thread(&self) -> bool {
+        self.0.thread.get().is_some()
     }
 
     /// 計装済みのコードを使えなかったことが分かっていれば、その説明。
@@ -59,7 +118,13 @@ pub enum Found {
     Unavailable(Vec<u8>),
     /// 利用者の stream wrapper かフィルタを通して読まれた(そのプロセスで初めての)ファイルの元の実体のパス。
     Wrapper(Vec<u8>),
+    /// 最初のスレッドでないスレッドで、php のリクエストが始まった(そのプロセスで初めて)。行は `thread 0:\n`。
+    Thread,
 }
+
+/// テストが php のスレッドを作ったときに、実行ごとに1回、標準エラー出力に出す行。
+pub const THREAD_LINE: &str = "ptest: テストが php のスレッドを作りました。最初のスレッドの外で実行されたコードは、\
+     カバレッジと mutant の判定に入りません\n";
 
 /// 拡張が php を止めたときの fatal error の説明の始まり(`<始まり><パス> cannot be used (<理由>)...`)。
 const FATAL: &[u8] = b"ptest: the instrumented code of ";
@@ -165,7 +230,8 @@ enum Mark {
     Invalid,
 }
 
-/// 拡張が書いた行の、始まりの後(`unavailable <理由> <長さ>:<パス>\n` か `wrapper <長さ>:<パス>\n`)を読む。
+/// 拡張が書いた行の、始まりの後(`unavailable <理由> <長さ>:<パス>\n`、`wrapper <長さ>:<パス>\n`、
+/// `thread 0:\n`)を読む。
 fn parse_mark(rest: &[u8]) -> Mark {
     let mut at = 0;
     let mut word = || -> Option<Option<Vec<u8>>> {
@@ -189,7 +255,7 @@ fn parse_mark(rest: &[u8]) -> Mark {
         Some(Some(kind)) => kind,
     };
     let reason = match kind.as_slice() {
-        b"wrapper" => None,
+        b"wrapper" | b"thread" => None,
         b"unavailable" => match word() {
             None => return Mark::Invalid,
             Some(None) => return Mark::Incomplete,
@@ -219,6 +285,7 @@ fn parse_mark(rest: &[u8]) -> Mark {
         None => Mark::Incomplete,
         Some(b'\n') => {
             let found = match reason {
+                None if kind == b"thread" => Found::Thread,
                 None => Found::Wrapper(path.to_vec()),
                 Some(reason) => {
                     let mut report = reason;
@@ -324,6 +391,57 @@ mod tests {
 
         assert_eq!(out, b"a\nb");
         assert_eq!(found, vec![Found::Wrapper(b"/x.php".to_vec())]);
+    }
+
+    #[test]
+    fn line_of_the_extension_for_a_thread_is_recognised() {
+        let mut filter = MarkFilter::default();
+
+        let (out, found) = filter.feed(b"a\nptest-extension: thread 0:\nb");
+
+        assert_eq!(out, b"a\nb");
+        assert_eq!(found, vec![Found::Thread]);
+    }
+
+    #[test]
+    fn thread_is_remembered_for_every_worker_of_the_run() {
+        let run = Reports::default();
+        let worker = run.clone();
+
+        worker.thread_found();
+        worker.thread_found();
+
+        assert!(run.thread());
+        assert!(!Reports::default().thread());
+    }
+
+    #[test]
+    fn settling_waits_for_a_reader_that_is_still_reading() {
+        let run = Reports::default();
+        let worker = run.clone();
+        let reading = worker.reading();
+
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            worker.thread_found();
+            drop(reading);
+        });
+        run.settle_within(std::time::Duration::from_secs(60));
+
+        assert!(run.thread());
+        reader.join().expect("読み手のスレッドが終わる");
+    }
+
+    #[test]
+    fn settling_gives_up_on_a_reader_that_does_not_end() {
+        let run = Reports::default();
+        let _reading = run.reading();
+        let started = std::time::Instant::now();
+
+        run.settle();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!run.thread());
     }
 
     #[test]

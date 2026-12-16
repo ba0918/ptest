@@ -148,7 +148,6 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app <イメー
 | `cc` が見つからない | C のコンパイラが要る。入れるかどうか(`apt-get install gcc` など)は利用者が決める。Docker のイメージなら、テストを実行するステージに入れるかを利用者と決める |
 | `php-config` が見つからない | php の開発用のファイル(`php-config` とヘッダ)が要る。OS のパッケージの php では、開発用の別のパッケージ(`php-dev` など)に分かれていることがある。入れるかどうかは利用者が決める。nix の php は、`php-config` が別の出力(名前が `-dev` で終わる、`/nix/store` の下のディレクトリの `bin/`)にあるので、そのディレクトリを `PATH` に足して実行する |
 | ビルドが失敗した、ビルドした拡張を読み込めない | `PATH` の `php-config` が、設定の php のものかを確かめる(`php-config --version` と `php -r 'echo PHP_VERSION;'` が同じか)。違えば、設定の php の `php-config` が先に見つかるように `PATH` を直す |
-| スレッド対応版(ZTS)の php | ptest の拡張は対応していない。利用者に伝える |
 | CLI で OPcache が有効(`opcache.enable_cli`) | 利用者の php の設定の問題である。設定ファイルは変えずに、利用者に伝える |
 | php の設定で、バージョンの違う拡張が読み込まれている | 利用者の php の設定が、ptest の拡張を読み込んでいる。その拡張を入れ替えるか、読み込みの指定を外すかは利用者が決める |
 

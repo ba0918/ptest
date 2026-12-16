@@ -8,7 +8,7 @@ ptest の利用者に見える変更を、リリースごとに書く。まだ�
 
 ### テストの実行
 
-- `#[Test]` を付けた PHP の関数をテストとして実行する `ptest run` と、対象のテストを一覧にする `ptest list`。PHP 8.5 以降に対応する。
+- `#[Test]` を付けた PHP の関数をテストとして実行する `ptest run` と、対象のテストを一覧にする `ptest list`。PHP 8.5 以降(PHP 8.6 を含む)の CLI に対応し、スレッド対応版(ZTS)の php でも使える。
 - テストは複数の php ワーカーで並べて実行する。データを変えて繰り返すテスト(`#[Cases]`、`#[CasesFrom]`)、別のプロセスで実行するテスト(`#[Isolated]`)、PBT のテスト(値を引数 `Ptest\Draw` から取るテスト)を書ける。
 - 検証の関数(`assert_eq`、`assert_same`、`assert_throws` など)と属性は、本体に埋め込んだ PHP 側のライブラリが持つ。プロジェクトの composer に足すものは無い。
 - 出力は text 形式と、機械が読む JSONL 形式(`--format jsonl`)から選べる。
@@ -19,7 +19,7 @@ ptest の利用者に見える変更を、リリースごとに書く。まだ�
 - `ptest run --affected` で、変更の影響を受けうるテストだけを実行する。
 - `ptest mutate` で mutation テストを、`ptest fuzz` で通過記録を使った入力の探索を行う。
 - テストが起動した別の php のプロセスや、コンテナの中の php、常駐の `php -S` のサーバーで通った行も、テストの記録に入れられる(`\Ptest\php_args()`、`\Ptest\process_headers()`)。
-- これらの機能は ptest の拡張を使う。拡張は `ptest setup` で置く。
+- これらの機能は ptest の拡張を使う。拡張は `ptest setup` で置く。テストが php のスレッドを作った場合、そのスレッドの中で実行されたコードは、カバレッジと mutant の判定に入らない(そのことを実行ごとに1回知らせる)。
 
 ### 入れ方
 

@@ -8,8 +8,19 @@ updates:
     cooldown:
       default-days: 7
 
+  # The PHP 8.5 image checks the lowest supported php: only releases within PHP 8.5 are proposed.
   - package-ecosystem: docker
-    directory: /ci
+    directory: /ci/php8.5
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: php
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  - package-ecosystem: docker
+    directory: /ci/php8.6
     schedule:
       interval: weekly
     cooldown:

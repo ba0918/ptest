@@ -20,9 +20,14 @@ ptest は PHP のテストランナーです。テストは `#[Test]` を付け�
 ## 動く環境
 
 - Linux の x86_64 か aarch64
-- PHP 8.5 以降(CLI。スレッド対応版は除く)
+- PHP 8.5 以降(CLI)
 - カバレッジ、`--affected`、`ptest mutate`、`ptest fuzz` を使うには、その php の `php-config` と C のコンパイラ
   (`cc`)。`ptest setup` が ptest の拡張をビルドするのに使います
+
+テストが php のスレッドを作った場合(`parallel` 拡張など)、記録するのは php が起動したスレッドだけです。他の
+スレッドで実行されたコードはカバレッジに入らず、そこでだけ実行されるコードの mutant は、通るテストが無い mutant
+になります。カバレッジ、`--affected`、`ptest mutate`、`ptest fuzz` の実行でスレッドが作られたときは、そのことを
+実行ごとに1回表示します。
 
 ## 入れ方
 

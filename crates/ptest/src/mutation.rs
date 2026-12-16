@@ -7,7 +7,7 @@ use crate::{
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
 use ptest_core::problem::{Problem, ProblemKind};
-use ptest_runner::coverage::{Prepared, Setup, prepare};
+use ptest_runner::coverage::{Prepared, Reports, Setup, prepare};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
 use ptest_runner::share::Share;
@@ -141,8 +141,23 @@ fn in_changed_function(
     }
 }
 
-/// `ptest mutate`。
-pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
+/// `ptest mutate`。結果と、テストが php のスレッドを作ったか(エラーで終わった場合も)を返す。スレッドの
+/// 知らせは、呼び出し側が、判定の報告とエラーを出した後に出す。
+pub(super) fn mutate(args: &MutateArgs) -> (CommandResult, bool) {
+    let mut reports = None;
+    let result = mutate_reporting(args, &mut reports);
+    let thread = reports.is_some_and(|r: Reports| {
+        // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを読み終えるのを待つ
+        if result.is_err() {
+            r.settle();
+        }
+        r.thread()
+    });
+    (result, thread)
+}
+
+/// [`mutate`]。拡張の知らせを受けるものを、作った時点で `reports` に置く。
+fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> CommandResult {
     let started = std::time::Instant::now();
     if !cfg!(unix) {
         let problem = Problem::new(
@@ -165,6 +180,7 @@ pub(super) fn mutate(args: &MutateArgs) -> CommandResult {
         &args.ids,
     )
     .map_err(|p| vec![p])?;
+    *reports = Some(prepared.process.reports.clone());
     let placed = share.place(&prepared).map_err(|p| vec![p])?;
     let processes = Arc::new(share.settings(&placed, plan.extension.load.as_deref()));
     if let Some(commit) = &args.since {

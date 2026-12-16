@@ -104,7 +104,7 @@ fn error_without_the_extension_names_the_operation_but_not_the_extension_directo
 }
 
 #[test]
-fn php_with_another_version_of_the_extension_or_not_the_cli_or_thread_safe_stops_coverage_before_the_run()
+fn php_with_another_version_of_the_extension_or_not_the_cli_stops_coverage_before_the_run_and_thread_safe_php_does_not()
  {
     let project = Project::new()
         .file("src/twice.php", TWICE)
@@ -114,7 +114,6 @@ fn php_with_another_version_of_the_extension_or_not_the_cli_or_thread_safe_stops
     for (fields, condition) in [
         (["1", "9.9.9", "0", "cli", "0", "/x"], "9.9.9"),
         (["1", version, "0", "cgi-fcgi", "0", "/x"], "cgi-fcgi"),
-        (["1", version, "1", "cli", "0", "/x"], "ZTS"),
         (["1", version, "0", "cli", "1", "/x"], "opcache.enable_cli"),
     ] {
         answer_probe(&project, fields);
@@ -126,6 +125,9 @@ fn php_with_another_version_of_the_extension_or_not_the_cli_or_thread_safe_stops
     }
     // 同じスクリプトで、正しい答えなら実行される(上の答えのバージョンが、この ptest の求めるものである確かめ)
     answer_probe(&project, ["1", version, "0", "cli", "0", "/x"]);
+    project.coverage().assert_passed(1);
+    // スレッド対応版(ZTS)と答える php でも実行される
+    answer_probe(&project, ["1", version, "1", "cli", "0", "/x"]);
     project.coverage().assert_passed(1);
 }
 

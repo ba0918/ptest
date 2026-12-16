@@ -28,6 +28,13 @@
 #include "main/php_variables.h"
 #include "php_ptest.h"
 
+/* The reader php gives a file opened as a stream: PHP 8.6 renamed _php_stream_read() to php_stream_read(). */
+#if PHP_VERSION_ID >= 80600
+#define PTEST_STREAM_READ php_stream_read
+#else
+#define PTEST_STREAM_READ _php_stream_read
+#endif
+
 /* php installs xxhash.h with its headers; inlined, so the extension does not depend on ext/hash's symbols. */
 #define XXH_INLINE_ALL
 #include "ext/hash/xxhash/xxhash.h"
@@ -345,6 +352,39 @@ static bool ptest_tell(const char *what, const char *original)
 /* The process that last told ptest of a read through a wrapper or filter: each process tells it once. */
 static pid_t ptest_told_wrapper;
 
+/*
+ * Thread-safe php (docs/spec/extension.md, スレッド): a test may start threads (the parallel extension), each running
+ * a request of its own while the hooks, the handlers and the extension's state stay those of the process. In any
+ * thread but the one that started the module (in a forked process, the thread that forked), the extension does
+ * nothing: php compiles the original files, nothing is recorded and no mutant is switched, and the records of the
+ * first thread are left alone. Code compiled in the first thread and copied to another (a closure) still runs
+ * instrumented there: what it writes goes to that thread's own static properties of the record class, which nothing
+ * reads, and the extension's functions it calls do nothing. The first request of such a thread tells ptest, once per
+ * process.
+ * A php that is not thread-safe gets none of this: PTEST_ELSEWHERE() is the constant 0.
+ */
+#ifdef ZTS
+#include <stdatomic.h>
+
+static TSRM_TLS bool ptest_first_thread TSRM_TLS_MODEL_ATTR;
+/* The process that last told ptest of a thread. Threads start their requests at the same time. */
+static _Atomic pid_t ptest_told_thread;
+#define PTEST_ELSEWHERE() UNEXPECTED(!ptest_first_thread)
+
+static void ptest_tell_thread(void)
+{
+	pid_t self = getpid();
+	pid_t told = atomic_load(&ptest_told_thread);
+
+	/* Only one thread tells; if it cannot tell ptest yet, the next thread to start a request tries again. */
+	if (told != self && atomic_compare_exchange_strong(&ptest_told_thread, &told, self) && !ptest_tell("thread", "")) {
+		atomic_store(&ptest_told_thread, told);
+	}
+}
+#else
+#define PTEST_ELSEWHERE() 0
+#endif
+
 static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
 	if (ptest_skipped[reason]++ == 0) {
@@ -643,7 +683,7 @@ static void ptest_adopt(zend_file_handle *handle)
 	if (handle->type != ZEND_HANDLE_STREAM || handle->buf) {
 		return;
 	}
-	if (handle->handle.stream.reader == (zend_stream_reader_t) _php_stream_read) {
+	if (handle->handle.stream.reader == (zend_stream_reader_t) PTEST_STREAM_READ) {
 		stream = handle->handle.stream.handle;
 		if (stream->wrapper == &php_plain_files_wrapper && !stream->readfilters.head) {
 			if (entry) {
@@ -713,9 +753,13 @@ static zend_file_handle *ptest_compiling;
 
 static zend_op_array *ptest_compile_file(zend_file_handle *handle, int type)
 {
-	zend_file_handle *volatile outer = ptest_compiling;
+	zend_file_handle *volatile outer;
 	zend_op_array *volatile op_array = NULL;
 
+	if (PTEST_ELSEWHERE()) {
+		return ptest_next_compile_file(handle, type);
+	}
+	outer = ptest_compiling;
 	if (!handle->buf) {
 		if (handle->type == ZEND_HANDLE_STREAM) {
 			/* include_once, require_once and spl_autoload() open the file before they compile it. */
@@ -740,7 +784,7 @@ static zend_result ptest_stream_open(zend_file_handle *handle)
 {
 	zend_result result = ptest_next_stream_open(handle);
 
-	if (result == SUCCESS && handle == ptest_compiling) {
+	if (result == SUCCESS && !PTEST_ELSEWHERE() && handle == ptest_compiling) {
 		ptest_adopt(handle);
 	}
 	return result;
@@ -756,17 +800,19 @@ ZEND_END_ARG_INFO()
 static ZEND_METHOD(Ptest_Internal_Coverage, status)
 {
 	zval skipped;
+	/* Outside the first thread, nothing was substituted or skipped there: the counts are 0. */
+	bool elsewhere = PTEST_ELSEWHERE();
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	array_init(return_value);
-	add_assoc_long(return_value, "substituted", ptest_substituted);
+	add_assoc_long(return_value, "substituted", elsewhere ? 0 : ptest_substituted);
 	array_init(&skipped);
 	for (int reason = 0; reason < PTEST_REASONS; reason++) {
 		zval detail;
 
 		array_init(&detail);
-		add_assoc_long(&detail, "count", ptest_skipped[reason]);
-		if (ptest_first_skipped[reason]) {
+		add_assoc_long(&detail, "count", elsewhere ? 0 : ptest_skipped[reason]);
+		if (!elsewhere && ptest_first_skipped[reason]) {
 			add_assoc_string(&detail, "first", ptest_first_skipped[reason]);
 		} else {
 			add_assoc_null(&detail, "first");
@@ -824,7 +870,15 @@ typedef struct {
  */
 #define PTEST_ARMS 64
 static ptest_arm ptest_arms[PTEST_ARMS];
+/*
+ * How many arms the stack holds. On a thread-safe php it is the thread's own: m() arms only in the first thread, so in
+ * the others it stays 0 and ptest_operator() never reads the stack the first thread is changing.
+ */
+#ifdef ZTS
+static TSRM_TLS int ptest_armed TSRM_TLS_MODEL_ATTR;
+#else
 static int ptest_armed;
+#endif
 static bool ptest_operators_installed;
 static user_opcode_handler_t ptest_previous[256];
 static const uint8_t ptest_operators[] = {
@@ -905,7 +959,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		Z_PARAM_LONG(first)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	if (first > 0 && ptest_operators_installed) {
+	if (!PTEST_ELSEWHERE() && first > 0 && ptest_operators_installed) {
 		const zend_execute_data *caller = EX(prev_execute_data);
 		const zend_op *call = caller->opline;
 		const zend_op *next = call + 1;
@@ -1015,6 +1069,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, k)
 		Z_PARAM_LONG(falsy)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
+	if (PTEST_ELSEWHERE()) {
+		RETURN_COPY_DEREF(value);
+	}
 	if (UNEXPECTED(ptest_recording)) {
 		if (truthy > 0) {
 			ptest_record(truthy);
@@ -1043,6 +1100,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, mutant)
 	ZEND_PARSE_PARAMETERS_START(1, 1)
 		Z_PARAM_LONG(mutant)
 	ZEND_PARSE_PARAMETERS_END();
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
 	ptest_active = mutant;
 }
 
@@ -1054,7 +1114,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, record)
 {
 	(void) return_value;
 	ZEND_PARSE_PARAMETERS_NONE();
-	if (!ptest_recording) {
+	if (!PTEST_ELSEWHERE() && !ptest_recording) {
 		zend_hash_init(&ptest_ran, 64, NULL, NULL, 0);
 		ptest_recording = true;
 	}
@@ -1070,7 +1130,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, operators)
 
 	ZEND_PARSE_PARAMETERS_NONE();
 	array_init(return_value);
-	if (!ptest_recording) {
+	if (PTEST_ELSEWHERE() || !ptest_recording) {
 		return;
 	}
 	ZEND_HASH_FOREACH_NUM_KEY(&ptest_ran, mutant) {
@@ -1085,9 +1145,12 @@ ZEND_END_ARG_INFO()
 /* How many times the active mutant's operator ran since the last call. */
 static ZEND_METHOD(Ptest_Internal_Coverage, executed)
 {
-	zend_long count = ptest_executed;
+	zend_long count = PTEST_ELSEWHERE() ? 0 : ptest_executed;
 
 	ZEND_PARSE_PARAMETERS_NONE();
+	if (PTEST_ELSEWHERE()) {
+		RETURN_LONG(0);
+	}
 	ptest_executed = 0;
 	RETURN_LONG(count);
 }
@@ -1300,6 +1363,9 @@ static void ptest_hit_for(zend_long key, zend_long epoch)
 	uint64_t mixed;
 	size_t at;
 
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
 	if (epoch == ptest_epoch()) {
 		ptest_hit(key);
 		return;
@@ -1378,8 +1444,12 @@ static void ptest_states_clear(void)
 static void ptest_state_begin(zend_execute_data *execute_data, zend_long key, zend_long epoch)
 {
 	const zend_execute_data *frame = EX(prev_execute_data);
-	ptest_state *slot = ptest_state_slot(frame, key);
+	ptest_state *slot;
 
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
+	slot = ptest_state_slot(frame, key);
 	if (!slot->frame) {
 		if (ptest_states_count >= PTEST_STATES_MAX) {
 			ptest_states_clear();
@@ -1397,7 +1467,7 @@ static zend_long *ptest_state_find(zend_execute_data *execute_data, zend_long ke
 {
 	ptest_state *slot;
 
-	if (!ptest_states_count) {
+	if (PTEST_ELSEWHERE() || !ptest_states_count) {
 		return NULL;
 	}
 	slot = ptest_state_slot(EX(prev_execute_data), key);
@@ -1411,7 +1481,7 @@ static void ptest_state_end(zend_execute_data *execute_data, zend_long key)
 	size_t hole;
 	size_t at;
 
-	if (!ptest_states_count) {
+	if (PTEST_ELSEWHERE() || !ptest_states_count) {
 		return;
 	}
 	slot = ptest_state_slot(EX(prev_execute_data), key);
@@ -1599,7 +1669,10 @@ static ZEND_METHOD(Ptest_Internal_Coverage, s)
 		Z_PARAM_LONG_OR_NULL(epoch, current)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	ptest_state_begin(execute_data, state, current ? ptest_epoch() : epoch);
+	/* Outside the first thread, the test number is not read either: it is the first thread's. */
+	if (!PTEST_ELSEWHERE()) {
+		ptest_state_begin(execute_data, state, current ? ptest_epoch() : epoch);
+	}
 	if (value) {
 		RETURN_COPY_DEREF(value);
 	}
@@ -1776,6 +1849,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, late)
 	size_t scanned = 0;
 
 	ZEND_PARSE_PARAMETERS_NONE();
+	if (PTEST_ELSEWHERE()) {
+		RETURN_EMPTY_STRING();
+	}
 	if (!ptest_late_count) {
 		ptest_late_next = 0;
 		RETURN_EMPTY_STRING();
@@ -1834,6 +1910,9 @@ static ZEND_METHOD(Ptest_Internal_Coverage, absorb)
 		Z_PARAM_ARRAY_HT(operators)
 		Z_PARAM_LONG(executed)
 	ZEND_PARSE_PARAMETERS_END();
+	if (PTEST_ELSEWHERE()) {
+		return;
+	}
 	if (ptest_recording) {
 		ZEND_HASH_FOREACH_VAL(operators, mutant) {
 			if (Z_TYPE_P(mutant) == IS_LONG) {
@@ -2067,7 +2146,7 @@ static bool ptest_write_all(int fd, const char *bytes, size_t length)
  */
 static void ptest_write_out(void)
 {
-	const char *share = INI_STR("ptest.share");
+	const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 	zval *slot = ptest_hits_slot;
 	char line[256];
 	char *buffer = NULL;
@@ -2529,7 +2608,7 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 	zend_result (*const outer_open)(zend_file_handle *handle) = zend_stream_open_function;
 	zend_op_array *volatile op_array = NULL;
 
-	if (!ptest_share_active || handle->buf || !ptest_in_map(handle)) {
+	if (PTEST_ELSEWHERE() || !ptest_share_active || handle->buf || !ptest_in_map(handle)) {
 		return ptest_outside_next_compile_file(handle, type);
 	}
 	if (handle->type == ZEND_HANDLE_FILENAME && handle->opened_path) {
@@ -2596,7 +2675,7 @@ static void ptest_share_startup_server(void)
 /* The startup of another process run with the cli SAPI: the map is read once, as the process runs once. */
 static void ptest_share_startup_cli(const char *share)
 {
-	const char *tag = INI_STR("ptest.tag");
+	const char *tag = zend_ini_string("ptest.tag", sizeof("ptest.tag") - 1, 0);
 
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
 	ptest_map_ready = true;
@@ -2626,10 +2705,13 @@ static PHP_MINIT_FUNCTION(ptest)
 	const char *hits_file;
 
 	(void) type;
+#ifdef ZTS
+	ptest_first_thread = true;
+#endif
 	REGISTER_INI_ENTRIES();
-	map = INI_STR("ptest.map");
+	map = zend_ini_string("ptest.map", sizeof("ptest.map") - 1, 0);
 	if (!map || !*map) {
-		const char *share = INI_STR("ptest.share");
+		const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 
 		/* Other SAPIs (php-fpm, php-cgi) are not served: nothing is done, and their startup does not fail. */
 		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
@@ -2653,7 +2735,7 @@ static PHP_MINIT_FUNCTION(ptest)
 		zend_error(E_CORE_WARNING, "ptest: ptest.map does not work while opcache.enable_cli is on");
 		return FAILURE;
 	}
-	if (!ptest_parse_records(INI_STR("ptest.records"))) {
+	if (!ptest_parse_records(zend_ini_string("ptest.records", sizeof("ptest.records") - 1, 0))) {
 		zend_error(E_CORE_WARNING, "ptest: ptest.records must be an integer from 0 to %zu", PTEST_MAX_RECORDS);
 		return FAILURE;
 	}
@@ -2667,11 +2749,11 @@ static PHP_MINIT_FUNCTION(ptest)
 	}
 	ptest_register_coverage_class();
 	pthread_atfork(NULL, NULL, ptest_hits_after_fork);
-	hits_file = INI_STR("ptest.hits_file");
+	hits_file = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);
 	if (hits_file && *hits_file) {
 		ptest_install_hit_writes();
 	}
-	if (INI_INT("ptest.mutate")) {
+	if (zend_ini_long("ptest.mutate", sizeof("ptest.mutate") - 1, 0)) {
 		ptest_install_operators();
 	}
 	/*
@@ -2755,7 +2837,7 @@ static zend_string *ptest_map_hits(const char *path)
 		return NULL;
 	}
 	close(fd);
-	hits = (zend_string *) (base + page - XtOffsetOf(zend_string, val));
+	hits = (zend_string *) (base + page - offsetof(zend_string, val));
 	/* The property's reference and the extension's. */
 	GC_SET_REFCOUNT(hits, 2);
 	GC_TYPE_INFO(hits) = GC_STRING;
@@ -2877,6 +2959,12 @@ static PHP_RINIT_FUNCTION(ptest)
 	if (!ptest_coverage_ce) {
 		return SUCCESS;
 	}
+#ifdef ZTS
+	if (PTEST_ELSEWHERE()) {
+		ptest_tell_thread();
+		return SUCCESS;
+	}
+#endif
 	ptest_compiling = NULL;
 	if (ptest_outside_opcache && !ptest_outside_next_compile_file) {
 		ptest_outside_next_compile_file = zend_compile_file;
@@ -2890,7 +2978,7 @@ static PHP_RINIT_FUNCTION(ptest)
 		ptest_active = 0;
 		ptest_executed = 0;
 		ptest_armed = 0;
-		ptest_server_refresh(INI_STR("ptest.share"));
+		ptest_server_refresh(zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0));
 		ptest_class_visible(ptest_share_active);
 		if (!ptest_share_active) {
 			ptest_tag_id[0] = '\0';
@@ -2898,10 +2986,10 @@ static PHP_RINIT_FUNCTION(ptest)
 		}
 		ptest_server_tag();
 	}
-	path = INI_STR("ptest.hits_file");
+	path = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);
 	if (path && *path) {
 		hits = ptest_map_hits(path);
-		if (!hits && INI_INT("ptest.mutate")) {
+		if (!hits && zend_ini_long("ptest.mutate", sizeof("ptest.mutate") - 1, 0)) {
 			php_error_docref(NULL, E_WARNING, "ptest: cannot map ptest.hits_file");
 			return FAILURE;
 		}
@@ -2953,6 +3041,9 @@ static PHP_RSHUTDOWN_FUNCTION(ptest)
 {
 	(void) type;
 	(void) module_number;
+	if (PTEST_ELSEWHERE()) {
+		return SUCCESS;
+	}
 	if (ptest_share_active) {
 		ptest_write_out();
 	}

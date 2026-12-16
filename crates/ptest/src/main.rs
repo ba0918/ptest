@@ -41,7 +41,17 @@ fn main() -> ExitCode {
         Ok(Command::List(list)) => finish(run_list(&list), list.format),
         Ok(Command::Run(run)) => finish(run_tests(&run), run.format),
         Ok(Command::Fuzz(args)) => finish(fuzz::run(&args, started), args.format),
-        Ok(Command::Mutate(mutate)) => finish(mutation::mutate(&mutate), mutate.format),
+        Ok(Command::Mutate(mutate)) => {
+            let (result, threads) = mutation::mutate(&mutate);
+            let code = finish(result, mutate.format);
+            if threads {
+                write_all(
+                    &mut std::io::stderr().lock(),
+                    ptest_runner::coverage::THREAD_LINE,
+                );
+            }
+            code
+        }
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
         Ok(Command::Setup(args)) => finish(setup::run(&args), args.format),
