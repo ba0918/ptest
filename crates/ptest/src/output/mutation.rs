@@ -218,7 +218,8 @@ fn mutant_code(
     let bytes = file.bytes();
     let at = |(from, to): (u32, u32)| (from as usize, to as usize);
     let (from, to) = at(place.operator);
-    if bytes.get(from..to)? != place.original.as_bytes() {
+    // 元の演算子(条件)は、UTF-8 として正しくないバイトを置き換えた、解析したテキストから取ったもの
+    if ptest_core::instrument::parsable(bytes.get(from..to)?) != place.original {
         return None;
     }
     // 書き換え(範囲と、そこに置くテキスト)を、位置の順に並べる
@@ -447,6 +448,18 @@ mod tests {
             texts[5].contains("│     return$a&&$b and false;\n"),
             "{}",
             texts[5]
+        );
+    }
+
+    #[test]
+    fn a_condition_holding_bytes_that_are_not_utf8_is_shown_with_its_lines() {
+        let texts =
+            condition_texts(b"<?php\nfunction f($a, $b) {\n    return $a === \"\xff\" && $b;\n}\n");
+        assert_eq!(texts.len(), 4, "{texts:?}");
+        assert!(
+            texts[0].contains("│     return true && $b;\n"),
+            "{}",
+            texts[0]
         );
     }
 }

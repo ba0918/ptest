@@ -527,9 +527,9 @@ fn instrument_walking(
     Ok((analyzed.apply(source, keys)?, found))
 }
 
-/// 解析器に渡すテキスト。UTF-8 として正しくないバイトは、同じ長さの [`STAND_IN`] にする(位置と行を
-/// 元のバイト列と揃えるため)。
-pub(crate) fn parsable(source: &[u8]) -> Cow<'_, str> {
+/// 解析器に渡すテキスト。UTF-8 として正しくないバイトは、同じ長さの `STAND_IN`(`z`)にする(位置と行を
+/// 元のバイト列と揃えるため)。mutant の `operator` は、このテキストから取る。
+pub fn parsable(source: &[u8]) -> Cow<'_, str> {
     if let Ok(text) = std::str::from_utf8(source) {
         return Cow::Borrowed(text);
     }
