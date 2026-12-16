@@ -261,11 +261,15 @@ impl<'a> MutateOutput<'a> {
                 .iter()
                 .map(|c| {
                     let (mutant, target) = mutant_of(plan, *c);
+                    // 条件のソースは複数行のことがあるので、空白をまとめた `original` を出す
+                    let operator = match mutant.kind {
+                        ptest_core::mutation::MutantKind::Condition => &mutant.original,
+                        _ => &mutant.operator,
+                    };
                     format!(
-                        "{}:{}  {} → {}",
+                        "{}:{}  {operator} → {}",
                         ptest_core::problem::path_text(&target.path),
                         mutant.line,
-                        mutant.operator,
                         mutant.replacement_operator
                     )
                 })

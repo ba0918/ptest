@@ -242,7 +242,7 @@ fn verbose_killed_mutants_are_shown_without_the_code_around_them() {
 }
 
 #[test]
-fn each_survived_mutant_shows_its_own_operator_replaced_in_the_code() {
+fn each_survived_mutant_shows_its_own_operator_or_condition_replaced_in_the_code() {
     let php = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/php-with-ptest");
     let project = Project::new()
         .file(
@@ -259,7 +259,8 @@ fn each_survived_mutant_shows_its_own_operator_replaced_in_the_code() {
              function spaced($a) {\n    return $a + 1;\n}\n\
              function pair($a) {\n    return [$a - 1, $a - 1];\n}\n\
              function split($a) {\n\treturn $a\n\t\t* 2;\n}\n\
-             function either($a, $b, $c) {\n    return $a || $b && $c;\n}\n",
+             function either($a, $b, $c) {\n    return $a || $b && $c;\n}\n\
+             function multi($a, $b) {\n    return $a\n        and $b;\n}\n",
         )
         .file(
             "tests/bootstrap.php",
@@ -268,7 +269,7 @@ fn each_survived_mutant_shows_its_own_operator_replaced_in_the_code() {
         .tests(
             "Calls",
             "#[Test] function calls(): void { \\tight(1); \\spaced(1); \\pair(1); \\split(1); \
-             \\either(true, true, true); assert_true(true); }\n",
+             \\either(true, true, true); \\multi(true, true); assert_true(true); }\n",
         );
 
     let stdout = piped(project.mutate_command(&[]));
@@ -322,14 +323,57 @@ fn each_survived_mutant_shows_its_own_operator_replaced_in_the_code() {
         ["- 13 │ * 2;", "+ 13 │ / 2;"],
         "{stdout}"
     );
+    // 条件の mutant: `head` の行の、条件を置き換えた mutant ごとの、元の行と置き換え後の行
+    let conditions_of = |head: &str| -> Vec<Vec<String>> {
+        let mut found: Vec<Vec<String>> = stdout
+            .split("\n\n")
+            .filter(|b| b.contains(head) && b.contains("#condition>"))
+            .map(|block| {
+                block
+                    .lines()
+                    .filter(|l| l.starts_with("   -") || l.starts_with("   +"))
+                    .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .collect()
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let either = |replaced: &str| {
+        vec![
+            "- 16 │ return $a || $b && $c;".to_owned(),
+            format!("+ 16 │ return {replaced};"),
+        ]
+    };
+    let mut expected = vec![
+        either("true || $b && $c"),
+        either("false || $b && $c"),
+        either("$a || true && $c"),
+        either("$a || false && $c"),
+        either("$a || $b && true"),
+        either("$a || $b && false"),
+    ];
+    expected.sort();
     assert_eq!(
-        code_of("survived  src/lib.php:16", "||>&&", 1),
-        [
-            "- 16 │ return $a || $b && $c;",
-            "+ 16 │ return $a && ($b && $c);"
-        ],
+        conditions_of("survived  src/lib.php:16"),
+        expected,
         "{stdout}"
     );
+    // 条件が mutant の行の次の行にあれば、その行を書き換えて見せる
+    let mut expected = vec![
+        vec![
+            "- 19 │ return $a".to_owned(),
+            "+ 19 │ return true".to_owned(),
+        ],
+        vec![
+            "- 19 │ return $a".to_owned(),
+            "+ 19 │ return false".to_owned(),
+        ],
+        vec!["- 20 │ and $b;".to_owned(), "+ 20 │ and true;".to_owned()],
+        vec!["- 20 │ and $b;".to_owned(), "+ 20 │ and false;".to_owned()],
+    ];
+    expected.sort();
+    assert_eq!(conditions_of("src/lib.php:19"), expected, "{stdout}");
 }
 
 /// 標準出力をパイプにして実行した、標準出力。

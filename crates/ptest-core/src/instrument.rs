@@ -609,6 +609,13 @@ pub(crate) enum Insertion {
     Close { terminate: bool },
     /// mutant の切り替えで包む被演算子(長さ `length`)の始まり。`number` は mutant の番号(0 はどれでもない)。
     SwitchOpen { number: u64, length: u32 },
+    /// 条件の mutant の切り替えで包む条件(長さ `length`)の始まり。`truthy` は値を `true` に、`falsy` は `false`
+    /// にする mutant の番号(0 は無い)。終わりは [`Insertion::SwitchClose`]。
+    ConditionOpen {
+        truthy: u64,
+        falsy: u64,
+        length: u32,
+    },
     /// mutant の切り替えで包む被演算子(長さ `length`)の終わり。
     SwitchClose { length: u32 },
     /// 分岐の記録 `probe`(状態の番号は記録 `state`)の文。
@@ -652,7 +659,9 @@ impl Insertion {
             | Insertion::Record(_)
             | Insertion::Close { .. }
             | Insertion::Probe { .. } => (1, 0, 0),
-            Insertion::SwitchOpen { length, .. } => (2, u32::MAX - length, 0),
+            Insertion::SwitchOpen { length, .. } | Insertion::ConditionOpen { length, .. } => {
+                (2, u32::MAX - length, 0)
+            }
             Insertion::WrapOpen { length, seq, .. } => (2, u32::MAX - length, seq),
         }
     }
@@ -661,6 +670,11 @@ impl Insertion {
 /// mutant の切り替えで被演算子を包む呼び出しの始まり。改行を含まない。
 pub fn switch_call(number: u64) -> String {
     format!("\\{RECORD_CLASS}::m({number}, ")
+}
+
+/// 条件の mutant の切り替えで条件を包む呼び出しの始まり。改行を含まない。
+fn condition_call(truthy: u64, falsy: u64) -> String {
+    format!("\\{RECORD_CLASS}::k({truthy}, {falsy}, ")
 }
 
 /// テストの番号(後のテストで再開された判定を、判定を始めたテストの記録にするため)を持つ、[`RECORD_CLASS`] の
@@ -778,6 +792,9 @@ fn apply(
             Insertion::Close { terminate: true } => Cow::Borrowed(";}"),
             Insertion::Close { terminate: false } => Cow::Borrowed("}"),
             Insertion::SwitchOpen { number, .. } => Cow::Owned(switch_call(number)),
+            Insertion::ConditionOpen { truthy, falsy, .. } => {
+                Cow::Owned(condition_call(truthy, falsy))
+            }
             Insertion::SwitchClose { .. } => Cow::Borrowed(")"),
             Insertion::Probe { text, probe, state } => {
                 Cow::Owned(probe_text(text, probe_key(probe), probe_key(state), label))

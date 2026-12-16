@@ -71,11 +71,11 @@ function both($a, $b) {
     return $a && $b;
 }
 ";
-    // 番号: + が 1、< が 2 と 3(<= と >=)、&& が 4
+    // 番号: + が 1、< が 2 と 3(<= と >=)、&& の条件 $a が 4 と 5(true と false)、$b が 6 と 7
     let script = r#"
         $show = fn() => json_encode([add(2, 3), less(2, 2), less(3, 2), both(true, false), both(false, true)]);
         $out = [];
-        foreach ([0, 1, 2, 3, 4] as $n) { \Ptest\Internal\Coverage::mutant($n); $out[] = $show(); }
+        foreach ([0, 1, 2, 3, 4, 5, 6, 7] as $n) { \Ptest\Internal\Coverage::mutant($n); $out[] = $show(); }
         echo implode("\n", $out), "\n";
     "#;
     assert_eq!(
@@ -84,7 +84,10 @@ function both($a, $b) {
          [-1,false,false,false,false]\n\
          [5,true,false,false,false]\n\
          [5,true,true,false,false]\n\
-         [5,false,false,true,true]\n"
+         [5,false,false,false,true]\n\
+         [5,false,false,false,false]\n\
+         [5,false,false,true,false]\n\
+         [5,false,false,false,false]\n"
     );
 }
 
@@ -226,48 +229,76 @@ fn shutdown_functions_and_destructors_of_the_parent_never_run_in_a_child_however
     assert!(!marks_named(&project, "shutdown-").is_empty());
 }
 
-#[test]
-fn an_enabled_and_mutant_evaluates_like_or_and_each_replacement_of_less_than_is_judged_alone() {
-    let project = source_project(
-        "logic",
-        "<?php\nfunction both($a, $b) {\n    return $a() && $b();\n}\nfunction below($a, $b) {\n    return $a < $b;\n}\n",
-    )
-    .tests(
-        "Logic",
-        "#[Test]\nfunction short_circuits(): void {\n\
-         $log = [];\n\
-         $t = function () use (&$log) { $log[] = 't'; return true; };\n\
-         $f = function () use (&$log) { $log[] = 'f'; return false; };\n\
-         $r = \\both($t, $f);\n\
-         assert_eq(['t', 'f'], $log);\n\
-         assert_false($r);\n}\n\
-         #[Test]\nfunction boundary(): void { assert_false(\\below(2, 2)); }\n",
-    );
-    let run = project.mutate(&["src/logic.php", "--verbose"]);
-    let by_replacement = |op: &str| -> String {
-        run.mutants()
-            .into_iter()
-            .find(|m| {
-                m["function"] == "below"
-                    && m["replacement"].as_str().is_some_and(|r| r.contains(op))
-            })
-            .map(|m| m["status"].as_str().expect("文字列").to_owned())
-            .expect("mutant")
-    };
-    // 2 <= 2 は true(killed)、2 >= 2 も true(killed)… 境界の検証で <= は killed
-    assert_eq!(by_replacement("<="), "killed", "{}", run.stdout);
-    let and = run
+/// `return $a() && $b();` の関数の条件の mutant の `(original, replacement, status)`。
+fn condition_states(run: &Run) -> Vec<(String, String, String)> {
+    let mut states: Vec<(String, String, String)> = run
         .mutants()
-        .into_iter()
-        .find(|m| m["function"] == "both")
-        .expect("both の mutant")
-        .clone();
-    // || にすると、t の後に f を呼ばずに true を返すので、呼び出しの記録と戻り値の検証で killed になる
-    assert_eq!(and["status"], "killed", "{}", run.stdout);
+        .iter()
+        .map(|m| {
+            (
+                m["original"].as_str().expect("文字列").to_owned(),
+                m["replacement"].as_str().expect("文字列").to_owned(),
+                m["status"].as_str().expect("文字列").to_owned(),
+            )
+        })
+        .collect();
+    states.sort();
+    states
+}
+
+fn state(original: &str, replacement: &str, status: &str) -> (String, String, String) {
+    (
+        original.to_owned(),
+        replacement.to_owned(),
+        status.to_owned(),
+    )
 }
 
 #[test]
-fn a_logical_mutant_whose_left_operand_php_folds_at_compile_time_is_switched_and_killed() {
+fn condition_mutants_survive_until_the_tests_try_the_pairs_where_one_condition_decides() {
+    let source = "<?php\nfunction both($a, $b) {\n    return $a() && $b();\n}\n";
+    let call = |a: bool, b: bool| {
+        let expected = if a && b {
+            "assert_true"
+        } else {
+            "assert_false"
+        };
+        format!("{expected}(\\both(fn() => {a}, fn() => {b}));\n")
+    };
+    let project = source_project("both", source).tests(
+        "Both",
+        &format!(
+            "#[Test]\nfunction pairs(): void {{\n{}}}\n",
+            call(true, true)
+        ),
+    );
+    let run = project.mutate(&["src/both.php", "--verbose"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        condition_states(&run),
+        vec![
+            state("$a()", "false", "killed"),
+            state("$a()", "true", "survived"),
+            state("$b()", "false", "killed"),
+            state("$b()", "true", "survived"),
+        ]
+    );
+    let project = project.tests(
+        "Both",
+        &format!(
+            "#[Test]\nfunction pairs(): void {{\n{}{}{}}}\n",
+            call(true, true),
+            call(false, true),
+            call(true, false)
+        ),
+    );
+    let run = project.mutate(&["src/both.php", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["killed"], 4, "{}", run.stdout);
+}
+
+#[test]
+fn a_condition_whose_value_php_knows_at_compile_time_is_switched() {
     let project = source_project(
         "folded",
         "<?php\nclass K {\n    const ON = true;\n    static function on($x) {\n        return self::ON && $x;\n    }\n}\n\
@@ -285,9 +316,33 @@ fn a_logical_mutant_whose_left_operand_php_folds_at_compile_time_is_switched_and
          assert_false($f(false));\n\
          }\n}\n",
     );
-    let run = project.mutate(&["src/folded.php"]);
-    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
-    assert_eq!(run.summary()["killed"], 6, "{}", run.stdout);
+    let run = project.mutate(&["src/folded.php", "--verbose"]);
+    // $x の2件と、左の値を逆にする1件は killed。左の値をそのままにする mutant(左がリテラルの true と false
+    // には作らない)は、元と同じに働くので survived
+    let mut survived: Vec<(String, String)> = run
+        .mutants()
+        .iter()
+        .filter(|m| m["status"] == "survived")
+        .map(|m| {
+            (
+                m["original"].as_str().expect("文字列").to_owned(),
+                m["replacement"].as_str().expect("文字列").to_owned(),
+            )
+        })
+        .collect();
+    survived.sort();
+    assert_eq!(
+        survived,
+        vec![
+            ("!false".to_owned(), "true".to_owned()),
+            ("[]".to_owned(), "false".to_owned()),
+            ("\\PHP_INT_SIZE".to_owned(), "true".to_owned()),
+            ("self::ON".to_owned(), "true".to_owned()),
+        ],
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.summary()["killed"], 18, "{}", run.stdout);
 }
 
 #[test]

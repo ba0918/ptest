@@ -1,7 +1,7 @@
 //! mutant と関数の一覧: どの演算子からどの mutant ができるか、mutant の行と関数、ID と関数の中身のハッシュ。
 
 use ptest_core::instrument::{KeySpace, instrument, line_count};
-use ptest_core::mutation::{Mutant, Mutations, mutations};
+use ptest_core::mutation::{Mutant, MutantKind, Mutations, mutations, path_of_id};
 use ptest_core::php_version::SyntaxVersion;
 
 fn list(source: &str) -> Mutations {
@@ -53,15 +53,163 @@ fn every_operator_of_the_table_gets_its_replacements() {
         ("<=", &["<", ">"]),
         (">", &[">=", "<="]),
         (">=", &[">", "<"]),
-        ("&&", &["||"]),
-        ("||", &["&&"]),
-        ("and", &["or"]),
-        ("or", &["and"]),
     ];
     for (operator, replacements) in cases {
         let source = format!("<?php\nfunction f($a, $b) {{\n    return ($a {operator} $b);\n}}\n");
         let expected: Vec<_> = replacements.iter().map(|r| pair(operator, r)).collect();
         assert_eq!(pairs(&list(&source).mutants), expected, "{operator}");
+    }
+}
+
+/// `return <expr>;` だけの関数の、条件の mutant の `(original, replacement)`(並べ替えたもの)。
+fn conditions(expr: &str) -> Vec<(String, String)> {
+    conditions_in(&format!(
+        "<?php\nfunction f($a, $b, $c, $x) {{\n    return {expr};\n}}\n"
+    ))
+}
+
+fn conditions_in(source: &str) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = list(source)
+        .mutants
+        .into_iter()
+        .filter(|m| m.kind == MutantKind::Condition)
+        .map(|m| (m.original, m.replacement))
+        .collect();
+    found.sort();
+    found
+}
+
+fn both(conditions: &[&str]) -> Vec<(String, String)> {
+    let mut expected: Vec<(String, String)> = conditions
+        .iter()
+        .flat_map(|c| [pair(c, "true"), pair(c, "false")])
+        .collect();
+    expected.sort();
+    expected
+}
+
+#[test]
+fn each_condition_of_and_and_or_gets_a_true_and_a_false_mutant() {
+    assert_eq!(conditions("($a && $b) || !$c"), both(&["$a", "$b", "!$c"]));
+}
+
+#[test]
+fn a_literal_true_or_false_condition_gets_only_the_other_value() {
+    let mut expected = both(&["$x"]);
+    expected.push(pair("true", "false"));
+    expected.sort();
+    assert_eq!(conditions("$x and true"), expected);
+    let mut expected = both(&["$x"]);
+    expected.push(pair("false", "true"));
+    expected.sort();
+    assert_eq!(conditions("false or $x"), expected);
+}
+
+#[test]
+fn a_negated_or_parenthesized_and_or_or_is_not_a_condition_but_its_operands_are() {
+    assert_eq!(conditions("!($a && $b) || $c"), both(&["$a", "$b", "$c"]));
+    assert_eq!(
+        conditions("((!($a or $b))) and $c"),
+        both(&["$a", "$b", "$c"])
+    );
+}
+
+#[test]
+fn a_condition_holding_an_and_is_a_condition_and_so_are_the_conditions_inside() {
+    assert_eq!(
+        conditions("f($a && $b) || $c"),
+        both(&["f($a && $b)", "$a", "$b", "$c"])
+    );
+}
+
+#[test]
+fn and_and_or_get_no_mutant_replacing_the_operator() {
+    for operator in ["&&", "||", "and", "or"] {
+        let source = format!("<?php\nfunction f($a, $b) {{\n    return ($a {operator} $b);\n}}\n");
+        let result = list(&source);
+        assert!(
+            result
+                .mutants
+                .iter()
+                .all(|m| m.kind == MutantKind::Condition),
+            "{operator}: {:?}",
+            result.mutants
+        );
+        assert_eq!(result.mutants.len(), 4, "{operator}");
+    }
+}
+
+#[test]
+fn a_lone_condition_and_the_operands_of_xor_get_no_condition_mutant() {
+    let source = "<?php\nfunction f($request, $a, $b) {\n    if ($request->ajax()) {\n        return $a xor $b;\n    }\n    while ($a) { $b = !$a; }\n    return $a ? 1 : 2;\n}\n";
+    assert!(
+        list(source).mutants.is_empty(),
+        "{:?}",
+        list(source).mutants
+    );
+}
+
+#[test]
+fn conditions_get_mutants_in_if_return_assignments_and_arguments() {
+    let source = "<?php
+function f($a, $b) {
+    if ($a && $b) {
+        $c = $a || $b;
+        g($a and $b);
+    }
+    return $a or $b;
+}
+";
+    let found = conditions_in(source);
+    assert_eq!(found.len(), 16, "{found:?}");
+}
+
+#[test]
+fn a_condition_mutant_names_its_kind_and_value_in_its_id() {
+    let ids: Vec<String> = list("<?php\nfunction f($a, $b) {\n    return $a && $b;\n}\n")
+        .mutants
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ids.len(), 4);
+    for id in &ids {
+        let mut parts = id.split('#');
+        assert_eq!(parts.next(), Some("src/a.php"), "{id}");
+        assert_eq!(parts.next(), Some("f"), "{id}");
+        let kind = parts.next().expect("種類");
+        assert!(
+            kind == "condition>true" || kind == "condition>false",
+            "{id}"
+        );
+        assert_eq!(path_of_id(id), Some("src/a.php"), "{id}");
+    }
+}
+
+#[test]
+fn a_condition_mutant_has_the_line_of_its_statement_and_no_mutant_outside_a_body() {
+    let source = "<?php
+$top = $p && $q;
+function f($a, $b) {
+    return $a
+        || $b;
+}
+class C {
+    const D = true && false;
+}
+";
+    let result = list(source);
+    let lines: Vec<u32> = result.mutants.iter().map(|m| m.line).collect();
+    assert_eq!(lines, vec![4, 4, 4, 4]);
+}
+
+#[test]
+fn a_file_has_no_more_mutants_than_bytes_even_with_conditions_packed_tight() {
+    // mutant の番号は、ファイルごとにバイト数の分だけ取る
+    for body in ["1<1&&1<1", "1<1&&1<1&&1<1", "1&&1", "1<1==1<1||1<1==1<1", "f(1&&1)||1"] {
+        let source = format!("<?php function f(){{return {body};}}");
+        let count = list(&source).mutants.len();
+        assert!(count <= source.len(), "{body}: {count} 件、{} バイト", source.len());
+        assert!(count <= body.len(), "{body}: {count} 件、{} バイト", body.len());
     }
 }
 
@@ -404,14 +552,24 @@ fn mutating(source: &str, first: u64) -> ptest_core::instrument::MutationInstrum
 
 /// `\Ptest\Internal\Coverage::m(<番号>,` の番号を、書かれた順に。
 fn switch_numbers(text: &str) -> Vec<u64> {
-    let marker = "\\Ptest\\Internal\\Coverage::m(";
-    text.match_indices(marker)
-        .map(|(at, _)| {
-            let rest = &text[at + marker.len()..];
-            rest[..rest.find(',').expect("番号の後に , がある")]
-                .trim()
-                .parse()
-                .expect("番号は整数")
+    call_numbers(text, "m", 1)
+}
+
+/// `\Ptest\Internal\Coverage::k(<番号>, <番号>,` の番号を、書かれた順に。
+fn condition_numbers(text: &str) -> Vec<u64> {
+    call_numbers(text, "k", 2)
+}
+
+/// `\Ptest\Internal\Coverage::<method>(` の初めの `count` 個の引数の番号を、書かれた順に。
+fn call_numbers(text: &str, method: &str, count: usize) -> Vec<u64> {
+    let marker = format!("\\Ptest\\Internal\\Coverage::{method}(");
+    text.match_indices(&marker)
+        .flat_map(|(at, _)| {
+            text[at + marker.len()..]
+                .split(',')
+                .take(count)
+                .map(|n| n.trim().parse::<u64>().expect("番号は整数"))
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -473,11 +631,12 @@ fn switching_keeps_the_lines_and_compiles() {
 }
 
 #[test]
-fn every_operator_gets_one_switch_numbered_by_its_first_mutant() {
+fn every_operator_gets_one_switch_numbered_by_its_first_mutant_and_every_condition_one_with_both() {
     let result = mutating(SAMPLE, 10);
     let text = String::from_utf8(result.instrumented.source.clone()).expect("UTF-8");
     let mut numbers: Vec<u64> = switch_numbers(&text)
         .into_iter()
+        .chain(condition_numbers(&text))
         .filter(|&n| n > 0)
         .collect();
     numbers.sort_unstable();
@@ -488,7 +647,10 @@ fn every_operator_gets_one_switch_numbered_by_its_first_mutant() {
     let mutants = &result.mutations.mutants;
     while index < mutants.len() {
         expected.push(number);
-        let width = if index + 1 < mutants.len()
+        // 条件の mutant は、1件ごとに呼び出しに番号を書く
+        let width = if mutants[index].kind == MutantKind::Condition {
+            1
+        } else if index + 1 < mutants.len()
             && mutants[index + 1].id != mutants[index].id
             && mutants[index + 1].operator == mutants[index].operator
             && mutants[index + 1].line == mutants[index].line
@@ -543,34 +705,6 @@ fn replacement_of(expr: &str, original: &str, operator: &str) -> String {
 }
 
 #[test]
-fn replacing_the_outer_or_of_a_chain_keeps_the_inner_or_together_in_parentheses() {
-    let expr = "$a || $b || $c";
-    assert_eq!(replacement_of(expr, expr, "&&"), "($a || $b) && $c");
-    assert_eq!(replacement_of(expr, "$a || $b", "&&"), "$a && $b");
-    let expr = "$a || !$b || $c";
-    assert_eq!(replacement_of(expr, expr, "&&"), "($a || !$b) && $c");
-}
-
-#[test]
-fn replacing_an_or_whose_right_is_an_and_keeps_the_and_together_in_parentheses() {
-    let expr = "$a || $b && $c";
-    assert_eq!(replacement_of(expr, expr, "&&"), "$a && ($b && $c)");
-    assert_eq!(replacement_of(expr, "$b && $c", "||"), "$b || $c");
-}
-
-#[test]
-fn replacing_a_keyword_or_parenthesizes_the_xor_or_and_beside_it_that_and_would_split() {
-    for (expr, expected) in [
-        ("$a or $b or $c", "($a or $b) and $c"),
-        ("$a xor $b or $c", "($a xor $b) and $c"),
-        ("$a or $b and $c", "$a and ($b and $c)"),
-        ("$a or $b xor $c", "$a and ($b xor $c)"),
-    ] {
-        assert_eq!(replacement_of(expr, expr, "and"), expected, "{expr}");
-    }
-}
-
-#[test]
 fn replacements_that_bind_no_tighter_than_the_operator_keep_the_operands_as_written() {
     for (expr, operator, expected) in [
         ("$a ** $b ** $c", "*", "$a * $b ** $c"),
@@ -579,10 +713,6 @@ fn replacements_that_bind_no_tighter_than_the_operator_keep_the_operands_as_writ
         ("$a % $b * $c", "/", "$a % $b / $c"),
         ("$a * $b % $c", "*", "$a * $b * $c"),
         ("$a + $b < $c", ">=", "$a + $b >= $c"),
-        ("$a && $b || $c", "&&", "$a && $b && $c"),
-        ("$a && $b && $c", "||", "$a && $b || $c"),
-        ("$a and $b or $c", "and", "$a and $b and $c"),
-        ("$a and $b and $c", "or", "$a and $b or $c"),
     ] {
         assert_eq!(replacement_of(expr, expr, operator), expected, "{expr}");
     }
@@ -591,59 +721,12 @@ fn replacements_that_bind_no_tighter_than_the_operator_keep_the_operands_as_writ
 #[test]
 fn an_operand_already_in_parentheses_gets_no_more_parentheses() {
     for (expr, operator, expected) in [
-        ("($a || $b) || $c", "&&", "($a || $b) && $c"),
-        ("$a || ($b && $c)", "&&", "$a && ($b && $c)"),
-        (
-            "($a or $b) or ($c and $d)",
-            "and",
-            "($a or $b) and ($c and $d)",
-        ),
+        ("($a + $b) + $c", "-", "($a + $b) - $c"),
+        ("$a - ($b - $c)", "+", "$a + ($b - $c)"),
+        ("($a * $b) ** ($c ** $d)", "*", "($a * $b) * ($c ** $d)"),
     ] {
         assert_eq!(replacement_of(expr, expr, operator), expected, "{expr}");
     }
-}
-
-#[test]
-fn the_original_stays_the_source_text_when_the_replacement_gains_parentheses() {
-    let expr = "$a || $b && $c";
-    let originals: Vec<String> = texts(expr).into_iter().map(|(o, _, _)| o).collect();
-    assert_eq!(originals, vec![expr, "$b && $c"]);
-}
-
-#[test]
-fn a_long_operand_in_parentheses_is_shortened_with_its_closing_parenthesis() {
-    let long = format!("$a{} || $b", "x".repeat(200));
-    let expr = format!("{long} || $c");
-    // 外側の `||` は、演算子の位置の順で後ろにある
-    let (_, _, replacement) = texts(&expr)
-        .into_iter()
-        .rfind(|(_, r, _)| r == "&&")
-        .expect("外側の || の mutant がある");
-    assert!(replacement.starts_with('…'), "{replacement}");
-    assert!(replacement.ends_with("x || $b) && $c"), "{replacement}");
-    assert_eq!(
-        replacement.len(),
-        "…".len() + 80 + " && $c".len(),
-        "{replacement}"
-    );
-}
-
-#[test]
-fn ids_of_mutants_whose_replacement_gains_parentheses_are_the_same_as_before() {
-    let ids: Vec<String> =
-        list("<?php\nfunction f($a, $b, $c) {\n    return $a || $b && $c or $c;\n}\n")
-            .mutants
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-    assert_eq!(
-        ids,
-        vec![
-            "src/a.php#f#||>&&#8897e85374c18ef8#1",
-            "src/a.php#f#or>and#b9286d51288dc0c6#1",
-            "src/a.php#f#&&>||#500348ca93f8b3a1#1",
-        ]
-    );
 }
 
 /// 式 `text` を php として読んだ木の、二項演算子の並び方(括弧は木に含めない)。二項演算子でない
@@ -750,6 +833,11 @@ fn combined_expressions() -> Vec<String> {
     out
 }
 
+/// 演算子を置き換える mutant(条件の mutant でないもの)。
+fn operator_mutants(mutants: &[Mutant]) -> impl Iterator<Item = &Mutant> {
+    mutants.iter().filter(|m| m.kind != MutantKind::Condition)
+}
+
 #[test]
 fn every_replacement_reads_as_the_tree_with_only_the_operator_replaced() {
     let expressions = combined_expressions();
@@ -764,7 +852,7 @@ fn every_replacement_reads_as_the_tree_with_only_the_operator_replaced() {
         result.mutants.len()
     );
     let mut wrong = Vec::new();
-    for mutant in &result.mutants {
+    for mutant in operator_mutants(&result.mutants) {
         let (left, right) = operands(&mutant.original);
         let switched = format!("({left}) {} ({right})", mutant.replacement_operator);
         if tree(&mutant.replacement) != tree(&switched) {
@@ -787,7 +875,11 @@ fn php_evaluates_every_replacement_like_the_operands_in_parentheses_with_the_ope
         .iter()
         .map(|expr| format!("    f({expr});\n"))
         .collect();
-    let mutants = list(&format!("<?php\nfunction g($a, $b, $c, $d) {{\n{body}}}\n")).mutants;
+    let mutants: Vec<Mutant> = operator_mutants(
+        &list(&format!("<?php\nfunction g($a, $b, $c, $d) {{\n{body}}}\n")).mutants,
+    )
+    .cloned()
+    .collect();
     let mut script = String::from(
         "<?php\nfunction t($f) { try { return var_export($f(), true); } catch (\\Throwable $e) { return get_class($e); } }\n\
          $inputs = [[0, 1, 2, 3], [1, 0, 3, 2], [2, 2, 0, 1], [3, 1, 1, 0], [1, 1, 1, 1], [0, 0, 0, 0], [2, 3, -1, 5]];\n\

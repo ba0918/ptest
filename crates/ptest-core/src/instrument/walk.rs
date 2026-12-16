@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use php_ast::ast::{
     AssignOp, Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr,
     ExprKind, Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt,
-    StmtKind, UseKind,
+    StmtKind, UnaryPrefixOp, UseKind,
 };
 use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
@@ -17,7 +17,9 @@ use crate::discovery::collect::{
     MAX_WALK_DEPTH, SyntaxError, line_of, parse, short_open_tag, short_tag_in, too_deep,
     walk_binary_chain,
 };
-use crate::mutation::{ANONYMOUS_LABELS, Found, Site, Unit, replacements};
+use crate::mutation::{
+    ANONYMOUS_LABELS, ConditionSite, Found, OperatorSite, Site, Unit, replacements,
+};
 use crate::php_version::SyntaxVersion;
 
 #[derive(Default)]
@@ -933,7 +935,7 @@ impl Walker<'_> {
         }
     }
 
-    /// 二項演算子のつながり `expr` の中で、mutant を作る演算子を、演算子の位置の順に記録する。
+    /// 二項演算子のつながり `expr` の中で、mutant を作る演算子と条件を、演算子の位置の順に記録する。
     fn binary_sites(&mut self, expr: &Expr<'_, '_>) {
         let (Some(line), Some(unit)) = (self.statement_line, self.unit) else {
             return;
@@ -951,6 +953,12 @@ impl Walker<'_> {
             let ExprKind::Binary(binary) = &node.kind else {
                 continue;
             };
+            if is_logical(binary.op) {
+                for operand in [binary.left, binary.right] {
+                    self.condition_site(operand, line, unit);
+                }
+                continue;
+            }
             let Some((_, replaced)) = replacements(binary.op) else {
                 continue;
             };
@@ -965,23 +973,11 @@ impl Walker<'_> {
                         | BinaryOp::Identical
                         | BinaryOp::NotIdentical
                 );
-                // 論理の演算子は、左がコンパイルの時点で値の決まる式なら、php が飛ぶ命令を出さない(右をコンパイル
-                // しないこともある)。どの式を php が決めるかに頼らないように、左は、変数1つか、包む論理の演算子の
-                // 式(連鎖で包む呼び出しが入れ子にならないように)でない限り包む
-                let logical = matches!(
-                    binary.op,
-                    BinaryOp::BooleanAnd
-                        | BinaryOp::BooleanOr
-                        | BinaryOp::LogicalAnd
-                        | BinaryOp::LogicalOr
-                );
-                if (equality && !matches!(binary.left.kind, ExprKind::Variable(_)))
-                    || (logical && !keeps_jump(binary.left))
-                {
+                if equality && !matches!(binary.left.kind, ExprKind::Variable(_)) {
                     self.wrap(binary.left, 0);
                 }
             }
-            self.plan.found.sites.push(Site {
+            self.plan.found.sites.push(Site::Operator(OperatorSite {
                 op: binary.op,
                 line,
                 unit,
@@ -990,8 +986,48 @@ impl Walker<'_> {
                 right: (binary.right.span.start, binary.right.span.end),
                 left_top: top_binary(binary.left),
                 right_top: top_binary(binary.right),
-            });
+            }));
         }
+    }
+
+    /// `&&`、`||`、`and`、`or` の被演算子 `operand` が条件なら、条件の mutant の場所として記録し、条件の値を
+    /// 置き換える呼び出しで包む。括弧と先頭の `!` を外して、これらの演算子の式なら、条件ではない(その中の
+    /// 被演算子が、その式を歩くときに条件になる)。
+    fn condition_site(&mut self, operand: &Expr<'_, '_>, line: u32, unit: usize) {
+        if is_logical_expr(operand) {
+            return;
+        }
+        let values: &'static [bool] = match &without_parentheses(operand).kind {
+            ExprKind::Bool(true) => &[false],
+            ExprKind::Bool(false) => &[true],
+            _ => &[true, false],
+        };
+        if let Some(number) = self.switching {
+            self.switching = Some(number + values.len() as u64);
+            let (truthy, falsy) = match values {
+                [false] => (0, number),
+                [true] => (number, 0),
+                _ => (number, number + 1),
+            };
+            let length = operand.span.end - operand.span.start;
+            self.plan.insertions.push((
+                operand.span.start,
+                Insertion::ConditionOpen {
+                    truthy,
+                    falsy,
+                    length,
+                },
+            ));
+            self.plan
+                .insertions
+                .push((operand.span.end, Insertion::SwitchClose { length }));
+        }
+        self.plan.found.sites.push(Site::Condition(ConditionSite {
+            line,
+            unit,
+            span: (operand.span.start, operand.span.end),
+            values,
+        }));
     }
 
     /// 二項演算子のつながり `expr` の中の `&&`、`||`、`and`、`or` を、演算子の位置の順に分岐にする。左側の値が
@@ -1755,16 +1791,29 @@ fn top_binary(expr: &Expr<'_, '_>) -> Option<BinaryOp> {
     }
 }
 
-/// 論理の演算子の左 `expr` を包まなくても、php が飛ぶ命令を出すか。変数1つと、mutant のある論理の演算子の式
-/// (その右が切り替えの呼び出しで包まれるので、値はコンパイルの時点で決まらない)。
-fn keeps_jump(expr: &Expr<'_, '_>) -> bool {
+/// 条件の mutant を作る被演算子を持つ演算子(`&&`、`||`、`and`、`or`)か。
+fn is_logical(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::BooleanAnd | BinaryOp::BooleanOr | BinaryOp::LogicalAnd | BinaryOp::LogicalOr
+    )
+}
+
+/// 括弧を外した式。
+fn without_parentheses<'e, 'arena, 'src>(expr: &'e Expr<'arena, 'src>) -> &'e Expr<'arena, 'src> {
     match &expr.kind {
-        ExprKind::Variable(_) => true,
-        ExprKind::Parenthesized(inner) => keeps_jump(inner),
-        ExprKind::Binary(binary) => matches!(
-            binary.op,
-            BinaryOp::BooleanAnd | BinaryOp::BooleanOr | BinaryOp::LogicalAnd | BinaryOp::LogicalOr
-        ),
+        ExprKind::Parenthesized(inner) => without_parentheses(inner),
+        _ => expr,
+    }
+}
+
+/// 括弧と先頭の `!` を外すと、`&&`、`||`、`and`、`or` の式か。
+fn is_logical_expr(expr: &Expr<'_, '_>) -> bool {
+    match &without_parentheses(expr).kind {
+        ExprKind::UnaryPrefix(unary) if unary.op == UnaryPrefixOp::BooleanNot => {
+            is_logical_expr(unary.operand)
+        }
+        ExprKind::Binary(binary) => is_logical(binary.op),
         _ => false,
     }
 }

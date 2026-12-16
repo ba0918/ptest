@@ -1,7 +1,9 @@
 //! mutant の切り替え: 有効にした mutant の演算子が、置き換え後の演算子を元のコードに書いた場合と同じに働くこと。
+//! 条件の mutant では、条件を評価したうえで値を `true` か `false` にする式を元のコードに書いた場合と同じに働くこと。
 //!
 //! 式の形の表から作ったソースを計装して、mutant を1件ずつ有効にした結果(値、警告、例外のクラス、メッセージ、行、
-//! 被演算子の呼び出しの記録)を、その演算子だけを置き換え後の演算子に書き換えた元のソースの結果と突き合わせる。
+//! 被演算子の呼び出しの記録)を、その演算子だけを置き換え後の演算子に書き換えた元のソース(条件の mutant では、
+//! 条件 `C` を `((C) || true)` か `((C) && false)` に書き換えた元のソース)の結果と突き合わせる。
 //! 行は、クラスの先頭からの行で比べる。
 //! mutant が無効の結果は、元のソースの結果と突き合わせる。
 
@@ -11,7 +13,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// 仕様の表の演算子(書く順)。
+/// 仕様の表の演算子と、条件の mutant を作る演算子(書く順)。
 const OPERATORS: [&str; 18] = [
     "+", "-", "*", "/", "%", "**", "==", "!=", "===", "!==", "<", "<=", ">", ">=", "&&", "||",
     "and", "or",
@@ -395,6 +397,24 @@ fn every_enabled_mutant_gives_what_its_replacement_written_in_the_source_gives()
         let chunk = &chunks[file];
         let source = &chunk.source;
         let (from, to) = (chunk.line_starts[first], chunk.line_starts[last]);
+        if mutant.kind == ptest_core::mutation::MutantKind::Condition {
+            // 条件を評価してから、値を置き換え後の値にする式
+            let (start, end) = (
+                mutant.place.operator.0 as usize,
+                mutant.place.operator.1 as usize,
+            );
+            let replaced = match mutant.replacement_operator.as_str() {
+                "true" => format!("(({}) || true)", &source[start..end]),
+                _ => format!("(({}) && false)", &source[start..end]),
+            };
+            let class_text = format!("{}{replaced}{}", &source[from..start], &source[end..to]);
+            let path = dir.path().join(format!("native-{number}.php"));
+            fs::write(&path, format!("<?php\n{}", rename(&class_text, number))).expect("書ける");
+            requires.push(path);
+            native_cases.push(format!("[{number}, \"_{number}\", \"{class}\"]"));
+            switched_cases.push(format!("[{number}, \"\", \"{class}\"]"));
+            continue;
+        }
         let found = find_squeezed(source, from, to, &mutant.original);
         assert_eq!(
             found.len(),

@@ -179,7 +179,8 @@ pub fn plan(
     let contents: Vec<Read> = files.iter().map(read).collect();
     let mut space = KeySpace::new();
     // mutant の番号は、ファイルごとに、前のファイルのバイト数の合計 + 1 から振る。二項演算子の mutant は、
-    // 1 バイトに2件を超えないので、ファイルどうしで重ならない
+    // 1 バイトに2件を超えず、条件の mutant を合わせても、ファイルのバイト数を超えない(最も詰めた
+    // `1<1&&1<1` で、8 バイトに8件)ので、ファイルどうしで重ならない
     let mut numbers: u64 = 1;
     let steps: Vec<Step> = contents
         .into_iter()
