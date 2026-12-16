@@ -27,10 +27,12 @@ description: PHP のテストランナー ptest を、利用者のプロジェ�
   には、サーバーの起動の行と `\Ptest\php_args()` が `-d extension=` で読み込ませる。
 - 利用者のプロジェクトのファイルで変えてよいのは、次のものだけである。どれも、変える前に変える内容(足す行と
   書き換える行)を利用者に見せ、利用者が同意してから変える。
-  - Docker の場合の利用者の Dockerfile(本体を入れる行)
+  - Docker の場合の利用者の Dockerfile(本体を入れる行と、手順 2 の `ptest setup` を実行する `RUN` の行)
+  - 手順 2 の、古い入れ方の名残の `ptest.toml` の `extension` の行(消すだけ)
   - 手順 3 の `ptest.toml` の `[[containers]]`
   - 手順 3 のサーバーの起動の変更(compose ファイルなどの、`.ptest/share` のマウント、
     `-d extension=… -d ptest.share=…`、`PHP_CLI_SERVER_WORKERS`、コンテナのユーザー)
+  - 手順 4 の、PHPStan や IDE などの道具の設定(`.ptest/lib/current` を足す行)
 - `ptest.toml` に `extension` を書かない。`ptest setup` が置いた拡張を、ptest が自分で探して使う。
 - ネットワークに出る操作(本体の取得、`mise install`、`docker pull`、イメージのビルドの中の取得、`apt-get` など)は、
   実行する前に利用者に確認する。
