@@ -240,8 +240,42 @@ pub(crate) fn probe(php: &str, root: &Path) -> Result<(PhpFacts, Answer), Vec<Pr
 /// `file`(プロジェクトのルートからの相対パスか、絶対パス)を設定の `php` に読み込ませて、読み込めて、バージョンが
 /// この本体の求めるものか。php の設定で拡張が読み込まれていない php に対して使う。
 pub(crate) fn loads_current(php: &str, root: &Path, file: &Path) -> bool {
-    ask(php, root, Some(&load_value(root, Some(file))))
-        .is_ok_and(|answer| answer.loaded && Some(answer.version.as_str()) == required_version())
+    load_current(php, root, file).is_ok()
+}
+
+/// `loads_current` と同じことを確かめて、読み込めないかバージョンが違えば、その理由(php が答えの前と標準エラー
+/// 出力に出したもの、または答えたバージョン)を返す。
+pub(crate) fn load_current(php: &str, root: &Path, file: &Path) -> Result<(), String> {
+    let output = query(php, root, Some(&load_value(root, Some(file))))
+        .map_err(|error| format!("Cannot start {php} ({error})."))?;
+    let answer = parse(&output.stdout);
+    if let Some(answer) = &answer
+        && answer.loaded
+        && Some(answer.version.as_str()) == required_version()
+    {
+        return Ok(());
+    }
+    let mark = MARK.as_bytes();
+    let before = output
+        .stdout
+        .windows(mark.len())
+        .rposition(|w| w == mark)
+        .unwrap_or(output.stdout.len());
+    let mut text = output.stdout[..before].to_vec();
+    text.extend_from_slice(&output.stderr);
+    let mut reason = bytes_text(text.trim_ascii());
+    if let Some(answer) = answer
+        && answer.loaded
+    {
+        reason = format!(
+            "php reports the ptest extension of version {}. {reason}",
+            answer.version
+        );
+    }
+    if reason.trim().is_empty() {
+        reason = format!("php printed nothing about it ({}).", output.status);
+    }
+    Err(reason.trim().to_owned())
 }
 
 /// 設定の `php` が読み込む設定ファイル(`php_ini_loaded_file()` と `php_ini_scanned_files()`)。`ptest setup`
@@ -433,19 +467,7 @@ fn problem(message: String) -> Problem {
 
 /// 設定の `php` に問い合わせる。`load` があれば `-d extension=<load>` を足す。
 fn ask(php: &str, root: &Path, load: Option<&OsStr>) -> Result<Answer, Vec<Problem>> {
-    let mut command = Command::new(php);
-    if let Some(load) = load {
-        let mut setting = OsString::from("extension=");
-        setting.push(load);
-        command.arg("-d").arg(setting);
-    }
-    let output = command
-        .arg("-r")
-        .arg(QUERY)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| vec![spawn_problem(php, &error)])?;
+    let output = query(php, root, load).map_err(|error| vec![spawn_problem(php, &error)])?;
     parse(&output.stdout).ok_or_else(|| {
         let mut text = output.stdout.clone();
         text.extend_from_slice(&output.stderr);
@@ -455,6 +477,22 @@ fn ask(php: &str, root: &Path, load: Option<&OsStr>) -> Result<Answer, Vec<Probl
             bytes_text(text.trim_ascii())
         ))]
     })
+}
+
+/// 設定の `php` を `root` で起動して、問い合わせを実行する。`load` があれば `-d extension=<load>` を足す。
+fn query(php: &str, root: &Path, load: Option<&OsStr>) -> io::Result<std::process::Output> {
+    let mut command = Command::new(php);
+    if let Some(load) = load {
+        let mut setting = OsString::from("extension=");
+        setting.push(load);
+        command.arg("-d").arg(setting);
+    }
+    command
+        .arg("-r")
+        .arg(QUERY)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .output()
 }
 
 /// 拡張を確かめるために、設定の `php` のコマンドを起動できなかった問題。資源の制限で起動できなかったのなら、

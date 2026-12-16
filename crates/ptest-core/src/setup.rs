@@ -277,9 +277,10 @@ fn failure(message: String) -> Problem {
 fn build(php: &str, root: &Path, target: &Path) -> Result<(), Problem> {
     let work = Work::create()?;
     let built = work.compile()?;
-    if !extension::loads_current(php, root, &built) {
+    if let Err(reason) = extension::load_current(php, root, &built) {
         return Err(failure(format!(
-            "The configured php ({php}) cannot load the ptest extension that was just built, or it reports another version. Check that php-config in PATH belongs to that php."
+            "The configured php ({php}) cannot load the ptest extension that was just built in the temporary directory {}, or it reports another version.\n{reason}\nIf that directory does not allow loading libraries (for example, it is mounted noexec), set TMPDIR to another directory. Otherwise, check that php-config in PATH belongs to that php.",
+            path_text(&work.dir)
         )));
     }
     place(&built, target)
