@@ -23,7 +23,9 @@ const MARK: &str = "\0ptest-extension-probe\0";
 /// ディレクトリ、php のモジュールの API の番号、デバッグ版か、CPU、libc を、それぞれ NUL で終えて出す。OPcache
 /// の判定は拡張と同じく、OPcache が読み込まれていなくても php の設定の値で見る(`opcache.enable` の既定は有効、
 /// `opcache.enable_cli` の既定は無効)。API の番号は `phpinfo()` の `PHP Extension` の行から、libc は php の
-/// プロセスが読み込んでいるファイルの名前から得る(分からなければ `unknown`)。
+/// プロセスが読み込んでいるファイルの名前から得る(分からなければ `unknown`)。`disable_functions` で使えない関数は
+/// 呼ばず、その値は分からないものとする(拡張が既に読み込まれているなど、既定の置き場所が要らない php で、問い合わせ
+/// を失敗させないため)。
 const QUERY: &str = r#"$on = static function (string $name, bool $default): bool {
     $value = ini_get($name);
     if ($value === false) {
@@ -43,14 +45,20 @@ echo "\0ptest-extension-probe\0", implode("\0", [
     $on('opcache.enable', true) && $on('opcache.enable_cli', false) ? '1' : '0',
     (string) ini_get('extension_dir'),
     (static function (): string {
+        if (!function_exists('phpinfo')) {
+            return '';
+        }
         ob_start();
         phpinfo(INFO_GENERAL);
         $info = (string) ob_get_clean();
         return preg_match('/^PHP Extension => (\S+)\s*$/m', $info, $m) === 1 ? $m[1] : '';
     })(),
     PHP_DEBUG ? '1' : '0',
-    php_uname('m'),
+    function_exists('php_uname') ? php_uname('m') : '',
     (static function (): string {
+        if (!function_exists('file_get_contents')) {
+            return 'unknown';
+        }
         $maps = @file_get_contents('/proc/self/maps');
         if ($maps === false) {
             return 'unknown';
