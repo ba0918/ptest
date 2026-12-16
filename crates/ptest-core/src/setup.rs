@@ -206,7 +206,13 @@ fn output_target(
     if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_dir()) {
         return Err(usage("is a directory"));
     }
-    if resolve(&root.join(config::CONFIG_FILE)).as_ref() == Some(&target) {
+    // 守るファイルがリンクなら、リンクそのものと、その先のファイルの両方を守る
+    let is = |file: &Path| {
+        let file = root.join(file);
+        resolve(&file).as_ref() == Some(&target)
+            || fs::canonicalize(&file).is_ok_and(|real| real == target)
+    };
+    if is(Path::new(config::CONFIG_FILE)) {
         return Err(usage(&format!(
             "is the {} of the project, which ptest setup does not write",
             config::CONFIG_FILE
@@ -214,17 +220,20 @@ fn output_target(
     }
     let extension_dir = answer.extension_dir();
     if !extension_dir.is_empty()
-        && resolve(&root.join(extension_dir)).is_some_and(|dir| target.starts_with(dir))
+        && [
+            resolve(&root.join(extension_dir)),
+            fs::canonicalize(root.join(extension_dir)).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|dir| target.starts_with(dir))
     {
         return Err(usage(
             "is inside the extension directory of the configured php, which ptest setup does not write",
         ));
     }
     let ini_files = extension::ini_files(php, root)?;
-    if ini_files
-        .iter()
-        .any(|file| resolve(&root.join(file)).as_ref() == Some(&target))
-    {
+    if ini_files.iter().any(|file| is(file)) {
         return Err(usage(
             "is a settings file that the configured php reads, which ptest setup does not write",
         ));

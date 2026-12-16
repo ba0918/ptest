@@ -892,3 +892,42 @@ fn setup_with_output_that_names_no_file_is_a_usage_error_that_writes_nothing() {
         assert_eq!(everything_in(&project), before, "{output:?}");
     }
 }
+
+#[test]
+fn setup_with_output_at_the_file_that_a_linked_ptest_toml_points_at_is_a_usage_error() {
+    let project = Project::new();
+    project.file("conf/real.toml", "timeout = 30\n");
+    std::os::unix::fs::symlink("conf/real.toml", project.root().join("ptest.toml"))
+        .expect("リンクを作れる");
+    let destination = project.root().join("conf/real.toml");
+
+    let out = project.setup(&["--output", "conf/real.toml", "--format", "jsonl"]);
+
+    assert_output_is_refused(&project, &out, &destination, b"timeout = 30\n");
+}
+
+#[test]
+fn setup_with_output_at_the_file_that_a_linked_scanned_ini_file_points_at_is_a_usage_error() {
+    let project = Project::new();
+    let available = project.tools.path().join("mods-available");
+    let scan = project.tools.path().join("conf.d");
+    fs::create_dir_all(&available).expect("作れる");
+    fs::create_dir_all(&scan).expect("作れる");
+    let ini = available.join("settings.ini");
+    fs::write(&ini, "memory_limit = 256M\n").expect("書ける");
+    std::os::unix::fs::symlink(&ini, scan.join("20-settings.ini")).expect("リンクを作れる");
+    let scan_dir = format!(":{}", scan.display());
+
+    let out = project.setup_with(
+        &[
+            "--output",
+            ini.to_str().expect("UTF-8"),
+            "--format",
+            "jsonl",
+        ],
+        project.path(),
+        &[("PHP_INI_SCAN_DIR", scan_dir.as_str())],
+    );
+
+    assert_output_is_refused(&project, &out, &ini, b"memory_limit = 256M\n");
+}
