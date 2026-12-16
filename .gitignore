@@ -13,5 +13,6 @@
 # 作業用の worktree
 /.agents/worktrees/
 /.agents/tmp/
-/.agents/HANDOFF.md# 配るファイルを作るスクリプトの出力
+/.agents/HANDOFF.md
+# 配るファイルを作るスクリプトの出力
 /dist/
