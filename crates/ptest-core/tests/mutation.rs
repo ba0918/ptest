@@ -118,6 +118,22 @@ fn a_fully_qualified_true_or_false_is_a_literal_too() {
 }
 
 #[test]
+fn a_throw_exit_or_die_operand_gets_no_condition_mutant() {
+    for operand in [
+        "throw new \\Exception()",
+        "(throw new \\Exception())",
+        "exit(1)",
+        "die",
+    ] {
+        assert_eq!(
+            conditions(&format!("$x or {operand}")),
+            both(&["$x"]),
+            "{operand}"
+        );
+    }
+}
+
+#[test]
 fn a_negated_or_parenthesized_and_or_or_is_not_a_condition_but_its_operands_are() {
     assert_eq!(conditions("!($a && $b) || $c"), both(&["$a", "$b", "$c"]));
     assert_eq!(

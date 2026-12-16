@@ -1000,15 +1000,19 @@ impl Walker<'_> {
 
     /// `&&`、`||`、`and`、`or` の被演算子 `operand` が条件なら、条件の mutant の場所として記録し、条件の値を
     /// 置き換える呼び出しで包む。括弧と先頭の `!` を外して、これらの演算子の式なら、条件ではない(その中の
-    /// 被演算子が、その式を歩くときに条件になる)。
+    /// 被演算子が、その式を歩くときに条件になる)。括弧を外して `throw` か `exit` の式なら、値を返さず、
+    /// 置き換える値が無いので、mutant を作らない。
     fn condition_site(&mut self, operand: &Expr<'_, '_>, line: u32, unit: usize) {
         if is_logical_expr(operand) {
             return;
         }
-        let values: &'static [bool] = match literal_bool(&without_parentheses(operand).kind) {
-            Some(true) => &[false],
-            Some(false) => &[true],
-            None => &[true, false],
+        let values: &'static [bool] = match &without_parentheses(operand).kind {
+            ExprKind::Throw(_) | ExprKind::Exit(_) => return,
+            kind => match literal_bool(kind) {
+                Some(true) => &[false],
+                Some(false) => &[true],
+                None => &[true, false],
+            },
         };
         if let Some(number) = self.switching {
             self.switching = Some(number + values.len() as u64);
