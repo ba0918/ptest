@@ -39,10 +39,22 @@ if [ -n "$existing" ]; then
 fi
 
 notes="Changes: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$tag/CHANGELOG.md"
-published=false
-# A draft has no tag yet; remove it when publishing does not finish, so a later run starts clean.
-trap '[ "$published" = true ] || gh release delete "$tag" --yes || true' EXIT
 gh release create "$tag" --draft --target "$commit" --title "$tag" --notes "$notes" "${files[@]}"
+
+# From here the draft was created by this run. A draft has no tag yet; remove it when publishing does not finish, so a
+# later run starts clean. Remove it only while GitHub still reports it as a draft: a failed publish call may have
+# published it anyway, and deleting a published release would leave its tag behind.
+published=false
+remove_draft() {
+  [ "$published" = true ] && return
+  local is_draft
+  if is_draft="$(gh release view "$tag" --json isDraft --jq .isDraft)" && [ "$is_draft" = true ]; then
+    gh release delete "$tag" --yes && return
+  fi
+  echo "Publishing $tag did not finish, and its draft could not be removed safely. Check the release $tag and the tag by hand." >&2
+  exit 1
+}
+trap remove_draft EXIT
 gh release edit "$tag" --draft=false
 published=true
 echo "Published $tag"
