@@ -957,7 +957,7 @@ static ZEND_METHOD(Ptest_Internal_Coverage, m)
 		Z_PARAM_LONG(first)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	if (first > 0 && ptest_operators_installed && !PTEST_ELSEWHERE()) {
+	if (!PTEST_ELSEWHERE() && first > 0 && ptest_operators_installed) {
 		const zend_execute_data *caller = EX(prev_execute_data);
 		const zend_op *call = caller->opline;
 		const zend_op *next = call + 1;
@@ -1459,7 +1459,7 @@ static zend_long *ptest_state_find(zend_execute_data *execute_data, zend_long ke
 {
 	ptest_state *slot;
 
-	if (!ptest_states_count || PTEST_ELSEWHERE()) {
+	if (PTEST_ELSEWHERE() || !ptest_states_count) {
 		return NULL;
 	}
 	slot = ptest_state_slot(EX(prev_execute_data), key);
@@ -1473,7 +1473,7 @@ static void ptest_state_end(zend_execute_data *execute_data, zend_long key)
 	size_t hole;
 	size_t at;
 
-	if (!ptest_states_count || PTEST_ELSEWHERE()) {
+	if (PTEST_ELSEWHERE() || !ptest_states_count) {
 		return;
 	}
 	slot = ptest_state_slot(EX(prev_execute_data), key);
@@ -1661,7 +1661,10 @@ static ZEND_METHOD(Ptest_Internal_Coverage, s)
 		Z_PARAM_LONG_OR_NULL(epoch, current)
 		Z_PARAM_ZVAL(value)
 	ZEND_PARSE_PARAMETERS_END();
-	ptest_state_begin(execute_data, state, current ? ptest_epoch() : epoch);
+	/* Outside the first thread, the test number is not read either: it is the first thread's. */
+	if (!PTEST_ELSEWHERE()) {
+		ptest_state_begin(execute_data, state, current ? ptest_epoch() : epoch);
+	}
 	if (value) {
 		RETURN_COPY_DEREF(value);
 	}

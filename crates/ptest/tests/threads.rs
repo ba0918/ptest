@@ -77,6 +77,8 @@ final class Main
 /// `job()` が返すクロージャは、`$rounds` が 0 なら `$stop` のファイルができるまで、そうでなければ `$rounds`
 /// 回まわる。1回目の後に `$started` のファイルを作る。`job()` 自身は、どちらのプロジェクトでも最初のスレッドで
 /// 実行する(クロージャは、最初のスレッドで計装済みコードとしてコンパイルされて、スレッドに写される)。
+/// クロージャの `switch` は変数1つを比べるので、計装は判定の始まりを、テストの番号を渡さない文(`s(K);`)にする
+/// (拡張が今のテストの番号を読む形)。
 const IN_THREAD: &str = r#"<?php
 namespace App;
 
@@ -115,6 +117,14 @@ final class InThread
             $total = 0;
             for ($round = 1; ; $round = $round + 1) {
                 $total = $total + ($round % 7 > 3 ? 1 : 0);
+                $parity = $round & 1;
+                switch ($parity) {
+                    case 1:
+                        $total = $total + 2;
+                        break;
+                    default:
+                        $total = $total - 1;
+                }
                 if ($round === 1) {
                     touch($started);
                 }
