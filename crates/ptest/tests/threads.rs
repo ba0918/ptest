@@ -669,6 +669,8 @@ fn fuzz_tells_of_threads_once() {
     if !threads_available() {
         return;
     }
+    // 性質は常に成り立たないので、最初の試行で反例が見つかり、縮小を終えると実行が終わる。時間枠は、起動と
+    // 最初の試行が遅い環境でも尽きない長さにする
     let fuzzing = |thread: &str| {
         Project::empty()
             .file("ptest.toml", "")
@@ -682,10 +684,19 @@ fn fuzz_tells_of_threads_once() {
                 "Fuzz",
                 &format!(
                     "#[Test]\nfunction draws(\\Ptest\\Draw $d): void\n{{\n    {thread}\n    \
-                     assert_true(\\App\\Main::before($d->int(0, 9)) >= 0);\n}}\n"
+                     assert_true(\\App\\Main::before($d->int(0, 9)) < 0);\n}}\n"
                 ),
             )
-            .ptest(&["fuzz", "--duration", "1s", "--format", "jsonl"])
+            .ptest(&["fuzz", "--duration", "10m", "--format", "jsonl"])
+    };
+    // 試行した回数(反例が見つかったテストの行の)
+    let trials = |out: &Out| {
+        let failed: Vec<Value> = lines(&out.stdout)
+            .into_iter()
+            .filter(|l| l["type"] == "test" && l["status"] == "failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "{}{}", out.stdout, out.stderr);
+        failed[0]["trials"].as_u64().expect("試行の回数")
     };
 
     let threaded = fuzzing(
@@ -695,12 +706,14 @@ fn fuzz_tells_of_threads_once() {
 
     assert_eq!(
         threaded.code,
-        Some(0),
+        Some(1),
         "{}{}",
         threaded.stdout,
         threaded.stderr
     );
+    assert!(trials(&threaded) > 0, "{}", threaded.stdout);
     assert_eq!(threaded.notices(), 1, "{}", threaded.stderr);
-    assert_eq!(plain.code, Some(0), "{}{}", plain.stdout, plain.stderr);
+    assert_eq!(plain.code, Some(1), "{}{}", plain.stdout, plain.stderr);
+    assert!(trials(&plain) > 0, "{}", plain.stdout);
     assert_eq!(plain.notices(), 0, "{}", plain.stderr);
 }
