@@ -5,8 +5,32 @@ use crate::server::{Options, Server};
 
 pub const CONTAINER: &str = "[[containers]]\nname = \"web\"\nshare = \".ptest/share\"\n";
 
-/// `left()` と `right()` は、サーバーの中でだけ呼ばれる。`wait()` は、自分の印を置いてから相手の印を待つ。
-pub const ROUTES: &str = "<?php\nnamespace App;\n\nfunction left(): string\n{\n    wait('l', 'r');\n    return 'left';\n}\n\nfunction right(): string\n{\n    wait('r', 'l');\n    return 'right';\n}\n\nfunction wait(string $mine, string $theirs): void\n{\n    if (!isset($_GET['wait'])) {\n        return;\n    }\n    touch(getcwd() . '/' . $mine);\n    $until = microtime(true) + 30;\n    while (!is_file(getcwd() . '/' . $theirs) && microtime(true) < $until) {\n        usleep(5000);\n    }\n}\n";
+/// `?wait` を付けたときだけ、自分の PID を記録して相手のハンドラが入るまで待つ。
+pub const ROUTES: &str = r"<?php
+namespace App;
+
+function left(): string
+{
+    wait('l', 'r');
+    return 'left';
+}
+
+function right(): string
+{
+    wait('r', 'l');
+    return 'right';
+}
+
+function wait(string $mine, string $theirs): void
+{
+    if (!isset($_GET['wait'])) {
+        return;
+    }
+    require_once __DIR__ . '/../sync.php';
+    file_put_contents(__DIR__ . '/../' . $mine, (string) getmypid());
+    \awaitHandler($theirs);
+}
+";
 
 pub const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/routes.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\nif ($path === '/park') {\n    $name = $_GET['name'];\n    file_put_contents(getcwd() . \"/parked-{$name}\", (string) getmypid());\n    $until = microtime(true) + 30;\n    while (!is_file(getcwd() . \"/release-{$name}\") && microtime(true) < $until) {\n        usleep(5000);\n    }\n    return;\n}\necho match ($path) {\n    '/pid' => getmypid(),\n    '/left' => \\App\\left(),\n    '/right' => \\App\\right(),\n    '/visible' => class_exists('Ptest\\\\Internal\\\\Coverage', false) ? 'visible' : 'hidden',\n    '/extra' => is_file(__DIR__ . '/../src/extra.php') ? (require_once __DIR__ . '/../src/extra.php') && \\App\\extra() : 'none',\n    default => 'none',\n};\n";
 
@@ -79,6 +103,8 @@ fn lines_run_by_a_request_given_the_headers_go_to_the_test() {
 
 #[test]
 fn requests_of_tests_running_at_once_go_to_their_own_tests() {
+    // php -S は最初のリクエストを処理する前に、同じプロセスで両方の接続を受け付けることがある。
+    // 左のハンドラが実行に入ってから右を接続し、右のハンドラが入るまで左を返さない。
     let project = project(&[
         (
             "a",
@@ -86,14 +112,43 @@ fn requests_of_tests_running_at_once_go_to_their_own_tests() {
         ),
         (
             "b",
-            "#[Test]\nfunction right_side(): void { assert_eq('right', call('/right?wait=1', \\Ptest\\process_headers())); }\n",
+            r"#[Test]
+function right_side(): void {
+    require_once __DIR__ . '/../sync.php';
+    \awaitHandler('l');
+    assert_eq('right', call('/right?wait=1', \Ptest\process_headers()));
+}
+",
         ),
-    ]);
-    let _server = start(&project, Some(2));
+    ])
+    .file(
+        "sync.php",
+        r#"<?php
+function awaitHandler(string $name): void {
+    $path = __DIR__ . '/' . $name;
+    $deadline = hrtime(true) + 10_000_000_000;
+    while (!is_file($path)) {
+        if (hrtime(true) >= $deadline) {
+            throw new RuntimeException("Timed out waiting for handler $name");
+        }
+        usleep(5000);
+    }
+}
+"#,
+    );
+    let _server = start_with(&project, Some(2), &["display_errors=1", "html_errors=0"]);
 
     project
         .ptest(&["run", "--coverage", "--workers", "2"])
         .assert_passed(2);
+
+    let handler_pid = |name: &str| {
+        std::fs::read_to_string(project.root().join(name))
+            .expect("handler recorded its PID")
+            .parse::<u32>()
+            .expect("handler PID is a number")
+    };
+    assert_ne!(handler_pid("l"), handler_pid("r"));
 
     let left = project.saved_lines("T\\a\\left_side", "src/routes.php");
     let right = project.saved_lines("T\\b\\right_side", "src/routes.php");
