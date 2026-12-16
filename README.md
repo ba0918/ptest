@@ -52,9 +52,12 @@ put the binary in the image the same way.
 Coverage, `--affected`, `ptest mutate`, and `ptest fuzz` need the ptest extension, a PHP extension written in C.
 Run `ptest setup` in the project root. It builds the extension source embedded in ptest for the php that runs
 your tests and places it under `.ptest/ext/`. It does not touch the php settings or the php extension directory.
+Like the other commands, it reads the configuration first, so the tests directory (`tests/` unless `ptest.toml`
+says otherwise) must exist.
 
 ```sh
 cd your-project
+mkdir -p tests
 ptest setup
 ```
 

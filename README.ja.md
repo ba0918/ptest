@@ -51,9 +51,12 @@ aarch64 では `x86_64` を `aarch64` に替えます。各 `tar.gz` の隣に `
 カバレッジ、`--affected`、`ptest mutate`、`ptest fuzz` には、C で書いた PHP の拡張である ptest の拡張が要ります。
 プロジェクトのルートで `ptest setup` を実行すると、ptest に埋め込まれた拡張のソースを、テストを実行する php に
 合わせてビルドし、`.ptest/ext/` の下に置きます。php の設定と、php の拡張のディレクトリには触りません。
+他のコマンドと同じく、始めに設定を読むので、テストのディレクトリ(`ptest.toml` で変えていなければ `tests/`)が
+要ります。
 
 ```sh
 cd your-project
+mkdir -p tests
 ptest setup
 ```
 
