@@ -185,7 +185,7 @@ fn create_template(root: &Path) -> Result<ConfigAction, Vec<Problem>> {
 /// `--output` の値 `output` を、拡張を置くファイルの絶対パスにする。ファイルを指さない値(空、`/`、既にある
 /// ディレクトリなど)と、`ptest setup` が書き込まないもの(プロジェクトの `ptest.toml`、設定の php の拡張の
 /// ディレクトリの中、php が読み込む設定ファイル)になる値は、引数の誤りにする。守るものかどうかは、書き込む場所に
-/// 実際にあるもので決める。
+/// 実際にあるもので決める。ただし、プロジェクトの `ptest.toml` の場所そのものは、まだ何も無くても守る。
 fn output_target(
     php: &str,
     root: &Path,
@@ -205,6 +205,16 @@ fn output_target(
     let target = resolve(&root.join(output))
         .filter(|target| !output.as_os_str().is_empty() && target.file_name().is_some())
         .ok_or_else(|| usage("does not name a file"))?;
+    let config_file = || {
+        usage(&format!(
+            "is the {} of the project, which ptest setup does not write",
+            config::CONFIG_FILE
+        ))
+    };
+    // ptest.toml がまだ無くても、その場所に拡張を置くと、プロジェクトの設定が読めなくなる
+    if resolve(&root.join(config::CONFIG_FILE)).is_some_and(|config_file| config_file == target) {
+        return Err(config_file());
+    }
     let extension_dir = answer.extension_dir();
     if !extension_dir.is_empty() {
         let extension_dir = root.join(extension_dir);
@@ -235,10 +245,7 @@ fn output_target(
             .is_ok_and(|meta| meta.dev() == existing.dev() && meta.ino() == existing.ino())
     };
     if is(Path::new(config::CONFIG_FILE)) {
-        return Err(usage(&format!(
-            "is the {} of the project, which ptest setup does not write",
-            config::CONFIG_FILE
-        )));
+        return Err(config_file());
     }
     if extension::ini_files(php, root)?.iter().any(|file| is(file)) {
         return Err(usage(

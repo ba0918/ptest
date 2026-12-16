@@ -835,6 +835,21 @@ fn setup_with_output_at_ptest_toml_is_a_usage_error_that_leaves_it_as_it_is() {
 }
 
 #[test]
+fn setup_with_output_at_ptest_toml_of_a_project_without_it_is_a_usage_error_that_creates_nothing() {
+    let project = Project::new();
+
+    for output in ["ptest.toml", "tests/../ptest.toml"] {
+        let out = project.setup(&["--output", output, "--format", "jsonl"]);
+
+        let (kind, message) = error_of(&out);
+        assert_eq!(kind, "usage", "{output}: {message}");
+        assert!(!has_japanese(&message), "{message}");
+        assert!(!project.root().join("ptest.toml").exists(), "{output}");
+        assert!(!project.root().join(".ptest").exists(), "{output}");
+    }
+}
+
+#[test]
 fn setup_with_output_inside_the_extension_directory_of_php_is_a_usage_error() {
     let project = Project::new();
     let extension_dir = php_answer("echo ini_get('extension_dir');");
