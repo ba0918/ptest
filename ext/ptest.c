@@ -28,6 +28,13 @@
 #include "main/php_variables.h"
 #include "php_ptest.h"
 
+/* The reader php gives a file opened as a stream: PHP 8.6 renamed _php_stream_read() to php_stream_read(). */
+#if PHP_VERSION_ID >= 80600
+#define PTEST_STREAM_READ php_stream_read
+#else
+#define PTEST_STREAM_READ _php_stream_read
+#endif
+
 /* php installs xxhash.h with its headers; inlined, so the extension does not depend on ext/hash's symbols. */
 #define XXH_INLINE_ALL
 #include "ext/hash/xxhash/xxhash.h"
@@ -643,7 +650,7 @@ static void ptest_adopt(zend_file_handle *handle)
 	if (handle->type != ZEND_HANDLE_STREAM || handle->buf) {
 		return;
 	}
-	if (handle->handle.stream.reader == (zend_stream_reader_t) _php_stream_read) {
+	if (handle->handle.stream.reader == (zend_stream_reader_t) PTEST_STREAM_READ) {
 		stream = handle->handle.stream.handle;
 		if (stream->wrapper == &php_plain_files_wrapper && !stream->readfilters.head) {
 			if (entry) {
@@ -2067,7 +2074,7 @@ static bool ptest_write_all(int fd, const char *bytes, size_t length)
  */
 static void ptest_write_out(void)
 {
-	const char *share = INI_STR("ptest.share");
+	const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 	zval *slot = ptest_hits_slot;
 	char line[256];
 	char *buffer = NULL;
@@ -2596,7 +2603,7 @@ static void ptest_share_startup_server(void)
 /* The startup of another process run with the cli SAPI: the map is read once, as the process runs once. */
 static void ptest_share_startup_cli(const char *share)
 {
-	const char *tag = INI_STR("ptest.tag");
+	const char *tag = zend_ini_string("ptest.tag", sizeof("ptest.tag") - 1, 0);
 
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
 	ptest_map_ready = true;
@@ -2627,9 +2634,9 @@ static PHP_MINIT_FUNCTION(ptest)
 
 	(void) type;
 	REGISTER_INI_ENTRIES();
-	map = INI_STR("ptest.map");
+	map = zend_ini_string("ptest.map", sizeof("ptest.map") - 1, 0);
 	if (!map || !*map) {
-		const char *share = INI_STR("ptest.share");
+		const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 
 		/* Other SAPIs (php-fpm, php-cgi) are not served: nothing is done, and their startup does not fail. */
 		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
@@ -2653,7 +2660,7 @@ static PHP_MINIT_FUNCTION(ptest)
 		zend_error(E_CORE_WARNING, "ptest: ptest.map does not work while opcache.enable_cli is on");
 		return FAILURE;
 	}
-	if (!ptest_parse_records(INI_STR("ptest.records"))) {
+	if (!ptest_parse_records(zend_ini_string("ptest.records", sizeof("ptest.records") - 1, 0))) {
 		zend_error(E_CORE_WARNING, "ptest: ptest.records must be an integer from 0 to %zu", PTEST_MAX_RECORDS);
 		return FAILURE;
 	}
@@ -2667,11 +2674,11 @@ static PHP_MINIT_FUNCTION(ptest)
 	}
 	ptest_register_coverage_class();
 	pthread_atfork(NULL, NULL, ptest_hits_after_fork);
-	hits_file = INI_STR("ptest.hits_file");
+	hits_file = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);
 	if (hits_file && *hits_file) {
 		ptest_install_hit_writes();
 	}
-	if (INI_INT("ptest.mutate")) {
+	if (zend_ini_long("ptest.mutate", sizeof("ptest.mutate") - 1, 0)) {
 		ptest_install_operators();
 	}
 	/*
@@ -2755,7 +2762,7 @@ static zend_string *ptest_map_hits(const char *path)
 		return NULL;
 	}
 	close(fd);
-	hits = (zend_string *) (base + page - XtOffsetOf(zend_string, val));
+	hits = (zend_string *) (base + page - offsetof(zend_string, val));
 	/* The property's reference and the extension's. */
 	GC_SET_REFCOUNT(hits, 2);
 	GC_TYPE_INFO(hits) = GC_STRING;
@@ -2890,7 +2897,7 @@ static PHP_RINIT_FUNCTION(ptest)
 		ptest_active = 0;
 		ptest_executed = 0;
 		ptest_armed = 0;
-		ptest_server_refresh(INI_STR("ptest.share"));
+		ptest_server_refresh(zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0));
 		ptest_class_visible(ptest_share_active);
 		if (!ptest_share_active) {
 			ptest_tag_id[0] = '\0';
@@ -2898,10 +2905,10 @@ static PHP_RINIT_FUNCTION(ptest)
 		}
 		ptest_server_tag();
 	}
-	path = INI_STR("ptest.hits_file");
+	path = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);
 	if (path && *path) {
 		hits = ptest_map_hits(path);
-		if (!hits && INI_INT("ptest.mutate")) {
+		if (!hits && zend_ini_long("ptest.mutate", sizeof("ptest.mutate") - 1, 0)) {
 			php_error_docref(NULL, E_WARNING, "ptest: cannot map ptest.hits_file");
 			return FAILURE;
 		}
