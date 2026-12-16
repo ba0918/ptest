@@ -440,12 +440,16 @@ mod tests {
         let texts = condition_texts(b"<?php\nfunction f($a, $b) {\n    return$a&&$b and$b;\n}\n");
         assert_eq!(texts.len(), 6, "{texts:?}");
         assert!(
-            texts[0].contains("│     return true&&$b and$b;\n"),
+            texts[0]
+                .lines()
+                .any(|line| line.ends_with("    return true&&$b and$b;")),
             "{}",
             texts[0]
         );
         assert!(
-            texts[5].contains("│     return$a&&$b and false;\n"),
+            texts[5]
+                .lines()
+                .any(|line| line.ends_with("    return$a&&$b and false;")),
             "{}",
             texts[5]
         );
@@ -457,7 +461,9 @@ mod tests {
             condition_texts(b"<?php\nfunction f($a, $b) {\n    return $a === \"\xff\" && $b;\n}\n");
         assert_eq!(texts.len(), 4, "{texts:?}");
         assert!(
-            texts[0].contains("│     return true && $b;\n"),
+            texts[0]
+                .lines()
+                .any(|line| line.ends_with("    return true && $b;")),
             "{}",
             texts[0]
         );
