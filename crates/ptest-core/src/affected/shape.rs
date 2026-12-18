@@ -201,10 +201,94 @@ struct Import {
     function: bool,
 }
 
-fn imports(text: &str) -> Vec<Import> {
+fn integer(expr: &php_ast::ast::Expr<'_, '_>) -> Option<i64> {
+    use php_ast::ast::{BinaryOp as B, ExprKind as E, UnaryPrefixOp as U};
+    match &expr.kind {
+        E::Int(value) => Some(*value),
+        E::Parenthesized(inner) => integer(inner),
+        E::UnaryPrefix(op) => {
+            let n = integer(op.operand)?;
+            match op.op {
+                U::Plus => Some(n),
+                U::Negate => n.checked_neg(),
+                U::BitwiseNot => Some(!n),
+                _ => None,
+            }
+        }
+        E::Binary(op) => {
+            let a = integer(op.left)?;
+            let b = integer(op.right)?;
+            match op.op {
+                B::Add => a.checked_add(b),
+                B::Sub => a.checked_sub(b),
+                B::Mul => a.checked_mul(b),
+                B::Div if a.checked_rem(b) == Some(0) => a.checked_div(b),
+                B::Mod => a.checked_rem(b),
+                B::Pow => a.checked_pow(b.try_into().ok()?),
+                B::BitwiseAnd => Some(a & b),
+                B::BitwiseOr => Some(a | b),
+                B::BitwiseXor => Some(a ^ b),
+                B::ShiftLeft if b >= 0 => Some(if b >= 64 { 0 } else { a << b }),
+                B::ShiftRight if b >= 0 => Some(a >> b.min(63)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+struct Constant {
+    owner: std::ops::Range<u32>,
+    name: String,
+    declaration: String,
+}
+
+fn declarations(text: &str) -> (Vec<Import>, Vec<Constant>) {
     use php_ast::ast::{NamespaceBody, Stmt, StmtKind, UseKind};
-    fn collect(stmt: &Stmt<'_, '_>, result: &mut Vec<Import>) {
+    fn collect(
+        stmt: &Stmt<'_, '_>,
+        result: &mut Vec<Import>,
+        text: &str,
+        constants: &mut Vec<Constant>,
+    ) {
+        use php_ast::ast::{ClassConstDecl, ClassMemberKind, EnumMemberKind};
+        let mut prefix = "";
+        let mut record = |at: u32, decl: &ClassConstDecl<'_, '_>| {
+            let start = decl.name.span.start as usize;
+            if (at as usize) < start {
+                prefix = &text[at as usize..start];
+            }
+            if integer(&decl.value).is_some()
+                && let Some(name) = decl.name.as_str()
+            {
+                let item = &text[start..decl.value.span.end as usize];
+                constants.push(Constant {
+                    owner: stmt.span.start..stmt.span.end,
+                    name: name.to_owned(),
+                    declaration: format!("{prefix}{item};"),
+                });
+            }
+        };
+        let body = match &stmt.kind {
+            StmtKind::Class(c) => Some(&c.body),
+            StmtKind::Trait(t) => Some(&t.body),
+            _ => None,
+        };
+        if let Some(body) = body {
+            for member in body.members.iter() {
+                if let ClassMemberKind::ClassConst(decl) = &member.kind {
+                    record(member.span.start, decl);
+                }
+            }
+        }
         match &stmt.kind {
+            StmtKind::Enum(e) => {
+                for member in e.body.members.iter() {
+                    if let EnumMemberKind::ClassConst(decl) = &member.kind {
+                        record(member.span.start, decl);
+                    }
+                }
+            }
             StmtKind::Namespace(ns) => {
                 result.push(Import {
                     at: stmt.span.start,
@@ -214,7 +298,7 @@ fn imports(text: &str) -> Vec<Import> {
                 });
                 if let NamespaceBody::Braced(block) = &ns.body {
                     for inner in block.stmts.iter() {
-                        collect(inner, result);
+                        collect(inner, result, text, constants);
                     }
                 }
             }
@@ -242,19 +326,20 @@ fn imports(text: &str) -> Vec<Import> {
     }
     let arena = php_rs_parser::bumpalo::Bump::new();
     let mut result = vec![];
+    let mut constants = vec![];
     if let Ok(parsed) =
         crate::discovery::collect::parse(&arena, text, crate::php_version::SyntaxVersion::LATEST)
     {
         for stmt in parsed.program.stmts.iter() {
-            collect(stmt, &mut result);
+            collect(stmt, &mut result, text, &mut constants);
         }
     }
-    result
+    (result, constants)
 }
 
 /// 計装した版をファイルごとに解析し、直接の呼び出しと同一クラスの整数定数を拾う。
 pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<String>) + '_ {
-    let imports = imports(text);
+    let (imports, declarations) = declarations(text);
     let words: Vec<_> = tokens(text)
         .into_iter()
         .filter(|t| !is_comment(t.0) && t.0 != TokenKind::DocComment)
@@ -264,7 +349,6 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
         let start = words.partition_point(|t| t.0 < range.0);
         let end = words.partition_point(|t| t.0 < range.1);
         let class = name.split_once("::").map(|p| p.0);
-        let short_class = class.map(|c| c.rsplit('\\').next().unwrap_or(c));
         let namespace = name.rsplit_once('\\').map_or("", |p| p.0);
         let visible = &imports[..imports.partition_point(|import| import.at < range.0)];
         let qualify = |s: &str, function: bool| {
@@ -291,7 +375,6 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
             }
         };
         let mut calls = vec![];
-        let mut constants = vec![];
         let mut refs = Vec::new();
         let word = |i: usize| words.get(i).map_or("", |t| t.2);
         let qualified_word = |last: usize| {
@@ -341,69 +424,11 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
                 calls.push(qualify(qualified_word(i), true).to_ascii_lowercase());
             }
         }
-        if let Some(class) = short_class
-            && !refs.is_empty()
-        {
-            let mut depth = 0;
-            let mut inside = false;
-            for i in 0..words.len() {
-                match word(i) {
-                    "{" => depth += 1,
-                    "}" => {
-                        depth -= 1;
-                        if depth == 0 {
-                            inside = false;
-                        }
-                    }
-                    "class" | "trait" | "enum" if word(i + 1) == class && i < start => {
-                        constants.clear();
-                        inside = true;
-                        depth = 0;
-                    }
-                    "const" if inside && depth == 1 => {
-                        let mut j = i + 1;
-                        while j < words.len() && word(j) != ";" {
-                            j += 1;
-                        }
-                        let mut used = false;
-                        for k in i + 1..j {
-                            let v = k + 2 + usize::from(matches!(word(k + 2), "+" | "-"));
-                            if refs.contains(&word(k))
-                                && word(k + 1) == "="
-                                && matches!(word(v + 1), ";" | ",")
-                                && words.get(v).is_some_and(|t| {
-                                    matches!(
-                                        t.3,
-                                        TokenKind::IntLiteral
-                                            | TokenKind::HexIntLiteral
-                                            | TokenKind::BinIntLiteral
-                                            | TokenKind::OctIntLiteralNew
-                                            | TokenKind::OctIntLiteral
-                                    )
-                                })
-                            {
-                                used = true;
-                            }
-                        }
-                        if used && j < words.len() {
-                            let mut first = i;
-                            while first > 0
-                                && matches!(
-                                    word(first - 1),
-                                    "public" | "private" | "protected" | "final"
-                                )
-                            {
-                                first -= 1;
-                            }
-                            constants.push(
-                                text[words[first].0 as usize..words[j].1 as usize].to_owned(),
-                            );
-                        }
-                    }
-                    _ => (),
-                }
-            }
-        }
+        let constants = declarations
+            .iter()
+            .filter(|c| c.owner.contains(&range.0) && refs.contains(&c.name.as_str()))
+            .map(|c| c.declaration.clone())
+            .collect();
         (calls, constants)
     }
 }
