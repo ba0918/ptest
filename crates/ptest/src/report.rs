@@ -3,17 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+mod records;
+use records::{EMPTY, now_shapes, records};
 
 use ptest_core::ReportPlan;
-use ptest_core::affected::select::same_minor;
 use ptest_core::affected::shape::Shape;
-use ptest_core::affected::version::{PTEST_VERSION, SourceEntry, Version, stored_path};
-use ptest_core::coverage::{Fingerprint, KnownCases, Target};
+use ptest_core::affected::version::SourceEntry;
+use ptest_core::coverage::{Fingerprint, Target};
 use ptest_core::instrument::{Branch, BranchKind};
 use ptest_core::problem::{Problem, ProblemKind, bytes_text};
 use ptest_runner::run::FileCoverage;
-use ptest_runner::store::{self, StoredFile, StoredTest};
 
 use crate::args::{CoverageArgs, Format};
 use crate::{CommandResult, cpu_count, output, project_root, write_all};
@@ -173,187 +172,6 @@ fn compilable<'p>(
         .filter(|(index, _)| failed.binary_search(index).is_err())
         .map(|(_, target)| target)
         .collect())
-}
-
-/// 今見つかるテストの、保存した記録のうち使えるもの(読める形式で、ptest の版と PHP の minor 版が今と同じ)を
-/// 対象のファイル `selected` ごとに今の位置に移して合わせたものと、使える記録の無いテストの件数。記録は1件ずつ
-/// 読んで足し、全てを一度にメモリに置かない。
-fn records(root: &Path, plan: &ReportPlan, selected: &[(&Target, bool)]) -> Records {
-    let mut usable_versions: HashMap<String, Option<Arc<Version>>> = HashMap::new();
-    let mut usable = |name: &str| {
-        usable_versions
-            .entry(name.to_owned())
-            .or_insert_with(|| {
-                store::read_version(root, name)
-                    .filter(|version| {
-                        version.ptest == PTEST_VERSION
-                            && same_minor(&version.php, &plan.php.version)
-                    })
-                    .map(Arc::new)
-            })
-            .clone()
-    };
-    let mut collect = Collect::new(root, plan, selected);
-    let mut missing_total = 0;
-    for (test_file, tests) in &plan.tests {
-        let mut stored: StoredFile = store::read_stored(root, &stored_path(root, test_file));
-        for test in tests {
-            let id = &test.known.id;
-            let mut found = Vec::new();
-            let mut missing = 0;
-            match &test.known.cases {
-                KnownCases::None => match stored
-                    .tests
-                    .remove(id)
-                    .and_then(|record| Some((usable(&record.version)?, record)))
-                {
-                    Some((version, record)) => found.push((id.clone(), record, version)),
-                    None => missing += 1,
-                },
-                KnownCases::Listed(labels) => {
-                    for label in labels {
-                        let case = format!("{id}[{label}]");
-                        match stored
-                            .tests
-                            .remove(&case)
-                            .and_then(|record| Some((usable(&record.version)?, record)))
-                        {
-                            Some((version, record)) => found.push((case, record, version)),
-                            None => missing += 1,
-                        }
-                    }
-                }
-                KnownCases::From => {
-                    let prefix = format!("{id}[");
-                    let cases: Vec<String> = stored
-                        .tests
-                        .keys()
-                        .filter(|key| key.starts_with(&prefix) && key.ends_with(']'))
-                        .cloned()
-                        .collect();
-                    for case in cases {
-                        if let Some(record) = stored.tests.remove(&case)
-                            && let Some(version) = usable(&record.version)
-                        {
-                            found.push((case, record, version));
-                        }
-                    }
-                    // 組は実行するまで分からないので、最後に実行したときの組の一覧があればその組ごとに、
-                    // 無ければ関数1つを1件と数える
-                    missing = match stored.labels.get(id) {
-                        Some(labels) => labels
-                            .iter()
-                            .filter(|label| {
-                                let case = format!("{id}[{label}]");
-                                !found.iter().any(|(id, _, _)| *id == case)
-                            })
-                            .count(),
-                        None => usize::from(found.is_empty()),
-                    };
-                }
-            }
-            if !test.skipped {
-                missing_total += missing;
-            }
-            for (id, record, version) in found {
-                collect.add(&id, &record, &version);
-            }
-        }
-    }
-    Records {
-        used: collect.used,
-        missing: missing_total,
-        moved: collect.moved,
-    }
-}
-
-/// 記録を1件ずつ、対象のファイルごとに今の位置に移して足すもの。
-struct Collect<'a> {
-    /// 対象のファイルの保存する形のパス(`selected` の順)。
-    stored: Vec<PathBuf>,
-    /// 対象のファイルの保存する形のパスから、`selected` の位置へ。
-    index: HashMap<PathBuf, usize>,
-    /// 対象のファイルの、今の形。
-    shapes: Vec<&'a Shape>,
-    /// 版の名前と対象のファイルの位置の組ごとの、位置の移し方(その版にファイルが無ければ `None`)。
-    relocations: HashMap<(String, usize), Option<Relocation>>,
-    /// 足した記録の件数。
-    used: usize,
-    moved: Vec<Moved>,
-}
-
-impl<'a> Collect<'a> {
-    fn new(root: &Path, plan: &'a ReportPlan, selected: &[(&Target, bool)]) -> Self {
-        let shapes = now_shapes(plan);
-        let stored: Vec<PathBuf> = selected
-            .iter()
-            .map(|(target, _)| stored_path(root, &target.path))
-            .collect();
-        Collect {
-            index: stored
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (path.clone(), i))
-                .collect(),
-            stored,
-            shapes: selected
-                .iter()
-                .map(|(target, _)| shapes.get(target.path.as_path()).copied().unwrap_or(&EMPTY))
-                .collect(),
-            relocations: HashMap::new(),
-            used: 0,
-            moved: selected.iter().map(|_| Moved::default()).collect(),
-        }
-    }
-
-    /// テスト `id` の記録 `record`(記録を取ったときの版 `version`)を足す。
-    fn add(&mut self, id: &str, record: &StoredTest, version: &Version) {
-        let test = (self.used, id);
-        self.used += 1;
-        let places = record.places();
-        for (path, lines) in &places.lines {
-            if let Some((relocation, moved)) = self.relocation(path, &record.version, version) {
-                relocation.add_lines(moved, lines);
-            }
-        }
-        for (path, sides) in &places.sides {
-            if let Some((relocation, moved)) = self.relocation(path, &record.version, version) {
-                relocation.add_sides(moved, test, sides);
-            }
-        }
-    }
-
-    /// 版 `version`(名前 `name`)で記録したファイル `path` の位置の移し方と、そのファイルの今の位置に移した
-    /// 記録。対象のファイルでないか、その版にファイルが無ければ `None`。
-    fn relocation(
-        &mut self,
-        path: &Path,
-        name: &str,
-        version: &Version,
-    ) -> Option<(&Relocation, &mut Moved)> {
-        let file = *self.index.get(path)?;
-        let relocation = self
-            .relocations
-            .entry((name.to_owned(), file))
-            .or_insert_with(|| {
-                let before = version.sources.get(&self.stored[file])?;
-                Some(Relocation::new(before, self.shapes[file]))
-            })
-            .as_ref()?;
-        Some((relocation, &mut self.moved[file]))
-    }
-}
-
-/// 形の無いファイルの形。
-static EMPTY: std::sync::LazyLock<Shape> = std::sync::LazyLock::new(Shape::default);
-
-/// 今のファイルの形。
-fn now_shapes(plan: &ReportPlan) -> HashMap<&Path, &Shape> {
-    plan.coverage
-        .sources
-        .iter()
-        .map(|source| (source.path.as_path(), &source.shape))
-        .collect()
 }
 
 /// 分岐の側1つに進んだテスト。

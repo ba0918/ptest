@@ -814,6 +814,26 @@ fn tests_without_usable_records_are_counted_in_a_notice() {
 }
 
 #[test]
+fn provider_cases_count_only_missing_labels_even_with_similar_function_names() {
+    let project = Project::new().file("src/hole.php", &holed("hole")).tests(
+        "A",
+        "require __DIR__ . '/../src/hole.php';\n\
+         function rows(): array { return ['z' => [true], 'a' => [], 'm' => [false]]; }\n\
+         #[Test, CasesFrom('rows')] function open(bool $b): void { assert_eq((int) $b, \\hole($b)); }\n\
+         #[Test, CasesFrom('rows')] function opens(bool $b): void { assert_eq((int) $b, \\hole($b)); }\n",
+    );
+    let initial = project.coverage();
+    assert_eq!(initial.code, Some(1), "{}", initial.stdout);
+
+    let run = report(&project, &["src"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let notices = of_type(&run, "notice");
+    assert_eq!(notices.len(), 1, "{}", run.stdout);
+    assert_eq!(notices[0]["missing"], 2, "{}", run.stdout);
+    assert!(sides(&run).is_empty(), "{}", run.stdout);
+}
+
+#[test]
 fn errors_before_output_exit_with_2_and_their_kind() {
     let fresh = two_tests().file("src/readme.txt", "x\n");
     let recorded = two_tests()
