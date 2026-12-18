@@ -734,6 +734,39 @@ if ($_SERVER['REQUEST_URI']==='/start') {
         rows=self.cli("--affected",*args)
         self.assertEqual(rows[0]["diagnostics"]["functions"][0]["lines"],[3])
 
+    def test_lost_page_preserves_failure_and_checks_records(self):
+        self.browser()
+        with socket.create_server(("127.0.0.1",0)) as gate:
+            gate.settimeout(10)
+            self.write("tests/Browser/closed.php",r"""<?php
+#[Ptest\Test] function closed_page() {
+    \Ptest\browser()->visit('/');
+    $gate=stream_socket_client('tcp://127.0.0.1:PORT');
+    if (trim(fgets($gate))==='lost') rename('.ptest/share','.ptest/disconnected');
+    \Ptest\assert_true(false);
+}
+""".replace("PORT",str(gate.getsockname()[1])))
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                for mode,code in [("normal",1),("lost",2)]:
+                    with self.subTest(mode=mode):
+                        run=pool.submit(self.cli,"--coverage","--diagnostics","source","--filter","closed_page",code=code)
+                        with gate.accept()[0] as client:
+                            chrome=self.processes("chrome")
+                            self.assertTrue(chrome)
+                            for pid in chrome:
+                                try:
+                                    os.kill(int(pid),9)
+                                except ProcessLookupError:
+                                    pass
+                            client.sendall((mode+"\n").encode())
+                        rows=run.result()
+                        if code==2:
+                            self.assertEqual(rows[-1]["kind"],"process")
+                        else:
+                            self.assertEqual(rows[0]["failures"][0]["kind"],"assertion")
+                            self.assertIsNone(rows[0]["diagnostics"]["browser"]["snapshot"])
+                            self.assertTrue(rows[0]["diagnostics"]["functions"])
+
     def test_missing_browser_record(self):
         self.browser()
         self.write("tests/Browser/lost.php",r"""<?php

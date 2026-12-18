@@ -193,8 +193,10 @@ async function open({id, run}) {
     }
     const {origin,php} = workers.get(id);
     const bridge = await transport(origin, run);
-    let context, page, step = null, closing, diagnostics;
+    let context, page, step = null, closing, diagnostics, crashed = false;
+    const unavailable = () => !browser?.isConnected() || page.isClosed() || crashed;
     async function capture() {
+        if (unavailable()) return {step, path:null, network:bridge.network, snapshot:null};
         const current = path();
         const snapshot = await page.locator('body').evaluate(body => {
             const parts = [body.innerText];
@@ -234,12 +236,12 @@ async function open({id, run}) {
             return closing;
         },
         async action({op, target, value, failed}) {
-            if (!browser?.isConnected() || page.isClosed() || crashed)
-                throw Error('browser disconnected');
             if (op === 'capture') {
                 diagnostics = await capture();
                 return {};
             }
+            if (unavailable() && !(op === 'end' && failed))
+                throw Error('browser disconnected');
             if (op === 'end') {
                 if (failed) diagnostics ??= await capture();
                 const error = await session.close();
@@ -275,7 +277,7 @@ async function open({id, run}) {
                 }
                 return {};
             } catch {
-                if (!browser?.isConnected() || page.isClosed() || crashed)
+                if (unavailable())
                     throw Error('browser disconnected');
                 if (op === 'expectPath') actual = path();
                 if (op === 'expectText') actual = await page.locator(`css=${target}`).innerText({timeout:100}).catch(()=>null);
@@ -283,7 +285,6 @@ async function open({id, run}) {
             }
         }
     };
-    let crashed = false;
     function path() {
         try {
             const url = new URL(page.url());
