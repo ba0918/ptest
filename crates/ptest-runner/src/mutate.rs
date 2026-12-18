@@ -9,10 +9,12 @@
 
 mod baseline;
 mod child_result;
+mod fork;
 mod judgment;
 mod restart;
 use baseline::record_baseline;
 use child_result::{UnitEnd, duration_text, failure_kind, first_result, read_batch};
+use fork::{Child, fork_tests};
 use judgment::{Judged, Judgments};
 use restart::{Restart, restart_warm};
 use std::cell::Cell;
@@ -34,14 +36,12 @@ use ptest_core::problem::{
     Location, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit, path_text,
 };
 
-use crate::coverage::unavailable_in_fatal;
 use crate::failure::{failed_result, load_failure, simple_failure};
 use crate::library;
 use crate::paths::Paths;
 use crate::pool::{FileJob, PoolConfig, StopReason, Stopped};
 use crate::protocol::{
-    CaseResult, CasesRequest, ChildRequest, Command, Failure, FailureKind, ProcessProblem, Reply,
-    TestRequest,
+    CaseResult, CasesRequest, Command, Failure, FailureKind, ProcessProblem, Reply,
 };
 use crate::request::{Mode, Requests};
 use crate::run::{Status, TestOutcome, outcome_of};
@@ -49,8 +49,8 @@ use crate::seeds::Seeds;
 use crate::watching::{Doing, Watching};
 
 use crate::worker::{
-    ChildEnd, CoverageProcess, ForkError, ForkRun, Listener, OutputSink, Ticker, Worker,
-    WorkerConfig, WorkerError,
+    ChildEnd, CoverageProcess, ForkError, Listener, OutputSink, Ticker, Worker, WorkerConfig,
+    WorkerError,
 };
 
 /// mutant を有効にしたテスト1件の上限の、通過記録を取る実行の時間に掛ける倍率。
@@ -742,13 +742,12 @@ fn run_mutant(
             })
             .collect();
         let number = parent.number();
-        let child = Child {
+        let child = Child::Mutant {
             isolated: cold.is_some(),
-            record: false,
-            watch: Some(mutant),
+            mutant,
         };
         let worker = parent.worker(shared, cold)?;
-        let ran = fork_tests(shared, worker, &units, mutant.number, &limits, child)?;
+        let ran = fork_tests(shared, worker, &units, &limits, child)?;
         // 他の親で判定が決まったら、子は、実行中のテストの後で終わる
         let (end, executed) = match read_batch(&ran, units.len(), mutant.decided()) {
             Ok(read) => read,
@@ -803,12 +802,10 @@ fn run_mutant(
                         timeout
                     };
                     let worker = parent.worker(shared, cold)?;
-                    let plain = Child {
-                        watch: None,
-                        ..child
+                    let plain = Child::Plain {
+                        isolated: cold.is_some(),
                     };
-                    let ran =
-                        fork_tests(shared, worker, &[&recorded[unit].unit], 0, &[limit], plain)?;
+                    let ran = fork_tests(shared, worker, &[&recorded[unit].unit], &[limit], plain)?;
                     parent.after_child(shared, cold, &ran.end, recorded, events)?;
                     let result = first_result(&ran, limit);
                     let passed = result.failures.is_empty();
@@ -1310,199 +1307,7 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
     problem
 }
 
-/// `unit` を実行する子への指示。
-fn request_of(shared: &Shared<'_>, unit: &Unit) -> TestRequest {
-    let test = &shared.files[unit.file].tests[unit.test];
-    shared.requests().request(
-        test,
-        unit.cases.clone(),
-        Mode::Mutate {
-            executions: unit.executions,
-        },
-    )
-}
-
-/// 親 `worker` に子を fork させて、mutant `mutant`(0 なら無し)を有効にして `units` を順に実行させる。`limits`
-/// はテストごとの上限時間。子の返事が、テストの結果として扱えないものなら、実行を中止する。親が止まったか、
-/// fork できなかったら、実行を中止する。続けられなければ `None`。
-fn fork_tests(
-    shared: &Shared<'_>,
-    worker: &mut Worker,
-    units: &[&Unit],
-    mutant: u64,
-    limits: &[Duration],
-    kind: Child,
-) -> Option<ForkRun> {
-    let requests = units.iter().map(|unit| request_of(shared, unit)).collect();
-    fork_requests(shared, worker, requests, units, mutant, limits, kind)
-}
-
-/// 子の種類。
-#[derive(Clone, Copy)]
-struct Child<'j> {
-    /// `#[Isolated]` のテスト関数の子(テストの境界の回収を省かない)。
-    isolated: bool,
-    /// 結果に、実行した mutant の演算子を入れる(通過記録を取る実行の `#[Isolated]` のテスト)。
-    record: bool,
-    /// mutant を有効にした子なら、その mutant。他の親で判定が決まったら、子に終わりを指示する。
-    watch: Option<&'j Judged>,
-}
-
-/// [`fork_tests`]。子への指示を `requests` で渡す(`units` は、問題の説明に書くテスト)。
-fn fork_requests(
-    shared: &Shared<'_>,
-    worker: &mut Worker,
-    requests: Vec<TestRequest>,
-    units: &[&Unit],
-    mutant: u64,
-    limits: &[Duration],
-    kind: Child,
-) -> Option<ForkRun> {
-    let child = ChildRequest {
-        requests,
-        isolated: kind.isolated,
-        record: kind.record,
-        limits: limits.iter().map(|&limit| whole_seconds(limit)).collect(),
-    };
-    let number = worker.number();
-    // 問題の説明に書く、実行中だったテスト: 結果を返していない最初のテスト
-    let running = |ran: &ForkRun| {
-        let returned = ran
-            .replies
-            .iter()
-            .filter(|reply| matches!(reply, Reply::Result(_)))
-            .count();
-        units
-            .get(returned.min(units.len().saturating_sub(1)))
-            .map(|unit| unit.id.clone())
-            .unwrap_or_default()
-    };
-    // 親が返事をしないまま動き続ける(準備ファイルが登録したシグナルハンドラの中など)なら、設定の上限時間で
-    // 止まったものとする
-    let answer = shared.timeout();
-    let busy = shared.busy.fetch_add(1, Ordering::Relaxed) + 1;
-    shared.peak.fetch_max(busy, Ordering::Relaxed);
-    let registered = Cell::new(None);
-    let connected = |stream: &std::net::TcpStream| {
-        if let Some(judged) = kind.watch {
-            registered.set(judged.register(stream));
-        }
-    };
-    let forked = worker.fork_run(&shared.listener, mutant, &child, limits, answer, &connected);
-    if let (Some(judged), Some(id)) = (kind.watch, registered.get()) {
-        judged.unregister(id);
-    }
-    shared.busy.fetch_sub(1, Ordering::Relaxed);
-    match forked {
-        Ok(ran) => {
-            if let Some(problem) = process_in_child(&ran, mutant) {
-                shared.abort(crate::share::process_problem(
-                    problem,
-                    &format!(" Running test: {}.", running(&ran)),
-                ));
-                worker.kill();
-                return None;
-            }
-            if let Some(message) = unavailable_in_child(shared, &ran) {
-                shared.abort(unavailable_problem(&shared.paths, &message));
-                worker.kill();
-                return None;
-            }
-            let during = running(&ran);
-            if let Some(problem) = mismatch_problem(&during, &ran)
-                .or_else(|| switching_problem(shared, &during, mutant, &ran))
-            {
-                shared.abort(problem);
-                worker.kill();
-                return None;
-            }
-            Some(ran)
-        }
-        Err(error) => {
-            if !shared.stopping() {
-                shared.abort(fork_problem(number, &error));
-            }
-            worker.kill();
-            None
-        }
-    }
-}
-
-/// 子が知らせた、別のプロセスの記録の問題のうち、`ptest mutate` を止めるもの。食い違いはいつも止める。記録が
-/// 返ってこないことは、mutant が無効な子(通過記録を取る実行と、mutant なしでの実行)でだけ止める。mutant を
-/// 有効にした子では、子がそのテストを異常終了の失敗にしているので、mutant なしで確かめる。
-fn process_in_child(ran: &ForkRun, mutant: u64) -> Option<&ProcessProblem> {
-    ran.replies.iter().find_map(|reply| match reply {
-        Reply::Process(ProcessProblem::Missing { .. }) if mutant > 0 => None,
-        Reply::Process(problem) => Some(problem),
-        _ => None,
-    })
-}
-
-/// 結果を返さずに終わった子が、計装済みコードを読めずに止まっていたら、その説明。拡張が標準エラー出力に
-/// 書いた行は別のスレッドが読むので、まだ届いていないことがある。そのときは、子の出力の fatal error で
-/// 見分ける(どちらでも分からなければ、段階の終わりの確認で見つける)。
-fn unavailable_in_child(shared: &Shared<'_>, ran: &ForkRun) -> Option<Vec<u8>> {
-    let output = match &ran.end {
-        ChildEnd::Done => return None,
-        ChildEnd::TimedOut { output } | ChildEnd::Crashed { output, .. } => output,
-    };
-    let reports = &shared.worker.coverage.as_ref()?.reports;
-    reports
-        .unavailable()
-        .or_else(|| unavailable_in_fatal(output))
-}
-
-/// 本体と php ワーカーとで、ソースから読んだテストが食い違ったなら、その問題(`ptest run` なら実行を中止
-/// するもの)。
-fn mismatch_problem(during: &str, ran: &ForkRun) -> Option<Problem> {
-    let message = ran.replies.iter().find_map(|reply| match reply {
-        Reply::Mismatch { message } => Some(message),
-        _ => None,
-    })?;
-    Some(internal(format!(
-        "{}. Running test: {during}.",
-        bytes_text(message)
-    )))
-}
-
-/// 子が、mutant `mutant` を有効にできずに止まった(拡張がその演算子を見つけられなかった)なら、その問題。ptest の
-/// 計装か拡張の不具合なので、mutant の判定に数えずに実行を中止する。
-fn switching_problem(
-    shared: &Shared<'_>,
-    during: &str,
-    mutant: u64,
-    ran: &ForkRun,
-) -> Option<Problem> {
-    let message = ran.replies.iter().find_map(|reply| match reply {
-        Reply::SwitchFailed { message } => Some(message),
-        _ => None,
-    })?;
-    let id = shared
-        .options
-        .chosen
-        .iter()
-        .find(|chosen| chosen.number == mutant)
-        .and_then(|chosen| {
-            let (mutations, _) = shared.options.plan.targets[chosen.target]
-                .mutations
-                .as_ref()?;
-            Some(mutations.mutants[chosen.mutant].id.clone())
-        })
-        .unwrap_or_else(|| mutant.to_string());
-    Some(internal(format!(
-        "The extension stopped PHP because it could not find the operator in the child running mutant {id} (ptest bug): {}. Running test: {during}.",
-        bytes_text(message)
-    )))
-}
-
 /// mutant を有効にしたテスト1件の上限時間。
-/// 別のプロセスに掛ける実行時間の上限(秒)。秒に切り上げ、1 秒より短くしない。
-fn whole_seconds(limit: Duration) -> u64 {
-    let seconds = limit.as_secs() + u64::from(limit.subsec_nanos() > 0);
-    seconds.max(1)
-}
-
 fn limit_of(timeout: Duration, test: &Recorded) -> Duration {
     // 別のプロセスの記録が返ってこないとき、ワーカーは待ってから異常終了の失敗にする。待つ間にタイムアウトに
     // すると、mutant がそのプロセスを止めたことを、mutant なしで確かめられない

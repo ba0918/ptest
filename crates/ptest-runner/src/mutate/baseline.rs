@@ -1,10 +1,11 @@
 //! mutant を有効にする前の実行で、テスト別と読み込み時の通過記録を取る。
 use super::child_result::{exit_text, first_result};
+use super::fork::{Child, fork_requests};
 use super::{
-    Baseline, CasesLabels, Child, Event, Kept, Loaded, Recorded, Restart, Shared, Unit, Unloadable,
-    connected_now, count_before, exchange, file_job, finish_phase, fork_requests, in_parents,
-    internal, recorded_unit, restart_cold, restart_warm, start_loaded, stopped_problem,
-    unavailable_problem, worker_problem,
+    Baseline, CasesLabels, Event, Kept, Loaded, Recorded, Restart, Shared, Unit, Unloadable,
+    connected_now, count_before, exchange, file_job, finish_phase, in_parents, internal,
+    recorded_unit, restart_cold, restart_warm, start_loaded, stopped_problem, unavailable_problem,
+    worker_problem,
 };
 use crate::failure::{failed_result, simple_failure};
 use crate::pool::{self, ParentHooks, Replacement, StopReason};
@@ -250,19 +251,13 @@ fn record_isolated(
             cases: cases.clone(),
             ..request.clone()
         };
-        let kind = Child {
-            isolated: true,
-            record: true,
-            watch: None,
-        };
         let ran = fork_requests(
             shared,
             &mut loaded.worker,
             vec![current],
             &[&unit],
-            0,
             &[timeout],
-            kind,
+            Child::RecordIsolated,
         )?;
         // 開いた接続を持つ親は、子が止まったら起動し直す
         if ran.end != ChildEnd::Done && loaded.connected {
