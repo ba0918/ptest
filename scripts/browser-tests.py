@@ -103,6 +103,21 @@ require_once 'src/lib.php';
         d=self.cli(*args)[0]["diagnostics"]
         self.assertEqual(d["functions"][0]["name"],"top")
 
+    def test_shutdown_abort(self):
+        self.write("src/late.php","<?php function late() {}")
+        self.write("tests/late.php",r"""<?php
+#[Ptest\Test] function at_shutdown() {
+    register_shutdown_function(function () {
+        rename('.ptest','removed');
+        require 'src/late.php';
+    });
+    \Ptest\assert_true(true);
+}
+""")
+        rows=self.cli("--coverage","--diagnostics","source","--filter","bad","--compare","at_shutdown",code=2)
+        self.assertEqual(rows[-1]["type"],"error")
+        self.assertNotIn("compare",rows[0]["diagnostics"])
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)

@@ -501,6 +501,25 @@ pub(crate) fn execute(
                     .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
                 _ => state.stopped_problem(&job_files, &stopped),
             });
+            if let Some(reports) = &reports {
+                reports.settle();
+                if let Some(message) = reports.unavailable() {
+                    if ran.is_ok() {
+                        ran = Err(Problem::new(
+                            ProblemKind::Internal,
+                            format!(
+                                "{}. Aborted because uninstrumented code would underreport coverage.",
+                                bytes_text(&paths.relative_in(&message))
+                            ),
+                            vec![],
+                        ));
+                    }
+                    break;
+                }
+            }
+            if let Some(d) = &mut state.diagnostics {
+                d.confirm(state.reporter);
+            }
         }
         if let Some(diagnostics) = &mut state.diagnostics {
             if ran.is_ok()
@@ -532,7 +551,7 @@ pub(crate) fn execute(
                         vec![job],
                         &mut |event| {
                             if let Event::Result { result, .. } = event {
-                                diagnostics.resolve(
+                                diagnostics.stage(
                                     if result.failures.is_empty() {
                                         Status::Passed
                                     } else {
@@ -546,7 +565,11 @@ pub(crate) fn execute(
                         None,
                     ) {
                         ran = Err(state.stopped_problem(&[(file, vec![0])], &stopped));
-                    } else if let Some(message) = extra_reports.unavailable() {
+                    }
+                    extra_reports.settle();
+                    if ran.is_ok()
+                        && let Some(message) = extra_reports.unavailable()
+                    {
                         ran = Err(Problem::new(
                             ProblemKind::Internal,
                             bytes_text(&paths.relative_in(&message)),
@@ -556,14 +579,11 @@ pub(crate) fn execute(
                 }
             }
             if let Some(d) = &mut state.diagnostics {
+                if ran.is_ok() {
+                    d.confirm(state.reporter);
+                }
                 d.flush(state.reporter);
             }
-        }
-        // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを、知らせを読む前に読み終えるのを待つ
-        if ran.is_err()
-            && let Some(reports) = &reports
-        {
-            reports.settle();
         }
         // 実行を中止するときも、それまでに結果が出たテストの分は保存する
         let saved = match state.saving.as_mut() {

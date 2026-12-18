@@ -29,6 +29,7 @@ pub(crate) struct Diagnostics<'a> {
     pending: Vec<Failure>,
     versions: HashMap<String, Weak<Version>>,
     comparison: Option<Value>,
+    provisional: Option<(Status, Vec<u32>)>,
     passed: Option<HashSet<u32>>,
 }
 
@@ -41,6 +42,7 @@ impl<'a> Diagnostics<'a> {
             pending: vec![],
             versions: HashMap::new(),
             comparison: None,
+            provisional: None,
             passed: None,
         }
     }
@@ -53,7 +55,7 @@ impl<'a> Diagnostics<'a> {
         browser: Option<Value>,
     ) {
         if self.source.compare.is_some_and(|(id, _)| id == outcome.id) {
-            self.resolve(outcome.status, hits);
+            self.stage(outcome.status, hits);
         }
         if outcome.status == Status::Failed {
             let path = stored_path(self.root, &outcome.file);
@@ -79,6 +81,17 @@ impl<'a> Diagnostics<'a> {
             reporter.test(&outcome);
         }
         if self.source.compare.is_none() || self.comparison.is_some() {
+            self.flush(reporter);
+        }
+    }
+
+    pub fn stage(&mut self, status: Status, hits: &[u32]) {
+        self.provisional = Some((status, hits.to_vec()));
+    }
+
+    pub fn confirm(&mut self, reporter: &mut dyn Reporter) {
+        if let Some((status, hits)) = self.provisional.take() {
+            self.resolve(status, &hits);
             self.flush(reporter);
         }
     }
