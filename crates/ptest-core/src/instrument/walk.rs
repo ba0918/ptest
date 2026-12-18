@@ -1,5 +1,8 @@
 //! 計装と mutant の一覧作成に共通の構文木の走査。
-use super::{Branch, BranchKind, Insertion, ProbeText, WrapKind, parsable};
+mod evaluation;
+
+use super::{Branch, BranchKind, Insertion, ProbeText, WrapKind, is_name_byte, parsable};
+use evaluation::{contains_yield, evaluated_at_run_time};
 use std::ops::ControlFlow;
 
 use php_ast::ast::{
@@ -1599,130 +1602,6 @@ fn decided(truthy: bool) -> impl Fn(u32) -> (ProbeText, u32, u32) {
     }
 }
 
-/// 式 `expr` を、php がコンパイルのときに値にできず、実行のときに評価すると言えるか。定数式に書けない式(変数、
-/// 呼び出し、代入など)を、php がコンパイルのときに畳んで捨てることのない所に含めば真。三項演算子、`?:`、`??`、
-/// `&&`、`||`、`and`、`or` は、条件か左側の値がコンパイルのときに決まれば、php が畳んで、評価しない側を捨てる
-/// (`true ? 1 : f()` は 1 になる)。分からない式と、入れ子が深すぎる式は定数式として扱う(分岐を数えないだけで、
-/// 実行は変えない)。クロージャとアロー関数の中は見ない。
-fn evaluated_at_run_time(expr: &Expr<'_, '_>) -> bool {
-    run_time_within(expr, 0)
-}
-
-/// [`evaluated_at_run_time`]。`depth` は、初めの式からの入れ子の深さ。
-fn run_time_within(expr: &Expr<'_, '_>, depth: usize) -> bool {
-    struct Children {
-        depth: usize,
-        found: bool,
-    }
-    impl<'arena, 'src> Visitor<'arena, 'src> for Children {
-        type Break = ();
-
-        fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<()> {
-            if run_time_within(expr, self.depth) {
-                self.found = true;
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        }
-    }
-    if depth >= MAX_WALK_DEPTH {
-        return false;
-    }
-    let inner = |expr: &Expr<'_, '_>| run_time_within(expr, depth + 1);
-    match &expr.kind {
-        ExprKind::Closure(_) | ExprKind::ArrowFunction(_) => false,
-        ExprKind::Ternary(ternary) => match ternary.then_expr {
-            Some(then) => inner(ternary.condition) || (inner(then) && inner(ternary.else_expr)),
-            None => inner(ternary.condition),
-        },
-        ExprKind::NullCoalesce(coalesce) => inner(coalesce.left),
-        ExprKind::Binary(binary)
-            if matches!(
-                binary.op,
-                BinaryOp::BooleanAnd
-                    | BinaryOp::BooleanOr
-                    | BinaryOp::LogicalAnd
-                    | BinaryOp::LogicalOr
-            ) =>
-        {
-            inner(binary.left)
-        }
-        ExprKind::Variable(_)
-        | ExprKind::VariableVariable(_)
-        | ExprKind::Assign(_)
-        | ExprKind::UnaryPostfix(_)
-        | ExprKind::FunctionCall(_)
-        | ExprKind::MethodCall(_)
-        | ExprKind::NullsafeMethodCall(_)
-        | ExprKind::StaticMethodCall(_)
-        | ExprKind::StaticMethodCallDynamic(_)
-        | ExprKind::StaticPropertyAccess(_)
-        | ExprKind::StaticPropertyAccessDynamic { .. }
-        | ExprKind::InterpolatedString(_)
-        | ExprKind::ShellExec(_)
-        | ExprKind::Print(_)
-        | ExprKind::Isset(_)
-        | ExprKind::Empty(_)
-        | ExprKind::Include(..)
-        | ExprKind::Eval(_)
-        | ExprKind::Exit(_)
-        | ExprKind::Clone(_)
-        | ExprKind::CloneWith(..)
-        | ExprKind::Match(_)
-        | ExprKind::Throw(_)
-        | ExprKind::Yield(_)
-        | ExprKind::AnonymousClass(_) => true,
-        _ => {
-            let mut children = Children {
-                depth: depth + 1,
-                found: false,
-            };
-            let _ = walk_expr(&mut children, expr);
-            children.found
-        }
-    }
-}
-
-/// 式 `expr` が `yield` か `yield from` を含むか。クロージャ、アロー関数、無名クラスの中は、別の関数なので見ない。
-/// 入れ子が深すぎれば、含むとして扱う(包む形が変わるだけで、記録は変わらない)。
-fn contains_yield(expr: &Expr<'_, '_>) -> bool {
-    struct Finder {
-        depth: usize,
-        found: bool,
-    }
-    impl<'arena, 'src> Visitor<'arena, 'src> for Finder {
-        type Break = ();
-
-        fn visit_expr(&mut self, expr: &Expr<'arena, 'src>) -> ControlFlow<()> {
-            match &expr.kind {
-                ExprKind::Closure(_) | ExprKind::ArrowFunction(_) | ExprKind::AnonymousClass(_) => {
-                    ControlFlow::Continue(())
-                }
-                ExprKind::Yield(_) => {
-                    self.found = true;
-                    ControlFlow::Break(())
-                }
-                _ if self.depth >= MAX_WALK_DEPTH => {
-                    self.found = true;
-                    ControlFlow::Break(())
-                }
-                _ => {
-                    self.depth += 1;
-                    let result = walk_expr(self, expr);
-                    self.depth -= 1;
-                    result
-                }
-            }
-        }
-    }
-    let mut finder = Finder {
-        depth: 0,
-        found: false,
-    };
-    let _ = finder.visit_expr(expr);
-    finder.found
-}
-
 /// テキストの中の語 `word`(ASCII の小文字。大文字と小文字を区別しない)の位置。前後が名前の文字でないものに限らず、
 /// 名前や文字列の中のものも含む。
 fn keyword_positions(text: &str, word: &[u8]) -> Vec<u32> {
@@ -1740,11 +1619,6 @@ fn line_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
     let newline = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
     let closed = rest[..newline].windows(2).any(|pair| pair == b"?>");
     (!closed).then_some(at + newline)
-}
-
-/// PHP の名前に使われるバイトか。
-fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 /// `match` の腕 `arm` の分岐の種類。
