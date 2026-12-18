@@ -196,7 +196,22 @@ async function open({id, run}) {
     let context, page, step = null, closing, diagnostics;
     async function capture() {
         const current = path();
-        const snapshot = await page.locator('body').ariaSnapshot({timeout: 500}).catch(() => null);
+        const snapshot = await page.locator('body').evaluate(body => {
+            const parts = [body.innerText];
+            for (const element of body.querySelectorAll('input, textarea, select, [aria-label], img')) {
+                if (!element.checkVisibility({visibilityProperty:true, opacityProperty:true})) continue;
+                parts.push(element.getAttribute('aria-label'));
+                if (element instanceof HTMLImageElement) parts.push(element.alt);
+                if (element instanceof HTMLSelectElement) {
+                    parts.push(...Array.from(element.selectedOptions, option => option.label));
+                } else if (element instanceof HTMLTextAreaElement ||
+                    (element instanceof HTMLInputElement &&
+                        ['text','search','email','tel','number','date','time','button','submit'].includes(element.type))) {
+                    parts.push(element.value);
+                }
+            }
+            return parts.filter(Boolean).join('\n');
+        }, undefined, {timeout: 500}).catch(() => null);
         return {step, path: current, network: bridge.network,
             snapshot: snapshot == null ? null : [...snapshot].slice(0, 1200).join('')};
     }

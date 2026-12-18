@@ -419,6 +419,26 @@ use Ptest\Test;
 }
 """)
 
+    def test_snapshot_excludes_sensitive_attributes(self):
+        self.browser()
+        self.write("public/form.php", """<a href="/invoice?key=synthetic-query">Invoice</a>
+<label>Passphrase<input type="password"></label>
+<label>Account<input value="displayed-account"></label>
+<input type="hidden" value="synthetic-hidden">""")
+        self.write("tests/Browser/form.php",r"""<?php
+#[Ptest\Test] function sensitive_form() {
+    $p=\Ptest\browser();
+    $p->visit('/form.php');
+    $p->fill('Passphrase','synthetic-password');
+    \Ptest\assert_true(false);
+}
+""")
+        rows=self.cli("--coverage","--diagnostics","source","--filter","sensitive_form")
+        snapshot=rows[0]["diagnostics"]["browser"]["snapshot"]
+        for label in ["Invoice","Passphrase","displayed-account"]:
+            self.assertIn(label,snapshot)
+        self.assertNotIn("synthetic-",snapshot)
+
     def test_page(self):
         self.browser()
         args = ["tests/Browser", "--coverage", "--diagnostics", "source","--compare","fresh"]
