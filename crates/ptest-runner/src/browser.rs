@@ -23,7 +23,7 @@ pub fn exec_server(args: &[std::ffi::OsString]) -> std::process::ExitCode {
     use std::os::unix::process::CommandExt;
     if let [parent, php, args @ ..] = args
         && set_parent_process_death_signal(Some(Signal::KILL)).is_ok()
-        && getppid().is_some_and(|pid| parent == &pid.as_raw_nonzero().to_string().as_str())
+        && getppid().is_some_and(|pid| parent == pid.as_raw_pid().to_string().as_str())
     {
         let _ = Command::new(php).args(args).exec();
     }
