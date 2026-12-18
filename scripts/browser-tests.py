@@ -91,6 +91,15 @@ require_once 'src/lib.php';
                       "--compare","missing",code=2)
         self.assertEqual([row["kind"] for row in rows],["filter","filter"])
 
+    def test_shared_discovery_errors(self):
+        self.write("tests/duplicate.php",r"<?php #[Ptest\Test] function bad() {}")
+        args=["tests/a.php","tests/b.php","--coverage","--diagnostics","source","--compare"]
+        rows=self.cli(*args,"absent",code=2)
+        self.assertCountEqual([r["kind"] for r in rows],["duplicate_name","filter","filter","filter"])
+        self.write("tests/broken.php","<?php function invalid( {")
+        rows=self.cli(*args,"good",code=2)
+        self.assertCountEqual([r["kind"] for r in rows],["duplicate_name","syntax","filter","filter"])
+
     def test_outside_versions(self):
         project=self.root/"project"
         project.mkdir()

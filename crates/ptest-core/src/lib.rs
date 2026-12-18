@@ -140,15 +140,10 @@ pub fn plan_with_comparison(
     );
     let comparison = compare
         .map(|id| {
-            let all = check::check_for_run(
-                root,
-                &config.tests,
-                &discovery,
-                &Selection {
-                    paths: &[],
-                    filter: None,
-                },
-            )?;
+            let all = discovery
+                .files
+                .iter()
+                .filter_map(|file| check::run_file(file, None));
             let mut matches = Vec::new();
             for mut file in all {
                 for mut test in std::mem::take(&mut file.tests) {

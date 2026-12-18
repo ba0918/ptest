@@ -152,16 +152,20 @@ pub fn check_for_run(
     selection: &Selection<'_>,
 ) -> Result<Vec<RunFile>, Vec<Problem>> {
     check_and_select(root, test_dirs, discovery, selection, |file| {
-        let tests: Vec<RunTest> = file
-            .tests()
-            .into_iter()
-            .filter_map(|test| run_test(test, selection.filter))
-            .collect();
-        (!tests.is_empty()).then(|| RunFile {
-            path: file.file.path.clone(),
-            absolute: file.file.absolute.clone(),
-            tests,
-        })
+        run_file(file, selection.filter)
+    })
+}
+
+pub(crate) fn run_file(file: &DiscoveredFile, filter: Option<&str>) -> Option<RunFile> {
+    let tests: Vec<RunTest> = file
+        .tests()
+        .into_iter()
+        .filter_map(|test| run_test(test, filter))
+        .collect();
+    (!tests.is_empty()).then(|| RunFile {
+        path: file.file.path.clone(),
+        absolute: file.file.absolute.clone(),
+        tests,
     })
 }
 
