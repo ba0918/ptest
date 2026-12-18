@@ -128,7 +128,8 @@ fn functions(
             continue;
         };
         let shape = &plan.sources[index].shape;
-        let mut text = None;
+        let text = std::cell::OnceCell::new();
+        let mut analysis = None;
         for (f, &range) in shape.functions.iter().zip(&shape.declarations) {
             let mut unique = false;
             let mut lines = vec![];
@@ -145,7 +146,7 @@ fn functions(
             if lines.is_empty() {
                 continue;
             }
-            let Some(source) = text.get_or_insert_with(|| {
+            let Some(source) = text.get_or_init(|| {
                 std::fs::read_to_string(&target.real)
                     .ok()
                     .filter(|s| Fingerprint::of(s.as_bytes()) == target.original)
@@ -155,7 +156,8 @@ fn functions(
             let Some(snippet) = source.get(range.0 as usize..range.1 as usize) else {
                 continue;
             };
-            let (calls, constants) = references(source, range, &f.name);
+            let analyze = analysis.get_or_insert_with(|| references(source));
+            let (calls, constants) = analyze(range, &f.name);
             let changed = previous.as_ref().is_some_and(|v| {
                 !v.sources.get(&target.path).is_some_and(|s| {
                     s.functions

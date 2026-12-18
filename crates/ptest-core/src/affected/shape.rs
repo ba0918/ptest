@@ -195,122 +195,208 @@ pub(crate) fn shape(
 type Token = (TokenKind, u32, u32);
 
 #[test]
+fn references_follow_class_and_function_imports() {
+    let text = r"<?php namespace Shop; use Billing\Price as P; use function Billing\total as sum; function cost() {return sum(P::calc());}";
+    let range = (
+        text.find("function cost").unwrap() as u32,
+        text.len() as u32,
+    );
+    let (calls, _) = references(text)(range, "Shop\\cost");
+    assert_eq!(calls, ["billing\\total", "billing\\price::calc"]);
+}
+
+#[test]
 fn references_resolve_the_declaring_namespace_and_exclude_float_literals() {
     let text = "<?php namespace Shop; class Price { private const TAX = 5; const SCALE = 1e3; function cost() {return total(self::TAX, self::SCALE);} }";
     let range = (text.find("function").unwrap() as u32, text.len() as u32);
-    let (calls, constants) = references(text, range, "Shop\\Price::cost");
+    let (calls, constants) = references(text)(range, "Shop\\Price::cost");
     assert_eq!(calls, ["shop\\total"]);
     assert_eq!(constants, ["private const TAX = 5;"]);
 }
 
-/// 計装した版のトークンだけから、直接の呼び出しと同一クラスの整数定数を拾う。
-pub fn references(text: &str, range: (u32, u32), name: &str) -> (Vec<String>, Vec<String>) {
+struct Import {
+    at: u32,
+    local: String,
+    target: String,
+    function: bool,
+}
+
+fn imports(text: &str) -> Vec<Import> {
+    use php_ast::ast::{NamespaceBody, Stmt, StmtKind, UseKind};
+    fn collect(stmt: &Stmt<'_, '_>, result: &mut Vec<Import>) {
+        match &stmt.kind {
+            StmtKind::Namespace(ns) => {
+                result.push(Import {
+                    at: stmt.span.start,
+                    local: String::new(),
+                    target: String::new(),
+                    function: false,
+                });
+                if let NamespaceBody::Braced(block) = &ns.body {
+                    for inner in block.stmts.iter() {
+                        collect(inner, result);
+                    }
+                }
+            }
+            StmtKind::Use(decl) => {
+                for item in decl.uses.iter() {
+                    let kind = item.kind.unwrap_or(decl.kind);
+                    if matches!(kind, UseKind::Const) {
+                        continue;
+                    }
+                    let target = item.name.join_parts().trim_start_matches('\\').to_owned();
+                    let local = item
+                        .alias
+                        .and_then(|a| a.as_str())
+                        .unwrap_or_else(|| target.rsplit('\\').next().unwrap_or(&target));
+                    result.push(Import {
+                        at: stmt.span.start,
+                        local: local.to_owned(),
+                        target,
+                        function: matches!(kind, UseKind::Function),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    let arena = php_rs_parser::bumpalo::Bump::new();
+    let mut result = vec![];
+    if let Ok(parsed) =
+        crate::discovery::collect::parse(&arena, text, crate::php_version::SyntaxVersion::LATEST)
+    {
+        for stmt in parsed.program.stmts.iter() {
+            collect(stmt, &mut result);
+        }
+    }
+    result
+}
+
+/// 計装した版をファイルごとに解析し、直接の呼び出しと同一クラスの整数定数を拾う。
+pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<String>) + '_ {
+    let imports = imports(text);
     let words: Vec<_> = tokens(text)
         .into_iter()
         .filter(|t| !is_comment(t.0) && t.0 != TokenKind::DocComment)
         .map(|(kind, a, b)| (a, b, &text[a as usize..b as usize], kind))
         .collect();
-    let start = words.partition_point(|t| t.0 < range.0);
-    let end = words.partition_point(|t| t.0 < range.1);
-    let class = name.split_once("::").map(|p| p.0);
-    let short_class = class.map(|c| c.rsplit('\\').next().unwrap_or(c));
-    let namespace = name.rsplit_once('\\').map_or("", |p| p.0);
-    let qualify = |s: &str| {
-        if namespace.is_empty() || s.starts_with('\\') {
-            s.trim_start_matches('\\').to_owned()
-        } else {
-            format!("{namespace}\\{s}")
-        }
-    };
-    let mut calls = vec![];
-    let mut constants = vec![];
-    let mut refs = Vec::new();
-    let word = |i: usize| words.get(i).map_or("", |t| t.2);
-    for i in start..end {
-        let member = word(i);
-        let before = word(i.wrapping_sub(1));
-        let receiver = word(i.wrapping_sub(2));
-        let local = matches!(receiver, "self" | "static" | "$this")
-            || short_class == Some(receiver)
-            || class == Some(receiver.trim_start_matches('\\'));
-        if word(i + 1) == "(" && before != "function" {
-            if matches!(before, "::" | "->" | "?->") {
-                let owner = if local {
-                    class.unwrap_or(receiver).to_owned()
-                } else {
-                    qualify(receiver)
-                };
-                calls.push(format!("{owner}::{member}").to_ascii_lowercase());
-            } else if !member.starts_with('$') {
-                calls.push(qualify(member).to_ascii_lowercase());
+    move |range, name| {
+        let start = words.partition_point(|t| t.0 < range.0);
+        let end = words.partition_point(|t| t.0 < range.1);
+        let class = name.split_once("::").map(|p| p.0);
+        let short_class = class.map(|c| c.rsplit('\\').next().unwrap_or(c));
+        let namespace = name.rsplit_once('\\').map_or("", |p| p.0);
+        let visible = &imports[..imports.partition_point(|import| import.at < range.0)];
+        let qualify = |s: &str, function: bool| {
+            let first = s.split('\\').next().unwrap_or(s);
+            if !first.is_empty()
+                && let Some(import) = visible
+                    .iter()
+                    .rev()
+                    .take_while(|import| !import.local.is_empty())
+                    .find(|import| {
+                        import.function == (function && first == s)
+                            && import.local.eq_ignore_ascii_case(first)
+                    })
+            {
+                format!("{}{}", import.target, &s[first.len()..])
+            } else if namespace.is_empty() || s.starts_with('\\') {
+                s.trim_start_matches('\\').to_owned()
+            } else {
+                format!("{namespace}\\{s}")
             }
-        } else if before == "::" && local {
-            refs.push(member);
+        };
+        let mut calls = vec![];
+        let mut constants = vec![];
+        let mut refs = Vec::new();
+        let word = |i: usize| words.get(i).map_or("", |t| t.2);
+        for i in start..end {
+            let member = word(i);
+            let before = word(i.wrapping_sub(1));
+            let receiver = word(i.wrapping_sub(2));
+            let local = matches!(receiver, "self" | "static" | "$this")
+                || short_class == Some(receiver)
+                || class == Some(receiver.trim_start_matches('\\'));
+            if word(i + 1) == "(" && before != "function" {
+                if matches!(before, "::" | "->" | "?->") {
+                    let owner = if local {
+                        class.unwrap_or(receiver).to_owned()
+                    } else {
+                        qualify(receiver, false)
+                    };
+                    calls.push(format!("{owner}::{member}").to_ascii_lowercase());
+                } else if !member.starts_with('$') {
+                    calls.push(qualify(member, true).to_ascii_lowercase());
+                }
+            } else if before == "::" && local {
+                refs.push(member);
+            }
         }
-    }
-    if let Some(class) = short_class
-        && !refs.is_empty()
-    {
-        let mut depth = 0;
-        let mut inside = false;
-        for i in 0..words.len() {
-            match word(i) {
-                "{" => depth += 1,
-                "}" => {
-                    depth -= 1;
-                    if depth == 0 {
-                        inside = false;
+        if let Some(class) = short_class
+            && !refs.is_empty()
+        {
+            let mut depth = 0;
+            let mut inside = false;
+            for i in 0..words.len() {
+                match word(i) {
+                    "{" => depth += 1,
+                    "}" => {
+                        depth -= 1;
+                        if depth == 0 {
+                            inside = false;
+                        }
                     }
-                }
-                "class" | "trait" | "enum" if word(i + 1) == class && i < start => {
-                    constants.clear();
-                    inside = true;
-                    depth = 0;
-                }
-                "const" if inside && depth == 1 => {
-                    let mut j = i + 1;
-                    while j < words.len() && word(j) != ";" {
-                        j += 1;
+                    "class" | "trait" | "enum" if word(i + 1) == class && i < start => {
+                        constants.clear();
+                        inside = true;
+                        depth = 0;
                     }
-                    let mut used = false;
-                    for k in i + 1..j {
-                        let v = k + 2 + usize::from(matches!(word(k + 2), "+" | "-"));
-                        if refs.contains(&word(k))
-                            && word(k + 1) == "="
-                            && matches!(word(v + 1), ";" | ",")
-                            && words.get(v).is_some_and(|t| {
-                                matches!(
-                                    t.3,
-                                    TokenKind::IntLiteral
-                                        | TokenKind::HexIntLiteral
-                                        | TokenKind::BinIntLiteral
-                                        | TokenKind::OctIntLiteralNew
-                                        | TokenKind::OctIntLiteral
+                    "const" if inside && depth == 1 => {
+                        let mut j = i + 1;
+                        while j < words.len() && word(j) != ";" {
+                            j += 1;
+                        }
+                        let mut used = false;
+                        for k in i + 1..j {
+                            let v = k + 2 + usize::from(matches!(word(k + 2), "+" | "-"));
+                            if refs.contains(&word(k))
+                                && word(k + 1) == "="
+                                && matches!(word(v + 1), ";" | ",")
+                                && words.get(v).is_some_and(|t| {
+                                    matches!(
+                                        t.3,
+                                        TokenKind::IntLiteral
+                                            | TokenKind::HexIntLiteral
+                                            | TokenKind::BinIntLiteral
+                                            | TokenKind::OctIntLiteralNew
+                                            | TokenKind::OctIntLiteral
+                                    )
+                                })
+                            {
+                                used = true;
+                            }
+                        }
+                        if used && j < words.len() {
+                            let mut first = i;
+                            while first > 0
+                                && matches!(
+                                    word(first - 1),
+                                    "public" | "private" | "protected" | "final"
                                 )
-                            })
-                        {
-                            used = true;
+                            {
+                                first -= 1;
+                            }
+                            constants.push(
+                                text[words[first].0 as usize..words[j].1 as usize].to_owned(),
+                            );
                         }
                     }
-                    if used && j < words.len() {
-                        let mut first = i;
-                        while first > 0
-                            && matches!(
-                                word(first - 1),
-                                "public" | "private" | "protected" | "final"
-                            )
-                        {
-                            first -= 1;
-                        }
-                        constants
-                            .push(text[words[first].0 as usize..words[j].1 as usize].to_owned());
-                    }
+                    _ => (),
                 }
-                _ => (),
             }
         }
+        (calls, constants)
     }
-    (calls, constants)
 }
 
 fn tokens(text: &str) -> Vec<Token> {
