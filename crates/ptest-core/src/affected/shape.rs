@@ -319,27 +319,23 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
         for i in start..end {
             let member = word(i);
             let before = word(i.wrapping_sub(1));
-            let receiver = if matches!(before, "::" | "->" | "?->") {
-                qualified_word(i.wrapping_sub(2))
-            } else {
-                ""
-            };
-            let local = matches!(receiver, "self" | "static" | "$this")
-                || short_class == Some(receiver)
-                || class == Some(receiver.trim_start_matches('\\'));
-            if word(i + 1) == "(" && before != "function" {
-                if matches!(before, "::" | "->" | "?->") {
-                    let owner = if local {
-                        class.unwrap_or(receiver).to_owned()
-                    } else {
-                        qualify(receiver, false)
-                    };
+            if matches!(before, "::" | "->" | "?->") {
+                let receiver = qualified_word(i.wrapping_sub(2));
+                let owner = if receiver == "$this"
+                    || receiver.eq_ignore_ascii_case("self")
+                    || receiver.eq_ignore_ascii_case("static")
+                {
+                    class.unwrap_or(receiver).to_owned()
+                } else {
+                    qualify(receiver, false)
+                };
+                if word(i + 1) == "(" {
                     calls.push(format!("{owner}::{member}").to_ascii_lowercase());
-                } else if !member.starts_with('$') {
-                    calls.push(qualify(qualified_word(i), true).to_ascii_lowercase());
+                } else if before == "::" && class.is_some_and(|c| c.eq_ignore_ascii_case(&owner)) {
+                    refs.push(member);
                 }
-            } else if before == "::" && local {
-                refs.push(member);
+            } else if word(i + 1) == "(" && before != "function" && !member.starts_with('$') {
+                calls.push(qualify(qualified_word(i), true).to_ascii_lowercase());
             }
         }
         if let Some(class) = short_class

@@ -336,11 +336,20 @@ function invoice($x) {
 
     def test_namespaced_constants(self):
         self.write("src/price.php", r"""<?php
+namespace Shop\Shop;
+class Price { public const OTHER = 7; }
 namespace Shop;
+use Shop\Price as LocalPrice;
+use Shop\Shop\Price as OtherPrice;
 class Price {
     private const TAX = 5;
+    private const FEE = 2;
+    private const OTHER = 9;
     private const FLOAT_VALUE = 1e3;
-    public static function cost() {return self::TAX + self::FLOAT_VALUE;}
+    public static function cost() {
+        return namespace\Price::TAX + LocalPrice::FEE + self::FLOAT_VALUE
+            + Shop\Price::OTHER + OtherPrice::OTHER;
+    }
 }
 """)
         self.write("tests/cost.php", r"""<?php
@@ -350,7 +359,7 @@ class Price {
 }
 """)
         d=self.cli("--coverage","--diagnostics","source","--filter","cost")[0]["diagnostics"]
-        self.assertEqual(d["functions"][0]["constants"],["private const TAX = 5;"])
+        self.assertCountEqual(d["functions"][0]["constants"],["private const TAX = 5;","private const FEE = 2;"])
 
     def browser(self):
         self.write("ptest.toml", self.config + "[browser]\n")
