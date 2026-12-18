@@ -313,7 +313,7 @@ function rows(): array { return [[1]]; }
     def test_imported_callers(self):
         self.write("src/imports.php",r"""<?php
 namespace Billing;
-function unrelated() { return 0; }
+function unrelated() { return [total(...), Price::calc(...)]; }
 class Price {
     static function calc($x) {
         if ($x) {

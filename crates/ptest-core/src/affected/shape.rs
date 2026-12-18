@@ -319,6 +319,9 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
         for i in start..end {
             let member = word(i);
             let before = word(i.wrapping_sub(1));
+            if word(i + 1) == "(" && word(i + 2) == "..." && word(i + 3) == ")" {
+                continue;
+            }
             if matches!(before, "::" | "->" | "?->") {
                 let receiver = qualified_word(i.wrapping_sub(2));
                 let owner = if receiver == "$this"
