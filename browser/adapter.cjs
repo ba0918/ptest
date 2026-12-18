@@ -158,7 +158,13 @@ async function open({id, run}) {
     }
     const {origin,php} = workers.get(id);
     const bridge = await transport(origin, run);
-    let context, page, step = null, closing;
+    let context, page, step = null, closing, diagnostics;
+    async function capture() {
+        const current = path();
+        const snapshot = await page.locator('body').ariaSnapshot({timeout: 500}).catch(() => null);
+        return {step, path: current, network: bridge.network,
+            snapshot: snapshot == null ? null : [...snapshot].slice(0, 1200).join('')};
+    }
     const session = {
         abort() {
             if (bridge.abort() && workers.get(id)?.php === php) {
@@ -177,13 +183,12 @@ async function open({id, run}) {
             return closing;
         },
         async action({op, target, value, failed}) {
+            if (op === 'capture') {
+                diagnostics = await capture();
+                return {};
+            }
             if (op === 'end') {
-                let diagnostics;
-                if (failed) {
-                    const snapshot = await page.locator('body').ariaSnapshot({timeout: 500}).catch(() => null);
-                    diagnostics = {step, path: path(), network: bridge.network,
-                        snapshot: snapshot == null ? null : [...snapshot].slice(0, 1200).join('')};
-                }
+                if (failed) diagnostics ??= await capture();
                 const error = await session.close();
                 return {ids: bridge.ids, diagnostics, error};
             }

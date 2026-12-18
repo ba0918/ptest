@@ -65,6 +65,9 @@ final class TestRun
         ) {
             $failure['message'] .= Runtime::$deferred;
         }
+        if ($this->failures === []) {
+            \Ptest\BrowserPage::captureFailure();
+        }
         $this->failures[] = $failure;
     }
 

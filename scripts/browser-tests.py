@@ -118,6 +118,22 @@ require_once 'src/lib.php';
         self.assertEqual(rows[-1]["type"],"error")
         self.assertNotIn("compare",rows[0]["diagnostics"])
 
+    def test_cleanup_snapshot(self):
+        self.browser()
+        self.write("tests/Browser/fail.php",r"""<?php
+#[Ptest\Test] function before_cleanup() {
+    $p=\Ptest\browser();
+    $p->visit('/');
+    \Ptest\cleanup(fn()=>$p->visit('/frame.php'));
+    $p->fill('Quantity','2');
+    \Ptest\assert_true(false);
+}
+""")
+        d=self.cli("--coverage","--diagnostics","source","--filter","before_cleanup")[0]["diagnostics"]["browser"]
+        self.assertEqual((d["step"],d["path"]),("fill","/"))
+        self.assertIn("Quantity",d["snapshot"])
+        self.assertIn(["GET","/frame.php",200],d["network"])
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)

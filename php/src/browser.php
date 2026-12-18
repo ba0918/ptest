@@ -93,6 +93,11 @@ final class BrowserPage
         return $reply;
     }
 
+    public static function captureFailure(): void
+    {
+        self::$page?->request(['op' => 'capture']);
+    }
+
     public static function finish(array &$outcome): void
     {
         $page = self::$page;
