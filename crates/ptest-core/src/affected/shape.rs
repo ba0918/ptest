@@ -194,16 +194,34 @@ pub(crate) fn shape(
 /// トークン(種類、始まり、終わり)。
 type Token = (TokenKind, u32, u32);
 
+#[test]
+fn references_resolve_the_declaring_namespace_and_exclude_float_literals() {
+    let text = "<?php namespace Shop; class Price { private const TAX = 5; const SCALE = 1e3; function cost() {return total(self::TAX, self::SCALE);} }";
+    let range = (text.find("function").unwrap() as u32, text.len() as u32);
+    let (calls, constants) = references(text, range, "Shop\\Price::cost");
+    assert_eq!(calls, ["shop\\total"]);
+    assert_eq!(constants, ["private const TAX = 5;"]);
+}
+
 /// 計装した版のトークンだけから、直接の呼び出しと同一クラスの整数定数を拾う。
 pub fn references(text: &str, range: (u32, u32), name: &str) -> (Vec<String>, Vec<String>) {
     let words: Vec<_> = tokens(text)
         .into_iter()
         .filter(|t| !is_comment(t.0) && t.0 != TokenKind::DocComment)
-        .map(|(_, a, b)| (a, b, &text[a as usize..b as usize]))
+        .map(|(kind, a, b)| (a, b, &text[a as usize..b as usize], kind))
         .collect();
     let start = words.partition_point(|t| t.0 < range.0);
     let end = words.partition_point(|t| t.0 < range.1);
     let class = name.split_once("::").map(|p| p.0);
+    let short_class = class.map(|c| c.rsplit('\\').next().unwrap_or(c));
+    let namespace = name.rsplit_once('\\').map_or("", |p| p.0);
+    let qualify = |s: &str| {
+        if namespace.is_empty() || s.starts_with('\\') {
+            s.trim_start_matches('\\').to_owned()
+        } else {
+            format!("{namespace}\\{s}")
+        }
+    };
     let mut calls = vec![];
     let mut constants = vec![];
     let mut refs = Vec::new();
@@ -212,23 +230,25 @@ pub fn references(text: &str, range: (u32, u32), name: &str) -> (Vec<String>, Ve
         let member = word(i);
         let before = word(i.wrapping_sub(1));
         let receiver = word(i.wrapping_sub(2));
-        let local = matches!(receiver, "self" | "static" | "$this") || class == Some(receiver);
+        let local = matches!(receiver, "self" | "static" | "$this")
+            || short_class == Some(receiver)
+            || class == Some(receiver.trim_start_matches('\\'));
         if word(i + 1) == "(" && before != "function" {
             if matches!(before, "::" | "->" | "?->") {
                 let owner = if local {
-                    class.unwrap_or(receiver)
+                    class.unwrap_or(receiver).to_owned()
                 } else {
-                    receiver
+                    qualify(receiver)
                 };
                 calls.push(format!("{owner}::{member}").to_ascii_lowercase());
             } else if !member.starts_with('$') {
-                calls.push(member.trim_start_matches('\\').to_ascii_lowercase());
+                calls.push(qualify(member).to_ascii_lowercase());
             }
         } else if before == "::" && local {
             refs.push(member);
         }
     }
-    if let Some(class) = class
+    if let Some(class) = short_class
         && !refs.is_empty()
     {
         let mut depth = 0;
@@ -242,7 +262,8 @@ pub fn references(text: &str, range: (u32, u32), name: &str) -> (Vec<String>, Ve
                         inside = false;
                     }
                 }
-                "class" | "trait" | "enum" if word(i + 1) == class => {
+                "class" | "trait" | "enum" if word(i + 1) == class && i < start => {
+                    constants.clear();
                     inside = true;
                     depth = 0;
                 }
@@ -257,8 +278,16 @@ pub fn references(text: &str, range: (u32, u32), name: &str) -> (Vec<String>, Ve
                         if refs.contains(&word(k))
                             && word(k + 1) == "="
                             && matches!(word(v + 1), ";" | ",")
-                            && word(v).starts_with(|c: char| c.is_ascii_digit())
-                            && !word(v).contains('.')
+                            && words.get(v).is_some_and(|t| {
+                                matches!(
+                                    t.3,
+                                    TokenKind::IntLiteral
+                                        | TokenKind::HexIntLiteral
+                                        | TokenKind::BinIntLiteral
+                                        | TokenKind::OctIntLiteralNew
+                                        | TokenKind::OctIntLiteral
+                                )
+                            })
                         {
                             used = true;
                         }
