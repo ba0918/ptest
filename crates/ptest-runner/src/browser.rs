@@ -49,7 +49,7 @@ fn problem(error: impl std::fmt::Display) -> Problem {
     Problem::new(ProblemKind::Config, format!("Browser: {error}"), vec![])
 }
 
-fn request(stream: &mut UnixStream, message: &Value) -> io::Result<()> {
+fn request(stream: &mut UnixStream, message: &Value) -> io::Result<String> {
     let limit = if message["command"] == "configure" {
         45
     } else {
@@ -62,8 +62,8 @@ fn request(stream: &mut UnixStream, message: &Value) -> io::Result<()> {
     if BufReader::new(stream).read_line(&mut line)? == 0 {
         return Err(io::Error::other("adapter disconnected"));
     }
-    if line.trim() == "ok" {
-        Ok(())
+    if line.trim() == "ok" || line.starts_with("ok ") {
+        Ok(line.trim().to_owned())
     } else {
         Err(io::Error::other(line))
     }
@@ -154,9 +154,21 @@ impl Session {
         if self.control.is_some() {
             return Ok(());
         }
-        let mut stream = if let Some(stream) = connect(path)? {
-            stream
-        } else {
+        let version = format!("{:x}", xxh64(ADAPTER.as_bytes()));
+        let lease = json!({"command":"lease","resident":self.guard.is_some()});
+        if let Some(mut stream) = connect(path)? {
+            if request(&mut stream, &lease)? == format!("ok {version}") {
+                self.control = Some(stream);
+                return Ok(());
+            }
+            request(&mut stream, &json!({"command":"release"}))?;
+            if self.guard.is_some()
+                && let Some(mut old) = connect(path)?
+            {
+                request(&mut old, &json!({"command":"stop"}))?;
+            }
+        }
+        let mut stream = {
             let (ready, output) = UnixStream::pair()?;
             ready.set_read_timeout(Some(Duration::from_secs(5)))?;
             let child = Command::new("node")
@@ -164,6 +176,7 @@ impl Session {
                 .current_dir(root)
                 .arg(Path::new(DIRECTORY).join(name))
                 .arg(std::env::current_exe()?)
+                .arg(version)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(OwnedFd::from(output)))
                 .stderr(Stdio::null())
@@ -179,10 +192,7 @@ impl Session {
             }
             connect(path)?.ok_or_else(|| io::Error::other("adapter disconnected"))?
         };
-        request(
-            &mut stream,
-            &json!({"command":"lease","resident":self.guard.is_some()}),
-        )?;
+        request(&mut stream, &lease)?;
         self.control = Some(stream);
         Ok(())
     }
@@ -219,8 +229,7 @@ impl Session {
             "passthrough":pool.worker.library.join("src/passthrough.php"),
             "php":options.config.php,"public":root.join(&b.public),"router":b.router.as_ref().map(|p|root.join(p)),
             "origins":b.allow_origins,"prefix":prefix,"coverage":options.coverage.is_some(),
-            "extension":options.load_extension.map(|p|p.to_string_lossy()),
-            "adapter":format!("{:x}",xxh64(ADAPTER.as_bytes()))
+            "extension":options.load_extension.map(|p|p.to_string_lossy())
         });
         if let Some(control) = self.control.as_mut() {
             request(

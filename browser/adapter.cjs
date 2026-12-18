@@ -307,6 +307,8 @@ const server = net.createServer(async socket => {
                 lease = socket;
                 resident = msg.resident;
                 clearTimeout(idle);
+                socket.write(`ok ${process.argv[3]}\n`);
+                continue;
             } else if (msg.command === 'configure' && lease === socket) {
                 await configure(msg.settings, msg.count);
             } else if (msg.command === 'release' && lease === socket) {
