@@ -25,18 +25,26 @@ async function serve(number, config) {
     const id = `${config.prefix}_${number}`;
     const env = {...process.env, PTEST_BROWSER_ID: id, PTEST_WORKER: String(number)};
     delete env.PHP_CLI_SERVER_WORKERS;
-    const php = spawn(config.php, args, {env, stdio: ['ignore','ignore','pipe']});
+    const command = process.platform === 'linux' ? process.argv[2] : config.php;
+    if (process.platform === 'linux') args.unshift('--internal-browser-server', String(process.pid), config.php);
+    const php = spawn(command, args, {env, stdio: ['ignore','ignore','pipe']});
     const origin = await new Promise((ok, fail) => {
-        const timer = setTimeout(() => php.kill(), timeout);
-        php.once('error', fail);
+        const timer = setTimeout(() => php.kill('SIGKILL'), timeout);
+        php.once('error', error => { clearTimeout(timer); fail(error); });
         php.once('exit', () => {
             clearTimeout(timer);
             if (workers.get(id)?.php === php) workers.delete(id);
             fail(Error('cannot launch php -S'));
         });
-        php.stderr.on('data', chunk => {
-            const url = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/);
-            if (url) { clearTimeout(timer); ok(url[0]); }
+        const lines = createInterface({input:php.stderr});
+        lines.on('line', line => {
+            const url = line.match(/Development Server \((http:\/\/127\.0\.0\.1:\d+)\) started/);
+            if (url) {
+                clearTimeout(timer);
+                lines.close();
+                php.stderr.resume();
+                ok(url[1]);
+            }
         });
     });
     workers.set(id, {origin, php});

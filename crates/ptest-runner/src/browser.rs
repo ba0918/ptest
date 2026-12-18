@@ -15,6 +15,20 @@ use std::time::Duration;
 const ADAPTER: &str = include_str!("../../../browser/adapter.cjs");
 const DIRECTORY: &str = ".ptest/browser";
 
+/// Node が強制終了しても専用サーバーを残さない。設定前に親が終了した場合も起動しない。
+#[cfg(target_os = "linux")]
+pub fn exec_server(args: &[std::ffi::OsString]) -> std::process::ExitCode {
+    use rustix::process::{Signal, getppid, set_parent_process_death_signal};
+    use std::os::unix::process::CommandExt;
+    if let [parent, php, args @ ..] = args
+        && set_parent_process_death_signal(Some(Signal::KILL)).is_ok()
+        && getppid().is_some_and(|pid| parent == &pid.as_raw_nonzero().to_string().as_str())
+    {
+        let _ = Command::new(php).args(args).exec();
+    }
+    std::process::ExitCode::FAILURE
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
     path: PathBuf,
@@ -128,6 +142,7 @@ impl Session {
             let mut child = Command::new("node")
                 .args(["-e", ADAPTER])
                 .arg(path)
+                .arg(std::env::current_exe()?)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())

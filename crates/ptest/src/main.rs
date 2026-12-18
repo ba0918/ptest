@@ -37,6 +37,13 @@ fn main() -> ExitCode {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     arena::use_one_arena_under_address_space_limit();
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if raw
+        .first()
+        .is_some_and(|arg| arg == "--internal-browser-server")
+    {
+        return ptest_runner::browser::exec_server(&raw[1..]);
+    }
     match args::parse(&raw) {
         Ok(Command::List(list)) => finish(run_list(&list), list.format),
         Ok(Command::Run(run)) => finish(run_tests(&run), run.format),

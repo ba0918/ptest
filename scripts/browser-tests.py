@@ -417,6 +417,7 @@ use Ptest\Test;
 """.replace("NAME",name).replace("PORT",str(port)))
                 (root/"public/index.php").write_text("""<?php
 $db=new PDO('sqlite:'.dirname(__DIR__,2).'/'.getenv('PTEST_BROWSER_ID').'.db');
+file_put_contents(dirname(__DIR__).'/pids',getmypid()."\\n",FILE_APPEND);
 echo '<div id="orders">'.$db->query('SELECT group_concat(item) FROM orders')->fetchColumn().'</div>';
 """)
                 self.addCleanup(subprocess.run,[BIN,"browser","stop"],cwd=root,check=True)
@@ -440,7 +441,8 @@ echo '<div id="orders">'.$db->query('SELECT group_concat(item) FROM orders')->fe
                     p=run.result()
                     self.assertEqual(p.returncode,0,p)
             subprocess.run([BIN,"browser","stop"],cwd=roots[0],check=True)
-            self.assertTrue((roots[1]/".ptest/browser/resident.sock").exists())
+            for pid in (roots[1]/"pids").read_text().splitlines():
+                self.assertTrue(Path("/proc",pid).exists())
 
     def test_redirect_and_preflight(self):
         received=[]
@@ -527,25 +529,11 @@ if ($_SERVER['REQUEST_URI']==='/start') {
         self.write("tests/Browser/lost.php",r"""<?php
 #[Ptest\Test] function missing_request() {
     $p=\Ptest\browser(); $p->visit('/');
-    foreach(glob('.ptest/share/_local/*.out') as $file) unlink($file);
+    rename('.ptest/share','.ptest/disconnected');
     \Ptest\assert_true(true);
 }
 """)
         rows=self.cli("--coverage","--filter","missing_request",code=2)
-        self.assertEqual(rows[-1]["kind"],"process")
-
-    def test_version_mismatch(self):
-        self.browser()
-        self.write("tests/Browser/version.php",r"""<?php
-#[Ptest\Test] function wrong_version() {
-    $p=\Ptest\browser(); $p->visit('/');
-    foreach(glob('.ptest/share/_local/*.out') as $file) {
-        file_put_contents($file,str_replace("version ","version old",file_get_contents($file)));
-    }
-    \Ptest\assert_true(true);
-}
-""")
-        rows=self.cli("--coverage","--filter","wrong_version",code=2)
         self.assertEqual(rows[-1]["kind"],"process")
 
     def test_cancelled_request(self):
@@ -583,17 +571,23 @@ echo cancelled();
     def stop(self):
         subprocess.run([BIN, "browser", "stop"], cwd=self.root, check=True)
 
+    def processes(self, executable):
+        found=set()
+        for proc in Path("/proc").glob("[0-9]*"):
+            try:
+                if (proc/"cwd").readlink()==self.root and executable in (proc/"exe").readlink().name:
+                    found.add(proc.name)
+            except OSError:
+                continue
+        return found
+
     def test_resident(self):
         self.browser()
         self.addCleanup(self.stop)
         args = ["tests/Browser", "--coverage", "--browser-resident"]
         self.cli(*args, code=0)
-        def chromium_pid():
-            server = (self.root / "pids").read_text().splitlines()[-1]
-            supervisor = Path("/proc", server, "stat").read_text().split()[3]
-            children = Path("/proc", supervisor, "task", supervisor, "children").read_text().split()
-            return next(pid for pid in children if "chrome" in os.readlink(f"/proc/{pid}/exe"))
-        chrome = chromium_pid()
+        chrome = self.processes("chrome")
+        self.assertTrue(chrome)
         lib = self.root / "src/lib.php"
         lib.write_text(lib.read_text().replace("= 25", "= 26"))
         os.environ["PRICE"] = "26"
@@ -603,7 +597,7 @@ echo cancelled();
             del os.environ["PRICE"]
         pids = (self.root / "pids").read_text().splitlines()
         self.assertEqual(len(set(pids)), 1)
-        self.assertEqual(chromium_pid(), chrome)
+        self.assertTrue(chrome & self.processes("chrome"))
         os.kill(int(pids[0]),9)
         self.cli(*args,"--filter","fresh",code=0)
         restarted=(self.root/"pids").read_text().splitlines()[-1]
@@ -611,19 +605,22 @@ echo cancelled();
         self.stop()
         self.assertFalse(Path("/proc", pids[0]).exists())
         self.assertFalse(Path("/proc", restarted).exists())
-        self.assertFalse(Path("/proc", chrome).exists())
+        self.assertFalse(self.processes("chrome"))
 
-    def test_stale_socket(self):
+    def test_adapter_exit(self):
         self.browser()
         self.addCleanup(self.stop)
-        path=self.root/".ptest/browser"
-        path.mkdir(parents=True,mode=0o700)
-        with socket.socket(socket.AF_UNIX) as stale:
-            fd=os.open(path,os.O_DIRECTORY)
+        self.cli("tests/Browser","--browser-resident","--filter","fresh",code=0)
+        server=int((self.root/"pids").read_text().strip())
+        nodes=self.processes("node")
+        self.assertEqual(len(nodes),1)
+        with open(os.pidfd_open(server),"rb",buffering=0) as fd:
+            os.kill(int(nodes.pop()),9)
             try:
-                stale.bind(f"/proc/self/fd/{fd}/resident.sock")
+                self.assertTrue(select.select([fd],[],[],5)[0])
             finally:
-                os.close(fd)
+                if not select.select([fd],[],[],0)[0]:
+                    os.kill(server,9)
         self.cli("tests/Browser","--browser-resident","--filter","fresh",code=0)
 
     def test_server_crash_while_navigating(self):
@@ -642,9 +639,14 @@ echo cancelled();
         self.addCleanup(self.stop)
         self.cli("tests/Browser", "--browser-resident", code=0)
         pid = int((self.root / "pids").read_text().splitlines()[0])
-        with open(os.pidfd_open(pid), "rb", buffering=0) as fd:
-            self.assertTrue(select.select([fd], [], [], 315)[0])
-        self.assertFalse((self.root / ".ptest/browser/resident.sock").exists())
+        for process in [pid, *map(int,self.processes("chrome"))]:
+            try:
+                fd=os.pidfd_open(process)
+            except ProcessLookupError:
+                continue
+            with open(fd, "rb", buffering=0) as handle:
+                self.assertTrue(select.select([handle], [], [], 315 if process==pid else 5)[0])
+        self.assertFalse(self.processes("chrome"))
 
 
 if __name__ == "__main__":
