@@ -4,6 +4,37 @@ declare(strict_types=1);
 
 namespace Ptest\Internal;
 
+/** `#[CasesFrom]` の各組を受け取るテスト関数の引数。 */
+final readonly class CaseParameters
+{
+    private \ReflectionFunction $test;
+    private int $required;
+    private int $total;
+    private bool $variadic;
+
+    public function __construct(string $function)
+    {
+        $this->test = new \ReflectionFunction($function);
+        $this->required = $this->test->getNumberOfRequiredParameters();
+        $this->total = $this->test->getNumberOfParameters();
+        $this->variadic = $this->test->isVariadic();
+    }
+
+    /** @return array{kind: string, message: string, file: string, line: int}|null */
+    public function failure(int $count): ?array
+    {
+        if ($count >= $this->required && ($this->variadic || $count <= $this->total)) {
+            return null;
+        }
+        return [
+            'kind' => 'data',
+            'message' => "Case size ({$count}) does not match the test parameters (required: {$this->required}, total: {$this->total})",
+            'file' => (string) $this->test->getFileName(),
+            'line' => (int) $this->test->getStartLine(),
+        ];
+    }
+}
+
 /** `#[CasesFrom]` の関数の解決、呼び出しと組の検査。 */
 final class CaseProvider
 {

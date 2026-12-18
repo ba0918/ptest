@@ -159,8 +159,8 @@ final class TestFunction
             }
             return true;
         }
+        $matches = self::labelsMatch($cases, $labels);
         $rows = array_values($cases);
-        $matches = self::labels($cases) === $labels;
         unset($cases);
         if (!$matches) {
             $channel->send([
@@ -256,9 +256,13 @@ final class TestFunction
         $rows = $cases['rows'];
         unset($cases);
         // 前のワーカーで結果を返した組の値は、テストの引数にならない
-        foreach (array_diff(array_keys($rows), $remaining) as $index) {
-            Cleanup::discardRow($rows, $index);
+        $keep = array_fill_keys($remaining, true);
+        for ($index = 0, $end = count($rows); $index < $end; $index++) {
+            if (!isset($keep[$index])) {
+                Cleanup::discardRow($rows, $index);
+            }
         }
+        unset($keep, $remaining);
         return $this->runRows($channel, $rows);
     }
 
@@ -292,15 +296,16 @@ final class TestFunction
         }
         $rows = $cases['rows'];
         unset($cases);
-        foreach (array_keys($rows) as $index) {
-            if ($index !== $case) {
-                // スカラーだけの組を捨ててもデストラクタは動かない。
-                if (array_all($rows[$index], static fn (mixed $v): bool => $v === null || is_scalar($v))) {
-                    unset($rows[$index]);
-                    continue;
-                }
-                Cleanup::discardRow($rows, $index);
+        for ($index = 0, $end = count($rows); $index < $end; $index++) {
+            if ($index === $case) {
+                continue;
             }
+            // スカラーだけの組を捨ててもデストラクタは動かない。
+            if (array_all($rows[$index], static fn (mixed $v): bool => $v === null || is_scalar($v))) {
+                unset($rows[$index]);
+                continue;
+            }
+            Cleanup::discardRow($rows, $index);
         }
         return $this->runRows($channel, $rows);
     }
@@ -313,31 +318,17 @@ final class TestFunction
      */
     private function runRows(Channel $channel, array &$rows): bool
     {
-        $reflection = new \ReflectionFunction($this->function);
+        $parameters = new CaseParameters($this->function);
         foreach (array_keys($rows) as $index) {
-            $count = count($rows[$index]);
-            $tooFew = $count < $reflection->getNumberOfRequiredParameters();
-            $tooMany = !$reflection->isVariadic() && $count > $reflection->getNumberOfParameters();
-            if ($tooFew || $tooMany) {
-                // 場所は、組を受け取るテスト関数
-                $failure = [
-                    'kind' => 'data',
-                    'message' => "Case size ({$count}) does not match the test parameters (required: "
-                        . $reflection->getNumberOfRequiredParameters() . ', total: '
-                        . $reflection->getNumberOfParameters() . ')',
-                    'file' => (string) $reflection->getFileName(),
-                    'line' => (int) $reflection->getStartLine(),
-                ];
+            $failure = $parameters->failure(count($rows[$index]));
+            if ($failure !== null) {
                 Cleanup::discardRow($rows, $index);
                 $this->sendUnrun($channel, $index, $failure, 0);
-                if ($this->stopsAfterFailure()) {
-                    break;
+            } else {
+                $arguments = self::take($rows, $index);
+                if (!$this->runCase($channel, $index, $arguments)) {
+                    return false;
                 }
-                continue;
-            }
-            $arguments = self::take($rows, $index);
-            if (!$this->runCase($channel, $index, $arguments)) {
-                return false;
             }
             if ($this->stopsAfterFailure()) {
                 break;
@@ -374,17 +365,21 @@ final class TestFunction
      * 組ごとの ID の `[キー]` の中身。文字列のキーはそのまま、それ以外は並びの位置。
      *
      * @param array<array-key, mixed> $cases
-     * @return list<string>
+     * @param list<string> $labels
      */
-    private static function labels(array $cases): array
+    private static function labelsMatch(array $cases, array $labels): bool
     {
-        $labels = [];
+        if (count($cases) !== count($labels)) {
+            return false;
+        }
         $position = 0;
         foreach ($cases as $key => $_) {
-            $labels[] = is_string($key) ? $key : (string) $position;
+            if ($labels[$position] !== (is_string($key) ? $key : (string) $position)) {
+                return false;
+            }
             $position++;
         }
-        return $labels;
+        return true;
     }
 
     /**

@@ -176,10 +176,10 @@ fn cases_from_failure_place_is_where_the_exception_was_thrown_or_absent_when_not
 }
 
 #[test]
-fn cases_from_case_whose_size_does_not_fit_the_parameters_fails_alone() {
+fn cases_from_rejects_both_too_few_and_too_many_arguments_and_continues() {
     let project = Project::new();
     let mut session = project.tests(
-        "function provider(): array { return ['ok' => [1, 1], 'short' => [1], 'long' => [1, 1, 1], 'optional' => [1, 1]]; }\n\
+        "function provider(): array { return ['short' => [1], 'full' => [1, 1, 1], 'long' => [1, 1, 1, 1], 'optional' => [1, 1]]; }\n\
          #[Test]\n#[CasesFrom('provider')]\nfunction t(int $a, int $b, int $c = 0): void { assert_true(true); }\n",
     );
 
@@ -188,9 +188,32 @@ fn cases_from_case_whose_size_does_not_fit_the_parameters_fails_alone() {
     let summary: Vec<Vec<FailureKind>> = results.iter().map(kinds).collect();
     assert_eq!(
         summary,
-        vec![vec![], vec![FailureKind::Data], vec![], vec![]]
+        vec![
+            vec![FailureKind::Data],
+            vec![],
+            vec![FailureKind::Data],
+            vec![]
+        ]
     );
-    assert!(results[1].failures[0].place.is_some());
+    for index in [0, 2] {
+        let failure = &results[index].failures[0];
+        assert!(failure.place.is_some());
+        let message = String::from_utf8_lossy(&failure.message);
+        assert!(message.contains("required: 2, total: 3"), "{message}");
+    }
+    session.quit();
+}
+
+#[test]
+fn cases_from_variadic_arguments_have_no_upper_bound() {
+    let project = Project::new();
+    let mut session = project.tests(
+        "function provider(): array { return [[1], [1, 2, 3]]; }\n\
+         #[Test, CasesFrom('provider')] function t(int $first, int ...$rest): void { assert_eq(1, $first); }\n",
+    );
+    let results = session.results(from("t", "provider"));
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.failures.is_empty()), "{results:?}");
     session.quit();
 }
 
