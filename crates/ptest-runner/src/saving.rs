@@ -10,6 +10,7 @@
 //! - 準備ファイルとテストファイルの読み込み中に通った行は、この実行の版の記録として置き、前の実行の版の記録は、
 //!   その版のテストが残っている間は残す。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -189,7 +190,7 @@ impl<'a> Saving<'a> {
                 }
                 continue;
             }
-            let written = self.amend(&started.test_file.clone(), &started.id.clone(), &sides);
+            let written = self.amend(&started.test_file, &started.id, &sides);
             if first.is_ok() {
                 first = written;
             }
@@ -200,37 +201,30 @@ impl<'a> Saving<'a> {
     /// 書いたテストファイル `test_file` の、この実行で書いたテスト `id` のカバレッジに、進んだ側 `sides` を足して
     /// 書き直す。
     fn amend(
-        &mut self,
+        &self,
         test_file: &Path,
         id: &str,
         sides: &[(usize, u32)],
     ) -> Result<(), (PathBuf, io::Error)> {
         let stored = stored_path(&self.root, test_file);
         let mut saved = store::load(&self.dir, &stored);
-        if saved
+        let Some(entry) = saved
             .tests
-            .get(id)
-            .is_none_or(|entry| entry.version != self.version)
-        {
+            .get_mut(id)
+            .filter(|e| e.version == self.version)
+        else {
             return Ok(());
-        }
-        let mut added: Vec<(u32, u32)> = Vec::with_capacity(sides.len());
-        for &(index, side) in sides {
-            let path = self.stored(index);
-            let at = match saved.paths.iter().position(|p| *p == path) {
-                Some(at) => at,
-                None => {
-                    saved.paths.push(path);
-                    saved.paths.len() - 1
-                }
-            };
-            added.push((at as u32, side));
-        }
-        let entry = saved.tests.get_mut(id).expect("checked above");
-        added.extend(entry.sides.iter().copied());
-        added.sort_unstable();
-        added.dedup();
-        entry.sides = added;
+        };
+        // 同じパスが複数あっても、追記では最初の位置を使う。
+        let mut paths = PathTable::new(saved.paths.iter().enumerate().rev());
+        entry.sides.extend(
+            sides
+                .iter()
+                .map(|&(index, side)| (paths.resolve(self, index), side)),
+        );
+        saved.paths.extend(paths.added);
+        entry.sides.sort_unstable();
+        entry.sides.dedup();
         store::save(&self.dir, &saved).map_err(|error| (test_file.to_path_buf(), error))
     }
 
@@ -509,25 +503,10 @@ impl<'a> Saving<'a> {
         let mut saved = store::load(&self.dir, &test_file);
         self.reconcile_cases(changes, &mut saved);
         // 表の位置を、保存してあった表の位置に付け替える(無いファイルは表に足す)
-        let mut table: HashMap<PathBuf, u32> = saved
-            .paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| (path.clone(), index as u32))
-            .collect();
-        let mut mapped: HashMap<usize, u32> = HashMap::new();
+        let mut paths = PathTable::new(saved.paths.iter().enumerate());
         let mut map = |positions: &mut dyn Iterator<Item = (usize, u32)>| {
             let mut entries: Vec<(u32, u32)> = positions
-                .map(|(index, line)| {
-                    let at = *mapped.entry(index).or_insert_with(|| {
-                        let path = self.stored(index);
-                        *table.entry(path.clone()).or_insert_with(|| {
-                            saved.paths.push(path);
-                            (saved.paths.len() - 1) as u32
-                        })
-                    });
-                    (at, line)
-                })
+                .map(|(index, line)| (paths.resolve(self, index), line))
                 .collect();
             entries.sort_unstable();
             entries
@@ -584,6 +563,7 @@ impl<'a> Saving<'a> {
                 },
             );
         }
+        saved.paths.extend(paths.added);
         let ids: Vec<String> = changes
             .results
             .iter()
@@ -595,6 +575,41 @@ impl<'a> Saving<'a> {
             self.written.push((test_file, ids));
         }
         Ok(())
+    }
+}
+
+/// 保存済みのパスは借用し、新しいパスは初出順に末尾へ追加する。
+struct PathTable<'a> {
+    stored: HashMap<Cow<'a, Path>, u32>,
+    mapped: HashMap<usize, u32>,
+    base: usize,
+    added: Vec<PathBuf>,
+}
+
+impl<'a> PathTable<'a> {
+    fn new(paths: impl ExactSizeIterator<Item = (usize, &'a PathBuf)>) -> Self {
+        Self {
+            base: paths.len(),
+            stored: paths
+                .map(|(i, path)| (Cow::Borrowed(path.as_path()), i as u32))
+                .collect(),
+            mapped: HashMap::new(),
+            added: Vec::new(),
+        }
+    }
+
+    fn resolve(&mut self, saving: &Saving<'_>, index: usize) -> u32 {
+        *self.mapped.entry(index).or_insert_with(|| {
+            let path = saving.stored(index);
+            *self
+                .stored
+                .entry(Cow::Owned(path))
+                .or_insert_with_key(|path| {
+                    let at = self.base + self.added.len();
+                    self.added.push(path.to_path_buf());
+                    at as u32
+                })
+        })
     }
 }
 
