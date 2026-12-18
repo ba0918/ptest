@@ -194,7 +194,7 @@ pub fn run(
         untried: 0,
         error: None,
     };
-    let mut summary = run::execute(options, files, &mut results, Some(&campaign))?;
+    let mut summary = run::execute(options, files, &mut results, Some(&campaign), None)?;
     for file in files {
         for test in &file.tests {
             if !results.reported.contains(&test.id) {

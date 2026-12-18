@@ -12,6 +12,7 @@ use crate::xxh64::xxh64;
 /// ファイル1つの形。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Shape {
+    pub declarations: Vec<(u32, u32)>,
     /// 関数の本体の外のハッシュ。
     pub outside: u64,
     /// 名前のある関数。書いた順。
@@ -164,6 +165,10 @@ pub(crate) fn shape(
         count => ends[count - 1] <= at,
     };
     Shape {
+        declarations: units
+            .iter()
+            .map(|(unit, _)| (unit.start, unit.end))
+            .collect(),
         outside: xxh64(&outside),
         functions,
         outside_statements: records
@@ -188,6 +193,96 @@ pub(crate) fn shape(
 
 /// トークン(種類、始まり、終わり)。
 type Token = (TokenKind, u32, u32);
+
+/// 計装した版のトークンだけから、直接の呼び出しと同一クラスの整数定数を拾う。
+pub fn references(text: &str, range: (u32, u32), name: &str) -> (Vec<String>, Vec<String>) {
+    let words: Vec<_> = tokens(text)
+        .into_iter()
+        .filter(|t| !is_comment(t.0) && t.0 != TokenKind::DocComment)
+        .map(|(_, a, b)| (a, b, &text[a as usize..b as usize]))
+        .collect();
+    let start = words.partition_point(|t| t.0 < range.0);
+    let end = words.partition_point(|t| t.0 < range.1);
+    let class = name.split_once("::").map(|p| p.0);
+    let mut calls = vec![];
+    let mut constants = vec![];
+    let mut refs = Vec::new();
+    let word = |i: usize| words.get(i).map_or("", |t| t.2);
+    for i in start..end {
+        let member = word(i);
+        let before = word(i.wrapping_sub(1));
+        let receiver = word(i.wrapping_sub(2));
+        let local = matches!(receiver, "self" | "static" | "$this") || class == Some(receiver);
+        if word(i + 1) == "(" && before != "function" {
+            if matches!(before, "::" | "->" | "?->") {
+                let owner = if local {
+                    class.unwrap_or(receiver)
+                } else {
+                    receiver
+                };
+                calls.push(format!("{owner}::{member}").to_ascii_lowercase());
+            } else if !member.starts_with('$') {
+                calls.push(member.trim_start_matches('\\').to_ascii_lowercase());
+            }
+        } else if before == "::" && local {
+            refs.push(member);
+        }
+    }
+    if let Some(class) = class
+        && !refs.is_empty()
+    {
+        let mut depth = 0;
+        let mut inside = false;
+        for i in 0..words.len() {
+            match word(i) {
+                "{" => depth += 1,
+                "}" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        inside = false;
+                    }
+                }
+                "class" | "trait" | "enum" if word(i + 1) == class => {
+                    inside = true;
+                    depth = 0;
+                }
+                "const" if inside && depth == 1 => {
+                    let mut j = i + 1;
+                    while j < words.len() && word(j) != ";" {
+                        j += 1;
+                    }
+                    let mut used = false;
+                    for k in i + 1..j {
+                        let v = k + 2 + usize::from(matches!(word(k + 2), "+" | "-"));
+                        if refs.contains(&word(k))
+                            && word(k + 1) == "="
+                            && matches!(word(v + 1), ";" | ",")
+                            && word(v).starts_with(|c: char| c.is_ascii_digit())
+                            && !word(v).contains('.')
+                        {
+                            used = true;
+                        }
+                    }
+                    if used && j < words.len() {
+                        let mut first = i;
+                        while first > 0
+                            && matches!(
+                                word(first - 1),
+                                "public" | "private" | "protected" | "final"
+                            )
+                        {
+                            first -= 1;
+                        }
+                        constants
+                            .push(text[words[first].0 as usize..words[j].1 as usize].to_owned());
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    (calls, constants)
+}
 
 fn tokens(text: &str) -> Vec<Token> {
     let mut lexer = Lexer::new(text);

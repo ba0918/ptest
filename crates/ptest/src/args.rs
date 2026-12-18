@@ -8,7 +8,7 @@ use ptest_core::problem::bytes_text;
 use ptest_runner::property::parse_seed;
 
 pub const USAGE: &str = "Usage:
-  ptest run [path...] [--filter <string>] [--workers <count>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
+  ptest run [path...] [--filter <string>] [--workers <count>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose] [--diagnostics source [--compare <ID>] [--source-bytes <count>]]
   ptest list [path...] [--filter <string>] [--format <text|jsonl>]
   ptest fuzz [path...] [--filter <string>] [--duration <duration>] [--workers <count>] [--format <text|jsonl>]
   ptest mutate [path...] [--id <mutant-id>]... [--since <commit>] [--workers <count>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
@@ -74,6 +74,8 @@ pub struct ListArgs {
 /// `ptest run` の引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
+    pub source_bytes: Option<usize>,
+    pub compare: Option<String>,
     pub paths: Vec<PathBuf>,
     pub filter: Option<String>,
     /// `--workers` の値。指定が無ければ設定の値を使う。
@@ -228,7 +230,21 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
                 "--coverage and --affected are mutually exclusive. Specify only one.".to_owned(),
             );
         }
+        if options.diagnostics
+            && (options.format != Format::Jsonl || !(options.coverage || options.affected))
+        {
+            return Err(
+                "--diagnostics source requires --format jsonl and --coverage or --affected.".into(),
+            );
+        }
+        if !options.diagnostics && (options.compare.is_some() || options.source_bytes.is_some()) {
+            return Err("--compare and --source-bytes require --diagnostics source.".into());
+        }
         Ok(Command::Run(RunArgs {
+            source_bytes: options
+                .diagnostics
+                .then_some(options.source_bytes.unwrap_or(3200)),
+            compare: options.compare,
             paths: options.paths,
             filter: options.filter,
             workers: options.workers,
@@ -325,6 +341,9 @@ enum Subcommand {
 
 #[derive(Default)]
 struct Options {
+    diagnostics: bool,
+    compare: Option<String>,
+    source_bytes: Option<usize>,
     duration: Option<u64>,
     paths: Vec<PathBuf>,
     filter: Option<String>,
@@ -375,6 +394,32 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 .ok_or_else(|| format!("Missing value for {option}."))
         };
         match option.as_str() {
+            "--diagnostics" if run => {
+                if value()? != "source" {
+                    return Err("Expected --diagnostics source.".into());
+                }
+                options.diagnostics = true;
+            }
+            "--compare" if run => {
+                if options.compare.is_some() {
+                    return Err("Specify --compare only once.".into());
+                }
+                options.compare = Some(
+                    value()?
+                        .to_str()
+                        .ok_or("Invalid UTF-8 in --compare.")?
+                        .to_owned(),
+                );
+            }
+            "--source-bytes" if run => {
+                options.source_bytes = Some(
+                    value()?
+                        .to_str()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&n| n >= 2)
+                        .ok_or("--source-bytes must be at least 2.")?,
+                );
+            }
             "--id" if mutate => {
                 let value = value()?;
                 let id = value.to_str().ok_or_else(|| {
@@ -591,6 +636,8 @@ mod tests {
         assert_eq!(
             parsed,
             Ok(Command::Run(RunArgs {
+                source_bytes: None,
+                compare: None,
                 paths: vec![PathBuf::from("tests/a")],
                 filter: Some("cart".to_owned()),
                 workers: NonZeroUsize::new(3),
@@ -611,6 +658,8 @@ mod tests {
         assert_eq!(
             parsed,
             Ok(Command::Run(RunArgs {
+                source_bytes: None,
+                compare: None,
                 paths: Vec::new(),
                 filter: None,
                 workers: None,

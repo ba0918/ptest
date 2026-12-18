@@ -202,6 +202,9 @@ pub fn percent_tenths(covered: u64, total: u64) -> Option<u64> {
 
 /// 結果の受け取り手。起きた順に呼ばれる。
 pub trait Reporter {
+    fn diagnosed(&mut self, outcome: &TestOutcome, _data: serde_json::Value) {
+        self.test(outcome);
+    }
     /// 対象のテストの件数が分かった、または変わった(`#[CasesFrom]` の組が分かった)。
     fn total(&mut self, total: usize);
     fn test(&mut self, outcome: &TestOutcome);
@@ -256,7 +259,16 @@ pub fn run(
     files: &[RunFile],
     reporter: &mut dyn Reporter,
 ) -> Result<Summary, Problem> {
-    execute(options, files, reporter, None)
+    execute(options, files, reporter, None, None)
+}
+
+pub fn run_with_source(
+    options: &RunOptions<'_>,
+    files: &[RunFile],
+    reporter: &mut dyn Reporter,
+    source: Option<crate::diagnostics::Source<'_>>,
+) -> Result<Summary, Problem> {
+    execute(options, files, reporter, None, source)
 }
 
 pub(crate) fn execute(
@@ -264,10 +276,14 @@ pub(crate) fn execute(
     files: &[RunFile],
     reporter: &mut dyn Reporter,
     fuzz: Option<&crate::fuzz::Campaign<'_>>,
+    source: Option<crate::diagnostics::Source<'_>>,
 ) -> Result<Summary, Problem> {
     let started = Instant::now();
     let paths = Paths::new(options.root);
     let mut state = State {
+        diagnostics: source
+            .zip(options.coverage)
+            .map(|(s, p)| crate::diagnostics::Diagnostics::new(s, options.root, p)),
         paths: &paths,
         reporter,
         total: files.iter().flat_map(|f| &f.tests).map(initial_count).sum(),
@@ -418,7 +434,7 @@ pub(crate) fn execute(
         state
             .reporter
             .workers(options.workers.get().min(jobs.len()));
-        let ran = pool::run_with_campaign(
+        let mut ran = pool::run_with_campaign(
             &config,
             jobs,
             &mut |event| {
@@ -438,6 +454,46 @@ pub(crate) fn execute(
                 .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
             _ => state.stopped_problem(&job_files, &stopped),
         });
+        if let Some(diagnostics) = &mut state.diagnostics {
+            if ran.is_ok()
+                && let Some(file) = diagnostics.missing()
+            {
+                let test = &file.tests[0];
+                if options.fail_fast {
+                    diagnostics.resolve(Status::NotRun, &[]);
+                } else if test.skip_reason.is_some() {
+                    diagnostics.resolve(Status::Skipped, &[]);
+                } else {
+                    let job = FileJob {
+                        file: file.absolute.clone(),
+                        tests: vec![requests.job(test, Mode::Run)],
+                    };
+                    if let Err(stopped) = pool::run_with_campaign(
+                        &config,
+                        vec![job],
+                        &mut |event| {
+                            if let Event::Result { result, .. } = event {
+                                diagnostics.resolve(
+                                    if result.failures.is_empty() {
+                                        Status::Passed
+                                    } else {
+                                        Status::Failed
+                                    },
+                                    &result.hits,
+                                );
+                            }
+                            Flow::Continue
+                        },
+                        None,
+                    ) {
+                        ran = Err(state.stopped_problem(&[(file, vec![0])], &stopped));
+                    }
+                }
+            }
+            if let Some(d) = &mut state.diagnostics {
+                d.flush(state.reporter);
+            }
+        }
         // 止めたワーカーの標準エラー出力の、まだ読まれていない知らせを、知らせを読む前に読み終えるのを待つ
         if ran.is_err()
             && let Some(reports) = &reports
@@ -619,6 +675,7 @@ fn save_seeds(options: &RunOptions<'_>, results: &[(String, u64, bool)]) -> Resu
 }
 
 struct State<'a> {
+    diagnostics: Option<crate::diagnostics::Diagnostics<'a>>,
     paths: &'a Paths,
     reporter: &'a mut dyn Reporter,
     total: usize,
@@ -709,7 +766,11 @@ impl State<'_> {
                 property: None,
             };
             self.results.push((outcome.id.clone(), false));
-            self.reporter.test(&outcome);
+            if let Some(d) = &mut self.diagnostics {
+                d.receive(self.reporter, outcome, &[], None);
+            } else {
+                self.reporter.test(&outcome);
+            }
         }
     }
 
@@ -809,7 +870,11 @@ impl State<'_> {
                     outcome.id.clone(),
                     matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated),
                 ));
-                self.reporter.test(&outcome);
+                if let Some(d) = &mut self.diagnostics {
+                    d.receive(self.reporter, outcome, &result.hits, None);
+                } else {
+                    self.reporter.test(&outcome);
+                }
             }
             Event::Notice {
                 running, notice, ..
@@ -1074,6 +1139,7 @@ mod tests {
         let paths = Paths::new(Path::new("/project"));
         let mut reporter = Silent;
         let state = State {
+            diagnostics: None,
             paths: &paths,
             reporter: &mut reporter,
             total: 0,

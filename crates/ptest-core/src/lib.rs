@@ -104,6 +104,18 @@ pub fn plan_run_with(
     filter: Option<&str>,
     instrumentation: Option<(coverage::Instrumentation, &str)>,
 ) -> Result<RunPlan, Vec<Problem>> {
+    plan_with_comparison(root, cpu_count, paths, filter, instrumentation, None)
+        .map(|(plan, _)| plan)
+}
+
+pub fn plan_with_comparison(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    paths: &[PathBuf],
+    filter: Option<&str>,
+    instrumentation: Option<(coverage::Instrumentation, &str)>,
+    compare: Option<&str>,
+) -> Result<(RunPlan, Option<RunFile>), Vec<Problem>> {
     let coverage = instrumentation.is_some();
     let purpose = if coverage {
         Purpose::InstrumentedRun
@@ -126,6 +138,46 @@ pub fn plan_run_with(
         &discovery,
         &Selection { paths, filter },
     );
+    let comparison = if let Some(id) = compare {
+        let all = check::check_for_run(
+            root,
+            &config.tests,
+            &discovery,
+            &Selection {
+                paths: &[],
+                filter: None,
+            },
+        )?;
+        let mut matches = Vec::new();
+        for mut file in all {
+            for mut test in std::mem::take(&mut file.tests) {
+                match &mut test.cases {
+                    check::RunCases::None if test.id == id => (),
+                    check::RunCases::Listed { labels, selected } => {
+                        selected.retain(|&i| format!("{}[{}]", test.id, labels[i]) == id);
+                        if selected.is_empty() {
+                            continue;
+                        }
+                    }
+                    check::RunCases::None | check::RunCases::From(_) => continue,
+                }
+                matches.push(RunFile {
+                    tests: vec![test],
+                    ..file.clone()
+                });
+            }
+        }
+        if matches.len() != 1 {
+            return Err(vec![Problem::new(
+                crate::problem::ProblemKind::Filter,
+                format!("--compare {id} must match exactly one static test ID."),
+                vec![],
+            )]);
+        }
+        matches.pop()
+    } else {
+        None
+    };
     let planned = instrumentation
         .map(|(mode, _)| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, mode));
     let extension = instrumentation.map(|(_, operation)| {
@@ -184,6 +236,7 @@ pub fn plan_run_with(
             Err(problems)
         }
     }
+    .map(|plan| (plan, comparison))
 }
 
 /// `ptest mutate` で実行するもの。

@@ -3,6 +3,7 @@
 
 mod atomic_file;
 pub mod coverage;
+pub mod diagnostics;
 pub mod failed;
 mod failure;
 pub mod fuzz;

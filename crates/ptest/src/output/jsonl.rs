@@ -255,6 +255,12 @@ pub fn run_test_line(outcome: &TestOutcome) -> String {
     serde_json::to_string(&test_result(outcome)).expect("test results serialize to JSON")
 }
 
+pub fn diagnosed_line(outcome: &TestOutcome, data: serde_json::Value) -> String {
+    let mut line = serde_json::json!(test_result(outcome));
+    line["diagnostics"] = data;
+    format!("{line}\n")
+}
+
 fn test_result(outcome: &TestOutcome) -> RunTestLine<'_> {
     let failed = matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated);
     RunTestLine {

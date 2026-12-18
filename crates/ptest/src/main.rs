@@ -136,13 +136,14 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     } else {
         "ptest run --coverage"
     };
-    let plan = ptest_core::plan_run_with(
+    let (plan, comparison) = ptest_core::plan_with_comparison(
         &root,
         cpu_count(),
         &args.paths,
         args.filter.as_deref(),
         (args.coverage || args.affected)
             .then_some((ptest_core::coverage::Instrumentation::Branches, operation)),
+        args.compare.as_deref(),
     )?;
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);
@@ -230,7 +231,16 @@ fn run_tests(args: &RunArgs) -> CommandResult {
             coverage: None,
         })
     } else {
-        run::run(&options, &files, reporter)
+        run::run_with_source(
+            &options,
+            &files,
+            reporter,
+            args.source_bytes
+                .map(|bytes| ptest_runner::diagnostics::Source {
+                    bytes,
+                    compare: args.compare.as_deref().zip(comparison.as_ref()),
+                }),
+        )
     };
     if let Some(live) = &live {
         live.finish();
@@ -279,6 +289,12 @@ struct JsonlReporter {
 }
 
 impl Reporter for JsonlReporter {
+    fn diagnosed(&mut self, outcome: &TestOutcome, data: serde_json::Value) {
+        write_all(
+            &mut std::io::stdout().lock(),
+            &output::diagnosed_line(outcome, data),
+        );
+    }
     fn total(&mut self, _total: usize) {}
 
     fn test(&mut self, outcome: &TestOutcome) {
