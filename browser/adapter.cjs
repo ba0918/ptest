@@ -85,7 +85,8 @@ async function transport(origin, run) {
     const username = 'ptest';
     const password = randomBytes(32).toString('hex');
     const authorization = 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
-    const challenge = 'Basic realm="ptest"';
+    const realm = randomBytes(16).toString('hex');
+    const challenge = `Basic realm="${realm}"`;
     const allowed = new Set(settings.origins.map(s => new URL(s).origin));
     const pending = new Set(), external = new Set(), tunnels = new Set(), ids = [], network = [];
     let closed = false, error = null;
@@ -152,7 +153,20 @@ async function transport(origin, run) {
     proxy.listen(0, loopback);
     await once(proxy, 'listening');
     return {
-        proxy: {server:`http://${loopback}:${proxy.address().port}`, username, password},
+        proxy: {server:`http://${loopback}:${proxy.address().port}`},
+        async authenticate(page) {
+            // Older Playwright versions reuse proxy credentials for site challenges.
+            const cdp = await page.context().newCDPSession(page);
+            const send = (method, args) => cdp.send(method, args).catch(() => page.close().catch(() => {}));
+            cdp.on('Fetch.requestPaused', ({requestId}) => send('Fetch.continueRequest', {requestId}));
+            cdp.on('Fetch.authRequired', ({requestId, authChallenge}) => {
+                const ours = authChallenge.source === 'Proxy' && authChallenge.realm === realm;
+                return send('Fetch.continueWithAuth', {requestId, authChallengeResponse: ours
+                    ? {response:'ProvideCredentials', username, password}
+                    : {response:'CancelAuth'}});
+            });
+            await cdp.send('Fetch.enable', {handleAuthRequests:true});
+        },
         network, ids,
         abort() {
             for (const req of pending) req.destroy();
@@ -277,6 +291,7 @@ async function open({id, run}) {
             if (row) row[2] = response.status();
         });
         page = await context.newPage();
+        await bridge.authenticate(page);
         page.on('crash', () => { crashed = true; });
         return session;
     } catch (error) {

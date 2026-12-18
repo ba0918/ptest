@@ -3,14 +3,18 @@
 Set PTEST_IDLE=1 to include the five-minute idle shutdown test.
 """
 import concurrent.futures
+import base64
+import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
 import select
+import shlex
 import shutil
 import socket
 import socketserver
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -494,6 +498,58 @@ echo '<div id="orders">'.$db->query('SELECT group_concat(item) FROM orders')->fe
             subprocess.run([BIN,"browser","stop"],cwd=roots[0],check=True)
             for pid in (roots[1]/"pids").read_text().splitlines():
                 self.assertTrue(Path("/proc",pid).exists())
+
+    def test_server_challenge_cannot_use_proxy_credentials(self):
+        self.browser()
+        seen=[]
+        class Challenge(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(("Authorization" in self.headers, "Proxy-Authorization" in self.headers))
+                self.send_response(401)
+                self.send_header("WWW-Authenticate",'Basic realm="site"')
+                self.end_headers()
+                self.wfile.write(b"Login required")
+            def log_message(self,*args):
+                pass
+        self.write("tests/Browser/auth.php",r"""<?php
+#[Ptest\Test] function challenge() {
+    \Ptest\browser()->visit('/login.php');
+    \Ptest\assert_true(false);
+}
+""")
+        key,cert=self.root/"key.pem",self.root/"cert.pem"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
+                        "-subj","/CN=127.0.0.1","-keyout",key,"-out",cert],capture_output=True,check=True)
+        public=subprocess.check_output(["openssl","pkey","-in",key,"-pubout","-outform","DER"])
+        pin=base64.b64encode(hashlib.sha256(public).digest()).decode()
+        old=os.environ.get("CHROME")
+        chrome=old or subprocess.check_output(["node","-p","require('playwright').chromium.executablePath()"],text=True).strip()
+        self.write("chrome",f'#!/bin/sh\nexec {shlex.quote(chrome)} --ignore-certificate-errors-spki-list={pin} "$@"\n')
+        (self.root/"chrome").chmod(0o700)
+        os.environ["CHROME"]=str(self.root/"chrome")
+        try:
+            for scheme in ["http","https"]:
+                with self.subTest(scheme=scheme), http.server.HTTPServer(("127.0.0.1",0),Challenge) as server:
+                    if scheme=="https":
+                        tls=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                        tls.load_cert_chain(cert,key)
+                        server.socket=tls.wrap_socket(server.socket,server_side=True)
+                    origin=f"{scheme}://127.0.0.1:{server.server_port}"
+                    self.write("ptest.toml",self.config+f'[browser]\nallow_origins=["{origin}"]')
+                    self.write("public/login.php",f"<?php header('Location: {origin}/login');")
+                    seen.clear()
+                    threading.Thread(target=server.serve_forever,daemon=True).start()
+                    try:
+                        self.cli("--filter","challenge")
+                    finally:
+                        server.shutdown()
+                    self.assertTrue(seen)
+                    self.assertEqual(set(seen),{(False,False)})
+        finally:
+            if old is None:
+                del os.environ["CHROME"]
+            else:
+                os.environ["CHROME"]=old
 
     def test_private_proxy(self):
         self.browser()
