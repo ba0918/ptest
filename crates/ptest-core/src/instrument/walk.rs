@@ -1,4 +1,5 @@
 //! 計装と mutant の一覧作成に共通の構文木の走査。
+mod control;
 mod evaluation;
 mod names;
 use names::Names;
@@ -193,11 +194,13 @@ impl Walker<'_> {
         if !self.counts_branches() {
             return None;
         }
-        let line_start = self.text[..at as usize].rfind('\n').map_or(0, |n| n + 1);
+        let position = self.lines.offset_to_line_col(at);
+        // SourceMap の列はバイト数。レポートには文字数を使う。
+        let line_start = (at - position.col) as usize;
         let column = self.text[line_start..at as usize].chars().count() as u32 + 1;
         self.plan.branches.push(Branch {
             kind,
-            line: self.line(at),
+            line: position.line + 1,
             column,
             at,
             code,
@@ -555,131 +558,11 @@ impl Walker<'_> {
 
     fn children(&mut self, stmt: &Stmt<'_, '_>) -> ControlFlow<TooDeep> {
         match &stmt.kind {
-            // `yield` を含む条件は、状態を条件の前で始め、真の側は本体の初めで、偽の側は次の `elseif` の条件の前、
-            // `else` の本体の初め、それも無ければ文の後ろで記録する(真の側の記録が状態を消すので、本体から
-            // 続けて文の後ろに来ても、偽の側は記録されない。`elseif` の状態は、前の本体からは消されないので、文の前で
-            // 消す)
-            StmtKind::If(branches) => {
-                let branch = self.branch(
-                    BranchKind::If,
-                    branches.condition.span.start,
-                    range(branches.condition.span),
-                );
-                let mut pending =
-                    self.condition(branch, &branches.condition, Some(stmt.span.start));
-                self.visit_expr(&branches.condition)?;
-                self.body_with_head(branches.then_branch, pending.map(decided(true)))?;
-                for elseif in branches.elseif_branches.iter() {
-                    let branch = self.branch(
-                        BranchKind::ElseIf,
-                        elseif.condition.span.start,
-                        range(elseif.condition.span),
-                    );
-                    if let Some(previous) = pending {
-                        // 前の条件が偽だった記録を、この条件を評価する前に書く
-                        self.wrap_condition(
-                            &elseif.condition,
-                            WrapKind::Arm,
-                            previous + 1,
-                            previous,
-                        );
-                    }
-                    pending = self.condition(branch, &elseif.condition, None);
-                    if let Some(probe) = pending {
-                        // 前の本体から文の後ろに来ても、この条件の前の評価で残った状態で偽の側を記録しない
-                        self.probe_text(stmt.span.start, ProbeText::Forget, probe, probe);
-                    }
-                    self.visit_expr(&elseif.condition)?;
-                    self.body_with_head(&elseif.body, pending.map(decided(true)))?;
-                }
-                match (branches.else_branch, pending) {
-                    (Some(otherwise), _) => {
-                        self.body_with_head(otherwise, pending.map(decided(false)))?
-                    }
-                    (None, Some(probe)) => self.decided_after(stmt, probe),
-                    (None, None) => {}
-                }
-                ControlFlow::Continue(())
-            }
-            StmtKind::While(looped) => {
-                let branch = self.branch(
-                    BranchKind::While,
-                    looped.condition.span.start,
-                    range(looped.condition.span),
-                );
-                let decision = self.condition(branch, &looped.condition, None);
-                self.visit_expr(&looped.condition)?;
-                self.body_with_head(looped.body, decision.map(decided(true)))?;
-                if let Some(probe) = decision {
-                    self.decided_after(stmt, probe);
-                }
-                ControlFlow::Continue(())
-            }
-            StmtKind::For(looped) => {
-                // 条件が複数あれば、php は最後の式でループを続けるか決める
-                let decision = looped.condition.last().and_then(|last| {
-                    let branch = self.branch(BranchKind::For, last.span.start, range(last.span));
-                    self.condition(branch, last, None)
-                });
-                for expr in looped
-                    .init
-                    .iter()
-                    .chain(looped.condition.iter())
-                    .chain(looped.update.iter())
-                {
-                    self.visit_expr(expr)?;
-                }
-                self.body_with_head(looped.body, decision.map(decided(true)))?;
-                if let Some(probe) = decision {
-                    self.decided_after(stmt, probe);
-                }
-                ControlFlow::Continue(())
-            }
-            StmtKind::Foreach(looped) => {
-                let branch = self.branch(
-                    BranchKind::Foreach,
-                    looped.expr.span.start,
-                    range(looped.expr.span),
-                );
-                // 1回以上回ったことは本体の初めで、1回も回らなかったことはループの後で記録する。どちらも、ループの
-                // 始めに拡張に持たせた、その呼び出しの中の状態で決める
-                let head = branch.map(|branch| {
-                    let entered = self.probe_pair(branch, 0);
-                    let state = entered + 1;
-                    self.probe_text(stmt.span.start, ProbeText::Begin, state, state);
-                    (ProbeText::Entered, entered, state)
-                });
-                self.visit_expr(&looped.expr)?;
-                if let Some(key) = &looped.key {
-                    self.visit_expr(key)?;
-                }
-                self.visit_expr(&looped.value)?;
-                self.body_with_head(looped.body, head)?;
-                if let Some((_, _, state)) = head {
-                    let terminate = self.unterminated(stmt);
-                    let end = self.code_end(stmt);
-                    self.probe_text(end, ProbeText::End { terminate }, state, state);
-                }
-                ControlFlow::Continue(())
-            }
-            // 真の側は、次の回の本体の初めで記録する。初めの回の前に、前に条件の途中で例外になって残った状態を消す
-            StmtKind::DoWhile(looped) => {
-                let branch = self.branch(
-                    BranchKind::Do,
-                    looped.condition.span.start,
-                    range(looped.condition.span),
-                );
-                let decision = self.condition(branch, &looped.condition, None);
-                if let Some(probe) = decision {
-                    self.probe_text(stmt.span.start, ProbeText::Forget, probe, probe);
-                }
-                self.body_with_head(looped.body, decision.map(decided(true)))?;
-                self.visit_expr(&looped.condition)?;
-                if let Some(probe) = decision {
-                    self.decided_after(stmt, probe);
-                }
-                ControlFlow::Continue(())
-            }
+            StmtKind::If(branches) => self.if_statement(stmt, branches),
+            StmtKind::While(looped) => self.while_loop(stmt, looped),
+            StmtKind::For(looped) => self.for_loop(stmt, looped),
+            StmtKind::Foreach(looped) => self.foreach_loop(stmt, looped),
+            StmtKind::DoWhile(looped) => self.do_while_loop(stmt, looped),
             StmtKind::Declare(declare) => {
                 for (name, expr) in declare.directives.iter() {
                     self.ticks |= name.eq_ignore_ascii_case("ticks");
@@ -693,13 +576,15 @@ impl Walker<'_> {
             StmtKind::Switch(switch) => {
                 self.visit_expr(&switch.expr)?;
                 let cases = &switch.body.cases;
-                let mut found = Vec::with_capacity(cases.len());
+                let mut found = Vec::new();
                 for case in cases.iter() {
                     let (kind, code) = match &case.value {
                         Some(value) => (BranchKind::Case, range(value.span)),
                         None => (BranchKind::Default, keyword(case.span.start, "default")),
                     };
-                    found.push(self.branch(kind, case.span.start, code));
+                    if let Some(branch) = self.branch(kind, case.span.start, code) {
+                        found.push(branch);
+                    }
                 }
                 self.switch_probes(stmt.span.start, &switch.expr, cases, &found);
                 for case in cases.iter() {
@@ -759,10 +644,10 @@ impl Walker<'_> {
                 })
             }
             StmtKind::TryCatch(attempt) => {
-                let found: Vec<Option<u32>> = attempt
+                let found: Vec<u32> = attempt
                     .catches
                     .iter()
-                    .map(|catch| {
+                    .filter_map(|catch| {
                         let code = match (catch.types.first(), catch.types.last()) {
                             (Some(first), Some(last)) => (first.span().start, last.span().end),
                             _ => (catch.span.start, catch.span.start),
@@ -1017,11 +902,8 @@ impl Walker<'_> {
         at: u32,
         subject: &Expr<'_, '_>,
         cases: &[php_ast::ast::SwitchCase<'_, '_>],
-        found: &[Option<u32>],
+        found: &[u32],
     ) {
-        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
-            return;
-        };
         if found.is_empty() {
             return;
         }
@@ -1109,13 +991,10 @@ impl Walker<'_> {
             self.match_bodies(subject, arms);
             return true;
         }
-        let found: Vec<Option<u32>> = arms
-            .iter()
-            .map(|arm| self.branch(arm_kind(arm), arm.span.start, arm_code(arm)))
-            .collect();
-        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+        let found = self.arm_branches(arms);
+        if found.is_empty() {
             return false;
-        };
+        }
         let compared: Vec<usize> = (0..arms.len())
             .filter(|&index| arms[index].conditions.is_some())
             .collect();
@@ -1199,13 +1078,7 @@ impl Walker<'_> {
         } else {
             arms.len() - 1
         };
-        let found: Vec<Option<u32>> = arms[..counted]
-            .iter()
-            .map(|arm| self.branch(arm_kind(arm), arm.span.start, arm_code(arm)))
-            .collect();
-        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
-            return;
-        };
+        let found = self.arm_branches(&arms[..counted]);
         if found.is_empty() {
             return;
         }
@@ -1242,16 +1115,19 @@ impl Walker<'_> {
         }
     }
 
+    /// 記録を埋め込まない実行でも、集計のために全ての腕を数える。
+    fn arm_branches(&mut self, arms: &[php_ast::ast::MatchArm<'_, '_>]) -> Vec<u32> {
+        arms.iter()
+            .filter_map(|arm| self.branch(arm_kind(arm), arm.span.start, arm_code(arm)))
+            .collect()
+    }
+
     /// `try` の分岐の記録。`found` は `catch` ごとの分岐の番号。`catch` ごとに、`try` の初めに状態を置き、`catch` の
     /// 初めで入ったことを、`finally`(無ければ足す)で入らなかったことを記録する。
-    fn catch_probes(
-        &mut self,
-        attempt: &php_ast::ast::TryCatchStmt<'_, '_>,
-        found: &[Option<u32>],
-    ) {
-        let Some(found) = found.iter().copied().collect::<Option<Vec<u32>>>() else {
+    fn catch_probes(&mut self, attempt: &php_ast::ast::TryCatchStmt<'_, '_>, found: &[u32]) {
+        if found.is_empty() {
             return;
-        };
+        }
         let Some(last) = attempt.catches.last() else {
             return;
         };
@@ -1531,17 +1407,6 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
             }
             _ => walk_property_hook(self, hook),
         }
-    }
-}
-
-/// 状態を始めた条件の記録 `probe` の、側 `truthy` を記録する、本体の初めの文。
-fn decided(truthy: bool) -> impl Fn(u32) -> (ProbeText, u32, u32) {
-    move |probe| {
-        let text = ProbeText::Decided {
-            truthy,
-            terminate: false,
-        };
-        (text, probe, probe)
     }
 }
 
