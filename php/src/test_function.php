@@ -399,7 +399,7 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
-        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions', 'single', 'issued'] as $key) {
+        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions', 'single', 'issued', 'browser'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
@@ -589,6 +589,7 @@ final class TestFunction
             'restart' => $problems !== [] || $handler !== null,
             'handler' => $handler,
         ];
+        \Ptest\BrowserPage::finish($outcome);
         if ($counted) {
             $this->endCounting($outcome);
         } else {

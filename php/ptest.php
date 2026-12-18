@@ -13,5 +13,6 @@ require_once __DIR__ . '/src/draw.php';
 require_once __DIR__ . '/src/choices.php';
 require_once __DIR__ . '/src/shrink.php';
 require_once __DIR__ . '/src/processes.php';
+require_once __DIR__ . '/src/browser.php';
 
 Ptest\Internal\Runtime::$libraryDir = rtrim((string) realpath(__DIR__), '/') . '/';

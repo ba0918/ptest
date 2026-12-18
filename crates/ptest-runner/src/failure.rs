@@ -36,6 +36,7 @@ pub(crate) fn simple_failure(kind: FailureKind, message: String) -> Failure {
 
 pub(crate) fn failed_result(failure: Failure, output: Vec<u8>, duration: Duration) -> CaseResult {
     CaseResult {
+        browser: None,
         case: None,
         failures: vec![failure],
         duration_ns: u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),

@@ -222,6 +222,7 @@ pub enum Reply {
 /// テスト1件の結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaseResult {
+    pub browser: Option<Box<serde_json::Value>>,
     /// 組の位置(`#[Cases]` では本体が渡した全ての組の中での位置、`#[CasesFrom]` では `Cases` の中での
     /// 位置)。組の無いテストと、組が分かる前に失敗した `#[CasesFrom]` のテストでは `None`。
     pub case: Option<usize>,
@@ -236,7 +237,7 @@ pub struct CaseResult {
     pub restart: bool,
     /// エラーハンドラを元どおりにできなかった理由。テストの失敗にはしないが、作り直したことと一緒に
     /// 標準エラー出力に出す。
-    pub handler: Option<Vec<u8>>,
+    pub handler: Option<Box<[u8]>>,
     /// この結果の後も、ワーカーが、テストの後の循環参照の回収を省いたまま、まだ回収していないか。
     pub deferred: bool,
     /// `--coverage` の実行で、テスト1件の間に通った行の、通過記録のキー。

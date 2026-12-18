@@ -2,6 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod atomic_file;
+pub mod browser;
 pub mod coverage;
 pub mod diagnostics;
 pub mod failed;

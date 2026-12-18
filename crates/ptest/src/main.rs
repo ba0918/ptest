@@ -40,6 +40,13 @@ fn main() -> ExitCode {
     match args::parse(&raw) {
         Ok(Command::List(list)) => finish(run_list(&list), list.format),
         Ok(Command::Run(run)) => finish(run_tests(&run), run.format),
+        Ok(Command::BrowserStop) => finish(
+            project_root()
+                .and_then(|root| ptest_runner::browser::stop(&root))
+                .map(|()| ExitCode::SUCCESS)
+                .map_err(|p| vec![p]),
+            Format::Text,
+        ),
         Ok(Command::Fuzz(args)) => finish(fuzz::run(&args, started), args.format),
         Ok(Command::Mutate(mutate)) => {
             let (result, threads) = mutation::mutate(&mutate);
@@ -148,6 +155,11 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);
     }
+    let mut session = if args.resident && plan.config.browser.is_some() {
+        ptest_runner::browser::Session::resident(&root).map_err(|e| vec![e])?
+    } else {
+        ptest_runner::browser::Session::default()
+    };
     let share = plan
         .coverage
         .is_some()
@@ -231,10 +243,11 @@ fn run_tests(args: &RunArgs) -> CommandResult {
             coverage: None,
         })
     } else {
-        run::run_with_source(
+        run::run_with_session(
             &options,
             &files,
             reporter,
+            &mut session,
             args.source_bytes
                 .map(|bytes| ptest_runner::diagnostics::Source {
                     bytes,

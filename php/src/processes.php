@@ -135,6 +135,19 @@ namespace Ptest\Internal {
             return [self::HEADER => self::tag('')];
         }
 
+        public static function browserRun(): ?string
+        {
+            return self::$settings['run'] ?? null;
+        }
+
+        /** @param list<string> $ids */
+        public static function browserRequests(array $ids): void
+        {
+            foreach ($ids as $id) {
+                self::$testIds[$id] = '_local';
+            }
+        }
+
         /** 新しい ID を発行し、別のプロセスに渡す値(ID と、子の中なら有効な mutant と上限時間)にする。 */
         private static function tag(string $target): string
         {

@@ -1017,6 +1017,7 @@ impl Driver<'_> {
                     file,
                     test,
                     CaseResult {
+                        browser: None,
                         case,
                         failures: vec![failure],
                         duration_ns: 0,

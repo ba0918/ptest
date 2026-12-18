@@ -223,6 +223,14 @@ impl Worker {
             .and_then(|c| c.hits_dir.as_deref())
             .map(|dir| format!("{dir}/{}", new_token()));
         let mut command = Process::command(config, hits_file.as_deref());
+        command
+            .env_remove("PTEST_BROWSER_ID")
+            .env_remove("PTEST_BROWSER_SOCKET");
+        if let Some(endpoint) = &config.processes.browser {
+            command
+                .env("PTEST_BROWSER_ID", endpoint.id(number))
+                .env("PTEST_BROWSER_SOCKET", endpoint.socket());
+        }
         let mut child = command
             .env("PTEST_WORKER", number.to_string())
             .env("PTEST_CONNECT", listener.address().to_string())

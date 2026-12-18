@@ -8,7 +8,8 @@ use ptest_core::problem::bytes_text;
 use ptest_runner::property::parse_seed;
 
 pub const USAGE: &str = "Usage:
-  ptest run [path...] [--filter <string>] [--workers <count>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose] [--diagnostics source [--compare <ID>] [--source-bytes <count>]]
+  ptest run [path...] [--filter <string>] [--workers <count>] [--fail-fast] [--coverage | --affected] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose] [--browser-resident] [--diagnostics source [--compare <ID>] [--source-bytes <count>]]
+  ptest browser stop
   ptest list [path...] [--filter <string>] [--format <text|jsonl>]
   ptest fuzz [path...] [--filter <string>] [--duration <duration>] [--workers <count>] [--format <text|jsonl>]
   ptest mutate [path...] [--id <mutant-id>]... [--since <commit>] [--workers <count>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
@@ -74,6 +75,7 @@ pub struct ListArgs {
 /// `ptest run` の引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunArgs {
+    pub resident: bool,
     pub source_bytes: Option<usize>,
     pub compare: Option<String>,
     pub paths: Vec<PathBuf>,
@@ -117,6 +119,7 @@ pub struct MutateArgs {
 /// 読み取ったサブコマンド。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    BrowserStop,
     Fuzz(FuzzArgs),
     List(ListArgs),
     Run(RunArgs),
@@ -197,6 +200,9 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
     if subcommand == "help" || subcommand == "--help" || subcommand == "-h" {
         return Ok(Command::Help);
     }
+    if subcommand == "browser" && rest.len() == 1 && rest[0] == "stop" {
+        return Ok(Command::BrowserStop);
+    }
     if subcommand == "list" {
         let options = parse_options(rest, Subcommand::List)?;
         if options.help {
@@ -241,6 +247,7 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             return Err("--compare and --source-bytes require --diagnostics source.".into());
         }
         Ok(Command::Run(RunArgs {
+            resident: options.resident,
             source_bytes: options
                 .diagnostics
                 .then_some(options.source_bytes.unwrap_or(3200)),
@@ -341,6 +348,7 @@ enum Subcommand {
 
 #[derive(Default)]
 struct Options {
+    resident: bool,
     diagnostics: bool,
     compare: Option<String>,
     source_bytes: Option<usize>,
@@ -394,6 +402,7 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
                 .ok_or_else(|| format!("Missing value for {option}."))
         };
         match option.as_str() {
+            "--browser-resident" if run => options.resident = true,
             "--diagnostics" if run => {
                 if value()? != "source" {
                     return Err("Expected --diagnostics source.".into());
@@ -636,6 +645,7 @@ mod tests {
         assert_eq!(
             parsed,
             Ok(Command::Run(RunArgs {
+                resident: false,
                 source_bytes: None,
                 compare: None,
                 paths: vec![PathBuf::from("tests/a")],
@@ -658,6 +668,7 @@ mod tests {
         assert_eq!(
             parsed,
             Ok(Command::Run(RunArgs {
+                resident: false,
                 source_bytes: None,
                 compare: None,
                 paths: Vec::new(),

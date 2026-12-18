@@ -51,6 +51,8 @@ const FILES: &[(&str, &str)] = php_files![
     "src/choices.php",
     "src/shrink.php",
     "src/processes.php",
+    "src/browser.php",
+    "src/passthrough.php",
     "src/channel.php",
     "src/errors.php",
     "src/cycles.php",

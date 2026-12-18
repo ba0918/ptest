@@ -194,7 +194,14 @@ pub fn run(
         untried: 0,
         error: None,
     };
-    let mut summary = run::execute(options, files, &mut results, Some(&campaign), None)?;
+    let mut summary = run::execute(
+        options,
+        files,
+        &mut results,
+        Some(&campaign),
+        None,
+        &mut crate::browser::Session::default(),
+    )?;
     for file in files {
         for test in &file.tests {
             if !results.reported.contains(&test.id) {

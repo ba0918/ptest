@@ -205,6 +205,9 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
     let duration_ns = counter(value, "duration_ns")?;
     // 出力は、ワーカーの標準出力から読んで、受け取った側が添える
     Ok(CaseResult {
+        browser: optional_bytes(value, "browser")?
+            .map(|b| serde_json::from_slice(&b).map_err(|_| invalid("browser")))
+            .transpose()?,
         case,
         failures,
         duration_ns,
@@ -213,7 +216,7 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
             .get("restart")
             .and_then(Value::as_bool)
             .ok_or_else(|| invalid("restart"))?,
-        handler: optional_bytes(value, "handler")?,
+        handler: optional_bytes(value, "handler")?.map(Vec::into_boxed_slice),
         deferred: match value.get("deferred") {
             None => false,
             Some(deferred) => deferred.as_bool().ok_or_else(|| invalid("deferred"))?,

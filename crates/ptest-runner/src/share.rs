@@ -59,6 +59,7 @@ pub struct Share {
 /// php ワーカーに渡す、別のプロセスのための設定(`\Ptest\php_args()` と `\Ptest\process_headers()` の値の元)。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProcessSettings {
+    pub(crate) browser: Option<crate::browser::Endpoint>,
     /// `[[containers]]` の名前(計装しない実行でも、知らない名前を誤りにするために渡す)。
     pub names: Vec<String>,
     /// 計装する実行の設定。計装しない実行では `None`(2つの関数は空の配列を返す)。
@@ -100,6 +101,7 @@ impl ProcessSettings {
     /// 計装しない実行の設定。
     pub fn plain(containers: &[Container]) -> ProcessSettings {
         ProcessSettings {
+            browser: None,
             names: containers.iter().map(|c| c.name.clone()).collect(),
             instrumented: None,
         }
@@ -230,6 +232,7 @@ impl Share {
         extension: Option<&std::ffi::OsStr>,
     ) -> ProcessSettings {
         ProcessSettings {
+            browser: None,
             names: self
                 .names
                 .iter()

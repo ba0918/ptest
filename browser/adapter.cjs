@@ -1,0 +1,302 @@
+// JSON lines over a private socket. The runner owns the lease; each PHP
+// connection owns one page. Playwright objects never cross this boundary.
+const net = require('node:net');
+const http = require('node:http');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { createInterface } = require('node:readline');
+const { randomBytes } = require('node:crypto');
+const { resolve } = require('node:path');
+
+const loopback = '127.0.0.1';
+const timeout = 5000;
+const workers = new Map();
+const sessions = new Set();
+let settings, browser, lease, idle, resident;
+
+async function serve(number, config) {
+    const args = ['-d', 'opcache.enable_cli=0', '-d', 'opcache.enable=0'];
+    if (config.coverage) {
+        if (config.extension) args.push('-d', `extension=${config.extension}`);
+        args.push('-d', `ptest.share=${resolve('.ptest/share/_local')}`);
+    }
+    // The passthrough router makes even a static response a real PHP request.
+    args.push('-S', `${loopback}:0`, '-t', config.public, config.router || config.passthrough);
+    const id = `${config.prefix}_${number}`;
+    const env = {...process.env, PTEST_BROWSER_ID: id, PTEST_WORKER: String(number)};
+    delete env.PHP_CLI_SERVER_WORKERS;
+    const php = spawn(config.php, args, {env, stdio: ['ignore','ignore','pipe']});
+    const origin = await new Promise((ok, fail) => {
+        const timer = setTimeout(() => php.kill(), timeout);
+        php.once('error', fail);
+        php.once('exit', () => {
+            clearTimeout(timer);
+            if (workers.get(id)?.php === php) workers.delete(id);
+            fail(Error('cannot launch php -S'));
+        });
+        php.stderr.on('data', chunk => {
+            const url = chunk.toString().match(/http:\/\/127\.0\.0\.1:\d+/);
+            if (url) { clearTimeout(timer); ok(url[0]); }
+        });
+    });
+    workers.set(id, {origin, php});
+}
+
+async function reset() {
+    await Promise.all([...sessions].map(s => s.close()));
+    await Promise.all([...workers.values()].map(async ({php}) => {
+        const exited = once(php, 'exit');
+        php.kill('SIGKILL');
+        await exited;
+    }));
+    if (browser) await browser.close().catch(() => {});
+    browser = null;
+}
+
+async function configure(config, count) {
+    if (JSON.stringify(config) !== JSON.stringify(settings) || !browser?.isConnected()) {
+        await reset();
+        settings = config;
+        for (const origin of config.origins) {
+            const u = new URL(origin);
+            if (!['http:', 'https:'].includes(u.protocol) || u.pathname !== '/' || u.search || u.hash)
+                throw Error('invalid browser.allow_origins');
+        }
+        const { chromium } = require(process.env.CHROME ? 'playwright-core' : 'playwright');
+        browser = await chromium.launch({executablePath: process.env.CHROME, timeout: 15000});
+    }
+    for (let n = 1; n <= count; n++) {
+        if (!workers.has(`${config.prefix}_${n}`)) await serve(n, config);
+    }
+}
+
+// A separate forward proxy per context sees each redirect hop, preflight
+// and subframe. Inject only on the upstream leg, never in Chromium's headers.
+async function transport(origin, run) {
+    const allowed = new Set(settings.origins.map(s => new URL(s).origin));
+    const pending = new Set(), external = new Set(), tunnels = new Set(), ids = [], network = [];
+    let closed = false, error = null;
+    const proxy = http.createServer((req, res) => {
+        let url;
+        try { url = new URL(req.url); } catch { return res.destroy(); }
+        const managed = url.origin === origin;
+        if (closed || url.protocol !== 'http:' || (!managed && !allowed.has(url.origin))) {
+            return res.destroy();
+        }
+        const headers = {...req.headers, host: url.host, connection: 'close'};
+        delete headers['proxy-connection'];
+        delete headers['proxy-authorization'];
+        delete headers['x-ptest'];
+        const row = [req.method, url.pathname, null];
+        network.push(row);
+        const body = [];
+        req.on('data', chunk => body.push(chunk));
+        req.on('error', () => { if (managed) error = 'interrupted request'; });
+        req.on('end', () => {
+            if (closed) return res.destroy();
+            if (managed && run) {
+                const id = `${run}-${randomBytes(12).toString('hex')}`;
+                headers['x-ptest'] = id;
+                ids.push(id);
+            }
+            // Continue reading PHP's reply even if a navigation cancels the client.
+            const upstream = http.request(url, {method: req.method, headers, agent: false}, reply => {
+                row[2] = reply.statusCode;
+                if (!res.destroyed) res.writeHead(reply.statusCode, reply.headers);
+                reply.on('data', chunk => { if (!res.destroyed) res.write(chunk); });
+                reply.on('end', () => res.end());
+                reply.on('error', () => { if (managed) error = 'interrupted response'; res.destroy(); });
+            });
+            const active = managed ? pending : external;
+            active.add(upstream);
+            upstream.on('error', () => { if (managed) error = 'PHP server disconnected'; res.destroy(); });
+            upstream.once('close', () => active.delete(upstream));
+            upstream.end(Buffer.concat(body));
+        });
+    });
+    proxy.on('connect', (req, socket, head) => {
+        let url;
+        try { url = new URL(`https://${req.url}`); } catch { return socket.destroy(); }
+        if (closed || !allowed.has(url.origin)) return socket.destroy();
+        const upstream = net.connect(Number(url.port || 443), url.hostname, () => {
+            socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            upstream.write(head);
+            upstream.pipe(socket).pipe(upstream);
+        });
+        tunnels.add(socket);
+        socket.on('close', () => { upstream.destroy(); tunnels.delete(socket); });
+        socket.on('error', () => socket.destroy());
+        upstream.on('error', () => socket.destroy());
+    });
+    proxy.listen(0, loopback);
+    await once(proxy, 'listening');
+    return {
+        server: `http://${loopback}:${proxy.address().port}`,
+        network, ids,
+        abort() {
+            for (const req of pending) req.destroy();
+            return pending.size !== 0;
+        },
+        async close() {
+            closed = true;
+            proxy.close();
+            proxy.closeAllConnections();
+            for (const req of external) req.destroy();
+            for (const socket of tunnels) socket.destroy();
+            await Promise.all([...pending].map(req => new Promise(ok => req.once('close', ok))));
+            return error;
+        }
+    };
+}
+
+async function open({id, run}) {
+    if (!workers.has(id)) {
+        const number = Number(id.slice(settings.prefix.length + 1));
+        if (!Number.isSafeInteger(number) || number < 1 || id !== `${settings.prefix}_${number}`)
+            throw Error('invalid browser worker');
+        await serve(number,settings);
+    }
+    const {origin,php} = workers.get(id);
+    const bridge = await transport(origin, run);
+    let context, page, step = null, closing;
+    const session = {
+        abort() {
+            if (bridge.abort() && workers.get(id)?.php === php) {
+                workers.delete(id);
+                php.kill('SIGKILL');
+            }
+            return session.close();
+        },
+        close() {
+            if (!closing) closing = (async () => {
+                const drain = bridge.close();
+                await context?.close().catch(() => {});
+                sessions.delete(session);
+                return drain;
+            })();
+            return closing;
+        },
+        async action({op, target, value, failed}) {
+            if (op === 'end') {
+                let diagnostics;
+                if (failed) {
+                    const snapshot = await page.locator('body').ariaSnapshot({timeout: 500}).catch(() => null);
+                    diagnostics = {step, path: path(), network: bridge.network,
+                        snapshot: snapshot == null ? null : [...snapshot].slice(0, 1200).join('')};
+                }
+                const error = await session.close();
+                return {ids: bridge.ids, diagnostics, error};
+            }
+            step = op;
+            let actual = null;
+            try {
+                switch (op) {
+                    case 'visit': {
+                        const url = new URL(target, origin);
+                        if (!target.startsWith('/') || url.origin !== origin) throw Error('not a site path');
+                        await page.goto(url.href);
+                        break;
+                    }
+                    case 'fill': await page.getByLabel(target,{exact:true}).fill(value); break;
+                    case 'select': await page.getByLabel(target,{exact:true})
+                        .or(page.getByRole('combobox',{name:target,exact:true}))
+                        .or(page.getByRole('listbox',{name:target,exact:true})).selectOption({value}); break;
+                    case 'click': await page.getByRole('button',{name:target,exact:true}).click(); break;
+                    case 'expectPath':
+                        await page.waitForURL(url => url.pathname === value, {waitUntil:'commit'});
+                        break;
+                    case 'expectText':
+                        await page.waitForFunction(([css, text]) => {
+                            const elements = document.querySelectorAll(css);
+                            return elements.length === 1 && elements[0].getClientRects().length &&
+                                elements[0].innerText === text;
+                        }, [target,value]);
+                        break;
+                    default: throw Error('unknown browser operation');
+                }
+                return {};
+            } catch {
+                if (op === 'expectPath') actual = path();
+                if (op === 'expectText') actual = await page.locator(`css=${target}`).innerText({timeout:100}).catch(()=>null);
+                return {failed:true, actual};
+            }
+        }
+    };
+    function path() {
+        try { return new URL(page.url()).pathname; } catch { return null; }
+    }
+    sessions.add(session);
+    try {
+        context = await browser.newContext({serviceWorkers:'block', proxy:{server:bridge.server}});
+        context.setDefaultTimeout(timeout);
+        const secure = new WeakMap();
+        context.on('request', request => {
+            if (!request.url().startsWith('https:')) return;
+            const row = [request.method(),new URL(request.url()).pathname,null];
+            secure.set(request,row);
+            bridge.network.push(row);
+        });
+        context.on('response', response => {
+            const row = secure.get(response.request());
+            if (row) row[2] = response.status();
+        });
+        page = await context.newPage();
+        return session;
+    } catch (error) {
+        await session.close();
+        throw error;
+    }
+}
+
+function schedule() {
+    clearTimeout(idle);
+    idle = setTimeout(shutdown, 300000);
+}
+async function shutdown(socket) {
+    clearTimeout(idle);
+    server.close();
+    await reset();
+    if (socket) socket.end('ok\n');
+}
+async function release(socket) {
+    lease = null;
+    await Promise.all([...sessions].map(s => s.abort()));
+    if (!resident) return shutdown(socket);
+    schedule();
+    socket?.end('ok\n');
+}
+
+const server = net.createServer(async socket => {
+    let session;
+    socket.once('close', () => session?.abort());
+    socket.on('error', () => socket.destroy());
+    try {
+        for await (const line of createInterface({input: socket})) {
+            const msg = JSON.parse(line);
+            if (msg.command === 'lease' && !lease) {
+                lease = socket;
+                resident = msg.resident;
+                clearTimeout(idle);
+            } else if (msg.command === 'configure' && lease === socket) {
+                await configure(msg.settings, msg.count);
+            } else if (msg.command === 'release' && lease === socket) {
+                return await release(socket);
+            } else if (msg.command === 'stop' && !lease) {
+                return await shutdown(socket);
+            } else if (msg.op && lease && socket !== lease) {
+                if (!session) session = await open(msg);
+                socket.write(JSON.stringify(await session.action(msg)) + '\n');
+                if (msg.op === 'end') return socket.end();
+                continue;
+            } else throw Error('resident browser is busy');
+            socket.write('ok\n');
+        }
+    } catch (error) {
+        socket.end(JSON.stringify({error:error.message}) + '\n');
+    } finally {
+        if (session) await session.close();
+        if (lease === socket) await release();
+    }
+});
+process.umask(0o077);
+server.listen(process.argv[1], () => { schedule(); process.stdout.write('ready\n'); });

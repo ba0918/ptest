@@ -1,9 +1,18 @@
-"""Local integration tests. Set PTEST_SO, NODE_PATH and (for playwright-core) CHROME."""
+"""After cargo build: set PTEST_SO, NODE_PATH and (for playwright-core) CHROME.
+
+Set PTEST_IDLE=1 to include the five-minute idle shutdown test.
+"""
+import concurrent.futures
+import http.server
 import json
 import os
 from pathlib import Path
+import select
+import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,7 +85,482 @@ require_once 'src/lib.php';
             rows = self.cli(*args, target, *flags)
             self.assertEqual(rows[0]["diagnostics"]["compare"]["reason"], reason)
         self.cli(*args, "missing", code=2)
+        rows = self.cli("--coverage", "--diagnostics", "source", "--compare", "good",
+                        "--fail-fast", "--workers", "1")
+        self.assertEqual(rows[0]["diagnostics"]["compare"]["reason"], "fail_fast")
+        self.assertEqual(rows[-1]["not_run"], 3)
         self.assertFalse((self.root / "count").exists())
+
+    def test_no_comparison_after_success(self):
+        self.write("tests/ok.php", r"""<?php
+#[Ptest\Test] function ok() { \Ptest\assert_true(true); }
+""")
+        rows = self.cli("--coverage", "--diagnostics", "source", "--compare", "good",
+                        "--filter", "ok", code=0)
+        self.assertEqual(rows[-1]["passed"], 1)
+        self.assertFalse((self.root / "count").exists())
+
+    def test_comparison_does_not_update_affected(self):
+        args = ["--coverage", "--diagnostics", "source"]
+        self.cli(*args, "--filter", "bad", "--compare", "good")
+        rows = self.cli("--affected", "--filter", "good", code=0)
+        self.assertEqual(rows[-1]["passed"], 1)
+        self.assertEqual((self.root / "count").read_text(), "++")
+        self.cli(*args, "--filter", "good", "--compare", "worse", code=0)
+        self.assertEqual(self.cli("--affected", "--filter", "worse")[-1]["failed"], 1)
+        lib = self.root / "src/lib.php"
+        lib.write_text(lib.read_text().replace("return middle", "return 1+middle"))
+        rows = self.cli(*args, "--filter", "bad")
+        self.assertEqual(rows[0]["diagnostics"]["functions"][0]["name"], "top")
+
+    def test_abort_preserves_pending_failure(self):
+        self.write("tests/lost.php", r"""<?php
+#[Ptest\Test] function lost() { \Ptest\process_headers(); \Ptest\assert_true(true); }
+""")
+        rows = self.cli("--coverage", "--diagnostics", "source", "--filter", "bad",
+                        "--compare", "lost", code=2)
+        self.assertEqual(rows[0]["id"], "bad")
+        self.assertNotIn("compare", rows[0]["diagnostics"])
+        self.assertEqual(rows[-1]["type"], "error")
+
+    def test_long_source(self):
+        lib = self.root / "src/lib.php"
+        lib.write_text(lib.read_text().replace("日本語","日本語"*1000))
+        rows = self.cli("--coverage","--diagnostics","source","--filter","bad")
+        d = rows[0]["diagnostics"]
+        self.assertEqual(d["omitted"],1)
+        self.assertEqual([f["name"] for f in d["functions"]],["Price::calc","middle","top"])
+
+    def test_no_node(self):
+        self.browser()
+        (self.root/"bin").mkdir()
+        (self.root/"bin/php").symlink_to(shutil.which("php"))
+        old = os.environ["PATH"]
+        os.environ["PATH"]=str(self.root/"bin")
+        try:
+            self.cli("--filter","good",code=0)
+            self.cli("--filter","fresh",code=2)
+            subprocess.run([BIN,"list"],cwd=self.root,capture_output=True,check=True)
+        finally:
+            os.environ["PATH"]=old
+
+    def test_invalid_diagnostics(self):
+        for args in [["--source-bytes","20"],["--compare","good"],["--diagnostics","source"],
+                     ["--diagnostics","source","--coverage","--source-bytes","1"]]:
+            self.cli(*args,code=2)
+        self.assertFalse((self.root/"count").exists())
+
+    def test_static_case_only(self):
+        self.write("tests/cases.php",r"""<?php
+function rows(): array { return [[1]]; }
+#[Ptest\Test, Ptest\CasesFrom('rows')] function dynamic_case(int $v) { \Ptest\assert_eq(1,$v); }
+#[Ptest\Test, Ptest\Cases([[1],[2]])] function fixed_case(int $v) { \Ptest\assert_eq(2,$v); }
+""")
+        args=["--coverage","--diagnostics","source","--filter","bad","--compare"]
+        for invalid in ["fixed_case", "dynamic_case", "dynamic_case[0]"]:
+            self.cli(*args,invalid,code=2)
+        rows=self.cli(*args,"fixed_case[1]")
+        self.assertEqual(rows[0]["diagnostics"]["compare"]["status"],"passed")
+
+    def test_comparison_while_running(self):
+        self.write("tests/slow.php",r"""<?php
+#[Ptest\Test] function slow() {
+    file_put_contents("count","+",FILE_APPEND);
+    $pipe=fopen("gate","r");fgets($pipe);
+    \Ptest\assert_true(true);
+}
+""")
+        self.write("tests/trigger.php",r"""<?php
+#[Ptest\Test] function trigger() {
+    \Ptest\cleanup(function(){file_put_contents("gate","go\n");});
+    \Ptest\assert_true(false);
+}
+""")
+        os.mkfifo(self.root/"gate")
+        rows=self.cli("tests/slow.php","tests/trigger.php","--workers","2","--coverage",
+                      "--diagnostics","source","--compare","slow")
+        self.assertEqual((self.root/"count").read_text(),"+")
+        self.assertEqual(rows[0]["id"],"slow")
+        self.assertEqual(rows[1]["diagnostics"]["compare"]["status"],"passed")
+
+    def test_unselected_browser_comparison(self):
+        self.browser()
+        args = ["--coverage", "--diagnostics", "source", "--compare", "fresh"]
+        rows = self.cli("tests/main.php", *args)
+        self.assertEqual(rows[-1]["total"], 4)
+        failures = [row for row in rows if row.get("status") == "failed"]
+        self.assertEqual(len(failures), 2)
+        for row in failures:
+            self.assertEqual(row["diagnostics"]["compare"], {"id":"fresh","status":"passed"})
+        self.assertEqual(len((self.root / "pids").read_text().splitlines()), 1)
+        self.assertEqual(self.cli("--affected", "--filter", "fresh", code=0)[-1]["passed"], 1)
+
+    def test_namespaced_constants(self):
+        self.write("src/price.php", r"""<?php
+namespace Shop;
+class Price {
+    private const TAX = 5;
+    private const FLOAT_VALUE = 1e3;
+    public static function cost() {return self::TAX + self::FLOAT_VALUE;}
+}
+""")
+        self.write("tests/cost.php", r"""<?php
+#[Ptest\Test] function cost() {
+    require_once 'src/price.php';
+    \Ptest\assert_eq(0,Shop\Price::cost());
+}
+""")
+        d=self.cli("--coverage","--diagnostics","source","--filter","cost")[0]["diagnostics"]
+        self.assertEqual(d["functions"][0]["constants"],["private const TAX = 5;"])
+
+    def browser(self):
+        self.write("ptest.toml", self.config + "[browser]\n")
+        self.write("public/index.php", """<?php
+require_once dirname(__DIR__).'/src/lib.php';
+file_put_contents(dirname(__DIR__).'/pids',getmypid()."\\n",FILE_APPEND);
+echo '<b id="id">'.getenv("PTEST_BROWSER_ID").'</b>';
+echo '<i id="pid">'.getmypid().'</i>';
+echo '<div id="price">'.top(false).'</div>';
+?>
+<label>Product<select><option value="bag">Bag</option></select></label>
+<label>Quantity<input></label>
+<button onclick="fetch('/total.php?q=hidden').then(r=>r.text()).then(s=>price.innerText=s)">Estimate</button>
+<span id="old"></span><script>
+old.innerText = document.cookie || localStorage.old || 'empty';
+document.cookie='old=1'; localStorage.old='yes';
+</script>
+<iframe src="/frame.php"></iframe><img src="/a.svg">
+""")
+        self.write("public/a.svg", "<svg/>")
+        self.write("public/frame.php", "<?php require_once dirname(__DIR__).'/src/lib.php'; echo extra();")
+        self.write("public/total.php", "<?php require_once dirname(__DIR__).'/src/lib.php'; echo top(true);")
+        self.write("tests/Browser/page.php", r"""<?php
+use Ptest\Test;
+#[Test] function checkout() {
+    $p=\Ptest\browser();
+    \Ptest\assert_same($p,\Ptest\browser());
+    $p->visit('/');
+    $p->expectText('#id',getenv('PTEST_BROWSER_ID'));
+    $p->select('Product','bag');
+    $p->fill('Quantity','2');
+    $p->click('Estimate');
+    $p->expectPath('/');
+    $p->expectText('#price',getenv('PRICE') ?: '25');
+}
+#[Test] function fresh() {
+    $p=\Ptest\browser();
+    $p->visit('/');
+    $p->expectText('#old','empty');
+}
+""")
+
+    def test_page(self):
+        self.browser()
+        args = ["tests/Browser", "--coverage", "--diagnostics", "source","--compare","fresh"]
+        self.cli(*args, code=0)
+        os.environ["PRICE"] = "26"
+        try:
+            rows = self.cli(*args)
+        finally:
+            del os.environ["PRICE"]
+        self.assertEqual(rows[-1]["passed"], 1)
+        self.assertEqual(rows[0]["id"], "fresh")
+        self.assertEqual(rows[1]["failures"][0]["actual"], "25")
+        self.assertEqual(rows[1]["failures"][0]["expected"], "26")
+        self.assertIn("expectText", rows[1]["failures"][0]["message"])
+        data = rows[1]["diagnostics"]
+        self.assertEqual(data["compare"]["status"],"passed")
+        self.assertEqual(data["browser"]["step"], "expectText")
+        self.assertEqual(data["browser"]["path"], "/")
+        self.assertLessEqual(len(data["browser"]["snapshot"]), 1200)
+        self.assertEqual(data["functions"][0]["name"],"Price::calc")
+        self.assertIn(["GET", "/total.php", 200], data["browser"]["network"])
+        self.assertNotIn("hidden", str(data["browser"]))
+        self.assertEqual(len(data["functions"]), 4)
+        self.assertEqual(rows[1]["failures"][0]["kind"], "assertion")
+        for pid in (self.root / "pids").read_text().splitlines():
+            self.assertFalse(Path("/proc", pid).exists())
+
+    def test_phases(self):
+        self.browser()
+        self.write("tests/plain.php", r"""<?php
+#[Ptest\Test] function plain() {
+    \Ptest\assert_same(false,getenv('PTEST_BROWSER_ID'));
+    \Ptest\cleanup(fn()=>file_put_contents("order","plain end\n",FILE_APPEND));
+}
+""")
+        for name in ["one","two"]:
+            self.write(f"tests/Browser/{name}.php", r"""<?php
+#[Ptest\BeforeEach] function setup_NAME() {file_put_contents("order","NAME start\n",FILE_APPEND);}
+#[Ptest\Test] function NAME() {
+    \Ptest\cleanup(fn()=>file_put_contents("order","NAME end\n",FILE_APPEND));
+    \Ptest\assert_true((bool)getenv('PTEST_BROWSER_ID'));
+}
+""".replace("NAME", name))
+        self.cli("tests/plain.php","tests/Browser/one.php","tests/Browser/two.php","--workers","4",code=0)
+        order = (self.root / "order").read_text().splitlines()
+        self.assertEqual(order[0], "plain end")
+        self.assertEqual(order[1].split()[0], order[2].split()[0])
+        self.assertEqual(order[3].split()[0], order[4].split()[0])
+        self.assertEqual(len(order),5)
+        self.cli("tests/main.php","tests/Browser","--fail-fast")
+        self.assertFalse((self.root/"pids").exists())
+        self.assertEqual(order,(self.root/"order").read_text().splitlines())
+
+    def test_parallel_projects_and_busy(self):
+        with socket.create_server(("127.0.0.1",0)) as barrier:
+            barrier.settimeout(15)
+            port = barrier.getsockname()[1]
+            roots = [self.root/"first", self.root/"second"]
+            for root in roots:
+                root.mkdir()
+                (root/"tests/Browser").mkdir(parents=True)
+                (root/"public").mkdir()
+                (root/"ptest.toml").write_text('bootstrap = "init.php"\n[browser]\nworkers=2\n')
+                (root/"init.php").write_text("<?php define('ID',getenv('PTEST_BROWSER_ID'));")
+                for name in ["a","b"]:
+                    (root/f"tests/Browser/{name}.php").write_text(r"""<?php
+#[Ptest\Test,Ptest\Isolated] function NAME() {
+    \Ptest\assert_same(1,preg_match('/^[0-9a-f]{16}_[12]$/',ID));
+    $db=new PDO('sqlite:'.dirname(getcwd()).'/'.ID.'.db');
+    $db->exec("CREATE TABLE orders (item TEXT); INSERT INTO orders VALUES ('NAME')");
+    $s=stream_socket_client('tcp://127.0.0.1:PORT');
+    fwrite($s,ID."\n"); fgets($s);
+    $p=\Ptest\browser();
+    $p->visit('/');
+    $p->expectText('#orders','NAME');
+}
+""".replace("NAME",name).replace("PORT",str(port)))
+                (root/"public/index.php").write_text("""<?php
+$db=new PDO('sqlite:'.dirname(__DIR__,2).'/'.getenv('PTEST_BROWSER_ID').'.db');
+echo '<div id="orders">'.$db->query('SELECT group_concat(item) FROM orders')->fetchColumn().'</div>';
+""")
+                self.addCleanup(subprocess.run,[BIN,"browser","stop"],cwd=root,check=True)
+            command = [BIN,"run","--browser-resident","--workers","2"]
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                runs=[pool.submit(subprocess.run,command,cwd=root,capture_output=True,timeout=35) for root in roots]
+                clients=[]
+                try:
+                    for _ in range(4):
+                        clients.append(barrier.accept()[0])
+                    ids = [s.recv(80).strip() for s in clients]
+                    self.assertEqual(len(set(ids)),4)
+                    for cmd in [command,[BIN,"browser","stop"]]:
+                        p=subprocess.run(cmd,cwd=roots[0],capture_output=True,timeout=5)
+                        self.assertEqual(p.returncode,2,p)
+                        self.assertIn(b"busy",p.stderr)
+                finally:
+                    for s in clients:
+                        s.close()
+                for run in runs:
+                    p=run.result()
+                    self.assertEqual(p.returncode,0,p)
+            subprocess.run([BIN,"browser","stop"],cwd=roots[0],check=True)
+            self.assertTrue((roots[1]/".ptest/browser/resident.sock").exists())
+
+    def test_redirect_and_preflight(self):
+        received=[]
+        class Receiver(http.server.BaseHTTPRequestHandler):
+            def respond(self):
+                received.append((self.command,self.headers.get("X-Ptest")))
+                self.send_response(200)
+                self.send_header("Access-Control-Allow-Origin","*")
+                self.send_header("Access-Control-Allow-Headers","X-Check")
+                self.end_headers()
+                self.wfile.write(b"ok")
+            do_OPTIONS=do_GET=respond
+            def log_message(self,*args):
+                pass
+        receiver=http.server.HTTPServer(("127.0.0.1",0),Receiver)
+        self.addCleanup(receiver.server_close)
+        threading.Thread(target=receiver.serve_forever,daemon=True).start()
+        self.addCleanup(receiver.shutdown)
+        origin=f"http://127.0.0.1:{receiver.server_port}"
+        self.browser()
+        self.addCleanup(self.stop)
+        self.write("public/hop.php",f"<?php header('Location: {origin}/ok');")
+        self.write("public/net.php", """<b id="out"></b><script>
+Promise.all([fetch('/hop.php'),fetch('ORIGIN/direct',{headers:{'X-Check':'yes'}})])
+ .then(r=>out.innerText='ok').catch(()=>out.innerText='blocked');
+</script>""".replace("ORIGIN",origin))
+        self.write("tests/Browser/net.php",r"""<?php
+#[Ptest\Test] function network() {
+    $p=\Ptest\browser();$p->visit('/net.php');$p->expectText('#out',getenv('STATUS') ?: 'blocked');
+}
+""")
+        args=["--browser-resident","--coverage","--filter","network"]
+        self.write("ptest.toml", self.config+f'[browser]\nallow_origins=["{origin}"]\n')
+        os.environ["STATUS"]="ok"
+        try:
+            self.cli(*args,code=0)
+        finally:
+            del os.environ["STATUS"]
+        self.assertCountEqual(received,[("GET",None),("GET",None),("OPTIONS",None)])
+        received.clear()
+        self.write("ptest.toml", self.config+"[browser]\n")
+        self.cli(*args,code=0)
+        self.assertEqual(received,[])
+
+    def test_post_router_and_affected(self):
+        self.browser()
+        self.write("ptest.toml",self.config+'[browser]\nrouter="router.php"\n')
+        self.write("src/web.php","""<?php
+function initial() { return 'Start'; }
+function submitted() { return 'Sent'; }
+function asset() { return 'SVG'; }
+""")
+        self.write("router.php",r"""<?php
+require 'src/web.php';
+if ($_SERVER['REQUEST_URI']==='/start') {
+    echo '<form method="post" action="/post"><button>'.initial().'</button></form><img src="/a.svg">';
+} elseif ($_SERVER['REQUEST_URI']==='/post' && $_SERVER['REQUEST_METHOD']==='POST') {
+    echo '<div id="msg">'.submitted().'</div>';
+} else {
+    if ($_SERVER['REQUEST_URI']==='/a.svg') asset();
+    return false;
+}
+""")
+        self.write("tests/Browser/post.php",r"""<?php
+#[Ptest\Test] function submit_form() {
+    $p=\Ptest\browser(); $p->visit('/start'); $p->click('Start');
+    $p->expectPath('/post'); $p->expectText('#msg','Sent');
+    \Ptest\assert_true(false);
+}
+""")
+        args=["--diagnostics","source","--browser-resident","--filter","submit_form"]
+        self.addCleanup(self.stop)
+        rows=self.cli("--coverage",*args)
+        d=rows[0]["diagnostics"]
+        self.assertEqual([f["name"] for f in d["functions"]],["initial","submitted","asset"])
+        self.assertIn(["POST","/post",200],d["browser"]["network"])
+        lib=self.root/"src/web.php"
+        lib.write_text(lib.read_text().replace("return 'Start';","\n return 'Start'.'';"))
+        rows=self.cli("--affected",*args)
+        self.assertEqual(rows[0]["diagnostics"]["functions"][0]["lines"],[3])
+
+    def test_missing_browser_record(self):
+        self.browser()
+        self.write("tests/Browser/lost.php",r"""<?php
+#[Ptest\Test] function missing_request() {
+    $p=\Ptest\browser(); $p->visit('/');
+    foreach(glob('.ptest/share/_local/*.out') as $file) unlink($file);
+    \Ptest\assert_true(true);
+}
+""")
+        rows=self.cli("--coverage","--filter","missing_request",code=2)
+        self.assertEqual(rows[-1]["kind"],"process")
+
+    def test_version_mismatch(self):
+        self.browser()
+        self.write("tests/Browser/version.php",r"""<?php
+#[Ptest\Test] function wrong_version() {
+    $p=\Ptest\browser(); $p->visit('/');
+    foreach(glob('.ptest/share/_local/*.out') as $file) {
+        file_put_contents($file,str_replace("version ","version old",file_get_contents($file)));
+    }
+    \Ptest\assert_true(true);
+}
+""")
+        rows=self.cli("--coverage","--filter","wrong_version",code=2)
+        self.assertEqual(rows[-1]["kind"],"process")
+
+    def test_cancelled_request(self):
+        self.browser()
+        self.write("src/network.php","<?php\nfunction cancelled() { return 1; }\n")
+        self.write("public/wait.php",r"""<?php
+require dirname(__DIR__).'/src/network.php';
+file_put_contents(dirname(__DIR__).'/started','1');
+$f=fopen(dirname(__DIR__).'/gate','r');
+fgets($f);
+echo cancelled();
+""")
+        self.write("public/nav.php", """<iframe id="f" srcdoc="<script>fetch('/wait.php')</script>"></iframe>
+<button onclick="f.srcdoc='next'">Next</button>""")
+        os.mkfifo(self.root/"gate")
+        self.write("tests/Browser/nav.php",r"""<?php
+#[Ptest\Test] function navigate() {
+    $p=\Ptest\browser(); $p->visit('/nav.php');
+    $gate=fopen('gate','w');
+    \Ptest\assert_true(file_exists('started'));
+    $p->click('Next');
+    fwrite($gate,"go\n"); fclose($gate);
+    \Ptest\assert_true(false);
+}
+#[Ptest\Test] function adjacent() {
+    \Ptest\browser()->visit('/frame.php');
+    \Ptest\assert_true(false);
+}
+""")
+        rows=self.cli("--coverage","--diagnostics","source","tests/Browser/nav.php")
+        names=[[f["name"] for f in row["diagnostics"]["functions"]] for row in rows[:2]]
+        self.assertIn("cancelled",names[0])
+        self.assertNotIn("cancelled",names[1])
+
+    def stop(self):
+        subprocess.run([BIN, "browser", "stop"], cwd=self.root, check=True)
+
+    def test_resident(self):
+        self.browser()
+        self.addCleanup(self.stop)
+        args = ["tests/Browser", "--coverage", "--browser-resident"]
+        self.cli(*args, code=0)
+        def chromium_pid():
+            server = (self.root / "pids").read_text().splitlines()[-1]
+            supervisor = Path("/proc", server, "stat").read_text().split()[3]
+            children = Path("/proc", supervisor, "task", supervisor, "children").read_text().split()
+            return next(pid for pid in children if "chrome" in os.readlink(f"/proc/{pid}/exe"))
+        chrome = chromium_pid()
+        lib = self.root / "src/lib.php"
+        lib.write_text(lib.read_text().replace("= 25", "= 26"))
+        os.environ["PRICE"] = "26"
+        try:
+            self.cli(*args, code=0)
+        finally:
+            del os.environ["PRICE"]
+        pids = (self.root / "pids").read_text().splitlines()
+        self.assertEqual(len(set(pids)), 1)
+        self.assertEqual(chromium_pid(), chrome)
+        os.kill(int(pids[0]),9)
+        self.cli(*args,"--filter","fresh",code=0)
+        restarted=(self.root/"pids").read_text().splitlines()[-1]
+        self.assertNotEqual(restarted,pids[0])
+        self.stop()
+        self.assertFalse(Path("/proc", pids[0]).exists())
+        self.assertFalse(Path("/proc", restarted).exists())
+        self.assertFalse(Path("/proc", chrome).exists())
+
+    def test_stale_socket(self):
+        self.browser()
+        self.addCleanup(self.stop)
+        path=self.root/".ptest/browser"
+        path.mkdir(parents=True,mode=0o700)
+        with socket.socket(socket.AF_UNIX) as stale:
+            fd=os.open(path,os.O_DIRECTORY)
+            try:
+                stale.bind(f"/proc/self/fd/{fd}/resident.sock")
+            finally:
+                os.close(fd)
+        self.cli("tests/Browser","--browser-resident","--filter","fresh",code=0)
+
+    def test_server_crash_while_navigating(self):
+        self.browser()
+        self.write("public/crash.php","<?php posix_kill(getmypid(),9);")
+        self.write("tests/Browser/crash.php",r"""<?php
+#[Ptest\Test] function crashed() { \Ptest\browser()->visit('/crash.php'); }
+""")
+        self.addCleanup(self.stop)
+        self.cli("--coverage","--browser-resident","--filter","crashed",code=2)
+        self.cli("--coverage","--browser-resident","--filter","fresh",code=0)
+
+    @unittest.skipUnless(os.getenv("PTEST_IDLE"), "five-minute real process check")
+    def test_idle(self):
+        self.browser()
+        self.addCleanup(self.stop)
+        self.cli("tests/Browser", "--browser-resident", code=0)
+        pid = int((self.root / "pids").read_text().splitlines()[0])
+        with open(os.pidfd_open(pid), "rb", buffering=0) as fd:
+            self.assertTrue(select.select([fd], [], [], 315)[0])
+        self.assertFalse((self.root / ".ptest/browser/resident.sock").exists())
 
 
 if __name__ == "__main__":

@@ -259,16 +259,24 @@ pub fn run(
     files: &[RunFile],
     reporter: &mut dyn Reporter,
 ) -> Result<Summary, Problem> {
-    execute(options, files, reporter, None, None)
+    execute(
+        options,
+        files,
+        reporter,
+        None,
+        None,
+        &mut crate::browser::Session::default(),
+    )
 }
 
-pub fn run_with_source(
+pub fn run_with_session(
     options: &RunOptions<'_>,
     files: &[RunFile],
     reporter: &mut dyn Reporter,
+    session: &mut crate::browser::Session,
     source: Option<crate::diagnostics::Source<'_>>,
 ) -> Result<Summary, Problem> {
-    execute(options, files, reporter, None, source)
+    execute(options, files, reporter, None, source, session)
 }
 
 pub(crate) fn execute(
@@ -277,6 +285,7 @@ pub(crate) fn execute(
     reporter: &mut dyn Reporter,
     fuzz: Option<&crate::fuzz::Campaign<'_>>,
     source: Option<crate::diagnostics::Source<'_>>,
+    session: &mut crate::browser::Session,
 ) -> Result<Summary, Problem> {
     let started = Instant::now();
     let paths = Paths::new(options.root);
@@ -431,29 +440,63 @@ pub(crate) fn execute(
             outside_hits: options.coverage.is_some() && fuzz.is_none(),
             watch: options.watch.clone(),
         };
-        state
-            .reporter
-            .workers(options.workers.get().min(jobs.len()));
-        let mut ran = pool::run_with_campaign(
-            &config,
-            jobs,
-            &mut |event| {
-                let flow = state.on_event(&job_files, event);
-                if let Some(error) = state.reporter.stop_reason() {
-                    state.save_failed = Some(error);
-                    return Flow::Stop;
+        let browser = options.config.browser.as_ref().filter(|_| fuzz.is_none());
+        let is_browser =
+            |file: &RunFile| browser.is_some_and(|b| file.absolute.starts_with(&b.directory));
+        let mut phases = [(vec![], vec![]), (vec![], vec![])];
+        for (job, info) in jobs.into_iter().zip(job_files) {
+            let phase = &mut phases[usize::from(is_browser(info.0))];
+            phase.0.push(job);
+            phase.1.push(info);
+        }
+        let browser_workers = browser.map_or(options.workers, |b| b.workers.min(options.workers));
+        let count = options
+            .workers
+            .get()
+            .min(phases[0].0.len())
+            .max(browser_workers.get().min(phases[1].0.len()));
+        state.reporter.workers(count);
+        let mut ran = Ok(0);
+        for (phase, (jobs, job_files)) in phases.into_iter().enumerate() {
+            if jobs.is_empty() || ran.is_err() || (options.fail_fast && state.failed > 0) {
+                continue;
+            }
+            let mut pool_config = config.clone();
+            if phase == 1 {
+                state.cases_from.clear();
+                pool_config.workers = browser_workers;
+                if let Err(error) = session.configure(
+                    &mut pool_config,
+                    options,
+                    jobs.len().min(browser_workers.get()),
+                ) {
+                    ran = Err(error);
+                    break;
                 }
-                flow
-            },
-            fuzz,
-        )
-        .map_err(|stopped| match stopped.reason {
-            StopReason::Requested => state
-                .save_failed
-                .take()
-                .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
-            _ => state.stopped_problem(&job_files, &stopped),
-        });
+            }
+            let previous = ran.unwrap_or_default();
+            ran = pool::run_with_campaign(
+                &pool_config,
+                jobs,
+                &mut |event| {
+                    let flow = state.on_event(&job_files, event);
+                    if let Some(error) = state.reporter.stop_reason() {
+                        state.save_failed = Some(error);
+                        return Flow::Stop;
+                    }
+                    flow
+                },
+                fuzz,
+            )
+            .map(|workers| workers.max(previous))
+            .map_err(|stopped| match stopped.reason {
+                StopReason::Requested => state
+                    .save_failed
+                    .take()
+                    .unwrap_or_else(|| state.stopped_problem(&job_files, &stopped)),
+                _ => state.stopped_problem(&job_files, &stopped),
+            });
+        }
         if let Some(diagnostics) = &mut state.diagnostics {
             if ran.is_ok()
                 && let Some(file) = diagnostics.missing()
@@ -468,8 +511,19 @@ pub(crate) fn execute(
                         file: file.absolute.clone(),
                         tests: vec![requests.job(test, Mode::Run)],
                     };
-                    if let Err(stopped) = pool::run_with_campaign(
-                        &config,
+                    let mut extra = config.clone();
+                    // A wrapper used only by the comparison must not invalidate the
+                    // normal tests' saved coverage for the next --affected run.
+                    let extra_reports = Reports::default();
+                    if let Some(process) = &mut extra.worker.coverage {
+                        process.reports = extra_reports.clone();
+                    }
+                    if is_browser(file)
+                        && let Err(error) = session.configure(&mut extra, options, 1)
+                    {
+                        ran = Err(error);
+                    } else if let Err(stopped) = pool::run_with_campaign(
+                        &extra,
                         vec![job],
                         &mut |event| {
                             if let Event::Result { result, .. } = event {
@@ -487,6 +541,12 @@ pub(crate) fn execute(
                         None,
                     ) {
                         ran = Err(state.stopped_problem(&[(file, vec![0])], &stopped));
+                    } else if let Some(message) = extra_reports.unavailable() {
+                        ran = Err(Problem::new(
+                            ProblemKind::Internal,
+                            bytes_text(&paths.relative_in(&message)),
+                            vec![],
+                        ));
                     }
                 }
             }
@@ -871,7 +931,12 @@ impl State<'_> {
                     matches!(outcome.status, Status::Failed | Status::FailsWhenRepeated),
                 ));
                 if let Some(d) = &mut self.diagnostics {
-                    d.receive(self.reporter, outcome, &result.hits, None);
+                    d.receive(
+                        self.reporter,
+                        outcome,
+                        &result.hits,
+                        result.browser.as_deref().cloned(),
+                    );
                 } else {
                     self.reporter.test(&outcome);
                 }
