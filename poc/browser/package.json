@@ -1,6 +1,10 @@
 {
   "private": true,
   "scripts": {
+    "evidence:build": "cargo build --locked -p ptest-runner --example quote_hits",
+    "evidence:check": "npm run evidence:build && node checkout/evidence/check.mjs",
+    "evidence:run": "npm run evidence:build --silent && node checkout/evidence/run.mjs",
+    "evidence:summary": "node checkout/evidence/summary.mjs",
     "checkout:check": "node checkout/check.mjs",
     "checkout:repair": "node checkout/repair.mjs",
     "resident": "node resident/check.mjs",

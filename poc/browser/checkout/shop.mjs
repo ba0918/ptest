@@ -15,6 +15,15 @@ const src = Object.fromEntries(readdirSync('checkout/src').sort().map(file =>
   [file, readFileSync(`checkout/src/${file}`, 'utf8')]));
 export const files = Object.keys(src);
 
+// This fixture uses one class per file and single-line integer constants only.
+function referencedConstants(method, lines) {
+  const refs = new Set([...method.matchAll(/\bself::(\w+)/g)].map(m => m[1]));
+  return lines.filter(line => {
+    const declaration = line.match(/^\s*(?:private |protected |public )?const (\w+) = \d+;$/);
+    return declaration && refs.has(declaration[1]);
+  });
+}
+
 async function estimate(browser, origin, {input}, headers) {
   const context = await browser.newContext({serviceWorkers: 'block'});
   try {
@@ -48,7 +57,7 @@ async function estimate(browser, origin, {input}, headers) {
   }
 }
 
-async function instrumented(cwd, browser, origin, scenario) {
+async function instrumented(cwd, browser, origin, scenario, names) {
   const path = join(cwd, 'quote.sock');
   const server = createServer();
   server.listen(path);
@@ -78,7 +87,7 @@ async function instrumented(cwd, browser, origin, scenario) {
     assert.ok(summary.coverage.lines_covered > 0, stdout);
     // ptest omits completely covered files. This fixture has executable lines in every file.
     const uncovered = events.filter(e => e.type === 'file' && e.lines_covered === 0).map(e => basename(e.path));
-    const executed = files.filter(file => !uncovered.includes(file));
+    const executed = names.filter(file => !uncovered.includes(file));
     return {...observation, executed};
   } finally {
     socket?.destroy();
@@ -86,7 +95,16 @@ async function instrumented(cwd, browser, origin, scenario) {
   }
 }
 
-export async function shop() {
+export async function shop({bundle = false} = {}) {
+  const sources = {...src};
+  if (bundle) {
+    for (const file of readdirSync('checkout/evidence/src')) {
+      sources[file] = readFileSync(`checkout/evidence/src/${file}`, 'utf8');
+    }
+    sources['Coupons.php'] = sources['Coupons.php'].replace('default => 0,',
+      "'STACK' => Bundle::discount($subtotal),\n            default => 0,");
+  }
+  const names = Object.keys(sources).sort();
   const cwd = mkdtempSync(join(tmpdir(), 'ptest-shop-'));
   let instance, plain, traced;
   const close = async () => {
@@ -99,6 +117,10 @@ export async function shop() {
     for (const entry of ['src','resources','tests','router.php']) {
       cpSync(`checkout/${entry}`, join(cwd,entry), {recursive:true});
     }
+    const reset = () => {
+      for (const file of names) writeFileSync(join(cwd,'src',file), sources[file]);
+    };
+    reset();
     for (const file of ['ptest.toml','ptest.so']) cpSync(file, join(cwd,file));
     symlinkSync(resolve('livewire/vendor'), join(cwd,'vendor'));
     for (const dir of ['bootstrap/cache','storage/framework/views','storage/framework/sessions']) {
@@ -113,11 +135,9 @@ export async function shop() {
     traced = await serve(true, 'router.php', env, cwd, phpArgs);
     return {
       close,
-      reset() {
-        for (const file of files) writeFileSync(join(cwd,'src',file), src[file]);
-      },
+      reset, files: names,
       read(file) {
-        assert.ok(files.includes(file));
+        assert.ok(names.includes(file));
         return readFileSync(join(cwd,'src',file), 'utf8');
       },
       replace(file, from, to) {
@@ -125,9 +145,26 @@ export async function shop() {
         assert.equal(parts.length, 2);
         writeFileSync(join(cwd,'src',file), parts.join(to));
       },
-      run(mode, scenario) {
-        return mode === 'ptest' ? instrumented(cwd, instance.browser, traced.url, scenario)
-          : estimate(instance.browser, plain.url, scenario);
+      async run(mode, scenario) {
+        if (mode === 'playwright') return estimate(instance.browser, plain.url, scenario);
+        const result = await instrumented(cwd, instance.browser, traced.url, scenario, names);
+        if (mode === 'ptest') return result;
+        assert.ok(['locations', 'source', 'constants'].includes(mode));
+        const {stdout} = await exec(resolve('../../target/debug/examples/quote_hits'), [], {cwd});
+        const functions = JSON.parse(stdout);
+        assert.deepEqual([...new Set(functions.map(f => f.file))].sort(), result.executed);
+        if (mode === 'source' || mode === 'constants') {
+          for (const fn of functions) {
+            const lines = this.read(fn.file).split('\n');
+            fn.source = lines.slice(fn.first - 1, fn.last).join('\n');
+            if (mode === 'constants') {
+              const constants = referencedConstants(fn.source, lines);
+              if (constants.length) fn.constants = constants;
+            }
+          }
+        }
+        const {executed, ...observation} = result;
+        return {...observation, functions};
       },
     };
   } catch (error) {

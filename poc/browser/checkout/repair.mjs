@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { infer } from '../resident/infer.mjs';
-import { brokenTotals, cases, faults, rules } from './cases.mjs';
-import { files, shop } from './shop.mjs';
+import * as basic from './cases.mjs';
+import { shop } from './shop.mjs';
 
 const instruction = `Investigate an order estimate failure. You have a filename list, not the code.
 Request only the files you need, up to three new files per request and six in total:
@@ -34,7 +34,9 @@ function edit(app, opened, proposal) {
   return {file, old, value};
 }
 
-async function trial(app, index, mode, round) {
+export async function trial(app, index, mode, round, suite = basic) {
+  const {brokenTotals, cases, faults, rules} = suite;
+  const files = app.files;
   app.reset();
   app.replace(...faults[index]);
   const scenario = cases[index];
@@ -46,10 +48,12 @@ async function trial(app, index, mode, round) {
   const calls = [];
   let feedback, verified = false, attempts = 0;
   for (let turn = 0; turn < 5 && attempts < 2; turn++) {
-    const {suggestion, ...usage} = infer({
-      instruction, rules, files, scenario, observation, feedback,
+    const payload = {
+      instruction: suite.instruction ?? instruction, rules, files, scenario, observation, feedback,
       source: Object.fromEntries([...opened].map(file => [file, app.read(file)])),
-    });
+    };
+    const {suggestion, ...usage} = infer(payload);
+    usage.payloadBytes = Buffer.byteLength(JSON.stringify(payload));
     const action = suggestion ?? {};
     if (Array.isArray(action.read)) {
       const requested = [...new Set(action.read)].filter(file => files.includes(file) && !opened.has(file));
@@ -60,7 +64,12 @@ async function trial(app, index, mode, round) {
       continue;
     }
     attempts++;
-    const change = edit(app, opened, action);
+    const visible = new Set(opened);
+    for (const fn of observation.functions ?? []) {
+      if (fn.file === action.file && (fn.source?.includes(action.from) ||
+          fn.constants?.some(line => line.includes(action.from)))) visible.add(fn.file);
+    }
+    const change = edit(app, visible, action);
     calls.push({...usage, change});
     if (!change) {
       feedback = 'Edit rejected. Read the file first and replace a unique substring changing one token.';
@@ -80,24 +89,29 @@ async function trial(app, index, mode, round) {
     break;
   }
   const sum = key => calls.reduce((total, call) => total + call[key], 0);
-  return {round, fault:faults[index][0], mode, verified, firstMs, ms:Math.round(performance.now()-start),
+  const restored = app.read(faults[index][0]);
+  app.reset();
+  const original = restored === app.read(faults[index][0]);
+  return {round, fault:faults[index][0], mode, verified, original, firstMs, ms:Math.round(performance.now()-start),
     modelMs:sum('ms'), tokens:sum('input') + sum('cached') + sum('cacheWrite') + sum('output'),
     opened:[...opened], attempts, calls};
 }
 
-const app = await shop();
-try {
-  const modes = ['playwright', 'ptest'];
-  for (const mode of modes) assert.equal((await app.run(mode,cases[0])).actual, cases[0].expected);
-  for (let round = 1; round <= Number(process.argv[2] ?? 1); round++) {
-    for (const index of faults.keys()) {
-      for (const mode of (round + index) % 2 ? modes : modes.toReversed()) {
-        const result = await trial(app, index, mode, round);
-        console.log(JSON.stringify(result));
-        if (!result.verified) process.exitCode = 1;
+if (import.meta.main) {
+  const app = await shop();
+  try {
+    const modes = ['playwright', 'ptest'];
+    for (const mode of modes) assert.equal((await app.run(mode,basic.cases[0])).actual, basic.cases[0].expected);
+    for (let round = 1; round <= Number(process.argv[2] ?? 1); round++) {
+      for (const index of basic.faults.keys()) {
+        for (const mode of (round + index) % 2 ? modes : modes.toReversed()) {
+          const result = await trial(app, index, mode, round);
+          console.log(JSON.stringify(result));
+          if (!result.verified) process.exitCode = 1;
+        }
       }
     }
+  } finally {
+    await app.close();
   }
-} finally {
-  await app.close();
 }
