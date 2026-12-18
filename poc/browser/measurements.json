@@ -9,6 +9,9 @@
   "agent-browser": "0.45.1",
   "playwright-core": "1.66.0",
   "commands": {
+    "resident/bench.jsonl": "node resident/bench.mjs 30",
+    "resident/repair.jsonl": "node resident/repair.mjs",
+    "resident/triage.jsonl": "node resident/triage.mjs",
     "results.jsonl": "node bench.mjs 100",
     "direct.jsonl": "node bench.mjs 100 pw-lightpanda pw-obscura",
     "resources.jsonl": "node bench.mjs 100 pw-lightpanda-resources",
@@ -16,6 +19,12 @@
     "loop.jsonl": "node loop.mjs",
     "reliability.jsonl": "node reliability.mjs 3",
     "diagnose.jsonl": "node diagnose.mjs"
+  },
+  "resident": {
+    "bench": "One ptest run --filter save per sample. Warm Node and php -S. Cold includes browser launch and shutdown. Both modes create fresh contexts. One warmup per mode excluded.",
+    "repair": "Claude CLI 2.1.352, no tools. Whole fixture source and selected ptest failure fields. At most two single-field edits per trial. initial = [Lightpanda with resources, Chromium].",
+    "triage": "No source. Same failure with and without the fixture's X-Poc-Received-Bytes response header. Shared evidence without the byte count is submitted once.",
+    "ms": "wall time, including verification for repair. attempts[].ms includes CLI startup. Tokens = input + cached + cacheWrite + output, not billing units."
   },
   "reliability": {
     "pw": "Chromium",

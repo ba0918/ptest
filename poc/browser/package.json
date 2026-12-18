@@ -1,6 +1,10 @@
 {
   "private": true,
   "scripts": {
+    "resident": "node resident/check.mjs",
+    "resident:bench": "node resident/bench.mjs",
+    "resident:repair": "node resident/repair.mjs",
+    "resident:triage": "node resident/triage.mjs",
     "reliability": "node reliability.mjs",
     "bench": "node bench.mjs 100 pw chrome lightpanda obscura pw-lightpanda pw-obscura",
     "isolated": "node isolated.mjs",
