@@ -194,26 +194,6 @@ pub(crate) fn shape(
 /// トークン(種類、始まり、終わり)。
 type Token = (TokenKind, u32, u32);
 
-#[test]
-fn references_follow_class_and_function_imports() {
-    let text = r"<?php namespace Shop; use Billing\Price as P; use function Billing\total as sum; function cost() {return sum(P::calc());}";
-    let range = (
-        text.find("function cost").unwrap() as u32,
-        text.len() as u32,
-    );
-    let (calls, _) = references(text)(range, "Shop\\cost");
-    assert_eq!(calls, ["billing\\total", "billing\\price::calc"]);
-}
-
-#[test]
-fn references_resolve_the_declaring_namespace_and_exclude_float_literals() {
-    let text = "<?php namespace Shop; class Price { private const TAX = 5; const SCALE = 1e3; function cost() {return total(self::TAX, self::SCALE);} }";
-    let range = (text.find("function").unwrap() as u32, text.len() as u32);
-    let (calls, constants) = references(text)(range, "Shop\\Price::cost");
-    assert_eq!(calls, ["shop\\total"]);
-    assert_eq!(constants, ["private const TAX = 5;"]);
-}
-
 struct Import {
     at: u32,
     local: String,
@@ -289,7 +269,11 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
         let visible = &imports[..imports.partition_point(|import| import.at < range.0)];
         let qualify = |s: &str, function: bool| {
             let first = s.split('\\').next().unwrap_or(s);
-            if !first.is_empty()
+            if first.eq_ignore_ascii_case("namespace") && first != s {
+                format!("{namespace}{}", &s[first.len()..])
+                    .trim_start_matches('\\')
+                    .to_owned()
+            } else if !first.is_empty()
                 && let Some(import) = visible
                     .iter()
                     .rev()
@@ -310,10 +294,36 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
         let mut constants = vec![];
         let mut refs = Vec::new();
         let word = |i: usize| words.get(i).map_or("", |t| t.2);
+        let qualified_word = |last: usize| {
+            let Some(end) = words.get(last) else {
+                return "";
+            };
+            let mut first = last;
+            while first > 0
+                && words[first - 1].3 == TokenKind::Backslash
+                && words[first - 1].1 == words[first].0
+            {
+                first -= 1;
+                if first == 0
+                    || words[first - 1].1 != words[first].0
+                    || !words[first - 1]
+                        .2
+                        .starts_with(|c: char| c == '_' || c.is_alphabetic() || !c.is_ascii())
+                {
+                    break;
+                }
+                first -= 1;
+            }
+            &text[words[first].0 as usize..end.1 as usize]
+        };
         for i in start..end {
             let member = word(i);
             let before = word(i.wrapping_sub(1));
-            let receiver = word(i.wrapping_sub(2));
+            let receiver = if matches!(before, "::" | "->" | "?->") {
+                qualified_word(i.wrapping_sub(2))
+            } else {
+                ""
+            };
             let local = matches!(receiver, "self" | "static" | "$this")
                 || short_class == Some(receiver)
                 || class == Some(receiver.trim_start_matches('\\'));
@@ -326,7 +336,7 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
                     };
                     calls.push(format!("{owner}::{member}").to_ascii_lowercase());
                 } else if !member.starts_with('$') {
-                    calls.push(qualify(member, true).to_ascii_lowercase());
+                    calls.push(qualify(qualified_word(i), true).to_ascii_lowercase());
                 }
             } else if before == "::" && local {
                 refs.push(member);

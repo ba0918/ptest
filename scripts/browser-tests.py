@@ -280,6 +280,47 @@ function rows(): array { return [[1]]; }
         self.assertEqual(len((self.root / "pids").read_text().splitlines()), 1)
         self.assertEqual(self.cli("--affected", "--filter", "fresh", code=0)[-1]["passed"], 1)
 
+    def test_imported_callers(self):
+        self.write("src/imports.php",r"""<?php
+namespace Billing;
+function unrelated() { return 0; }
+class Price {
+    static function calc($x) {
+        if ($x) {
+            return 1;
+        }
+        return 0;
+    }
+}
+function total($x) {
+    if ($x) {
+        return 2;
+    }
+    return 0;
+}
+namespace Shop;
+use Billing as B;
+use Billing\Price as P;
+use function Billing\total as sum;
+function named($x) { return P::calc($x); }
+function imported($x) { return sum($x); }
+function method($x) { return B\Price::calc($x); }
+function amount($x) { return B\total($x); }
+""")
+        self.write("tests/imports.php",r"""<?php
+require_once 'src/imports.php';
+function invoice($x) {
+    Billing\unrelated();
+    return Shop\named($x)+Shop\imported($x)+Shop\method($x)+Shop\amount($x);
+}
+#[Ptest\Test] function unpaid() { \Ptest\assert_eq(0,invoice(true)); }
+#[Ptest\Test] function paid() { \Ptest\assert_eq(0,invoice(false)); }
+""")
+        rows=self.cli("--coverage","--diagnostics","source","--filter","unpaid","--compare","paid")
+        names=[f["name"] for f in rows[0]["diagnostics"]["functions"]]
+        self.assertEqual(names,[r"Billing\Price::calc",r"Billing\total",r"Shop\named",
+                                r"Shop\imported",r"Shop\method",r"Shop\amount",r"Billing\unrelated"])
+
     def test_namespaced_constants(self):
         self.write("src/price.php", r"""<?php
 namespace Shop;
