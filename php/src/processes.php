@@ -75,6 +75,7 @@ namespace Ptest\Internal {
          * @var array<string, string>
          */
         private static array $testIds = [];
+        private static array $browserIds = [];
 
         /** @var array<string, string> テストの外で発行した ID と、値を渡した先。 */
         private static array $outsideIds = [];
@@ -145,6 +146,7 @@ namespace Ptest\Internal {
         {
             foreach ($ids as $id) {
                 self::$testIds[$id] = '_local';
+                self::$browserIds[$id] = true;
             }
         }
 
@@ -198,6 +200,7 @@ namespace Ptest\Internal {
         {
             self::$inTest = true;
             self::$testIds = [];
+            self::$browserIds = [];
         }
 
         /**
@@ -304,6 +307,9 @@ namespace Ptest\Internal {
                             $mismatched[] = (string) $name;
                             continue;
                         }
+                        if (isset(self::$browserIds[$id])) {
+                            self::browserReport($record['browser'], $record['path']);
+                        }
                         self::absorb($record);
                         // プロセス1つのサーバー(CLI のプロセスは 0)で mutant の演算子を実行したら、本体が止めるか決める
                         if ($record['workers'] === 1 && $record['operators'] !== []) {
@@ -318,10 +324,25 @@ namespace Ptest\Internal {
             return ['missing' => $missing, 'mismatched' => $mismatched];
         }
 
+        private static function browserReport(?string $reason, string $path): void
+        {
+            if ($reason === 'ok') {
+                return;
+            }
+            if ($path === '' || !in_array($reason, ['wrapper', 'unreadable', 'mismatch'], true)) {
+                Worker::processAbort(['type' => 'unrecoverable', 'message' => 'Missing browser instrumentation status. Rebuild the ptest extension.']);
+            }
+            $what = $reason === 'wrapper' ? 'wrapper' : "unavailable {$reason}";
+            $line = "ptest-extension: {$what} " . strlen($path) . ":{$path}\n";
+            if (fwrite(STDERR, $line) !== strlen($line) || $reason !== 'wrapper') {
+                Worker::processAbort(['type' => 'unrecoverable', 'message' => "Cannot record browser coverage for {$path} ({$reason})"]);
+            }
+        }
+
         /**
          * 書き出し1つ。形が違えば null。
          *
-         * @return array{map: string, version: string, workers: int, operators: list<int>, executed: int, keys: string}|null
+         * @return array{map: string, version: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
          */
         private static function read(string $file): ?array
         {
@@ -345,6 +366,12 @@ namespace Ptest\Internal {
                 }
             }
             $keys = substr($text, $end + 1);
+            $path = '';
+            if (isset($fields['browser']) && $fields['browser'] !== 'ok') {
+                $length = 4 * (int) $fields['keys'];
+                $path = substr($keys, $length);
+                $keys = substr($keys, 0, $length);
+            }
             if (strlen($keys) !== 4 * (int) $fields['keys']) {
                 return null;
             }
@@ -355,6 +382,8 @@ namespace Ptest\Internal {
                 'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
                 'executed' => (int) $fields['executed'],
                 'keys' => $keys,
+                'browser' => $fields['browser'] ?? null,
+                'path' => $path,
             ];
         }
 

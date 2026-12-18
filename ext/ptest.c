@@ -78,6 +78,10 @@ static zend_long ptest_substituted;
 static zend_long ptest_skipped[PTEST_REASONS];
 /* Points into the map, which lives until the module shuts down. */
 static const char *ptest_first_skipped[PTEST_REASONS];
+/* Node's child stderr is a socket, not a FIFO. Carry the request's report in its atomic record. */
+static bool ptest_browser_request;
+static const char *ptest_browser_path;
+static ptest_reason ptest_browser_reason;
 
 static HashTable ptest_map;
 static bool ptest_map_ready;
@@ -387,6 +391,10 @@ static void ptest_tell_thread(void)
 
 static void ptest_skip(ptest_reason reason, const ptest_entry *entry)
 {
+	if (ptest_browser_request && reason != PTEST_CHANGED && (!ptest_browser_path || reason != PTEST_WRAPPER)) {
+		ptest_browser_path = entry->original;
+		ptest_browser_reason = reason;
+	}
 	if (ptest_skipped[reason]++ == 0) {
 		ptest_first_skipped[reason] = entry->original;
 	}
@@ -2188,6 +2196,10 @@ static void ptest_write_out(void)
 			first = false;
 		} ZEND_HASH_FOREACH_END();
 	}
+	if (ptest_browser_request) {
+		snprintf(line, sizeof(line), "\nbrowser %s", ptest_browser_path ? ptest_reason_names[ptest_browser_reason] : "ok");
+		ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
+	}
 	snprintf(line, sizeof(line), "\nexecuted " ZEND_LONG_FMT "\nkeys %zu\n", ptest_executed, keys);
 	ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
 	for (size_t i = 0; ok && i < records; i++) {
@@ -2196,6 +2208,9 @@ static void ptest_write_out(void)
 
 			ok = ptest_append(&buffer, &length, &capacity, (const char *) key, sizeof(key));
 		}
+	}
+	if (ptest_browser_request && ptest_browser_path) {
+		ok = ok && ptest_append(&buffer, &length, &capacity, ptest_browser_path, strlen(ptest_browser_path));
 	}
 	if (!ok
 		|| (size_t) snprintf(temporary, sizeof(temporary), "%s/.%s.%ld.%lu.tmp", share, ptest_tag_id, (long) getpid(), number) >= sizeof(temporary)
@@ -2972,6 +2987,8 @@ static PHP_RINIT_FUNCTION(ptest)
 	}
 	if (ptest_server) {
 		/* Nothing of the previous request stays: its records and mutant were in its own memory. */
+		ptest_browser_request = getenv("PTEST_BROWSER_ID") != NULL;
+		ptest_browser_path = NULL;
 		ptest_hits_slot = NULL;
 		ptest_epoch_slot = NULL;
 		ptest_recording = false;
