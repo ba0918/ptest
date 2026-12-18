@@ -39,10 +39,10 @@ export async function launch(engine = 'pw', env = process.env) {
   }
 }
 
-export async function serve(instrument = false, router = 'src/router.php', env = process.env, cwd = process.cwd()) {
+export async function serve(instrument = false, router = 'src/router.php', env = process.env, cwd = process.cwd(), phpArgs = []) {
   const args = instrument ? ['-d', `extension=${resolve(cwd, 'ptest.so')}`,
     '-d', `ptest.share=${resolve(cwd, '.ptest/share/web')}`] : [];
-  const php = spawn('php', [...args, '-S', '127.0.0.1:0', router],
+  const php = spawn('php', [...phpArgs, ...args, '-S', '127.0.0.1:0', router],
     {env, cwd, stdio: ['ignore', 'ignore', 'pipe']});
   try {
     const [line] = await once(php.stderr, 'data');

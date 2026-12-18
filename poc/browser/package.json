@@ -1,6 +1,8 @@
 {
   "private": true,
   "scripts": {
+    "checkout:check": "node checkout/check.mjs",
+    "checkout:repair": "node checkout/repair.mjs",
     "resident": "node resident/check.mjs",
     "resident:bench": "node resident/bench.mjs",
     "resident:repair": "node resident/repair.mjs",

@@ -9,6 +9,7 @@
   "agent-browser": "0.45.1",
   "playwright-core": "1.66.0",
   "commands": {
+    "checkout/repair.jsonl": "node checkout/repair.mjs 2",
     "resident/bench.jsonl": "node resident/bench.mjs 30",
     "resident/repair.jsonl": "node resident/repair.mjs",
     "resident/triage.jsonl": "node resident/triage.mjs",
@@ -19,6 +20,14 @@
     "loop.jsonl": "node loop.mjs",
     "reliability.jsonl": "node reliability.mjs 3",
     "diagnose.jsonl": "node diagnose.mjs"
+  },
+  "checkout": {
+    "check": "npm run checkout:check",
+    "fixture": "Laravel 12.77.0, Livewire 3.8.15. Separate php -S processes, OPcache disabled. Same resident Chromium, new context per estimate.",
+    "comparison": "Identical expected and observed values, HTTP statuses, accessibility snapshot, rules and ten PHP filenames. Only ptest adds the files covered by the Livewire POST. No source before the model asks.",
+    "protocol": "Three faults, two rounds, reversing mode order. Up to three files per read, six per trial, two single-token edits. Verify all eight inputs independently without instrumentation.",
+    "metrics": "ms includes reproducing the failure, model CLI calls, retesting and all eight checks. firstMs is the initial failing test. tokens includes input, cache read/write and output across all calls, not billing units.",
+    "excluded": "An earlier run was stopped when the fourth trial did not reproduce its fault. Its three completed trials (six model calls) are excluded. The measured run asserts each broken output before inference."
   },
   "resident": {
     "bench": "One ptest run --filter save per sample. Warm Node and php -S. Cold includes browser launch and shutdown. Both modes create fresh contexts. One warmup per mode excluded.",
