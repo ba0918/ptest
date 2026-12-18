@@ -165,13 +165,6 @@ impl Session {
         };
         let root = options.root;
         directory(root).map_err(problem)?;
-        if !root.join(&b.public).is_dir()
-            || b.router.as_ref().is_some_and(|p| !root.join(p).is_file())
-        {
-            return Err(problem(io::Error::other(
-                "check browser.public and browser.router paths",
-            )));
-        }
         let name = if self.guard.is_some() {
             "resident.sock".into()
         } else {

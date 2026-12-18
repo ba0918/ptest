@@ -78,6 +78,18 @@ require_once 'src/lib.php';
         (self.root/"tests").symlink_to("real")
         self.cli("--filter","fresh",code=0)
 
+    def test_invalid_site_before_plain(self):
+        self.browser()
+        for setting in ['public="absent"', 'router="absent.php"']:
+            self.write("ptest.toml", self.config+"[browser]\n"+setting)
+            self.cli(code=2)
+            self.assertFalse((self.root/"count").exists())
+
+    def test_compare_errors(self):
+        rows=self.cli("--coverage","--diagnostics","source","--filter","absent",
+                      "--compare","missing",code=2)
+        self.assertEqual([row["kind"] for row in rows],["filter","filter"])
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)

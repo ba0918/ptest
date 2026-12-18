@@ -138,46 +138,63 @@ pub fn plan_with_comparison(
         &discovery,
         &Selection { paths, filter },
     );
-    let comparison = if let Some(id) = compare {
-        let all = check::check_for_run(
-            root,
-            &config.tests,
-            &discovery,
-            &Selection {
-                paths: &[],
-                filter: None,
-            },
-        )?;
-        let mut matches = Vec::new();
-        for mut file in all {
-            for mut test in std::mem::take(&mut file.tests) {
-                match &mut test.cases {
-                    check::RunCases::None if test.id == id => (),
-                    check::RunCases::Listed { labels, selected } => {
-                        selected.retain(|&i| format!("{}[{}]", test.id, labels[i]) == id);
-                        if selected.is_empty() {
-                            continue;
+    let comparison = compare
+        .map(|id| {
+            let all = check::check_for_run(
+                root,
+                &config.tests,
+                &discovery,
+                &Selection {
+                    paths: &[],
+                    filter: None,
+                },
+            )?;
+            let mut matches = Vec::new();
+            for mut file in all {
+                for mut test in std::mem::take(&mut file.tests) {
+                    match &mut test.cases {
+                        check::RunCases::None if test.id == id => (),
+                        check::RunCases::Listed { labels, selected } => {
+                            selected.retain(|&i| format!("{}[{}]", test.id, labels[i]) == id);
+                            if selected.is_empty() {
+                                continue;
+                            }
                         }
+                        check::RunCases::None | check::RunCases::From(_) => continue,
                     }
-                    check::RunCases::None | check::RunCases::From(_) => continue,
+                    matches.push(RunFile {
+                        tests: vec![test],
+                        ..file.clone()
+                    });
                 }
-                matches.push(RunFile {
-                    tests: vec![test],
-                    ..file.clone()
-                });
             }
-        }
-        if matches.len() != 1 {
-            return Err(vec![Problem::new(
-                crate::problem::ProblemKind::Filter,
-                format!("--compare {id} must match exactly one static test ID."),
-                vec![],
-            )]);
-        }
-        matches.pop()
-    } else {
-        None
+            if matches.len() != 1 {
+                return Err(vec![Problem::new(
+                    crate::problem::ProblemKind::Filter,
+                    format!("--compare {id} must match exactly one static test ID."),
+                    vec![],
+                )]);
+            }
+            Ok(matches.remove(0))
+        })
+        .transpose();
+    let (comparison, mut problems) = match comparison {
+        Ok(file) => (file, Vec::new()),
+        Err(errors) => (None, errors),
     };
+    if let Some(browser) = &config.browser
+        && (!root.join(&browser.public).is_dir()
+            || browser
+                .router
+                .as_ref()
+                .is_some_and(|p| !root.join(p).is_file()))
+    {
+        problems.push(Problem::new(
+            crate::problem::ProblemKind::Config,
+            "Check browser.public and browser.router paths.",
+            vec![],
+        ));
+    }
     let planned = instrumentation
         .map(|(mode, _)| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, mode));
     let extension = instrumentation.map(|(_, operation)| {
@@ -202,7 +219,7 @@ pub fn plan_with_comparison(
         test_ids.push(test.id);
     }
     match (checked, planned, extension) {
-        (Ok(files), None, None) => Ok(RunPlan {
+        (Ok(files), None, None) if problems.is_empty() => Ok(RunPlan {
             config,
             files,
             php,
@@ -212,7 +229,7 @@ pub fn plan_with_comparison(
             test_ids,
             current: None,
         }),
-        (Ok(files), Some(Ok(plan)), Some(Ok(extension))) => {
+        (Ok(files), Some(Ok(plan)), Some(Ok(extension))) if problems.is_empty() => {
             let current =
                 affected::version::current(root, &config, &discovery, &plan.sources, &php.version);
             Ok(RunPlan {
@@ -227,7 +244,7 @@ pub fn plan_with_comparison(
             })
         }
         (checked, planned, extension) => {
-            let mut problems = checked.err().unwrap_or_default();
+            problems.extend(checked.err().unwrap_or_default());
             problems.extend(planned.and_then(Result::err).unwrap_or_default());
             problems.extend(extension.and_then(Result::err).unwrap_or_default());
             check::sort_problems(&mut problems);
