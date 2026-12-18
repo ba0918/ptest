@@ -594,6 +594,36 @@ if ($_SERVER['REQUEST_URI']==='/start') {
         rows=self.cli("--coverage","--filter","missing_request",code=2)
         self.assertEqual(rows[-1]["kind"],"process")
 
+    def test_version_mismatch(self):
+        self.browser()
+        other=self.root/"other"
+        self.write("other/ptest.toml",self.config)
+        self.write("other/src/different.php","<?php function different(){return 123;}")
+        with socket.create_server(("127.0.0.1",0)) as gate:
+            gate.settimeout(10)
+            self.write("other/tests/hold.php",r"""<?php
+#[Ptest\Test] function hold() {
+    $gate=stream_socket_client('tcp://127.0.0.1:PORT');
+    fgets($gate);
+    \Ptest\assert_true(true);
+}
+""".replace("PORT",str(gate.getsockname()[1])))
+            self.write("tests/Browser/swap.php",r"""<?php
+#[Ptest\Test] function mismatched() {
+    rename('.ptest/share','.ptest/saved');
+    rename('other/.ptest/share','.ptest/share');
+    \Ptest\browser()->visit('/');
+    \Ptest\assert_true(true);
+}
+""")
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                run=pool.submit(subprocess.run,[BIN,"run","--coverage"],cwd=other,capture_output=True,timeout=20)
+                with gate.accept()[0]:
+                    rows=self.cli("--coverage","--filter","mismatched",code=2)
+                    self.assertEqual(rows[-1]["kind"],"process")
+                    (self.root/".ptest/share").rename(other/".ptest/share")
+                self.assertEqual(run.result().returncode,0)
+
     def test_cancelled_request(self):
         self.browser()
         self.write("src/network.php","<?php\nfunction cancelled() { return 1; }\n")
