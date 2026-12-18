@@ -203,9 +203,23 @@ async function open({id, run}) {
         if (unavailable()) return {step, path:null, network:bridge.network, snapshot:null};
         const current = path();
         const snapshot = await page.locator('body').evaluate(body => {
-            const parts = [body.innerText];
+            // innerText falls back to textContent on a non-rendered body, including scripts.
+            const visible = element => element.checkVisibility({
+                visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
+            });
+            const parts = [];
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                const parent = node.parentElement;
+                if (!node.data.trim() || !visible(parent) ||
+                    parent.closest('script, style, noscript, textarea, select')) continue;
+                range.selectNodeContents(node);
+                if ([...range.getClientRects()].some(rect => rect.width && rect.height))
+                    parts.push(node.data.trim());
+            }
             for (const element of body.querySelectorAll('input, textarea, select, [aria-label], img')) {
-                if (!element.checkVisibility({visibilityProperty:true, opacityProperty:true})) continue;
+                if (!visible(element)) continue;
                 parts.push(element.getAttribute('aria-label'));
                 if (element instanceof HTMLImageElement) parts.push(element.alt);
                 if (element instanceof HTMLSelectElement) {

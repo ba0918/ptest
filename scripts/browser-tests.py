@@ -430,6 +430,7 @@ use Ptest\Test;
         self.write("public/form.php", """<a href="/invoice?key=synthetic-query">Invoice</a>
 <label>Passphrase<input type="password"></label>
 <label>Account<input value="displayed-account"></label>
+<div style="opacity:0">synthetic-transparent</div>
 <input type="hidden" value="synthetic-hidden">""")
         self.write("tests/Browser/form.php",r"""<?php
 #[Ptest\Test] function sensitive_form() {
@@ -443,7 +444,21 @@ use Ptest\Test;
         snapshot=rows[0]["diagnostics"]["browser"]["snapshot"]
         for label in ["Invoice","Passphrase","displayed-account"]:
             self.assertIn(label,snapshot)
-        self.assertNotIn("synthetic-",snapshot)
+        with self.subTest(visibility="visible"):
+            self.assertNotIn("synthetic-",snapshot)
+
+        self.write("public/form.php", """<body style="display:none">
+<script>const marker = 'synthetic-script';</script>
+<style>/* synthetic-style */</style>
+<div>synthetic-hidden</div><input value="synthetic-value"></body>""")
+        self.write("tests/Browser/form.php",r"""<?php
+#[Ptest\Test] function sensitive_form() {
+    \Ptest\browser()->visit('/form.php');
+    \Ptest\assert_true(false);
+}
+""")
+        rows=self.cli("--coverage","--diagnostics","source","--filter","sensitive_form")
+        self.assertNotIn("synthetic-",rows[0]["diagnostics"]["browser"]["snapshot"] or "")
 
     def test_page(self):
         self.browser()
