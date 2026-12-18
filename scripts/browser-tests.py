@@ -90,6 +90,19 @@ require_once 'src/lib.php';
                       "--compare","missing",code=2)
         self.assertEqual([row["kind"] for row in rows],["filter","filter"])
 
+    def test_outside_versions(self):
+        project=self.root/"project"
+        project.mkdir()
+        self.root=project
+        self.write("ptest.toml", self.config+'tests=["../tests"]\nsources=["../src"]\n')
+        self.write("src/lib.php","<?php require_once '../src/lib.php';")
+        args=["--coverage","--diagnostics","source","--filter","bad"]
+        self.cli(*args)
+        lib=project.parent/"src/lib.php"
+        lib.write_text(lib.read_text().replace("return middle","return 1+middle"))
+        d=self.cli(*args)[0]["diagnostics"]
+        self.assertEqual(d["functions"][0]["name"],"top")
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)

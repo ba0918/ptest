@@ -1,7 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::{Rc, Weak};
 
 use ptest_core::affected::shape::references;
+use ptest_core::affected::version::{Version, stored_path};
 use ptest_core::check::RunFile;
 use ptest_core::coverage::{CoveragePlan, Fingerprint};
 use serde_json::{Value, json};
@@ -14,7 +16,7 @@ pub struct Source<'a> {
 }
 
 struct Failure {
-    previous: Option<ptest_core::affected::version::Version>,
+    previous: Option<Rc<Version>>,
     outcome: TestOutcome,
     hits: Vec<u32>,
     browser: Option<Value>,
@@ -25,6 +27,7 @@ pub(crate) struct Diagnostics<'a> {
     root: &'a Path,
     plan: &'a CoveragePlan,
     pending: Vec<Failure>,
+    versions: HashMap<String, Weak<Version>>,
     comparison: Option<Value>,
     passed: Option<HashSet<u32>>,
 }
@@ -36,6 +39,7 @@ impl<'a> Diagnostics<'a> {
             root,
             plan,
             pending: vec![],
+            versions: HashMap::new(),
             comparison: None,
             passed: None,
         }
@@ -52,7 +56,19 @@ impl<'a> Diagnostics<'a> {
             self.resolve(outcome.status, hits);
         }
         if outcome.status == Status::Failed {
-            let previous = crate::store::version_of(self.root, &outcome.file, &outcome.id);
+            let path = stored_path(self.root, &outcome.file);
+            let previous = crate::store::read_stored(self.root, &path)
+                .tests
+                .get(&outcome.id)
+                .and_then(|test| {
+                    let cached = self.versions.entry(test.version.clone()).or_default();
+                    if let Some(version) = cached.upgrade() {
+                        return Some(version);
+                    }
+                    let version = Rc::new(crate::store::read_version(self.root, &test.version)?);
+                    *cached = Rc::downgrade(&version);
+                    Some(version)
+                });
             self.pending.push(Failure {
                 outcome,
                 hits: hits.to_vec(),
@@ -93,7 +109,13 @@ impl<'a> Diagnostics<'a> {
 
     pub fn flush(&mut self, reporter: &mut dyn Reporter) {
         for failure in self.pending.drain(..) {
-            let mut data = functions(self.plan, &failure, self.passed.as_ref(), self.source.bytes);
+            let mut data = functions(
+                self.root,
+                self.plan,
+                &failure,
+                self.passed.as_ref(),
+                self.source.bytes,
+            );
             if let Some(info) = &self.comparison {
                 data["compare"] = info.clone();
             }
@@ -112,6 +134,7 @@ struct Candidate {
 }
 
 fn functions(
+    root: &Path,
     plan: &CoveragePlan,
     failure: &Failure,
     passed: Option<&HashSet<u32>>,
@@ -128,6 +151,9 @@ fn functions(
             continue;
         };
         let shape = &plan.sources[index].shape;
+        let old_source = previous
+            .as_ref()
+            .map(|v| v.sources.get(&stored_path(root, &target.path)));
         let text = std::cell::OnceCell::new();
         let mut analysis = None;
         for (f, &range) in shape.functions.iter().zip(&shape.declarations) {
@@ -158,8 +184,8 @@ fn functions(
             };
             let analyze = analysis.get_or_insert_with(|| references(source));
             let (calls, constants) = analyze(range, &f.name);
-            let changed = previous.as_ref().is_some_and(|v| {
-                !v.sources.get(&target.path).is_some_and(|s| {
+            let changed = old_source.is_some_and(|entry| {
+                !entry.is_some_and(|s| {
                     s.functions
                         .iter()
                         .any(|old| old.name == f.name && old.body == f.body)
