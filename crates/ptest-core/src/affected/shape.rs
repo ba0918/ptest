@@ -201,13 +201,26 @@ struct Import {
     function: bool,
 }
 
-fn integer(expr: &php_ast::ast::Expr<'_, '_>) -> Option<i64> {
+fn integer(
+    expr: &php_ast::ast::Expr<'_, '_>,
+    resolve: &mut impl FnMut(&str) -> Option<i64>,
+) -> Option<i64> {
     use php_ast::ast::{BinaryOp as B, ExprKind as E, UnaryPrefixOp as U};
     match &expr.kind {
         E::Int(value) => Some(*value),
-        E::Parenthesized(inner) => integer(inner),
+        E::ClassConstAccess(access) => {
+            let (E::Name(class), E::Identifier(member)) = (&access.class.kind, &access.member.kind)
+            else {
+                return None;
+            };
+            if !class.join_parts().eq_ignore_ascii_case("self") {
+                return None;
+            }
+            resolve(member.as_str())
+        }
+        E::Parenthesized(inner) => integer(inner, resolve),
         E::UnaryPrefix(op) => {
-            let n = integer(op.operand)?;
+            let n = integer(op.operand, resolve)?;
             match op.op {
                 U::Plus => Some(n),
                 U::Negate => n.checked_neg(),
@@ -216,8 +229,9 @@ fn integer(expr: &php_ast::ast::Expr<'_, '_>) -> Option<i64> {
             }
         }
         E::Binary(op) => {
-            let a = integer(op.left)?;
-            let b = integer(op.right)?;
+            let (Some(a), Some(b)) = (integer(op.left, resolve), integer(op.right, resolve)) else {
+                return None;
+            };
             match op.op {
                 B::Add => a.checked_add(b),
                 B::Sub => a.checked_sub(b),
@@ -243,30 +257,76 @@ struct Constant {
     declaration: String,
 }
 
+fn integer_constants(
+    items: Vec<(Constant, &php_ast::ast::Expr<'_, '_>)>,
+    constants: &mut Vec<Constant>,
+) {
+    use std::collections::HashMap;
+    let names: HashMap<_, _> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (c, _))| (c.name.as_str(), i))
+        .collect();
+    let mut users = vec![vec![]; items.len()];
+    let mut pending = vec![0; items.len()];
+    let mut values = vec![None; items.len()];
+    let mut ready = vec![];
+    // 両辺の参照を先に集める。循環に依存する式は評価待ちのまま残る。
+    for (i, (_, expr)) in items.iter().enumerate() {
+        values[i] = integer(expr, &mut |name| {
+            let &dep = names.get(name)?;
+            users[dep].push(i);
+            pending[i] += 1;
+            None
+        });
+        if values[i].is_some() {
+            ready.push(i);
+        }
+    }
+    while let Some(i) = ready.pop() {
+        for &user in &users[i] {
+            pending[user] -= 1;
+            if pending[user] == 0 {
+                values[user] = integer(items[user].1, &mut |name| values[*names.get(name)?]);
+                if values[user].is_some() {
+                    ready.push(user);
+                }
+            }
+        }
+    }
+    for ((constant, _), value) in items.into_iter().zip(values) {
+        if value.is_some() {
+            constants.push(constant);
+        }
+    }
+}
+
 fn declarations(text: &str) -> (Vec<Import>, Vec<Constant>) {
     use php_ast::ast::{NamespaceBody, Stmt, StmtKind, UseKind};
-    fn collect(
-        stmt: &Stmt<'_, '_>,
+    fn collect<'a, 'arena, 'src>(
+        stmt: &'a Stmt<'arena, 'src>,
         result: &mut Vec<Import>,
         text: &str,
         constants: &mut Vec<Constant>,
     ) {
         use php_ast::ast::{ClassConstDecl, ClassMemberKind, EnumMemberKind};
         let mut prefix = "";
-        let mut record = |at: u32, decl: &ClassConstDecl<'_, '_>| {
+        let mut items = vec![];
+        let mut record = |at: u32, decl: &'a ClassConstDecl<'arena, 'src>| {
             let start = decl.name.span.start as usize;
             if (at as usize) < start {
                 prefix = &text[at as usize..start];
             }
-            if integer(&decl.value).is_some()
-                && let Some(name) = decl.name.as_str()
-            {
+            if let Some(name) = decl.name.as_str() {
                 let item = &text[start..decl.value.span.end as usize];
-                constants.push(Constant {
-                    owner: stmt.span.start..stmt.span.end,
-                    name: name.to_owned(),
-                    declaration: format!("{prefix}{item};"),
-                });
+                items.push((
+                    Constant {
+                        owner: stmt.span.start..stmt.span.end,
+                        name: name.to_owned(),
+                        declaration: format!("{prefix}{item};"),
+                    },
+                    &decl.value,
+                ));
             }
         };
         let body = match &stmt.kind {
@@ -281,14 +341,17 @@ fn declarations(text: &str) -> (Vec<Import>, Vec<Constant>) {
                 }
             }
         }
-        match &stmt.kind {
-            StmtKind::Enum(e) => {
-                for member in e.body.members.iter() {
-                    if let EnumMemberKind::ClassConst(decl) = &member.kind {
-                        record(member.span.start, decl);
-                    }
+        if let StmtKind::Enum(e) = &stmt.kind {
+            for member in e.body.members.iter() {
+                if let EnumMemberKind::ClassConst(decl) = &member.kind {
+                    record(member.span.start, decl);
                 }
             }
+        }
+        if !items.is_empty() {
+            integer_constants(items, constants);
+        }
+        match &stmt.kind {
             StmtKind::Namespace(ns) => {
                 result.push(Import {
                     at: stmt.span.start,

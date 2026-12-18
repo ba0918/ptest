@@ -360,12 +360,16 @@ use Shop\Price as LocalPrice;
 use Shop\Shop\Price as OtherPrice;
 class Price {
     private const TAX = 5, TEXT = 'synthetic', FEE = 2, EXTRA = 10;
-    PRIVATE CONST MASK = 1 << 4;
+    PRIVATE CONST MASK = self::BASE << 4;
+    private const BASE = 1;
+    private const BOTH = self::MASK | SELF::BASE;
+    private const A = self::B;
+    private const B = self::A;
     private const OTHER = 9;
     private const FLOAT_VALUE = 1e3;
     public static function cost() {
         return namespace\Price::TAX + LocalPrice::FEE + self::FLOAT_VALUE
-            + Shop\Price::OTHER + OtherPrice::OTHER + SELF::MASK;
+            + Shop\Price::OTHER + OtherPrice::OTHER + SELF::MASK + self::BOTH;
     }
 }
 """)
@@ -377,7 +381,8 @@ class Price {
 """)
         d=self.cli("--coverage","--diagnostics","source","--filter","cost")[0]["diagnostics"]
         self.assertCountEqual(d["functions"][0]["constants"],["private const TAX = 5;","private const FEE = 2;",
-                                                              "PRIVATE CONST MASK = 1 << 4;"])
+                                                              "PRIVATE CONST MASK = self::BASE << 4;",
+                                                              "private const BOTH = self::MASK | SELF::BASE;"])
 
     def browser(self):
         self.write("ptest.toml", self.config + "[browser]\n")
