@@ -211,6 +211,17 @@ require_once 'src/lib.php';
         rows = self.cli(*args, "--filter", "bad")
         self.assertEqual(rows[0]["diagnostics"]["functions"][0]["name"], "top")
 
+    def test_phase_abort_discards_provisional_comparison(self):
+        self.write("tests/phase.php",r"""<?php
+#[Ptest\Test] function failing() { \Ptest\assert_true(false); }
+#[Ptest\Test] function compared() { \Ptest\assert_true(true); }
+#[Ptest\Test] function aborted() { \Ptest\process_headers(); \Ptest\assert_true(true); }
+""")
+        rows=self.cli("tests/phase.php","--coverage","--diagnostics","source","--compare","compared",code=2)
+        self.assertEqual(rows[-1]["kind"],"process")
+        self.assertEqual(rows[-2]["id"],"failing")
+        self.assertNotIn("compare",rows[-2]["diagnostics"])
+
     def test_abort_preserves_pending_failure(self):
         self.write("tests/lost.php", r"""<?php
 #[Ptest\Test] function lost() { \Ptest\process_headers(); \Ptest\assert_true(true); }

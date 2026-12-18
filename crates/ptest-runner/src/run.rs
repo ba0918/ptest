@@ -517,7 +517,9 @@ pub(crate) fn execute(
                     break;
                 }
             }
-            if let Some(d) = &mut state.diagnostics {
+            if ran.is_ok()
+                && let Some(d) = &mut state.diagnostics
+            {
                 d.confirm(state.reporter);
             }
         }
