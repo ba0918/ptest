@@ -137,13 +137,18 @@ pub fn plan_run_with(
             operation,
         )
     });
-    let pbt_tests = pbt_test_ids(&discovery);
-    let test_ids: Vec<String> = discovery
+    let mut pbt_tests = Vec::new();
+    let mut test_ids = Vec::new();
+    for test in discovery
         .files
         .iter()
         .flat_map(discovery::DiscoveredFile::tests)
-        .map(|test| test.id)
-        .collect();
+    {
+        if test.pbt {
+            pbt_tests.push(test.id.clone());
+        }
+        test_ids.push(test.id);
+    }
     match (checked, planned, extension) {
         (Ok(files), None, None) => Ok(RunPlan {
             config,
@@ -332,14 +337,7 @@ pub fn plan_report(
                 .into_iter()
                 .map(|test| ReportTest {
                     skipped: test.skip_reason.is_some(),
-                    known: coverage::KnownTest {
-                        id: test.id,
-                        cases: match (test.cases, test.cases_from) {
-                            (Some(labels), _) => coverage::KnownCases::Listed(labels),
-                            (None, Some(_)) => coverage::KnownCases::From,
-                            (None, None) => coverage::KnownCases::None,
-                        },
-                    },
+                    known: coverage::KnownTest::from_test(test),
                 })
                 .collect();
             (file.file.path.clone(), tests)

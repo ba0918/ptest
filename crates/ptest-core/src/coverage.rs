@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::affected::version::SourceRecord;
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
-use crate::discovery::collect::SyntaxCause;
+use crate::discovery::collect::{SyntaxCause, TestInfo};
 use crate::discovery::files::{SourceFile, php_files, resolve};
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
@@ -71,6 +71,19 @@ pub enum KnownCases {
     From,
 }
 
+impl KnownTest {
+    pub(crate) fn from_test(test: TestInfo) -> Self {
+        Self {
+            id: test.id,
+            cases: match (test.cases, test.cases_from) {
+                (Some(labels), _) => KnownCases::Listed(labels),
+                (None, Some(_)) => KnownCases::From,
+                (None, None) => KnownCases::None,
+            },
+        }
+    }
+}
+
 /// `discovery` のテストファイルごとの、全てのテスト関数。
 fn known_tests(discovery: &Discovery) -> HashMap<PathBuf, Vec<KnownTest>> {
     discovery
@@ -78,18 +91,7 @@ fn known_tests(discovery: &Discovery) -> HashMap<PathBuf, Vec<KnownTest>> {
         .iter()
         .filter(|file| file.is_test_file())
         .map(|file| {
-            let tests = file
-                .tests()
-                .into_iter()
-                .map(|test| KnownTest {
-                    id: test.id,
-                    cases: match (test.cases, test.cases_from) {
-                        (Some(labels), _) => KnownCases::Listed(labels),
-                        (None, Some(_)) => KnownCases::From,
-                        (None, None) => KnownCases::None,
-                    },
-                })
-                .collect();
+            let tests = file.tests().into_iter().map(KnownTest::from_test).collect();
             (file.file.path.clone(), tests)
         })
         .collect()
@@ -239,7 +241,7 @@ pub fn plan(
     })
     .map_err(thread_problems)?;
     // キーの範囲は、ファイルの順に予約する(スレッドの数によらず同じ計画になる)
-    let outcomes: Vec<Outcome> = outcomes
+    let mut outcomes: Vec<Outcome> = outcomes
         .into_iter()
         .zip(&steps)
         .map(|(outcome, step)| match (outcome, step) {
@@ -258,12 +260,16 @@ pub fn plan(
         })
         .collect();
     let mut sources = Vec::new();
-    for ((file, step), outcome) in files.iter().zip(&steps).zip(&outcomes) {
+    for ((file, step), outcome) in files.iter().zip(&steps).zip(&mut outcomes) {
         let path = file.path.clone();
         match (step, outcome) {
             (Step::Skip(bytes), _) => sources.push(SourceRecord::whole(path, bytes, false)),
             (Step::Instrument(bytes, ..), Outcome::Instrumented(Ok((result, ..)))) => {
-                sources.push(SourceRecord::shaped(path, bytes, result.shape.clone()));
+                sources.push(SourceRecord::shaped(
+                    path,
+                    bytes,
+                    std::mem::take(&mut result.shape),
+                ));
             }
             (Step::Instrument(bytes, ..), Outcome::Instrumented(Err(_))) => {
                 sources.push(SourceRecord::whole(path, bytes, true));
