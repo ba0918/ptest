@@ -607,6 +607,20 @@ echo cancelled();
         self.assertFalse(Path("/proc", restarted).exists())
         self.assertFalse(self.processes("chrome"))
 
+    def test_link_to_other_worktree(self):
+        self.browser()
+        self.addCleanup(self.stop)
+        self.cli("--browser-resident","--filter","fresh",code=0)
+        server=(self.root/"pids").read_text().strip()
+        other=self.root/"other"
+        directory=other/".ptest/browser"
+        directory.mkdir(parents=True,mode=0o700)
+        for path in (self.root/".ptest/browser").iterdir():
+            if path.is_socket():
+                (directory/path.name).symlink_to(path)
+        subprocess.run([BIN,"browser","stop"],cwd=other,capture_output=True)
+        self.assertTrue(Path("/proc",server).exists())
+
     def test_adapter_exit(self):
         self.browser()
         self.addCleanup(self.stop)

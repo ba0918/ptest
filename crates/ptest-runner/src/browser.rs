@@ -6,6 +6,7 @@ use ptest_core::xxh64::xxh64;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,7 @@ fn lock(root: &Path) -> io::Result<File> {
 }
 
 fn connect(path: &Path) -> io::Result<Option<UnixStream>> {
+    crate::library::reject_link(path)?;
     match UnixStream::connect(path) {
         Ok(stream) => Ok(Some(stream)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -106,11 +108,19 @@ fn connect(path: &Path) -> io::Result<Option<UnixStream>> {
     }
 }
 
+fn socket_path(dir: &File, name: &str) -> PathBuf {
+    PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        dir.as_raw_fd()
+    ))
+    .join(name)
+}
+
 pub fn stop(root: &Path) -> Result<(), Problem> {
     let _guard = lock(root).map_err(problem)?;
-    if let Some(mut stream) =
-        connect(Path::new(DIRECTORY).join("resident.sock").as_path()).map_err(problem)?
-    {
+    let dir = File::open(root.join(DIRECTORY)).map_err(problem)?;
+    if let Some(mut stream) = connect(&socket_path(&dir, "resident.sock")).map_err(problem)? {
         request(&mut stream, &json!({"command":"stop"})).map_err(problem)?;
     }
     Ok(())
@@ -118,6 +128,7 @@ pub fn stop(root: &Path) -> Result<(), Problem> {
 
 #[derive(Default)]
 pub struct Session {
+    directory: Option<File>,
     guard: Option<File>,
     child: Option<Child>,
     control: Option<UnixStream>,
@@ -127,12 +138,13 @@ impl Session {
     pub fn resident(root: &Path) -> Result<Self, Problem> {
         Ok(Self {
             guard: Some(lock(root).map_err(problem)?),
+            directory: None,
             child: None,
             control: None,
         })
     }
 
-    fn start(&mut self, path: &Path) -> io::Result<()> {
+    fn start(&mut self, root: &Path, name: &str, path: &Path) -> io::Result<()> {
         if self.control.is_some() {
             return Ok(());
         }
@@ -141,7 +153,8 @@ impl Session {
         } else {
             let mut child = Command::new("node")
                 .args(["-e", ADAPTER])
-                .arg(path)
+                .current_dir(root)
+                .arg(Path::new(DIRECTORY).join(name))
                 .arg(std::env::current_exe()?)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -159,7 +172,7 @@ impl Session {
                 )));
             }
             self.child = Some(child);
-            UnixStream::connect(path)?
+            connect(path)?.ok_or_else(|| io::Error::other("adapter disconnected"))?
         };
         request(
             &mut stream,
@@ -179,14 +192,15 @@ impl Session {
             return Ok(());
         };
         let root = options.root;
-        directory(root).map_err(problem)?;
+        let dir = File::open(directory(root).map_err(problem)?).map_err(problem)?;
         let name = if self.guard.is_some() {
             "resident.sock".into()
         } else {
             format!("run-{}.sock", std::process::id())
         };
-        let path = Path::new(DIRECTORY).join(name);
-        self.start(&path).map_err(problem)?;
+        let path = socket_path(&dir, &name);
+        self.directory = Some(dir);
+        self.start(root, &name, &path).map_err(problem)?;
         let prefix = format!(
             "{:016x}",
             xxh64(
@@ -211,14 +225,7 @@ impl Session {
             .map_err(problem)?;
         }
         pool.worker.processes = std::sync::Arc::new(crate::share::ProcessSettings {
-            browser: Some(Endpoint {
-                path: if root.join(&path).as_os_str().len() < 104 {
-                    root.join(path)
-                } else {
-                    PathBuf::from(format!("/proc/{}/cwd", std::process::id())).join(path)
-                },
-                prefix,
-            }),
+            browser: Some(Endpoint { path, prefix }),
             ..(*pool.worker.processes).clone()
         });
         Ok(())
