@@ -1,0 +1,6 @@
+/node_modules/
+/lightpanda
+/obscura*
+/ptest.so
+/.ptest/
+/.loop-*/

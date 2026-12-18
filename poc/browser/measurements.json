@@ -1,0 +1,23 @@
+{
+  "platform": "Linux x86_64",
+  "cpus": 10,
+  "php": "8.5.13",
+  "node": "26.15.1",
+  "chromeHeadlessShell": "159.0.8154.6",
+  "lightpanda": "1.0.10",
+  "obscura": "0.2.9",
+  "agent-browser": "0.45.1",
+  "playwright-core": "1.66.0",
+  "commands": {
+    "results.jsonl": "node bench.mjs 100",
+    "direct.jsonl": "node bench.mjs 100 pw-lightpanda pw-obscura",
+    "isolated.jsonl": "node isolated.mjs",
+    "loop.jsonl": "node loop.mjs"
+  },
+  "units": {
+    "cold": "ms to first validated save per browser, excluding PHP and Node startup",
+    "p50": "ms per successful save",
+    "p95": "ms per successful save",
+    "browserRssMiB": "summed browser RSS after warm runs, shared pages counted repeatedly, excludes agent daemon"
+  }
+}

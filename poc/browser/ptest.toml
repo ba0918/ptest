@@ -1,0 +1,7 @@
+tests = ["tests"]
+sources = ["src"]
+extension = "ptest.so"
+
+[[containers]]
+name = "web"
+share = ".ptest/share"
