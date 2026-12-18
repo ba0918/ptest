@@ -62,6 +62,8 @@ pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out
 ##   name = "api"
 ##   share = "/ptest"
 ##   paths = { "src" = "/app/src" }
+
+## [browser]: enable browser tests in tests/Browser, served from public.
 "##;
 
 /// 設定に書かれていないときに使う準備ファイル。
@@ -70,6 +72,7 @@ const DEFAULT_BOOTSTRAP: &str = "vendor/autoload.php";
 /// 既定値と設定ファイルを合わせた設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    pub browser: Option<Browser>,
     /// テストのディレクトリ(プロジェクトのルートからの相対パスで書かれたまま)。
     pub tests: Vec<PathBuf>,
     /// カバレッジで計装の対象にするディレクトリ。
@@ -92,6 +95,86 @@ pub struct Config {
     pub affected_watch: Vec<String>,
     /// テストがつなぐ別のプロセスのうち、コンテナの中の php と常駐のサーバー(`[[containers]]`)。
     pub containers: Vec<Container>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Browser {
+    pub directory: PathBuf,
+    pub public: PathBuf,
+    pub router: Option<PathBuf>,
+    pub workers: NonZeroUsize,
+    pub allow_origins: Vec<String>,
+}
+
+fn browser(value: &DeValue<'_>) -> Result<Browser, &'static str> {
+    let DeValue::Table(table) = value else {
+        return Err("a [browser] table");
+    };
+    let mut settings = Browser {
+        directory: "tests/Browser".into(),
+        public: "public".into(),
+        router: None,
+        workers: NonZeroUsize::MIN,
+        allow_origins: vec![],
+    };
+    for (key, entry) in table {
+        let value = entry.get_ref();
+        let path = || {
+            string(value)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .ok_or("a nonempty browser path")
+        };
+        match key.get_ref().as_ref() {
+            "directory" => settings.directory = path()?,
+            "public" => settings.public = path()?,
+            "router" => settings.router = Some(path()?),
+            "workers" => {
+                settings.workers = positive_integer(value)
+                    .and_then(|n| NonZeroUsize::try_from(n).ok())
+                    .ok_or("a positive browser.workers count")?
+            }
+            "allow_origins" => {
+                for origin in string_array(value).ok_or("an array of HTTP(S) origins")? {
+                    let origin = origin.to_string_lossy();
+                    let authority = origin
+                        .strip_prefix("https://")
+                        .or_else(|| origin.strip_prefix("http://"))
+                        .ok_or("an HTTP(S) origin")?;
+                    let authority = authority.strip_suffix('/').unwrap_or(authority);
+                    let (host, port) = if authority.ends_with(']') {
+                        (authority, None)
+                    } else if let Some((host, port)) = authority.rsplit_once(':') {
+                        (host, Some(port))
+                    } else {
+                        (authority, None)
+                    };
+                    let valid_host = if host.starts_with('[') && host.ends_with(']') {
+                        host[1..host.len() - 1]
+                            .parse::<std::net::Ipv6Addr>()
+                            .is_ok()
+                    } else {
+                        !host.is_empty() && !host.contains(['[', ']', ':'])
+                    };
+                    if authority.is_empty()
+                        || !valid_host
+                        || port.is_some_and(|s| s.parse::<u16>().is_err())
+                        || authority.contains(['@', '/', '?', '#', '\\'])
+                        || authority.contains(char::is_whitespace)
+                    {
+                        return Err("an HTTP(S) origin");
+                    }
+                    settings.allow_origins.push(origin.into_owned());
+                }
+            }
+            _ => {
+                return Err(
+                    "a table with only directory, public, router, workers and allow_origins",
+                );
+            }
+        }
+    }
+    Ok(settings)
 }
 
 /// 同じマシンの子プロセスの書き出しに使う、`.ptest/share/` の下の予約した名前。
@@ -142,6 +225,7 @@ impl Spin {
 /// 設定の項目。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
+    Browser,
     Tests,
     Sources,
     Php,
@@ -158,7 +242,7 @@ enum Key {
 }
 
 impl Key {
-    const ALL: [Key; 13] = [
+    const ALL: [Key; 14] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -172,6 +256,7 @@ impl Key {
         Key::PbtRuns,
         Key::AffectedWatch,
         Key::Containers,
+        Key::Browser,
     ];
 
     fn name(self) -> &'static str {
@@ -189,6 +274,7 @@ impl Key {
             Key::PbtRuns => "pbt_runs",
             Key::AffectedWatch => "affected_watch",
             Key::Containers => "containers",
+            Key::Browser => "browser",
         }
     }
 
@@ -213,6 +299,7 @@ impl Config {
             pbt_runs: NonZeroU64::new(100).expect("100 is nonzero"),
             affected_watch: Vec::new(),
             containers: Vec::new(),
+            browser: None,
         }
     }
 }
@@ -264,6 +351,25 @@ pub fn load_for(
         "test",
         &written,
     ));
+    if let Some(b) = &mut config.browser {
+        let dir = root.join(&b.directory).canonicalize();
+        if let Ok(dir) = dir
+            && dir.is_dir()
+            && config.tests.iter().any(|p| {
+                root.join(p)
+                    .canonicalize()
+                    .is_ok_and(|t| dir != t && dir.starts_with(t))
+            })
+        {
+            b.directory = dir;
+        } else {
+            problems.push(Problem::new(
+                ProblemKind::Config,
+                "browser.directory must be a directory inside tests.",
+                written.location(Key::Browser),
+            ));
+        }
+    }
     if purpose != Purpose::Plain {
         problems.extend(missing_dirs(
             root,
@@ -422,6 +528,7 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
 /// 項目1つの値を `config` に入れる。型や範囲が違えば、期待する値の説明を返す。
 fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(), &'static str> {
     match key {
+        Key::Browser => config.browser = Some(browser(value)?),
         Key::Tests => config.tests = string_array(value).ok_or("an array of strings")?,
         Key::Sources => config.sources = string_array(value).ok_or("an array of strings")?,
         Key::Php => config.php = string(value).ok_or("a string")?.to_owned(),

@@ -31,6 +31,7 @@ fn defaults_apply_without_a_config_file() {
             pbt_runs: NonZeroU64::new(100).unwrap(),
             affected_watch: Vec::new(),
             containers: Vec::new(),
+            browser: None,
         }
     );
 }
@@ -433,7 +434,7 @@ fn template_writes_the_value_of_every_item_that_has_one_and_names_the_others() {
         .filter_map(|line| line.split_once(" = ").map(|(key, _)| key.to_owned()))
         .collect();
 
-    let without_value = [Key::Workers, Key::Extension, Key::Containers];
+    let without_value = [Key::Workers, Key::Extension, Key::Containers, Key::Browser];
     for key in Key::ALL {
         if without_value.contains(&key) {
             assert!(!written.iter().any(|w| w == key.name()), "{}", key.name());
@@ -441,5 +442,25 @@ fn template_writes_the_value_of_every_item_that_has_one_and_names_the_others() {
         } else {
             assert!(written.iter().any(|w| w == key.name()), "{}", key.name());
         }
+    }
+}
+
+#[test]
+fn browser_defaults_are_serial_and_confined_to_the_test_tree() {
+    let dir = project();
+    fs::create_dir_all(dir.path().join("tests/Browser")).unwrap();
+    write_config(&dir, "[browser]\n");
+    let b = load(dir.path(), CPUS).unwrap().browser.unwrap();
+    assert_eq!(b.workers.get(), 1);
+    assert_eq!(b.public, PathBuf::from("public"));
+    assert!(b.allow_origins.is_empty());
+    for invalid in [
+        "directory='src'",
+        "workers=0",
+        "allow_origins=['https://example.org/path']",
+        "allow_origins=['http://localhost:70000']",
+    ] {
+        write_config(&dir, &format!("[browser]\n{invalid}"));
+        assert!(load(dir.path(), CPUS).is_err(), "{invalid}");
     }
 }
