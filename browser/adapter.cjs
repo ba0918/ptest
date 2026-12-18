@@ -157,7 +157,11 @@ async function transport(origin, run) {
         async authenticate(page) {
             // Older Playwright versions reuse proxy credentials for site challenges.
             const cdp = await page.context().newCDPSession(page);
-            const send = (method, args) => cdp.send(method, args).catch(() => page.close().catch(() => {}));
+            const send = (method, args) => cdp.send(method, args).catch(error => {
+                // A navigation or AbortController can retire a paused request before CDP resumes it.
+                if (page.isClosed() || /Invalid InterceptionId/i.test(error.message)) return;
+                return page.close().catch(() => {});
+            });
             cdp.on('Fetch.requestPaused', ({requestId}) => send('Fetch.continueRequest', {requestId}));
             cdp.on('Fetch.authRequired', ({requestId, authChallenge}) => {
                 const ours = authChallenge.source === 'Proxy' && authChallenge.realm === realm;
