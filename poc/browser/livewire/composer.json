@@ -1,0 +1,6 @@
+{
+    "require": {
+        "laravel/framework": "^12",
+        "livewire/livewire": "^3.6"
+    }
+}

@@ -11,8 +11,25 @@
   "commands": {
     "results.jsonl": "node bench.mjs 100",
     "direct.jsonl": "node bench.mjs 100 pw-lightpanda pw-obscura",
+    "resources.jsonl": "node bench.mjs 100 pw-lightpanda-resources",
     "isolated.jsonl": "node isolated.mjs",
-    "loop.jsonl": "node loop.mjs"
+    "loop.jsonl": "node loop.mjs",
+    "reliability.jsonl": "node reliability.mjs 3",
+    "diagnose.jsonl": "node diagnose.mjs"
+  },
+  "reliability": {
+    "pw": "Chromium",
+    "pw-lightpanda": "Lightpanda serve defaults",
+    "pw-lightpanda-resources": "Lightpanda serve --load-resources stylesheet --load-resources iframe",
+    "pw-obscura": "Obscura serve",
+    "timeoutMs": 2000,
+    "summary": "node summarize.mjs",
+    "detected": "Healthy passed, broken returned an unexpected value",
+    "operation-failed": "Healthy passed, broken raised an operation error; inspect the error before counting it as detection",
+    "miss": "Both passed",
+    "false-alarm": "Healthy failed, broken result not counted as a detection",
+    "inconclusive": "Healthy passed, broken page failed to load",
+    "unstable": "Verdict differed across trials"
   },
   "units": {
     "cold": "ms to first validated save per browser, excluding PHP and Node startup",

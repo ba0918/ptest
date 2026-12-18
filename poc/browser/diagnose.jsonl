@@ -1,0 +1,40 @@
+{"engine":"pw","name":"pseudoOverlay","variant":"good","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw","name":"pseudoOverlay","variant":"bad","requests":["/pseudoOverlay"],"details":{"hit":"BODY","pseudo":"fixed","display":"inline-block","pointer":"auto"}}
+{"engine":"pw","name":"externalBlock","variant":"good","requests":["/externalBlock","/button.css"],"details":{"hit":"BUTTON","pseudo":"static","display":"block","pointer":"auto"}}
+{"engine":"pw","name":"externalBlock","variant":"bad","requests":["/externalBlock","/button.css"],"details":{"hit":"BODY","pseudo":"static","display":"inline-block","pointer":"none"}}
+{"engine":"pw","name":"externalHidden","variant":"good","requests":["/externalHidden","/button.css"],"details":{"hit":"BUTTON","pseudo":"static","display":"block","pointer":"auto"}}
+{"engine":"pw","name":"externalHidden","variant":"bad","requests":["/externalHidden","/button.css"],"details":{"hit":"HTML","pseudo":"static","display":"none","pointer":"auto"}}
+{"engine":"pw","name":"frame","variant":"good","requests":["/frame","/inside"],"details":{"frames":1}}
+{"engine":"pw","name":"frame","variant":"bad","requests":["/frame","/inside"],"details":{"frames":1}}
+{"engine":"pw","name":"dialog","variant":"good","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"OK","dialogs":["confirm"]}}
+{"engine":"pw","name":"dialog","variant":"bad","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"WRONG","dialogs":["confirm"]}}
+{"engine":"pw-lightpanda","name":"pseudoOverlay","variant":"good","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda","name":"pseudoOverlay","variant":"bad","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda","name":"externalBlock","variant":"good","requests":["/externalBlock"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda","name":"externalBlock","variant":"bad","requests":["/externalBlock"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda","name":"externalHidden","variant":"good","requests":["/externalHidden"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda","name":"externalHidden","variant":"bad","requests":["/externalHidden"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda","name":"frame","variant":"good","requests":["/frame"],"details":{"frames":0}}
+{"engine":"pw-lightpanda","name":"frame","variant":"bad","requests":["/frame"],"details":{"frames":0}}
+{"engine":"pw-lightpanda","name":"dialog","variant":"good","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"pending","dialogs":["confirm","dialog.accept: Protocol error (Page.handleJavaScriptDialog): No dialog is showing"]}}
+{"engine":"pw-lightpanda","name":"dialog","variant":"bad","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"pending","dialogs":["confirm","dialog.accept: Protocol error (Page.handleJavaScriptDialog): No dialog is showing"]}}
+{"engine":"pw-lightpanda-resources","name":"pseudoOverlay","variant":"good","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda-resources","name":"pseudoOverlay","variant":"bad","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-lightpanda-resources","name":"externalBlock","variant":"good","requests":["/externalBlock","/button.css"],"details":{"hit":"BUTTON","pseudo":"static","display":"block","pointer":"auto"}}
+{"engine":"pw-lightpanda-resources","name":"externalBlock","variant":"bad","requests":["/externalBlock","/button.css"],"details":{"hit":"BODY","pseudo":"static","display":"inline-block","pointer":"none"}}
+{"engine":"pw-lightpanda-resources","name":"externalHidden","variant":"good","requests":["/externalHidden","/button.css"],"details":{"hit":"BUTTON","pseudo":"static","display":"block","pointer":"auto"}}
+{"engine":"pw-lightpanda-resources","name":"externalHidden","variant":"bad","requests":["/externalHidden","/button.css"],"details":{"hit":"DIV","pseudo":"static","display":"none","pointer":"auto"}}
+{"engine":"pw-lightpanda-resources","name":"frame","variant":"good","requests":["/frame","/inside"],"details":{"frames":1}}
+{"engine":"pw-lightpanda-resources","name":"frame","variant":"bad","requests":["/frame","/inside"],"details":{"frames":1}}
+{"engine":"pw-lightpanda-resources","name":"dialog","variant":"good","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"pending","dialogs":["confirm","dialog.accept: Protocol error (Page.handleJavaScriptDialog): No dialog is showing"]}}
+{"engine":"pw-lightpanda-resources","name":"dialog","variant":"bad","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"pending","dialogs":["confirm","dialog.accept: Protocol error (Page.handleJavaScriptDialog): No dialog is showing"]}}
+{"engine":"pw-obscura","name":"pseudoOverlay","variant":"good","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-obscura","name":"pseudoOverlay","variant":"bad","requests":["/pseudoOverlay"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto"}}
+{"engine":"pw-obscura","name":"externalBlock","variant":"good","requests":["/externalBlock","/button.css"],"details":{"hit":"BUTTON","pseudo":"static","display":"block","pointer":"auto"}}
+{"engine":"pw-obscura","name":"externalBlock","variant":"bad","requests":["/externalBlock","/button.css"],"details":{"hit":"BODY","pseudo":"static","display":"inline-block","pointer":"none"}}
+{"engine":"pw-obscura","name":"externalHidden","variant":"good","requests":["/externalHidden","/button.css"],"details":{"hit":"BUTTON","pseudo":"static","display":"block","pointer":"auto"}}
+{"engine":"pw-obscura","name":"externalHidden","variant":"bad","requests":["/externalHidden","/button.css"],"details":{"hit":"BODY","pseudo":"static","display":"none","pointer":"auto"}}
+{"engine":"pw-obscura","name":"frame","variant":"good","requests":["/frame","/inside"],"details":{"frames":1}}
+{"engine":"pw-obscura","name":"frame","variant":"bad","requests":["/frame","/inside"],"details":{"frames":1}}
+{"engine":"pw-obscura","name":"dialog","variant":"good","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"pending","dialogs":[]}}
+{"engine":"pw-obscura","name":"dialog","variant":"bad","requests":["/dialog"],"details":{"hit":"BUTTON","pseudo":"static","display":"inline-block","pointer":"auto","text":"pending","dialogs":[]}}

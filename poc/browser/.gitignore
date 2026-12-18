@@ -4,3 +4,6 @@
 /ptest.so
 /.ptest/
 /.loop-*/
+/livewire/vendor/
+/livewire/bootstrap/
+/livewire/storage/

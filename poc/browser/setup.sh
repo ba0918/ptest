@@ -1,7 +1,8 @@
 #!/bin/sh
-# Run from poc/browser on Linux x86_64 with Node, PHP, php-config and ptest on PATH.
+# Run from poc/browser on Linux x86_64 with Node, PHP, Composer, php-config and ptest on PATH.
 set -eu
 npm ci --no-audit --no-fund
+composer install --working-dir=livewire --no-plugins --no-scripts --no-interaction
 if [ -z "${CHROME:-}" ]; then
     node_modules/.bin/playwright-core install chromium
 fi

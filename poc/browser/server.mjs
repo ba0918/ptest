@@ -10,8 +10,11 @@ export async function launch(engine = 'pw', env = process.env) {
     const browser = await chromium.launch({executablePath: chrome, env});
     return {browser, close: () => browser.close()};
   }
-  if (!['pw-lightpanda', 'pw-obscura'].includes(engine)) throw Error(engine);
-  const child = spawn(resolve(engine.slice(3)), ['serve', '--port', '0',
+  const resources = engine === 'pw-lightpanda-resources' ? ['stylesheet', 'iframe'] : [];
+  const binary = resources.length ? 'lightpanda' : engine.slice(3);
+  if (!['pw-lightpanda', 'pw-obscura', 'pw-lightpanda-resources'].includes(engine)) throw Error(engine);
+  const child = spawn(resolve(binary), ['serve', '--port', '0',
+    ...resources.flatMap(name => ['--load-resources', name]),
     ...(engine === 'pw-obscura' ? ['-v'] : [])], {
     env: {...env, LIGHTPANDA_DISABLE_TELEMETRY: 'true', OBSCURA_ALLOW_PRIVATE_NETWORK: '1'},
     stdio: ['ignore','pipe','pipe'],
@@ -36,11 +39,11 @@ export async function launch(engine = 'pw', env = process.env) {
   }
 }
 
-export async function serve(instrument = false) {
+export async function serve(instrument = false, router = 'src/router.php', env = process.env) {
   const args = instrument ? ['-d', `extension=${resolve('ptest.so')}`,
     '-d', `ptest.share=${resolve('.ptest/share/web')}`] : [];
-  const php = spawn('php', [...args, '-S', '127.0.0.1:0', 'src/router.php'],
-    {stdio: ['ignore', 'ignore', 'pipe']});
+  const php = spawn('php', [...args, '-S', '127.0.0.1:0', router],
+    {env, stdio: ['ignore', 'ignore', 'pipe']});
   try {
     const [line] = await once(php.stderr, 'data');
     php.stderr.resume();

@@ -1,0 +1,300 @@
+{"engine":"pw","trial":1,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":1,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":1,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":1,"name":"pseudoOverlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":1,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"frame","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":1,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw","trial":1,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw","trial":1,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw","trial":1,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw","trial":1,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"dialog","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":1,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw","trial":1,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw","trial":1,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw","trial":2,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":2,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":2,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":2,"name":"pseudoOverlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":2,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"frame","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":2,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw","trial":2,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw","trial":2,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw","trial":2,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw","trial":2,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"dialog","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":2,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw","trial":2,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw","trial":2,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw","trial":3,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":3,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":3,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":3,"name":"pseudoOverlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":3,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"frame","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw","trial":3,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw","trial":3,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw","trial":3,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw","trial":3,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw","trial":3,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"dialog","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw","trial":3,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw","trial":3,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw","trial":3,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-lightpanda","trial":1,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"frame","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"stylesheet","verdict":"false-alarm","good":{"pass":false,"actual":"OKWRONG","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"externalBlock","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"externalHidden","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":1,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-lightpanda","trial":1,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-lightpanda","trial":1,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-lightpanda","trial":2,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"frame","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"stylesheet","verdict":"false-alarm","good":{"pass":false,"actual":"OKWRONG","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"externalBlock","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"externalHidden","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":2,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-lightpanda","trial":2,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-lightpanda","trial":2,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-lightpanda","trial":3,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"frame","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"stylesheet","verdict":"false-alarm","good":{"pass":false,"actual":"OKWRONG","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"externalBlock","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"externalHidden","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda","trial":3,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-lightpanda","trial":3,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-lightpanda","trial":3,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"frame","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-lightpanda-resources","trial":1,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"frame","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-lightpanda-resources","trial":2,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"validation","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"frame","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"keyboard","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"upload","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"download","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"popup","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"websocket","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"sse","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-lightpanda-resources","trial":3,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-obscura","trial":1,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"validation","verdict":"false-alarm","good":{"pass":false,"actual":"WRONG","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"frame","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"keyboard","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"upload","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.setInputFiles: ReferenceError: DataTransfer is not defined","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.setInputFiles: ReferenceError: DataTransfer is not defined","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"download","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"download\"","errors":[]},"bad":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"download\"","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"popup","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"popup\"","errors":[]},"bad":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"popup\"","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"websocket","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"sse","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":1,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-obscura","trial":1,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-obscura","trial":1,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-obscura","trial":2,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"validation","verdict":"false-alarm","good":{"pass":false,"actual":"WRONG","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"frame","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"keyboard","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"upload","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.setInputFiles: ReferenceError: DataTransfer is not defined","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.setInputFiles: ReferenceError: DataTransfer is not defined","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"download","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"download\"","errors":[]},"bad":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"download\"","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"popup","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"popup\"","errors":[]},"bad":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"popup\"","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"websocket","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"sse","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":2,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-obscura","trial":2,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-obscura","trial":2,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
+{"engine":"pw-obscura","trial":3,"name":"react","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"vue","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"livewire","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"overlay","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"scroll","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"pointer","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"pseudoOverlay","verdict":"miss","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":true,"actual":"OK","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"validation","verdict":"false-alarm","good":{"pass":false,"actual":"WRONG","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"shadow","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"frame","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"stylesheet","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"OKWRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"externalBlock","verdict":"operation-failed","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.click: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"externalHidden","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"responsive","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"hidden","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"keyboard","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"select","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"WRONG","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"upload","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.setInputFiles: ReferenceError: DataTransfer is not defined","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.setInputFiles: ReferenceError: DataTransfer is not defined","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"download","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"download\"","errors":[]},"bad":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"download\"","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"dialog","verdict":"false-alarm","good":{"pass":false,"actual":"pending","errors":[]},"bad":{"pass":false,"actual":"pending","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"popup","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"popup\"","errors":[]},"bad":{"pass":false,"stage":"action","error":"page.waitForEvent: Timeout 2000ms exceeded while waiting for event \"popup\"","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"websocket","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"sse","verdict":"false-alarm","good":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]},"bad":{"pass":false,"stage":"action","error":"locator.innerText: Timeout 2000ms exceeded.","errors":[]}}
+{"engine":"pw-obscura","trial":3,"name":"async","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"WRONG","errors":[],"status":200}}
+{"engine":"pw-obscura","trial":3,"name":"http","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[],"status":200},"bad":{"pass":false,"actual":"HTTP 500","errors":[],"status":500}}
+{"engine":"pw-obscura","trial":3,"name":"exception","verdict":"detected","good":{"pass":true,"actual":"OK","errors":[]},"bad":{"pass":false,"actual":"JS error","errors":["save failed"]}}
