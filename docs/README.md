@@ -18,6 +18,8 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [ptest fuzz](spec/fuzz.md):通過記録を使った入力の探索と再実行
 - [テストの実行](spec/test-run.md):テストの発見、並列実行、異常時の動き、`ptest run` と `ptest list`
 - [出力](spec/output.md):失敗の種別、JSONL 形式、text 形式、集計
+- [ブラウザテスト](spec/browser.md):Chromium の操作、サーバー、並列実行と常駐
+- [失敗時の診断](spec/diagnostics.md):通過した PHP の抜粋、成功例との比較、画面と通信
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
 - [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
 - [カバレッジの内訳](spec/coverage-report.md):行と分岐の割合、穴のあるファイル、`ptest coverage` で通っていない位置を辿る
