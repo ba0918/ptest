@@ -288,11 +288,9 @@ fn damaged_saved_input_aborts_before_generation_and_is_not_overwritten() {
     assert_eq!(p.fuzz(&[]).code, Some(2));
 }
 
-#[test]
-fn a_read_error_reports_the_other_workers_failure_without_another_save() {
-    let p = Project::new().tests(
-        "A",
-        r#"
+// 最初の反例を縮小し始めたところで相手に通知し、実行が中止されるまで待つ。
+fn project_with_busy_worker(other: &str) -> Project {
+    let busy = r#"
         #[Test] function busy(\Ptest\Draw $d): void {
             static $first = true;
             $d->bool();
@@ -303,6 +301,30 @@ fn a_read_error_reports_the_other_workers_failure_without_another_save() {
             $first = false;
             fail('original');
         }
+    "#;
+    Project::new().tests("A", &format!("{busy}{other}"))
+}
+
+fn abort_during_shrink(project: &Project) -> Run {
+    assert!(
+        Command::new("mkfifo")
+            .current_dir(project.root())
+            .args(["shrinking", "hold"])
+            .status()
+            .expect("ワーカーの同期用 FIFO を作れる")
+            .success()
+    );
+    let run = project.fuzz(&["--workers", "2"]);
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    assert_eq!(run.lines.len(), 3, "{}", run.stdout);
+    assert_eq!(run.lines[2]["type"], "error");
+    run
+}
+
+#[test]
+fn a_read_error_reports_the_other_workers_failure_without_another_save() {
+    let p = project_with_busy_worker(
+        r#"
         #[Test] function finish(\Ptest\Draw $d): void {
             fclose(fopen('shrinking', 'r'));
             exit(3);
@@ -319,16 +341,7 @@ fn a_read_error_reports_the_other_workers_failure_without_another_save() {
             fs::write(path, []).expect("書き込みが途中で止まった状態にする");
         }
     }
-    assert!(
-        Command::new("mkfifo")
-            .current_dir(p.root())
-            .args(["shrinking", "hold"])
-            .status()
-            .expect("ワーカーの同期用 FIFO を作れる")
-            .success()
-    );
-    let run = p.fuzz(&["--workers", "2"]);
-    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    let run = abort_during_shrink(&p);
     let failures = run.failures();
     assert_eq!(failures.len(), 2, "{}", run.stdout);
     let busy = &failures["T\\A\\busy"];
@@ -341,8 +354,6 @@ fn a_read_error_reports_the_other_workers_failure_without_another_save() {
             .len(),
         1
     );
-    assert_eq!(run.lines.len(), 3);
-    assert_eq!(run.lines[2]["type"], "error");
     for entry in fs::read_dir(dir).expect("保存先がある") {
         let path = entry.expect("保存した入力").path();
         if path.is_file() {
@@ -353,19 +364,8 @@ fn a_read_error_reports_the_other_workers_failure_without_another_save() {
 
 #[test]
 fn a_save_error_reports_the_other_workers_failure_in_mid_shrink() {
-    let p = Project::new().tests(
-        "A",
+    let p = project_with_busy_worker(
         r#"
-        #[Test] function busy(\Ptest\Draw $d): void {
-            static $first = true;
-            $d->bool();
-            if (!$first) {
-                fclose(fopen('shrinking', 'w'));
-                fopen('hold', 'r');
-            }
-            $first = false;
-            fail('original');
-        }
         #[Test] function cannotSave(\Ptest\Draw $d): void {
             fclose(fopen('shrinking', 'r'));
             touch('.ptest/fuzz');
@@ -373,16 +373,7 @@ fn a_save_error_reports_the_other_workers_failure_in_mid_shrink() {
         }
     "#,
     );
-    assert!(
-        Command::new("mkfifo")
-            .current_dir(p.root())
-            .args(["shrinking", "hold"])
-            .status()
-            .expect("ワーカーの同期用 FIFO を作れる")
-            .success()
-    );
-    let run = p.fuzz(&["--workers", "2"]);
-    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    let run = abort_during_shrink(&p);
     let failures = run.failures();
     assert_eq!(failures.len(), 2, "{}", run.stdout);
     for failure in failures.values() {
@@ -390,8 +381,10 @@ fn a_save_error_reports_the_other_workers_failure_in_mid_shrink() {
         assert_eq!(failure["failures"][0]["kind"], "assertion");
     }
     assert_eq!(failures["T\\A\\busy"]["failures"][0]["message"], "original");
-    assert_eq!(run.lines.len(), 3);
-    assert_eq!(run.lines[2]["type"], "error");
+    assert_eq!(
+        failures["T\\A\\cannotSave"]["failures"][0]["message"],
+        "other"
+    );
 }
 
 #[test]
