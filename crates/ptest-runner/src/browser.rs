@@ -6,7 +6,7 @@ use ptest_core::xxh64::xxh64;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -50,7 +50,13 @@ fn problem(error: impl std::fmt::Display) -> Problem {
 }
 
 fn request(stream: &mut UnixStream, message: &Value) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(45)))?;
+    let limit = if message["command"] == "configure" {
+        45
+    } else {
+        5
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(limit)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(limit)))?;
     writeln!(stream, "{message}")?;
     let mut line = String::new();
     if BufReader::new(stream).read_line(&mut line)? == 0 {
@@ -151,27 +157,26 @@ impl Session {
         let mut stream = if let Some(stream) = connect(path)? {
             stream
         } else {
-            let mut child = Command::new("node")
+            let (ready, output) = UnixStream::pair()?;
+            ready.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let child = Command::new("node")
                 .args(["-e", ADAPTER])
                 .current_dir(root)
                 .arg(Path::new(DIRECTORY).join(name))
                 .arg(std::env::current_exe()?)
                 .stdin(Stdio::null())
-                .stdout(Stdio::piped())
+                .stdout(Stdio::from(OwnedFd::from(output)))
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| io::Error::other(format!("cannot launch Node.js ({e})")))?;
+            self.child = Some(child);
             let mut line = String::new();
-            if let Some(out) = child.stdout.take() {
-                BufReader::new(out).read_line(&mut line)?;
-            }
+            BufReader::new(ready).read_line(&mut line)?;
             if line.trim() != "ready" {
-                let _ = child.wait();
                 return Err(io::Error::other(format!(
                     "cannot start browser adapter: {line}"
                 )));
             }
-            self.child = Some(child);
             connect(path)?.ok_or_else(|| io::Error::other("adapter disconnected"))?
         };
         request(
@@ -234,12 +239,15 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(mut stream) = self.control.take() {
-            let _ = request(&mut stream, &json!({"command":"release"}));
-        }
-        if self.guard.is_none()
+        let released = self
+            .control
+            .take()
+            .is_some_and(|mut stream| request(&mut stream, &json!({"command":"release"})).is_ok());
+        if (!released || self.guard.is_none())
             && let Some(mut child) = self.child.take()
         {
+            // 非常駐の応答は PHP と Chromium の停止後に届く。
+            let _ = child.kill();
             let _ = child.wait();
         }
     }

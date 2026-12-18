@@ -12,7 +12,8 @@ const loopback = '127.0.0.1';
 const timeout = 5000;
 const workers = new Map();
 const sessions = new Set();
-let settings, browser, lease, idle, resident;
+const opening = new Set();
+let settings, browser, lease, idle, resident, releasing = false;
 
 async function serve(number, config) {
     const args = ['-d', 'opcache.enable_cli=0', '-d', 'opcache.enable=0'];
@@ -185,8 +186,9 @@ async function open({id, run}) {
             if (!closing) closing = (async () => {
                 const drain = bridge.close();
                 await context?.close().catch(() => {});
+                const error = await drain;
                 sessions.delete(session);
-                return drain;
+                return error;
             })();
             return closing;
         },
@@ -282,11 +284,16 @@ async function shutdown(socket) {
     if (socket) socket.end('ok\n');
 }
 async function release(socket) {
-    lease = null;
+    releasing = true;
+    await Promise.allSettled([...opening]);
     await Promise.all([...sessions].map(s => s.abort()));
-    if (!resident) return shutdown(socket);
-    schedule();
-    socket?.end('ok\n');
+    if (!resident) await shutdown(socket);
+    else {
+        schedule();
+        socket?.end('ok\n');
+    }
+    lease = null;
+    releasing = false;
 }
 
 const server = net.createServer(async socket => {
@@ -306,8 +313,14 @@ const server = net.createServer(async socket => {
                 return await release(socket);
             } else if (msg.command === 'stop' && !lease) {
                 return await shutdown(socket);
-            } else if (msg.op && lease && socket !== lease) {
-                if (!session) session = await open(msg);
+            } else if (msg.op && lease && !releasing && socket !== lease) {
+                if (!session) {
+                    const pending = open(msg);
+                    opening.add(pending);
+                    try { session = await pending; }
+                    finally { opening.delete(pending); }
+                    if (releasing || socket.destroyed) return;
+                }
                 socket.write(JSON.stringify(await session.action(msg)) + '\n');
                 if (msg.op === 'end') return socket.end();
                 continue;
