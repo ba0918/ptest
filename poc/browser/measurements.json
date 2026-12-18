@@ -9,6 +9,7 @@
   "agent-browser": "0.45.1",
   "playwright-core": "1.66.0",
   "commands": {
+    "checkout/scale/results.jsonl": "node checkout/scale/run.mjs",
     "checkout/evidence/results.jsonl": "node checkout/evidence/run.mjs",
     "checkout/evidence/constants.jsonl": "node checkout/evidence/run.mjs --constants",
     "checkout/repair.jsonl": "node checkout/repair.mjs 2",
@@ -22,6 +23,14 @@
     "loop.jsonl": "node loop.mjs",
     "reliability.jsonl": "node reliability.mjs 3",
     "diagnose.jsonl": "node diagnose.mjs"
+  },
+  "scale": {
+    "build": "npm run evidence:build",
+    "check": "node checkout/scale/run.mjs --check",
+    "summary": "node checkout/scale/summary.mjs",
+    "fixture": "Evidence cases plus 240 synthetic volume tiers inactive at all eight quantities. Same three faults and eight checks. Round one simulates five unrelated changed methods and the faulty method; round two only the five unrelated methods. No git diff is read.",
+    "budget": "3200 UTF-8 bytes of JSON function excerpts for changed and contrast; whole methods only. Ties use coverage order. All is uncapped. Playwright receives no excerpts.",
+    "contrast": "Includes one extra passing island order without coupons per trial. Rank methods with lines absent from that order, then static callers up to two hops, then changed methods. Caller matching assumes literal Class::method syntax. Two hops chosen after one missed Quote on these same cases; not a held-out evaluation."
   },
   "evidence": {
     "build": "npm run evidence:build",

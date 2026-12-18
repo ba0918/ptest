@@ -95,7 +95,7 @@ async function instrumented(cwd, browser, origin, scenario, names) {
   }
 }
 
-export async function shop({bundle = false} = {}) {
+export async function shop({bundle = false, extend} = {}) {
   const sources = {...src};
   if (bundle) {
     for (const file of readdirSync('checkout/evidence/src')) {
@@ -104,6 +104,7 @@ export async function shop({bundle = false} = {}) {
     sources['Coupons.php'] = sources['Coupons.php'].replace('default => 0,',
       "'STACK' => Bundle::discount($subtotal),\n            default => 0,");
   }
+  extend?.(sources);
   const names = Object.keys(sources).sort();
   const cwd = mkdtempSync(join(tmpdir(), 'ptest-shop-'));
   let instance, plain, traced;
