@@ -183,6 +183,8 @@ async function open({id, run}) {
             return closing;
         },
         async action({op, target, value, failed}) {
+            if (!browser?.isConnected() || page.isClosed() || crashed)
+                throw Error('browser disconnected');
             if (op === 'capture') {
                 diagnostics = await capture();
                 return {};
@@ -208,7 +210,8 @@ async function open({id, run}) {
                         .or(page.getByRole('listbox',{name:target,exact:true})).selectOption({value}); break;
                     case 'click': await page.getByRole('button',{name:target,exact:true}).click(); break;
                     case 'expectPath':
-                        await page.waitForURL(url => url.pathname === value, {waitUntil:'commit'});
+                        await page.waitForFunction(expected =>
+                            ['http:', 'https:'].includes(location.protocol) && location.pathname === expected, value);
                         break;
                     case 'expectText':
                         await page.waitForFunction(([css, text]) => {
@@ -221,14 +224,20 @@ async function open({id, run}) {
                 }
                 return {};
             } catch {
+                if (!browser?.isConnected() || page.isClosed() || crashed)
+                    throw Error('browser disconnected');
                 if (op === 'expectPath') actual = path();
                 if (op === 'expectText') actual = await page.locator(`css=${target}`).innerText({timeout:100}).catch(()=>null);
                 return {failed:true, actual};
             }
         }
     };
+    let crashed = false;
     function path() {
-        try { return new URL(page.url()).pathname; } catch { return null; }
+        try {
+            const url = new URL(page.url());
+            return ['http:', 'https:'].includes(url.protocol) ? url.pathname : null;
+        } catch { return null; }
     }
     sessions.add(session);
     try {
@@ -246,6 +255,7 @@ async function open({id, run}) {
             if (row) row[2] = response.status();
         });
         page = await context.newPage();
+        page.on('crash', () => { crashed = true; });
         return session;
     } catch (error) {
         await session.close();

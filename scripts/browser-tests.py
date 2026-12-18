@@ -134,6 +134,16 @@ require_once 'src/lib.php';
         self.assertIn("Quantity",d["snapshot"])
         self.assertIn(["GET","/frame.php",200],d["network"])
 
+    def test_blank_path(self):
+        self.browser()
+        self.write("tests/Browser/blank.php",r"""<?php
+#[Ptest\Test] function blank_page() {
+    \Ptest\browser()->visit('invalid');
+}
+""")
+        d=self.cli("--coverage","--diagnostics","source","--filter","blank_page")[0]["diagnostics"]["browser"]
+        self.assertIsNone(d["path"])
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)
