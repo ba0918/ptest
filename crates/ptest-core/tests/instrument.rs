@@ -624,6 +624,27 @@ fn closures_in_the_arguments_of_a_call_that_php_resolves_to_assert_get_no_record
 }
 
 #[test]
+fn assert_aliases_ignore_case_and_end_at_the_next_namespace() {
+    check(
+        "<?php\n\
+         namespace A;\n\
+         use function assert as Check;\n\
+         function f() {\n\
+             CHECK((function () {\n\
+                 return true;\n\
+             })());\n\
+         }\n\
+         namespace B;\n\
+         function g() {\n\
+             check((function () {\n\
+                 return true;\n\
+             })());\n\
+         }\n",
+        &[5, 11, 12],
+    );
+}
+
+#[test]
 fn file_with_a_ticks_declaration_anywhere_is_left_as_it_is() {
     for source in [
         &b"<?php\ndeclare(ticks=1);\nfunction f()\n{\n    return 1;\n}\n"[..],

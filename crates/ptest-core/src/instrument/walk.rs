@@ -1,5 +1,7 @@
 //! 計装と mutant の一覧作成に共通の構文木の走査。
 mod evaluation;
+mod names;
+use names::Names;
 
 use super::{Branch, BranchKind, Insertion, ProbeText, WrapKind, is_name_byte, parsable};
 use evaluation::{contains_yield, evaluated_at_run_time};
@@ -7,8 +9,8 @@ use std::ops::ControlFlow;
 
 use php_ast::ast::{
     AssignOp, Attribute, BinaryOp, ClassMember, ClassMemberKind, EnumMember, EnumMemberKind, Expr,
-    ExprKind, Name, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt,
-    StmtKind, UnaryPrefixOp, UseKind,
+    ExprKind, NameKind, Param, PropertyHook, PropertyHookBody, PropertyHookKind, Stmt, StmtKind,
+    UnaryPrefixOp,
 };
 use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
@@ -94,12 +96,9 @@ struct Walker<'a> {
     short_tag: Option<u32>,
     /// `declare(ticks=...)` を見たか。
     ticks: bool,
-    /// 今の名前空間が、グローバルの名前空間か。
-    global_namespace: bool,
-    /// 今の名前空間の `use function` の取り込み(小文字の、取り込んだ名前と、先頭の `\` を除いた元の名前)。
-    function_imports: Vec<(String, String)>,
     /// php が `assert()` として扱う呼び出しの引数の中にいる深さ。
     in_assert: usize,
+    names: Names,
     plan: Plan,
     /// 今いる、通過記録のある一番内側の文の開始行。そういう文の中にいなければ `None`。
     statement_line: Option<u32>,
@@ -107,8 +106,6 @@ struct Walker<'a> {
     constant: usize,
     /// 書き換えない `match`([`Walker::match_bodies`])の値か条件の中にいる深さ。
     untouched: usize,
-    /// 今の名前空間の名前(グローバルなら空)。
-    namespace: String,
     /// 今いるクラスの名前。名前のある関数の中の無名クラスは `None`(そのメソッドは、外の関数に含める)。
     classes: Vec<Option<String>>,
     /// 今いるプロパティの名前(フックの名前のため)。
@@ -145,14 +142,12 @@ impl<'a> Walker<'a> {
             depth: 0,
             short_tag: None,
             ticks: false,
-            global_namespace: true,
-            function_imports: Vec::new(),
+            names: Names::default(),
             in_assert: 0,
             plan: Plan::default(),
             statement_line: None,
             constant: 0,
             untouched: 0,
-            namespace: String::new(),
             classes: Vec::new(),
             property: None,
             unit: None,
@@ -716,35 +711,17 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             StmtKind::Namespace(namespace) => {
-                self.global_namespace = namespace.name.is_none();
-                self.namespace = namespace
-                    .name
-                    .as_ref()
-                    .map(|name| name.join_parts().trim_start_matches('\\').to_owned())
-                    .unwrap_or_default();
-                self.function_imports.clear();
+                self.names.enter(namespace.name.as_ref());
                 walk_stmt(self, stmt)
             }
             StmtKind::Use(declaration) => {
-                for item in declaration.uses.iter() {
-                    if !matches!(item.kind.unwrap_or(declaration.kind), UseKind::Function) {
-                        continue;
-                    }
-                    let target = item
-                        .name
-                        .join_parts()
-                        .trim_start_matches('\\')
-                        .to_ascii_lowercase();
-                    let local = match item.alias.and_then(|a| a.as_str()) {
-                        Some(alias) => alias.to_ascii_lowercase(),
-                        None => target.rsplit('\\').next().unwrap_or(&target).to_owned(),
-                    };
-                    self.function_imports.push((local, target));
-                }
+                self.names.import(declaration);
                 ControlFlow::Continue(())
             }
             StmtKind::Function(function) => {
-                let name = self.qualified(function.name.as_str().unwrap_or_default());
+                let name = self
+                    .names
+                    .qualified(function.name.as_str().unwrap_or_default());
                 let start = attributes_start(&function.attributes, stmt.span.start);
                 let body = Some((function.body.span.start, function.body.span.end));
                 self.named_unit(name, start, stmt.span.end, body, |this| {
@@ -753,24 +730,30 @@ impl Walker<'_> {
             }
             StmtKind::Class(class) => {
                 let name = class.name.and_then(|n| n.as_str()).unwrap_or_default();
-                self.in_class(Some(self.qualified(name)), |this| {
+                self.in_class(Some(self.names.qualified(name)), |this| {
                     this.class_body(|this| walk_stmt(this, stmt))
                 })
             }
             StmtKind::Interface(class) => {
-                let name = self.qualified(class.name.as_str().unwrap_or_default());
+                let name = self
+                    .names
+                    .qualified(class.name.as_str().unwrap_or_default());
                 self.in_class(Some(name), |this| {
                     this.class_body(|this| walk_stmt(this, stmt))
                 })
             }
             StmtKind::Trait(class) => {
-                let name = self.qualified(class.name.as_str().unwrap_or_default());
+                let name = self
+                    .names
+                    .qualified(class.name.as_str().unwrap_or_default());
                 self.in_class(Some(name), |this| {
                     this.class_body(|this| walk_stmt(this, stmt))
                 })
             }
             StmtKind::Enum(class) => {
-                let name = self.qualified(class.name.as_str().unwrap_or_default());
+                let name = self
+                    .names
+                    .qualified(class.name.as_str().unwrap_or_default());
                 self.in_class(Some(name), |this| {
                     this.class_body(|this| walk_stmt(this, stmt))
                 })
@@ -820,46 +803,6 @@ impl Walker<'_> {
                 ControlFlow::Continue(())
             }
             _ => walk_stmt(self, stmt),
-        }
-    }
-
-    /// 呼び出す関数の名前 `name` を、php がグローバルの `assert` に解決するか。php はその呼び出しを
-    /// 特別にコンパイルし、失敗したときの説明に引数のコードを入れる。名前空間の中の修飾されない `assert` は、
-    /// 実行時に解決されるが、php は `assert` という名前の関数を他に定義させないので、同じく扱う。
-    fn is_assert(&self, name: &Expr<'_, '_>) -> bool {
-        let unqualified = |local: &str| {
-            let local = local.to_ascii_lowercase();
-            match self.function_imports.iter().find(|(l, _)| *l == local) {
-                Some((_, target)) => target == "assert",
-                None => local == "assert",
-            }
-        };
-        match &name.kind {
-            ExprKind::Name(name) => self.name_is_assert(name, unqualified),
-            ExprKind::Identifier(name) => unqualified(name.as_str()),
-            _ => false,
-        }
-    }
-
-    fn name_is_assert(&self, name: &Name<'_, '_>, unqualified: impl Fn(&str) -> bool) -> bool {
-        let last = name.parts_slice().last().copied().unwrap_or_default();
-        match name.kind() {
-            NameKind::Unqualified => unqualified(last),
-            NameKind::FullyQualified => name
-                .join_parts()
-                .trim_start_matches('\\')
-                .eq_ignore_ascii_case("assert"),
-            NameKind::Relative => self.global_namespace && last.eq_ignore_ascii_case("assert"),
-            _ => false,
-        }
-    }
-
-    /// 名前空間込みの名前。
-    fn qualified(&self, name: &str) -> String {
-        if self.namespace.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{}\\{name}", self.namespace)
         }
     }
 
@@ -1503,7 +1446,7 @@ impl<'arena, 'src> Visitor<'arena, 'src> for Walker<'_> {
                     this.class_body(|this| walk_expr(this, expr))
                 })
             }
-            ExprKind::FunctionCall(call) if self.is_assert(call.name) => {
+            ExprKind::FunctionCall(call) if self.names.is_assert(call.name) => {
                 self.in_assert += 1;
                 let result = walk_expr(self, expr);
                 self.in_assert -= 1;
