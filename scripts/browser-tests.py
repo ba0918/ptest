@@ -87,8 +87,14 @@ require_once 'src/lib.php';
         self.browser()
         for setting in ['public="absent"', 'router="absent.php"']:
             self.write("ptest.toml", self.config+"[browser]\n"+setting)
-            self.cli(code=2)
+            errors=self.cli(code=2)
             self.assertFalse((self.root/"count").exists())
+            listing=subprocess.run([BIN,"list","--format","jsonl"],cwd=self.root,capture_output=True,text=True)
+            with self.subTest(setting=setting,command="run"):
+                self.assertEqual(errors[0]["locations"],[{"file":"ptest.toml","line":3}])
+            with self.subTest(setting=setting,command="list"):
+                self.assertEqual(listing.returncode,2)
+                self.assertEqual(json.loads(listing.stdout)["locations"],errors[0]["locations"])
 
     def test_compare_errors(self):
         rows=self.cli("--coverage","--diagnostics","source","--filter","absent",

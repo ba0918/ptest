@@ -329,6 +329,23 @@ pub fn load_for(
     cpu_count: NonZeroUsize,
     purpose: Purpose,
 ) -> Result<Config, Vec<Problem>> {
+    load_config(root, cpu_count, purpose, false)
+}
+
+pub(crate) fn load_for_tests(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    purpose: Purpose,
+) -> Result<Config, Vec<Problem>> {
+    load_config(root, cpu_count, purpose, true)
+}
+
+fn load_config(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    purpose: Purpose,
+    check_site: bool,
+) -> Result<Config, Vec<Problem>> {
     let config = Config::defaults(cpu_count);
     let path = root.join(CONFIG_FILE);
     let (mut config, written, mut problems) = match fs::read_to_string(&path) {
@@ -354,6 +371,25 @@ pub fn load_for(
         &written,
     ));
     if let Some(b) = &mut config.browser {
+        if check_site {
+            if !root.join(&b.public).is_dir() {
+                problems.push(Problem::new(
+                    ProblemKind::Config,
+                    "Set browser.public to an existing directory.",
+                    written.browser_location("public"),
+                ));
+            }
+            if b.router
+                .as_ref()
+                .is_some_and(|path| !root.join(path).is_file())
+            {
+                problems.push(Problem::new(
+                    ProblemKind::Config,
+                    "Set browser.router to an existing file.",
+                    written.browser_location("router"),
+                ));
+            }
+        }
         let dir = root.join(&b.directory).canonicalize();
         if let Ok(dir) = dir
             && dir.is_dir()
@@ -458,9 +494,19 @@ fn check_bootstrap(root: &Path, bootstrap: &Path, written: &Written) -> Option<P
 #[derive(Default)]
 struct Written {
     lines: Vec<(Key, Location)>,
+    browser: Vec<(String, Location)>,
 }
 
 impl Written {
+    fn browser_location(&self, name: &str) -> Vec<Location> {
+        self.browser
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or_else(
+                || self.location(Key::Browser),
+                |(_, line)| vec![line.clone()],
+            )
+    }
     fn location(&self, wanted: Key) -> Vec<Location> {
         self.lines
             .iter()
@@ -508,6 +554,16 @@ fn apply_file(mut config: Config, text: &str) -> (Config, Written, Vec<Problem>)
         written
             .lines
             .push((known, config_location(text, key.span().start)));
+        if known == Key::Browser
+            && let DeValue::Table(table) = value.get_ref()
+        {
+            for (field, _) in table {
+                written.browser.push((
+                    field.get_ref().to_string(),
+                    config_location(text, field.span().start),
+                ));
+            }
+        }
         if known == Key::Containers {
             match read_containers(value, text) {
                 Ok(containers) => config.containers = containers,

@@ -35,7 +35,7 @@ pub fn list_tests(
     paths: &[PathBuf],
     filter: Option<&str>,
 ) -> Result<Vec<SelectedTest>, Vec<Problem>> {
-    let config = config::load(root, cpu_count)?;
+    let config = config::load_for_tests(root, cpu_count, Purpose::Plain)?;
     let syntax = php_version::syntax_version_of(&config.php, root).map_err(|p| vec![p])?;
     let discovery =
         discovery::discover_with_sources(root, &config.tests, &config.sources, syntax, cpu_count)
@@ -122,7 +122,7 @@ pub fn plan_with_comparison(
     } else {
         Purpose::Plain
     };
-    let config = config::load_for(root, cpu_count, purpose)?;
+    let config = config::load_for_tests(root, cpu_count, purpose)?;
     let (php, first) = extension::inspect(&config.php, root, coverage).map_err(|p| vec![p])?;
     let discovery = discovery::discover_with_sources(
         root,
@@ -177,19 +177,6 @@ pub fn plan_with_comparison(
         Ok(file) => (file, Vec::new()),
         Err(errors) => (None, errors),
     };
-    if let Some(browser) = &config.browser
-        && (!root.join(&browser.public).is_dir()
-            || browser
-                .router
-                .as_ref()
-                .is_some_and(|p| !root.join(p).is_file()))
-    {
-        problems.push(Problem::new(
-            crate::problem::ProblemKind::Config,
-            "Check browser.public and browser.router paths.",
-            vec![],
-        ));
-    }
     let planned = instrumentation
         .map(|(mode, _)| coverage::plan(root, &config, &discovery, php.syntax, cpu_count, mode));
     let extension = instrumentation.map(|(_, operation)| {
