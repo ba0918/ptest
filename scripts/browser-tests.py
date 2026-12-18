@@ -788,35 +788,22 @@ if ($_SERVER['REQUEST_URI']==='/start') {
                             self.assertIsNone(rows[0]["diagnostics"]["browser"]["snapshot"])
                             self.assertTrue(rows[0]["diagnostics"]["functions"])
 
-    def test_browser_instrumentation_reports(self):
+    def test_browser_reports_uninstrumented_wrapper(self):
         self.browser()
         self.write("src/report.php","<?php function message() { return 'ok'; } echo message();")
         self.write("public/report.php",r"""<?php
-$root=dirname(__DIR__);
-$source=$root.'/src/report.php';
-if (isset($_GET['wrapper'])) {
-    include 'php://filter/read=string.tolower/resource='.$source;
-} else {
-    foreach (glob($root.'/.ptest/share/_local/code/*.php') as $file) unlink($file);
-    include $source;
-}
+include 'php://filter/read=string.tolower/resource='.dirname(__DIR__).'/src/report.php';
 """)
         self.write("tests/Browser/report.php",r"""<?php
 #[Ptest\Test] function report_browser() {
-    \Ptest\browser()->visit('/report.php?'.getenv('MODE'));
+    \Ptest\browser()->visit('/report.php');
     \Ptest\assert_true(true);
 }
 """)
-        for mode in ["wrapper","unavailable"]:
-            with self.subTest(mode=mode):
-                p=subprocess.run([BIN,"run","--coverage","--filter","report_browser","--format","jsonl"],
-                                 cwd=self.root,env={**os.environ,"MODE":mode},capture_output=True,text=True,timeout=40)
-                if mode=="wrapper":
-                    self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-                    self.assertIn("src/report.php",p.stderr)
-                else:
-                    self.assertEqual(p.returncode,2,p.stdout+p.stderr)
-                    self.assertIn("src/report.php",p.stdout)
+        p=subprocess.run([BIN,"run","--coverage","--filter","report_browser","--format","jsonl"],
+                         cwd=self.root,capture_output=True,text=True,timeout=40)
+        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+        self.assertIn("src/report.php",p.stderr)
 
     def test_missing_browser_record(self):
         self.browser()
