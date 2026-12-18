@@ -82,10 +82,18 @@ async function configure(config, count) {
 // A separate forward proxy per context sees each redirect hop, preflight
 // and subframe. Inject only on the upstream leg, never in Chromium's headers.
 async function transport(origin, run) {
+    const username = 'ptest';
+    const password = randomBytes(32).toString('hex');
+    const authorization = 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
+    const challenge = 'Basic realm="ptest"';
     const allowed = new Set(settings.origins.map(s => new URL(s).origin));
     const pending = new Set(), external = new Set(), tunnels = new Set(), ids = [], network = [];
     let closed = false, error = null;
     const proxy = http.createServer((req, res) => {
+        if (req.headers['proxy-authorization'] !== authorization) {
+            res.writeHead(407, {'Proxy-Authenticate':challenge});
+            return res.end();
+        }
         let url;
         try { url = new URL(req.url); } catch { return res.destroy(); }
         const managed = url.origin === origin;
@@ -124,23 +132,27 @@ async function transport(origin, run) {
         });
     });
     proxy.on('connect', (req, socket, head) => {
+        socket.on('error', () => socket.destroy());
+        if (req.headers['proxy-authorization'] !== authorization) {
+            return socket.end(`HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: ${challenge}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+        }
         let url;
         try { url = new URL(`https://${req.url}`); } catch { return socket.destroy(); }
         if (closed || !allowed.has(url.origin)) return socket.destroy();
-        const upstream = net.connect(Number(url.port || 443), url.hostname, () => {
+        const host = url.hostname.startsWith('[') ? url.hostname.slice(1,-1) : url.hostname;
+        const upstream = net.connect(Number(url.port || 443), host, () => {
             socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
             upstream.write(head);
             upstream.pipe(socket).pipe(upstream);
         });
         tunnels.add(socket);
         socket.on('close', () => { upstream.destroy(); tunnels.delete(socket); });
-        socket.on('error', () => socket.destroy());
         upstream.on('error', () => socket.destroy());
     });
     proxy.listen(0, loopback);
     await once(proxy, 'listening');
     return {
-        server: `http://${loopback}:${proxy.address().port}`,
+        proxy: {server:`http://${loopback}:${proxy.address().port}`, username, password},
         network, ids,
         abort() {
             for (const req of pending) req.destroy();
@@ -251,7 +263,7 @@ async function open({id, run}) {
     }
     sessions.add(session);
     try {
-        context = await browser.newContext({serviceWorkers:'block', proxy:{server:bridge.server}});
+        context = await browser.newContext({serviceWorkers:'block', proxy:bridge.proxy});
         context.setDefaultTimeout(timeout);
         const secure = new WeakMap();
         context.on('request', request => {

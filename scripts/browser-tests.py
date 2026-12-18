@@ -10,6 +10,7 @@ from pathlib import Path
 import select
 import shutil
 import socket
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -444,11 +445,68 @@ echo '<div id="orders">'.$db->query('SELECT group_concat(item) FROM orders')->fe
             for pid in (roots[1]/"pids").read_text().splitlines():
                 self.assertTrue(Path("/proc",pid).exists())
 
+    def test_private_proxy(self):
+        self.browser()
+        with socket.create_server(("127.0.0.1",0)) as gate, socket.create_server(("127.0.0.1",0)) as receiver:
+            gate.settimeout(10)
+            dest=f"127.0.0.1:{receiver.getsockname()[1]}"
+            self.write("ptest.toml",self.config+f'[browser]\nallow_origins=["http://{dest}","https://{dest}"]')
+            self.write("tests/Browser/private.php",r"""<?php
+#[Ptest\Test] function private_page() {
+    $p=\Ptest\browser();
+    $p->visit('/');
+    $gate=stream_socket_client('tcp://127.0.0.1:PORT');
+    fgets($gate);
+    $p->expectPath('/');
+}
+""".replace("PORT",str(gate.getsockname()[1])))
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                run=pool.submit(self.cli,"--filter","private_page",code=0)
+                with gate.accept()[0]:
+                    sockets={os.readlink(fd) for pid in self.processes("node")
+                             for fd in Path("/proc",pid,"fd").iterdir() if fd.is_symlink()}
+                    tcp=[line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+                    ports=[int(row[1].split(":")[1],16) for row in tcp
+                           if row[3]=="0A" and f"socket:[{row[9]}]" in sockets and row[1].startswith("0100007F:")]
+                    self.assertTrue(ports)
+                    for port in ports:
+                        for request in [f"GET http://{dest}/",f"CONNECT {dest}"]:
+                            with socket.create_connection(("127.0.0.1",port),timeout=3) as client:
+                                client.sendall(f"{request} HTTP/1.1\r\nHost: {dest}\r\n\r\n".encode())
+                                ready=select.select([receiver,client],[],[],3)[0]
+                                self.assertNotIn(receiver,ready)
+                                self.assertIn(client,ready)
+                run.result()
+
+    @unittest.skipUnless(socket.has_ipv6,"IPv6 required")
+    def test_ipv6_https(self):
+        self.browser()
+        connections=[]
+        class Receiver(socketserver.TCPServer):
+            address_family=socket.AF_INET6
+        class ClientHello(socketserver.BaseRequestHandler):
+            def handle(self):
+                connections.append(self.request.recv(1))
+        receiver=Receiver(("::1",0),ClientHello)
+        self.addCleanup(receiver.server_close)
+        threading.Thread(target=receiver.serve_forever,daemon=True).start()
+        self.addCleanup(receiver.shutdown)
+        origin=f"https://[::1]:{receiver.server_address[1]}"
+        self.write("ptest.toml",self.config+f'[browser]\nallow_origins=["{origin}"]')
+        self.write("public/ipv6.php",f'<img src="{origin}/asset">')
+        self.write("tests/Browser/ipv6.php",r"""<?php
+#[Ptest\Test] function ipv6() {
+    $p=\Ptest\browser(); $p->visit('/ipv6.php'); $p->expectPath('/ipv6.php');
+}
+""")
+        self.cli("--filter","ipv6",code=0)
+        self.assertIn(b"\x16",connections)
+
     def test_redirect_and_preflight(self):
         received=[]
         class Receiver(http.server.BaseHTTPRequestHandler):
             def respond(self):
-                received.append((self.command,self.headers.get("X-Ptest")))
+                received.append((self.command,self.headers.get("X-Ptest"),self.headers.get("Proxy-Authorization")))
                 self.send_response(200)
                 self.send_header("Access-Control-Allow-Origin","*")
                 self.send_header("Access-Control-Allow-Headers","X-Check")
@@ -481,7 +539,7 @@ Promise.all([fetch('/hop.php'),fetch('ORIGIN/direct',{headers:{'X-Check':'yes'}}
             self.cli(*args,code=0)
         finally:
             del os.environ["STATUS"]
-        self.assertCountEqual(received,[("GET",None),("GET",None),("OPTIONS",None)])
+        self.assertCountEqual(received,[("GET",None,None),("GET",None,None),("OPTIONS",None,None)])
         received.clear()
         self.write("ptest.toml", self.config+"[browser]\n")
         self.cli(*args,code=0)
