@@ -30,10 +30,11 @@ final class BrowserPage
         if (!$path) {
             throw new \LogicException('Ptest\browser() requires a test in browser.directory');
         }
-        $socket = @stream_socket_client('unix://' . $path);
+        $socket = @stream_socket_client('unix://' . $path, timeout: 5);
         if (!$socket) {
             Worker::processAbort(['type' => 'unrecoverable', 'message' => 'Cannot connect to the browser adapter']);
         }
+        stream_set_timeout($socket, -1);
         return self::$page = new self($socket);
     }
 
@@ -75,7 +76,15 @@ final class BrowserPage
         $message['run'] = Processes::browserRun();
         $line = json_encode($message, JSON_THROW_ON_ERROR) . "\n";
         $reply = null;
-        if (@fwrite($this->connection, $line) === strlen($line)) {
+        $offset = 0;
+        while ($offset < strlen($line)) {
+            $written = @fwrite($this->connection, substr($line, $offset));
+            if (!$written) {
+                break;
+            }
+            $offset += $written;
+        }
+        if ($offset === strlen($line)) {
             $reply = json_decode((string) @fgets($this->connection), true);
         }
         if (!is_array($reply) || isset($reply['error'])) {

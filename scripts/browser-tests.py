@@ -60,6 +60,18 @@ require_once 'src/lib.php';
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    def test_socket_timeout(self):
+        self.browser()
+        self.write("tests/Browser/socket.php",r"""<?php
+#[Ptest\Test] function socket_timeout() {
+    ini_set('default_socket_timeout','0');
+    $p=\Ptest\browser();
+    $p->visit('/');
+    $p->expectPath('/');
+}
+""")
+        self.cli("--filter","socket_timeout",code=0)
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)
