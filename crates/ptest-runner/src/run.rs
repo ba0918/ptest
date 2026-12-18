@@ -441,8 +441,13 @@ pub(crate) fn execute(
             watch: options.watch.clone(),
         };
         let browser = options.config.browser.as_ref().filter(|_| fuzz.is_none());
-        let is_browser =
-            |file: &RunFile| browser.is_some_and(|b| file.absolute.starts_with(&b.directory));
+        let is_browser = |file: &RunFile| {
+            browser.is_some_and(|b| {
+                file.absolute
+                    .canonicalize()
+                    .is_ok_and(|p| p.starts_with(&b.directory))
+            })
+        };
         let mut phases = [(vec![], vec![]), (vec![], vec![])];
         for (job, info) in jobs.into_iter().zip(job_files) {
             let phase = &mut phases[usize::from(is_browser(info.0))];

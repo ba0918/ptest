@@ -72,6 +72,12 @@ require_once 'src/lib.php';
 """)
         self.cli("--filter","socket_timeout",code=0)
 
+    def test_linked_tests(self):
+        self.browser()
+        (self.root/"tests").rename(self.root/"real")
+        (self.root/"tests").symlink_to("real")
+        self.cli("--filter","fresh",code=0)
+
     def test_compare(self):
         args = ["--coverage", "--diagnostics", "source", "--compare", "good"]
         rows = self.cli(*args)
