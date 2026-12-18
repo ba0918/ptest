@@ -158,7 +158,9 @@ fn browser(value: &DeValue<'_>) -> Result<Browser, &'static str> {
                     };
                     if authority.is_empty()
                         || !valid_host
-                        || port.is_some_and(|s| s.parse::<u16>().is_err())
+                        || port.is_some_and(|s| {
+                            !s.bytes().all(|b| b.is_ascii_digit()) || s.parse::<u16>().is_err()
+                        })
                         || authority.contains(['@', '/', '?', '#', '\\'])
                         || authority.contains(char::is_whitespace)
                     {

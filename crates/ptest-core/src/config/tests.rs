@@ -459,6 +459,7 @@ fn browser_defaults_are_serial_and_confined_to_the_test_tree() {
         "workers=0",
         "allow_origins=['https://example.org/path']",
         "allow_origins=['http://localhost:70000']",
+        "allow_origins=['http://localhost:+80']",
     ] {
         write_config(&dir, &format!("[browser]\n{invalid}"));
         assert!(load(dir.path(), CPUS).is_err(), "{invalid}");
