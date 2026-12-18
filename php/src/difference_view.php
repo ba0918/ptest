@@ -448,6 +448,70 @@ final class DifferenceView
     }
 
     /**
+     * 違いの前後は比較済みの範囲に限って表示する。要素の位置は 0 始まり、文字列の行番号は 1 始まり。
+     *
+     * @param array<int, mixed> $focus
+     * @param array<int, true> $marked 別の場所で違いを示す要素は、その位置だけ表示する
+     * @return array<int, true>
+     */
+    private static function visiblePositions(array $focus, int $first, int $last, ?int $stop, array $marked = []): array
+    {
+        $show = $marked;
+        if ($stop !== null) {
+            $last = min($last, $stop - 1);
+        }
+        foreach ($focus as $position => $_) {
+            $to = min($last, $position + Difference::CONTEXT);
+            for ($i = max($first, $position - Difference::CONTEXT); $i <= $to; $i++) {
+                $show[$i] = true;
+            }
+            $show[$position] = true;
+        }
+        ksort($show);
+        return $show;
+    }
+
+    /**
+     * 表示する位置と省略範囲の両端だけを、期待した値のキーに変換する。
+     *
+     * @param array<int, true> $show
+     * @return array<int, array-key>
+     */
+    private static function mapKeys(array $expected, array $show, ?int $stop): array
+    {
+        $count = count($expected);
+        $need = [0 => true, $count - 1 => true, $count => true];
+        if ($stop !== null) {
+            $need[$stop - 1] = $need[$stop] = true;
+        }
+        foreach ($show as $position => $_) {
+            $need[$position - 1] = $need[$position] = $need[$position + 1] = true;
+        }
+        ksort($need);
+        $keys = [];
+        $start = null;
+        // 連続する範囲は一度に切り出す。末尾の範囲は $count で閉じる。
+        foreach ($need as $position => $_) {
+            if ($position < 0) {
+                continue;
+            }
+            if ($start !== null && ($position !== $end || $position >= $count)) {
+                $index = $start;
+                foreach (array_slice($expected, $start, $end - $start, true) as $key => $_value) {
+                    $keys[$index++] = $key;
+                }
+                $start = null;
+            }
+            if ($position >= $count) {
+                break;
+            }
+            $start ??= $position;
+            $end = $position + 1;
+        }
+        return $keys;
+    }
+
+    /**
      * 1つの入れ物の要素: 違いのある要素(開いた入れ物か、違い)、その前後 CONTEXT 件、それ以外の続く要素を
      * まとめた1行。
      *
@@ -484,48 +548,9 @@ final class DifferenceView
         $nE = count($cE);
         $n = $isList ? max($nE, count($cA)) : max($nE, $focus === [] ? 0 : max(array_keys($focus)) + 1);
         $stopPos = $stop === null ? null : $stop[0];
-        $show = [];
-        foreach ($focus as $o => $_) {
-            // 前後の行は、やめた所より前まで(その後ろは比べていない)
-            $to = min($n - 1, $o + Difference::CONTEXT, $stopPos === null ? PHP_INT_MAX : $stopPos - 1);
-            for ($r = max(0, $o - Difference::CONTEXT); $r <= $to; $r++) {
-                $show[$r] = true;
-            }
-            $show[$o] = true;
-        }
-        foreach ($marked as $o => $_) {
-            $show[$o] = true;
-        }
-        ksort($show);
-        // 表示する位置と、省く範囲の両端のキー。map では、期待した値の続く範囲を切り出して引く
-        $keyAt = [];
-        if (!$isList) {
-            $need = [0 => true, $nE - 1 => true];
-            if ($stopPos !== null) {
-                $need[$stopPos - 1] = $need[$stopPos] = true;
-            }
-            foreach ($show as $o => $_) {
-                $need[$o - 1] = $need[$o] = $need[$o + 1] = true;
-            }
-            ksort($need);
-            $run = null;
-            foreach (array_keys($need) + [PHP_INT_MAX => PHP_INT_MAX] as $r) {
-                if ($r < 0) {
-                    continue;
-                }
-                if ($run !== null && ($r !== $run[0] + $run[1] || $r >= $nE)) {
-                    $i = $run[0];
-                    foreach (array_slice($cE, $run[0], $run[1], true) as $k => $_) {
-                        $keyAt[$i++] = $k;
-                    }
-                    $run = null;
-                }
-                if ($r < $nE) {
-                    $run = $run === null ? [$r, 1] : [$run[0], $run[1] + 1];
-                }
-            }
-        }
-        $range = function (int $from, int $to, string $what) use ($isList, $isProperties, $cE, $cA, $shift, $shadowed, &$keyAt): string {
+        $show = self::visiblePositions($focus, 0, $n - 1, $stopPos, $marked);
+        $keyAt = $isList ? [] : self::mapKeys($cE, $show, $stopPos);
+        $range = function (int $from, int $to, string $what) use ($isList, $isProperties, $cE, $cA, $shift, $shadowed, $keyAt): string {
             if ($isList) {
                 return self::gapLine($from, $to, count($cE), count($cA), $shift, fn ($i) => '[' . $i . ']', $what);
             }
@@ -688,15 +713,7 @@ final class DifferenceView
         $nb = $leaves[0]['nb'];
         $starts = $leaves[0]['starts'];
         $n = max($na, $nb);
-        $show = [];
-        foreach ($byLine as $l => $_) {
-            $to = min($n, $l + Difference::CONTEXT, $stopLine === null ? PHP_INT_MAX : $stopLine - 1);
-            for ($o = max(1, $l - Difference::CONTEXT); $o <= $to; $o++) {
-                $show[$o] = true;
-            }
-            $show[$l] = true;
-        }
-        ksort($show);
+        $show = self::visiblePositions($byLine, 1, $n, $stopLine);
         if ($wrap) {
             $E[] = $A[] = $pad . $label . '<<<';
         }
