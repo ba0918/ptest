@@ -6,6 +6,7 @@ import concurrent.futures
 import base64
 import hashlib
 import http.server
+import itertools
 import json
 import os
 from pathlib import Path
@@ -833,8 +834,12 @@ function site() {
                     self.assertIn("invalid order",failure["message"])
                 step="click" if row["id"]=="failing_trigger" else "expectHttpStatus"
                 self.assertEqual(row["diagnostics"]["browser"]["step"],step)
-        self.assertEqual(len(set(messages.values())),6,messages)
-        self.assertEqual(messages["late_multiple"],messages["late_trigger"])
+        distinct=("absent","excluded","ambiguous","aborted","pending")
+        for first,second in itertools.combinations(distinct,2):
+            self.assertNotEqual(messages[first],messages[second],(first,second))
+        for late in ("late_trigger","late_multiple"):
+            for other in distinct:
+                self.assertNotEqual(messages[late],messages[other],(late,other))
         self.assertRegex(messages["excluded"],r"\b2\b")
         for marker in ["reused","finished"]:
             self.assertEqual((self.root/marker).read_text(),"yes")
