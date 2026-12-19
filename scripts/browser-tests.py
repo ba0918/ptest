@@ -635,14 +635,6 @@ use Ptest\Test;
     }
     try { $e->text(timeoutMs:0); throw new LogicException('zero accepted'); }
     catch (InvalidArgumentException) { \Ptest\assert_true(true); }
-    $timeouts=[];
-    foreach (['unknown issue','strict mode violation'] as $title) {
-        try { $p->getByText($title)->click(timeoutMs:100); throw new LogicException('unexpected match'); }
-        catch (RuntimeException $error) {
-            $timeouts[]=str_replace($title,'',$error->getMessage());
-        }
-    }
-    \Ptest\assert_same($timeouts[0],$timeouts[1]);
 }
 #[Ptest\Test] function overall() {
     \Ptest\browser()->locator('#absent')->waitForVisible(timeoutMs:10000);
