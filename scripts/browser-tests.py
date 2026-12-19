@@ -671,7 +671,9 @@ let controller=new AbortController();
 <button onclick="fetch('/orders.php')">Refresh</button>
 <button onclick="send('poll','&gate',controller.signal).catch(()=>msg.textContent='cancelled')">Pending</button>
 <button onclick="controller.abort()">Abort</button>
-<button onclick="Promise.all([send('poll'),send('synthetic-save')]).then(()=>msg.textContent='both')">Both</button>
+<button onclick="Promise.all([send('poll'),send('synthetic-save')]).then(()=>{
+    msg.textContent='both'; setTimeout(()=>msg.textContent='settled',700);
+})">Both</button>
 <output id="msg"></output>""")
         os.mkfifo(self.root/"gate")
 
@@ -798,6 +800,12 @@ function site() {
         file_put_contents('finished','yes');
     },timeoutMs:100);
 }
+#[Ptest\Test] function late_multiple() {
+    $p=site();
+    $p->expectHttpStatus('POST','/orders.php',422,function() use($p) {
+        $p->click('Both'); $p->locator('output')->waitForText('settled');
+    },timeoutMs:500);
+}
 #[Ptest\Test] function failing_trigger() {
     $p=site();
     $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Missing',timeoutMs:100),timeoutMs:5);
@@ -819,6 +827,7 @@ function site() {
                 self.assertNotIn("x-action",str(row).lower())
                 self.assertEqual(row["diagnostics"]["browser"]["step"],"click" if trigger_error else "expectHttpStatus")
         self.assertEqual(len(set(messages.values())),6,messages)
+        self.assertEqual(messages["late_multiple"],messages["late_trigger"])
         self.assertRegex(messages["excluded"],r"\b2\b")
         for marker in ["reused","finished"]:
             self.assertEqual((self.root/marker).read_text(),"yes")

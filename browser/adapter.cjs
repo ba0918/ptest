@@ -308,7 +308,7 @@ function watchStatus(context, origin, {method, path, headers, timeoutMs}) {
     const deadline = performance.now() + timeoutMs;
     const filters = Object.entries(headers).map(([name,value]) => [name.toLowerCase(),value]);
     const pending = new Map();
-    let match, timer, resolve, excluded = 0, finished = false, stopped = false;
+    let match, timer, resolve, excluded = 0, multiple = false, finished = false, stopped = false;
     const result = new Promise(done => { resolve = done; });
 
     function stop(outcome) {
@@ -334,10 +334,12 @@ function watchStatus(context, origin, {method, path, headers, timeoutMs}) {
         return !stopped;
     }
     function complete() {
-        if (finished && !pending.size && match?.response) stop(match.response);
+        if (!finished) return;
+        if (multiple) stop({failed:'multiple matching requests'});
+        else if (!pending.size && match?.response) stop(match.response);
     }
     async function start(request) {
-        if (!active() || request.method() !== method) return;
+        if (!active() || multiple || request.method() !== method) return;
         const url = new URL(request.url());
         if (url.origin !== origin || url.pathname !== path) return;
         const candidate = {};
@@ -352,7 +354,7 @@ function watchStatus(context, origin, {method, path, headers, timeoutMs}) {
         if (!filters.every(([name,value]) => sent[name] === value)) {
             excluded++;
         } else if (match) {
-            return stop({failed:'multiple matching requests'});
+            multiple = true;
         } else {
             match = {request, response:candidate.response};
         }
