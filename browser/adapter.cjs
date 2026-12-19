@@ -272,7 +272,9 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
             result = condition === 'Path' ? {actual:path()} : await Promise.race([
                 element.evaluateAll(sample, {condition, attribute, expect:op.startsWith('expect')}),
                 new Promise(resolve => {
-                    timer = setTimeout(resolve, Math.min(2147483647, deadline - performance.now()));
+                    const remaining = deadline - performance.now();
+                    if (remaining <= 0) return resolve();
+                    timer = setTimeout(resolve, Math.min(2147483647, remaining));
                 })
             ]);
         } catch (error) {
@@ -293,7 +295,9 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
         last = {actual, failed:failed ?? (condition === 'Attribute' && actual === null ?
             'missing attribute' : result.rendered === false ? 'not rendered' : 'condition not met')};
         if (op.startsWith('assert') || op === 'count') break;
-        await delay(Math.min(25, deadline - performance.now()));
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) break;
+        await delay(Math.min(25, remaining));
     } while (performance.now() < deadline);
     return last;
 }
