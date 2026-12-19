@@ -553,7 +553,9 @@ use Ptest\Test;
         self.assertEqual(rows[2]["failures"][0]["kind"], "no_assertion")
         failure = rows[3]["failures"][0]
         self.assertEqual((failure["kind"],failure["actual"]), ("assertion",'"4886"'))
-        print("assertText ms:", (self.root/"elapsed").read_text())
+        elapsed=float((self.root/"elapsed").read_text())
+        print("assertText ms:",elapsed)
+        self.assertLess(elapsed,5000)
 
     def test_browser_mismatches(self):
         self.browser()
