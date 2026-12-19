@@ -425,6 +425,60 @@ use Ptest\Test;
 }
 """)
 
+    def test_scoped_actions(self):
+        self.browser()
+        self.write("public/orders.html", """<div><a href="/wrong">Edit</a></div>
+<div data-testid="order-42"><a href="/edit.html">Edit</a></div>""")
+        self.write("public/edit.html", """<label>Memo<input onblur="result.textContent=this.value"></label>
+<select aria-label="Size" onchange="result.textContent=this.value"><option>S<option>L</select>
+<input aria-label="Notify" type="checkbox" onchange="result.textContent=this.checked">
+<input aria-label="Radio" type="radio" onchange="result.textContent='radio'">
+<button onclick="document.querySelector('input').outerHTML='<input oninput=result.textContent=this.value>'">Replace</button>
+<output id="result">fresh</output>""")
+        self.write("tests/Browser/orders.php", r"""<?php
+#[Ptest\Test] function orders() {
+    $p=\Ptest\browser();
+    $p->visit('/orders.html', timeoutMs: 3000);
+    try {
+        $p->getByRole('link','Edit')->click();
+        throw new LogicException('ambiguous click succeeded');
+    } catch (RuntimeException $e) {
+        \Ptest\assert_true(str_contains($e->getMessage(),'Edit'));
+    }
+    $p->expectPath('/orders.html');
+    $p->getByTestId('order-42')->getByRole('link','Edit')->click();
+    $p->expectPath('/edit.html');
+    $p->back();
+    $p->expectPath('/orders.html');
+    $p->forward();
+    $memo=$p->getByLabel('Memo');
+    $memo->fill('first');
+    $memo->press('Tab');
+    $p->expectText('#result','first');
+    $p->locator('select')->select('L');
+    $p->expectText('#result','L');
+    $notify=$p->getByLabel('Notify');
+    $notify->check();
+    $p->expectText('#result','true');
+    $notify->uncheck();
+    $p->expectText('#result','false');
+    $p->getByLabel('Radio')->check();
+    $p->expectText('#result','radio');
+    $p->getByText('Replace')->click();
+    $memo->fill('second');
+    $p->expectText('#result','second');
+    $p->reload();
+    $p->expectText('#result','fresh');
+    $GLOBALS['previous']=$memo;
+}
+#[Ptest\Test] function stale() {
+    \Ptest\browser()->visit('/edit.html');
+    try { $GLOBALS['previous']->fill('late'); }
+    catch (LogicException $e) { \Ptest\assert_true(str_contains($e->getMessage(),'finished test')); }
+}
+""")
+        self.cli("tests/Browser/orders.php", code=0)
+
     def test_snapshot_rendered_text(self):
         self.browser()
         self.write("public/render.php", """<body><span style="-webkit-text-security:disc">sample</span><div style="display:contents">合計100円</div>

@@ -209,6 +209,19 @@ async function renderedText(cdp) {
     return parts;
 }
 
+function locate(page, query) {
+    return query.reduce((scope, [kind, text, name]) => {
+        switch (kind) {
+            case 'role': return scope.getByRole(text, {name:name ?? undefined, exact:true});
+            case 'label': return scope.getByLabel(text, {exact:true});
+            case 'text': return scope.getByText(text, {exact:true});
+            case 'testId': return scope.getByTestId(text);
+            case 'css': return scope.locator(`css=${text}`);
+            default: throw Error('unknown locator');
+        }
+    }, page);
+}
+
 async function open({id, run}) {
     if (!workers.has(id)) {
         const number = Number(id.slice(settings.prefix.length + 1));
@@ -273,7 +286,7 @@ async function open({id, run}) {
             })();
             return closing;
         },
-        async action({op, target, value, failed}) {
+        async action({op, target, value, failed, timeoutMs}) {
             if (op === 'capture') {
                 diagnostics = await capture();
                 return {};
@@ -287,29 +300,34 @@ async function open({id, run}) {
             }
             step = op;
             let actual = null;
+            const options = {timeout:timeoutMs};
             try {
+                const element = Array.isArray(target) ? locate(page, target) : null;
                 switch (op) {
                     case 'visit': {
                         const url = new URL(target, origin);
                         if (!target.startsWith('/') || url.origin !== origin) throw Error('not a site path');
-                        await page.goto(url.href);
+                        await page.goto(url.href, options);
                         break;
                     }
-                    case 'fill': await page.getByLabel(target,{exact:true}).fill(value); break;
-                    case 'select': await page.getByLabel(target,{exact:true})
+                    case 'back': await page.goBack(options); break;
+                    case 'forward': await page.goForward(options); break;
+                    case 'reload': await page.reload(options); break;
+                    case 'fill': case 'press': await element[op](value, options); break;
+                    case 'select': await (element ?? page.getByLabel(target,{exact:true})
                         .or(page.getByRole('combobox',{name:target,exact:true}))
-                        .or(page.getByRole('listbox',{name:target,exact:true})).selectOption({value}); break;
-                    case 'click': await page.getByRole('button',{name:target,exact:true}).click(); break;
+                        .or(page.getByRole('listbox',{name:target,exact:true}))).selectOption({value}, options); break;
+                    case 'click': case 'check': case 'uncheck': await element[op](options); break;
                     case 'expectPath':
                         await page.waitForFunction(expected =>
-                            ['http:', 'https:'].includes(location.protocol) && location.pathname === expected, value);
+                            ['http:', 'https:'].includes(location.protocol) && location.pathname === expected, value, options);
                         break;
                     case 'expectText':
                         await page.waitForFunction(([css, text]) => {
                             const elements = document.querySelectorAll(css);
                             return elements.length === 1 && elements[0].getClientRects().length &&
                                 elements[0].innerText === text;
-                        }, [target,value]);
+                        }, [target,value], options);
                         break;
                     default: throw Error('unknown browser operation');
                 }

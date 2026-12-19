@@ -13,8 +13,39 @@ function browser(): BrowserPage
     return BrowserPage::current();
 }
 
+trait BrowserSearch
+{
+    public function getByRole(string $role, ?string $name = null): BrowserLocator { return $this->find(['role', $role, $name]); }
+    public function getByLabel(string $label): BrowserLocator { return $this->find(['label', $label]); }
+    public function getByText(string $text): BrowserLocator { return $this->find(['text', $text]); }
+    public function getByTestId(string $id): BrowserLocator { return $this->find(['testId', $id]); }
+    public function locator(string $css): BrowserLocator { return $this->find(['css', $css]); }
+}
+
+final class BrowserLocator
+{
+    use BrowserSearch;
+
+    /** @internal */
+    public function __construct(private \Closure $send, private array $query) {}
+
+    private function find(array $part): self
+    {
+        return new self($this->send, [...$this->query, $part]);
+    }
+
+    public function click(int $timeoutMs = 5000): void { ($this->send)('click', $this->query, $timeoutMs); }
+    public function fill(string $value, int $timeoutMs = 5000): void { ($this->send)('fill', $this->query, $timeoutMs, $value); }
+    public function select(string $value, int $timeoutMs = 5000): void { ($this->send)('select', $this->query, $timeoutMs, $value); }
+    public function check(int $timeoutMs = 5000): void { ($this->send)('check', $this->query, $timeoutMs); }
+    public function uncheck(int $timeoutMs = 5000): void { ($this->send)('uncheck', $this->query, $timeoutMs); }
+    public function press(string $key, int $timeoutMs = 5000): void { ($this->send)('press', $this->query, $timeoutMs, $key); }
+}
+
 final class BrowserPage
 {
+    use BrowserSearch;
+
     private static ?self $page = null;
 
     /** @param resource $connection */
@@ -38,30 +69,46 @@ final class BrowserPage
         return self::$page = new self($socket);
     }
 
-    public function visit(string $path): void { $this->step('visit', $path); }
-    public function select(string $label, string $value): void { $this->step('select', $label, $value); }
-    public function fill(string $label, string $value): void { $this->step('fill', $label, $value); }
-    public function click(string $name): void { $this->step('click', $name); }
-
-    public function expectText(string $selector, string $expected): void
+    private function find(array $part): BrowserLocator
     {
-        Runtime::countAssertion();
-        $this->step('expectText', $selector, $expected);
+        return new BrowserLocator($this->step(...), [$part]);
     }
 
-    public function expectPath(string $expected): void
+    public function visit(string $path, int $timeoutMs = 5000): void { $this->step('visit', $path, $timeoutMs); }
+    public function back(int $timeoutMs = 5000): void { $this->step('back', 'page', $timeoutMs); }
+    public function forward(int $timeoutMs = 5000): void { $this->step('forward', 'page', $timeoutMs); }
+    public function reload(int $timeoutMs = 5000): void { $this->step('reload', 'page', $timeoutMs); }
+    public function select(string $label, string $value, int $timeoutMs = 5000): void { $this->step('select', $label, $timeoutMs, $value); }
+    public function fill(string $label, string $value, int $timeoutMs = 5000): void { $this->getByLabel($label)->fill($value, $timeoutMs); }
+    public function click(string $name, int $timeoutMs = 5000): void { $this->getByRole('button', $name)->click($timeoutMs); }
+
+    public function expectText(string $selector, string $expected, int $timeoutMs = 5000): void
     {
         Runtime::countAssertion();
-        $this->step('expectPath', $expected, $expected);
+        $this->step('expectText', $selector, $timeoutMs, $expected);
     }
 
-    private function step(string $op, string $target, ?string $value = null): void
+    public function expectPath(string $expected, int $timeoutMs = 5000): void
+    {
+        Runtime::countAssertion();
+        $this->step('expectPath', $expected, $timeoutMs, $expected);
+    }
+
+    private function step(string $op, string|array $target, int $timeoutMs, ?string $value = null): void
     {
         if (self::$page !== $this) {
             throw new \LogicException('Browser page belongs to a finished test');
         }
-        $reply = $this->request(compact('op', 'target', 'value'));
+        if ($timeoutMs <= 0) {
+            throw new \InvalidArgumentException('timeoutMs must be positive');
+        }
+        $reply = $this->request(compact('op', 'target', 'value', 'timeoutMs'));
         if (isset($reply['failed'])) {
+            if (is_array($target)) {
+                $target = json_encode($target, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            } elseif ($op === 'visit') {
+                $target = preg_split('/[?#]/', $target)[0];
+            }
             $message = "{$op}({$target}) failed";
             if ($op === 'expectText' || $op === 'expectPath') {
                 Runtime::failAssertion($message, $value, $reply['actual'] ?? 'null');
