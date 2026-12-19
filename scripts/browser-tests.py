@@ -486,7 +486,8 @@ use Ptest\Test;
 <div hidden></div><select><option value="bag">Bag</option></select>
 <button onclick="setTimeout(()=>this.insertAdjacentHTML('afterend','<output data-rev=1>4886</output>'),150)">Start</button>
 <button onclick="let el=document.querySelector('output'); el.remove(); setTimeout(()=>this.insertAdjacentHTML('afterend','<output data-rev=2>4886</output>'),150)">Again</button>
-<button onclick="document.querySelector('output').dataset.rev=3">Fast</button>""")
+<button onclick="setTimeout(()=>document.querySelector('output').dataset.rev=3,150)">Recalculate</button>
+<button onclick="document.querySelector('output').dataset.rev=4">Fast</button>""")
         self.write("tests/Browser/state.php", r"""<?php
 #[Ptest\Test] function changes() {
     $p=\Ptest\browser(); $p->visit('/state.html');
@@ -501,8 +502,13 @@ use Ptest\Test;
     $p->click('Again');
     $r->waitForAttributeChange('data-rev',$before);
     $r->assertAttribute('data-rev','2');
+    $before=$r->attribute('data-rev');
+    $p->click('Recalculate');
+    $r->waitForAttributeChange('data-rev',$before);
+    $r->assertAttribute('data-rev','3');
+    $r->assertText('4886');
     $p->click('Fast');
-    $r->waitForAttributeChange('data-rev','2');
+    $r->waitForAttributeChange('data-rev','3');
     $r->assertText('4886');
     $r->waitForTextChange('old');
     \Ptest\assert_same('4886',$r->text());
