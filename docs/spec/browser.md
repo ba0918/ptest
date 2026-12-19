@@ -51,8 +51,102 @@ $page->expectPath('/checkout');
 `visit` は管理下のサイト内のパスに移動する。`select` はラベルで選択欄を探して値を選び、`fill` はラベルで入力欄を探して入力する。
 `click` はボタンのアクセシブルな名前で指定する。ラベルと名前は完全一致で一意に特定する。
 `expectText` は CSS セレクタで指定した要素の表示テキスト、`expectPath` は現在の URL のパスを期待値と照合する。
-各操作は実行可能になるまで、検証は非同期更新で一致するまで、それぞれ最大5秒待つ。時間切れはそのテストの失敗として操作と対象を示す。
-`expectText` と `expectPath` はそれぞれ[検証](test-writing.md#検証)1回と数える。不一致は `assertion` とし、既存の失敗情報に操作、期待値、実際値を含める。
+ページの `back()`、`forward()`、`reload()` は履歴の前後への移動と再読み込みを行う。
+
+### 操作対象を絞る
+
+ページと検索結果のどちらにも、次のメソッドがある。検索結果は要素そのものではなく、テスト内で再利用できる検索条件である。
+検索条件を作るときには待たない。条件を連結すると、直前の条件に一致した範囲の中を探す。
+操作、取得、検証、待機のたびに現在の画面で検索し直す。再試行中に要素が置き換わった場合も同じである。
+
+| メソッド | 探す対象 |
+|---|---|
+| `getByRole($role, $name = null)` | ロールとアクセシブルな名前。名前を省けばロールだけで探す |
+| `getByLabel($label)` | ラベルに対応するフォーム要素 |
+| `getByText($text)` | 表示テキスト |
+| `getByTestId($id)` | `data-testid` の値 |
+| `locator($css)` | CSS セレクタ |
+
+名前・ラベル・テキストは完全一致。単一の対象が必要なときは複数一致を失敗とし、先頭を勝手に選ばない。
+検索結果の `click()` でボタンやリンクを押し、`fill($value)` で入力、`select($value)` で選択する。
+`check()` はチェックボックスとラジオボタンを選択し、`uncheck()` はチェックボックスの選択を解除する。`press($key)` は対象にキー入力を送る。
+
+```php
+$row = $page->getByTestId('order-42');
+$row->getByRole('link', '編集')->click();
+$page->expectPath('/orders/42/edit');
+$page->getByLabel('通知する')->check();
+$page->getByLabel('通知する')->assertChecked();
+$memo = $page->getByLabel('備考');
+$memo->fill('午前中');
+$memo->press('Tab');
+$memo->expectValue('午前中');
+```
+
+### 待機と検証
+
+検索結果の `text()` は表示テキスト、`value()` は入力欄や選択欄の値を文字列で返す。
+`attribute($name)` は属性値を文字列で返し、対象にその属性がなければ `null` を返す。`count()` は現在の一致数を整数で返す。
+単一要素の取得は対象が現れるまで待つが、値が変わるのは待たない。
+
+次の条件に `expect`、`assert`、`waitFor` のいずれかを付けて呼び分ける。
+`expect` は条件を満たすまで再試行する検証、`assert` は現在の状態を一度だけ判定する検証、`waitFor` は条件を満たすまでの待機である。
+
+| 対象 | 条件 |
+|---|---|
+| 検索結果 | `Visible()`、`Hidden()`、`Enabled()`、`Disabled()`、`Checked()`、`Unchecked()` |
+| 検索結果 | `Text($text)`、`TextContains($part)`、`Value($value)`、`Attribute($name, $value)`、`Count($count)` |
+| ページ | `Path($path)` |
+
+`Text` は表示テキストの完全一致、`TextContains` は部分一致。対象がない場合、`Hidden` と `Count(0)` は成立するが、`Unchecked` や `Disabled` は成立しない。
+`Count` は複数要素を扱う。即時検証は対象が現れるのも待たない。
+
+```php
+$page->click('Estimate');
+$result = $page->locator('output');
+$result->waitForVisible(timeoutMs: 2000);
+$result->assertText('6000 / 1558 / 0 / 444 / 4886');
+```
+
+表示待ちだけで更新が分かるのは、結果が初めて現れる場合である。古い結果が残る画面では今回の処理が終わったことを別に確認する。
+検索結果の `waitForTextChange($before)`、`waitForValueChange($before)`、`waitForAttributeChange($name, $before)` は、対象が存在し、取得値が指定した変更前の値と異なるまで待つ。待機開始時に変化済みでも成功する。
+
+```php
+// 結果の描画と一緒に更新番号を変えるアプリでは、金額が前回と同じでも確認できる。
+$before = $result->attribute('data-revision');
+$page->click('Estimate');
+$result->waitForAttributeChange('data-revision', $before);
+$result->assertTextContains('4886');
+```
+
+操作は実行可能になるまで待つ。待機を伴う呼び出しはそれぞれ既定で最大5秒待ち、末尾の任意引数 `timeoutMs` に正の整数でミリ秒を指定して上書きできる。
+[テスト全体のタイムアウト](config.md) は延長しない。操作・待機・検証は値を返さない。
+`expect` と `assert` で始まる検証は再試行回数によらず各1回の[検証](test-writing.md#検証)と数える。操作・取得・待機は数えない。
+画面の検証の不一致は `assertion` とし、[失敗情報](output.md#失敗の内容)に操作、対象、期待値、実際値を含める。失敗後に画面を再取得して判定時の値を置き換えない。
+対象なしと属性なしは失敗の説明で区別し、実際値は文字列化した `null` とする。実際にある文字列は空文字や文字列の `null` も引用符付きで示す。
+操作・取得・待機の時間切れは操作と対象を示す例外とする。
+
+### HTTP ステータスの検証
+
+```php
+$page->expectHttpStatus(
+    'POST', '/orders', 201,
+    fn () => $page->getByRole('button', '保存')->click(),
+    headers: ['X-Action' => 'save'],
+    timeoutMs: 3000,
+);
+$page->getByRole('status')->expectText('保存しました');
+```
+
+`expectHttpStatus($method, $path, $status, $trigger, headers: [], timeoutMs: 5000)` は通信を1回検証する。
+監視を開始してから引数なしの `$trigger` を1回だけ呼び出す。監視開始前に始まった通信、別の配信元は対象外。
+管理下のサーバーへの新規リクエストを HTTP メソッドとパスで照合する。任意の `headers` はアプリが送るヘッダーの条件で、名前は大文字小文字を区別せず、指定した値が全て完全一致するものを選ぶ。リクエストに追加しない。
+
+監視の期限は監視開始から数え、操作が戻り、一致した通信のステータスが判明したら監視を終える。期待値と違っても次の通信を待たない。
+期限で監視を打ち切り、実行中の `$trigger` は中断しない。期限後に操作が成功しても監視の時間切れとする。操作自体の失敗は監視の失敗より優先する。
+監視中の複数一致は失敗。終了後の通信は判定できないので、定期通信と区別できない場合は画面の更新番号などを使う。
+通信の検証失敗は `assertion` とし、ステータスが確定した不一致だけに `expected` と `actual` を付ける。[失敗理由](diagnostics.md#ブラウザの情報)を示し、失敗時も監視を解除して後続の操作に持ち越さない。
+通信の検証に成功しても描画完了は保証しない。固定時間や一定数の描画フレームの経過を、更新完了とはみなさない。
 
 ## 通信と計装
 
@@ -64,7 +158,7 @@ $page->expectPath('/checkout');
 静的ファイルだけの配信に PHP の記録を要求しない。ルーターが動いたかどうかは URL の拡張子だけで判定しない。
 終了時は新しい通信を止め、処理中の記録を回収してから結果を確定する。
 中断された通信を成功とみなしたり、遅れた記録を次のテストに入れたりしない。発行済み ID の記録欠落や版の不一致は[実行中止](processes.md#記録が返ってこないとき)とする。
-ただしテスト自体のタイムアウト・異常終了は既存の例外に従い、記録を集めず ID も確認しない。ブラウザ操作の5秒の待機切れとは区別する。
+ただしテスト自体のタイムアウト・異常終了は既存の例外に従い、記録を集めず ID も確認しない。ブラウザ操作ごとの待機切れとは区別する。
 
 ## 常駐
 

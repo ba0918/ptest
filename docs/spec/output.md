@@ -98,7 +98,7 @@
 | `message` | 文字列 | 失敗の説明。例外では、クラス名とメッセージ |
 | `file` | 文字列 | 失敗が起きた場所のファイル。検証の失敗では検証の関数を呼んだ場所、例外では投げられた場所、警告では出た場所。場所が無い場合(`no_assertion`、`timeout`、`crash`、`harness`、`load` のうち例外によらないもの、`#[Throws]` で何も投げられなかった `exception`、関数が見つからない `data`)では省く |
 | `line` | 整数 | 同じく行 |
-| `expected` | 文字列 | `assert_eq`、`assert_ne`、`assert_same` の失敗で、`differences` が無いときだけ。期待した値を文字列にしたもの |
+| `expected` | 文字列 | `assert_eq`、`assert_ne`、`assert_same` の失敗で `differences` が無いとき、[画面の検証](browser.md#待機と検証)の不一致、[HTTP ステータス](browser.md#http-ステータスの検証)が判明して期待と異なるとき。期待した値を文字列にしたもの |
 | `actual` | 文字列 | 同じく、実際の値 |
 | `differences` | 配列 | `assert_eq` の失敗で、[値の違い](#値の違い)を示せるときだけ。違い1つにつき1要素で、最初の 50 件まで |
 | `differences_stopped` | 真偽値 | 違いを探すのを途中でやめ、比べていない所が残ったときだけ `true`。`differences` の後ろにも違いがあるかもしれないことを示す |
