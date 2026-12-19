@@ -427,7 +427,7 @@ use Ptest\Test;
 
     def test_scoped_actions(self):
         self.browser()
-        self.write("public/orders.html", """<div><a href="/wrong">Edit</a></div>
+        self.write("public/orders.html", """<div><a href="/wrong?synthetic-query">Edit</a></div>
 <div data-testid="order-42"><a href="/edit.html">Edit</a></div>""")
         self.write("public/edit.html", """<label>Memo<input onblur="result.textContent=this.value"></label>
 <select aria-label="Size" onchange="result.textContent=this.value"><option>S<option>L</select>
@@ -444,6 +444,8 @@ use Ptest\Test;
         throw new LogicException('ambiguous click succeeded');
     } catch (RuntimeException $e) {
         \Ptest\assert_true(str_contains($e->getMessage(),'Edit'));
+        \Ptest\assert_true(str_contains($e->getMessage(),'2'));
+        \Ptest\assert_true(!str_contains($e->getMessage(),'synthetic-query'));
     }
     $p->expectPath('/orders.html');
     $p->getByTestId('order-42')->getByRole('link','Edit')->click();

@@ -506,6 +506,11 @@ async function open({id, run}) {
             } catch (error) {
                 if (unavailable())
                     throw Error('browser disconnected');
+                // The full Playwright error also includes page HTML and link URLs.
+                if (error.message.includes('strict mode violation')) {
+                    const count = error.message.match(/resolved to (\d+) elements:$/m)?.[1];
+                    return {failed:count ? `multiple elements (${count})` : 'multiple elements'};
+                }
                 return {failed:error.name === 'TimeoutError' ? 'timeout' : 'browser operation failed'};
             }
         }
