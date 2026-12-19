@@ -224,14 +224,14 @@ function locate(page, query) {
 }
 
 // Read cardinality and value together, including when the page replaces a node mid-wait.
-function sample(elements, {condition, attribute}) {
+function sample(elements, {condition, attribute, expect}) {
     // Playwright resolves the list before it runs this callback. A detached node
     // invalidates the entire list: its replacement may already be visible.
     if (elements.some(el => !el.isConnected)) return {failed:'element replaced', retry:true};
     if (condition === 'Count') return {actual:elements.length};
     if (!elements.length) return condition === 'Hidden' ? {actual:'hidden'} :
         {actual:null, failed:'missing element', retry:true};
-    if (elements.length > 1) return {actual:elements.length, failed:'multiple elements'};
+    if (elements.length > 1) return {actual:elements.length, failed:'multiple elements', retry:expect};
     const [el] = elements;
     switch (condition) {
         case 'Visible': case 'Hidden': {
@@ -270,7 +270,7 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
         let timer, result;
         try {
             result = condition === 'Path' ? {actual:path()} : await Promise.race([
-                element.evaluateAll(sample, {condition, attribute}),
+                element.evaluateAll(sample, {condition, attribute, expect:op.startsWith('expect')}),
                 new Promise(resolve => {
                     timer = setTimeout(resolve, Math.min(2147483647, deadline - performance.now()));
                 })

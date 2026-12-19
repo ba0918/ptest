@@ -557,6 +557,22 @@ use Ptest\Test;
         print("assertText ms:",elapsed)
         self.assertLess(elapsed,5000)
 
+    def test_text_during_transition(self):
+        self.browser()
+        self.write("public/transition.html", """<output>old</output>
+<button onclick="const old=document.querySelector('output');
+    old.insertAdjacentHTML('afterend','<output>new</output>');
+    setTimeout(()=>old.remove(),300)">Update</button>""")
+        self.write("tests/Browser/transition.php",r"""<?php
+#[Ptest\Test] function transition() {
+    $p=\Ptest\browser(); $p->visit('/transition.html');
+    $p->click('Update');
+    $p->expectText('output','new');
+    $p->locator('output')->assertCount(1);
+}
+""")
+        self.cli("tests/Browser/transition.php",code=0)
+
     def test_browser_mismatches(self):
         self.browser()
         self.write("public/state.html", """<input value="" data-key="null" type="checkbox"><b></b><b></b>
@@ -577,6 +593,7 @@ use Ptest\Test;
             ("$none->expectTextContains('x',timeoutMs:50)", "null", "absent"),
             ("$p->locator('b')->assertCount(3)", "2", "assertCount"),
             ("$p->locator('b')->assertText('')", "2", "assertText"),
+            ("$p->expectText('b','',timeoutMs:100)", "2", "expectText"),
             ("$p->assertPath('/other')", '"/state.html"', "assertPath"),
         ]
         tests = """<?php
