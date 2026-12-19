@@ -154,7 +154,7 @@ async function transport(origin, run) {
     await once(proxy, 'listening');
     return {
         proxy: {server:`http://${loopback}:${proxy.address().port}`},
-        async authenticate(cdp) {
+        async authenticate(page, cdp) {
             // Older Playwright versions reuse proxy credentials for site challenges.
             const send = (method, args) => cdp.send(method, args).catch(error => {
                 // A navigation or AbortController can retire a paused request before CDP resumes it.
@@ -346,7 +346,7 @@ async function open({id, run}) {
         });
         page = await context.newPage();
         cdp = await context.newCDPSession(page);
-        await bridge.authenticate(cdp);
+        await bridge.authenticate(page, cdp);
         page.on('crash', () => { crashed = true; });
         return session;
     } catch (error) {
