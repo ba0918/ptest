@@ -154,9 +154,8 @@ async function transport(origin, run) {
     await once(proxy, 'listening');
     return {
         proxy: {server:`http://${loopback}:${proxy.address().port}`},
-        async authenticate(page) {
+        async authenticate(cdp) {
             // Older Playwright versions reuse proxy credentials for site challenges.
-            const cdp = await page.context().newCDPSession(page);
             const send = (method, args) => cdp.send(method, args).catch(error => {
                 // A navigation or AbortController can retire a paused request before CDP resumes it.
                 if (page.isClosed() || /Invalid InterceptionId/i.test(error.message)) return;
@@ -188,6 +187,28 @@ async function transport(origin, run) {
     };
 }
 
+async function renderedText(cdp) {
+    // Layout text includes CSS masking and display:contents children. Never use DOM node values.
+    const {documents, strings} = await cdp.send('DOMSnapshot.captureSnapshot', {
+        computedStyles:['visibility', 'opacity']
+    });
+    const {nodes, layout} = documents[0];
+    const transparent = new Set();
+    const parts = [];
+    for (const [i, node] of layout.nodeIndex.entries()) {
+        const [visibility, opacity] = layout.styles[i];
+        if (strings[opacity] === '0') transparent.add(node);
+        if (nodes.nodeType[node] !== 3 || strings[visibility] !== 'visible') continue;
+        const text = strings[layout.text[i]]?.trim();
+        const [, , width, height] = layout.bounds[i];
+        if (!text || !width || !height) continue;
+        let ancestor = node;
+        while (ancestor >= 0 && !transparent.has(ancestor)) ancestor = nodes.parentIndex[ancestor];
+        if (ancestor === -1) parts.push(text);
+    }
+    return parts;
+}
+
 async function open({id, run}) {
     if (!workers.has(id)) {
         const number = Number(id.slice(settings.prefix.length + 1));
@@ -197,41 +218,40 @@ async function open({id, run}) {
     }
     const {origin,php} = workers.get(id);
     const bridge = await transport(origin, run);
-    let context, page, step = null, closing, diagnostics, crashed = false;
+    let context, page, cdp, step = null, closing, diagnostics, crashed = false;
     const unavailable = () => !browser?.isConnected() || page.isClosed() || crashed;
     async function capture() {
         if (unavailable()) return {step, path:null, network:bridge.network, snapshot:null};
         const current = path();
-        const snapshot = await page.locator('body').evaluate(body => {
-            // innerText falls back to textContent on a non-rendered body, including scripts.
+        const fields = page.locator('body').evaluate(body => {
             const visible = element => element.checkVisibility({
                 visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
             });
             const parts = [];
-            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-            const range = document.createRange();
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                const parent = node.parentElement;
-                if (!node.data.trim() || !visible(parent) ||
-                    parent.closest('script, style, noscript, textarea, select')) continue;
-                range.selectNodeContents(node);
-                if ([...range.getClientRects()].some(rect => rect.width && rect.height))
-                    parts.push(node.data.trim());
-            }
             for (const element of body.querySelectorAll('input, textarea, select, [aria-label], img')) {
                 if (!visible(element)) continue;
                 parts.push(element.getAttribute('aria-label'));
+                if (getComputedStyle(element).webkitTextSecurity !== 'none') continue;
                 if (element instanceof HTMLImageElement) parts.push(element.alt);
                 if (element instanceof HTMLSelectElement) {
-                    parts.push(...Array.from(element.selectedOptions, option => option.label));
+                    for (const option of element.selectedOptions) {
+                        if (getComputedStyle(option).webkitTextSecurity === 'none') parts.push(option.label);
+                    }
                 } else if (element instanceof HTMLTextAreaElement ||
                     (element instanceof HTMLInputElement &&
                         ['text','search','email','tel','number','date','time','button','submit'].includes(element.type))) {
                     parts.push(element.value);
                 }
             }
-            return parts.filter(Boolean).join('\n');
-        }, undefined, {timeout: 500}).catch(() => null);
+            return parts.filter(Boolean);
+        }, undefined, {timeout: 500});
+        let timer;
+        const parts = await Promise.race([
+            Promise.all([renderedText(cdp), fields]),
+            new Promise(resolve => { timer = setTimeout(() => resolve(null), 500); })
+        ]).catch(() => null);
+        clearTimeout(timer);
+        const snapshot = parts?.flat().join('\n');
         return {step, path: current, network: bridge.network,
             snapshot: snapshot == null ? null : [...snapshot].slice(0, 1200).join('')};
     }
@@ -325,7 +345,8 @@ async function open({id, run}) {
             if (row) row[2] = response.status();
         });
         page = await context.newPage();
-        await bridge.authenticate(page);
+        cdp = await context.newCDPSession(page);
+        await bridge.authenticate(cdp);
         page.on('crash', () => { crashed = true; });
         return session;
     } catch (error) {

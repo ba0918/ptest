@@ -425,6 +425,29 @@ use Ptest\Test;
 }
 """)
 
+    def test_snapshot_rendered_text(self):
+        self.browser()
+        self.write("public/render.php", """<body><span style="-webkit-text-security:disc">sample</span><div style="display:contents">合計100円</div>
+<div style="-webkit-text-security:disc"><span>synthetic-inherited</span>
+<textarea style="-webkit-text-security:inherit">synthetic-area</textarea></div>
+<input aria-label="Masked" style="-webkit-text-security:disc" value="synthetic-field">
+<div style="opacity:0"><span>synthetic-transparent</span></div>
+<div hidden>synthetic-hidden</div><a href="/cart?q=synthetic-query">Cart</a>
+<label>Passphrase<input type="password" value="synthetic-password"></label>
+<input aria-label="Account" value="displayed-account"></body>""")
+        self.write("tests/Browser/render.php",r"""<?php
+#[Ptest\Test] function rendered_text() {
+    \Ptest\browser()->visit('/render.php');
+    \Ptest\assert_true(false);
+}
+""")
+        rows=self.cli("--coverage","--diagnostics","source","--filter","rendered_text")
+        snapshot=rows[0]["diagnostics"]["browser"]["snapshot"]
+        for text in ["••••••","合計100円","Cart","Passphrase","Masked","Account","displayed-account"]:
+            self.assertIn(text,snapshot)
+        self.assertNotIn("sample",snapshot)
+        self.assertNotIn("synthetic-",snapshot)
+
     def test_snapshot_excludes_sensitive_attributes(self):
         self.browser()
         self.write("public/form.php", """<a href="/invoice?key=synthetic-query">Invoice</a>
