@@ -7,6 +7,7 @@ const { once } = require('node:events');
 const { createInterface } = require('node:readline');
 const { randomBytes } = require('node:crypto');
 const { resolve } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const loopback = '127.0.0.1';
 const timeout = 5000;
@@ -222,6 +223,78 @@ function locate(page, query) {
     }, page);
 }
 
+// Read cardinality and value together, including when the page replaces a node mid-wait.
+function sample(elements, {condition, attribute}) {
+    if (condition === 'Count') return {actual:elements.length};
+    if (!elements.length) return {actual:null, failed:'missing element'};
+    if (elements.length > 1) return {actual:elements.length, failed:'multiple elements'};
+    const [el] = elements;
+    switch (condition) {
+        case 'Visible': case 'Hidden': {
+            const box = el.getBoundingClientRect();
+            const visible = box.width && box.height && el.checkVisibility({visibilityProperty:true});
+            return {actual:visible ? 'visible' : 'hidden'};
+        }
+        case 'Enabled': case 'Disabled': {
+            const disabled = el.matches(':disabled') ||
+                el.closest('[aria-disabled]')?.getAttribute('aria-disabled') === 'true';
+            return {actual:condition === 'Disabled' ? disabled : !disabled};
+        }
+        case 'Checked': case 'Unchecked': {
+            const checked = el.matches('input[type=checkbox],input[type=radio]') ?
+                String(el.checked) : el.getAttribute('aria-checked');
+            return {actual:checked === (condition === 'Checked' ? 'true' : 'false')};
+        }
+        case 'Text': case 'TextContains':
+            return {actual:el.innerText ?? el.textContent, rendered:!!el.getClientRects().length};
+        case 'Attribute': return {actual:el.getAttribute(attribute)};
+        case 'Value':
+            if (typeof el.value === 'string') return {actual:el.value};
+            return {failed:'not a form control'};
+        default: return {failed:'unknown condition'};
+    }
+}
+
+async function observe(element, path, {op, value, timeoutMs, attribute}) {
+    const deadline = performance.now() + timeoutMs;
+    const getter = ['text','value','attribute','count'].includes(op);
+    const change = op.endsWith('Change');
+    const condition = getter ? op[0].toUpperCase() + op.slice(1) :
+        op.replace(/^(expect|assert|waitFor)/, '').replace(/Change$/, '');
+    let last = {failed:'timeout'};
+    do {
+        let timer, result;
+        try {
+            result = condition === 'Path' ? {actual:path()} : await Promise.race([
+                element.evaluateAll(sample, {condition, attribute}),
+                new Promise(resolve => {
+                    timer = setTimeout(resolve, Math.min(2147483647, deadline - performance.now()));
+                })
+            ]);
+        } catch (error) {
+            if (!/execution context was destroyed|cannot find context/i.test(error.message)) throw error;
+            result = {failed:'navigation'};
+        } finally {
+            clearTimeout(timer);
+        }
+        if (!result) return last;
+        const {actual, failed} = result;
+        if (failed === 'missing element' && condition === 'Hidden') return {};
+        if (failed && failed !== 'missing element' && failed !== 'navigation') return result;
+        if (!failed) {
+            if (getter) return {actual};
+            const matches = change ? actual !== value :
+                condition === 'TextContains' ? actual.includes(value) : actual === value;
+            if (matches && (change || result.rendered !== false)) return {};
+        }
+        last = {actual, failed:failed ?? (condition === 'Attribute' && actual === null ?
+            'missing attribute' : result.rendered === false ? 'not rendered' : 'condition not met')};
+        if (op.startsWith('assert')) break;
+        await delay(Math.min(25, deadline - performance.now()));
+    } while (performance.now() < deadline);
+    return last;
+}
+
 async function open({id, run}) {
     if (!workers.has(id)) {
         const number = Number(id.slice(settings.prefix.length + 1));
@@ -286,7 +359,8 @@ async function open({id, run}) {
             })();
             return closing;
         },
-        async action({op, target, value, failed, timeoutMs}) {
+        async action(message) {
+            const {op, target, value, failed, timeoutMs} = message;
             if (op === 'capture') {
                 diagnostics = await capture();
                 return {};
@@ -299,7 +373,6 @@ async function open({id, run}) {
                 return {ids: bridge.ids, diagnostics, error};
             }
             step = op;
-            let actual = null;
             const options = {timeout:timeoutMs};
             try {
                 const element = Array.isArray(target) ? locate(page, target) : null;
@@ -318,26 +391,13 @@ async function open({id, run}) {
                         .or(page.getByRole('combobox',{name:target,exact:true}))
                         .or(page.getByRole('listbox',{name:target,exact:true}))).selectOption({value}, options); break;
                     case 'click': case 'check': case 'uncheck': await element[op](options); break;
-                    case 'expectPath':
-                        await page.waitForFunction(expected =>
-                            ['http:', 'https:'].includes(location.protocol) && location.pathname === expected, value, options);
-                        break;
-                    case 'expectText':
-                        await page.waitForFunction(([css, text]) => {
-                            const elements = document.querySelectorAll(css);
-                            return elements.length === 1 && elements[0].getClientRects().length &&
-                                elements[0].innerText === text;
-                        }, [target,value], options);
-                        break;
-                    default: throw Error('unknown browser operation');
+                    default: return await observe(element, path, message);
                 }
                 return {};
-            } catch {
+            } catch (error) {
                 if (unavailable())
                     throw Error('browser disconnected');
-                if (op === 'expectPath') actual = path();
-                if (op === 'expectText') actual = await page.locator(`css=${target}`).innerText({timeout:100}).catch(()=>null);
-                return {failed:true, actual};
+                return {failed:error.name === 'TimeoutError' ? 'timeout' : 'browser operation failed'};
             }
         }
     };

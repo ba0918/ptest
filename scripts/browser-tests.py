@@ -479,6 +479,139 @@ use Ptest\Test;
 """)
         self.cli("tests/Browser/orders.php", code=0)
 
+    def test_browser_conditions(self):
+        self.browser()
+        self.write("public/state.html", """<input type=checkbox checked><input type=checkbox disabled>
+<div hidden></div><select><option value="bag">Bag</option></select>
+<button onclick="setTimeout(()=>this.insertAdjacentHTML('afterend','<output data-rev=1>4886</output>'),150)">Start</button>
+<button onclick="let el=document.querySelector('output'); el.remove(); setTimeout(()=>this.insertAdjacentHTML('afterend','<output data-rev=2>4886</output>'),150)">Again</button>
+<button onclick="document.querySelector('output').dataset.rev=3">Fast</button>""")
+        self.write("tests/Browser/state.php", r"""<?php
+#[Ptest\Test] function changes() {
+    $p=\Ptest\browser(); $p->visit('/state.html');
+    $r=$p->getByRole('status');
+    $r->assertHidden();
+    $r->assertCount(0);
+    $p->click('Start');
+    $r->expectVisible();
+    $r->waitForText('4886');
+    $before=$r->attribute('data-rev');
+    \Ptest\assert_same('1',$before);
+    $p->click('Again');
+    $r->waitForAttributeChange('data-rev',$before);
+    $r->assertAttribute('data-rev','2');
+    $p->click('Fast');
+    $r->waitForAttributeChange('data-rev','2');
+    $r->assertText('4886');
+    $r->waitForTextChange('old');
+    \Ptest\assert_same('4886',$r->text());
+    \Ptest\assert_same(null,$r->attribute('unknown'));
+}
+#[Ptest\Test] function conditions() {
+    $p=\Ptest\browser(); $p->visit('/state.html');
+    $p->locator('select')->waitForValueChange('old');
+    \Ptest\assert_same('bag',$p->locator('select')->value());
+    \Ptest\assert_same(2,$p->locator('input')->count());
+    foreach (['expect','assert','waitFor'] as $mode) {
+        $p->{$mode.'Path'}('/state.html');
+        $p->locator('input')->{$mode.'Count'}(2);
+        $p->locator('div')->{$mode.'Hidden'}();
+        $p->locator('input:checked')->{$mode.'Visible'}();
+        $p->locator('input:checked')->{$mode.'Checked'}();
+        $p->locator('input:checked')->{$mode.'Enabled'}();
+        $p->locator('input:disabled')->{$mode.'Disabled'}();
+        $p->locator('input:disabled')->{$mode.'Unchecked'}();
+        $p->locator('select')->{$mode.'Value'}('bag');
+        $p->locator('input:checked')->{$mode.'Attribute'}('type','checkbox');
+        $p->getByText('Again')->{$mode.'Text'}('Again');
+        $p->getByText('Again')->{$mode.'TextContains'}('gai');
+    }
+}
+#[Ptest\Test] function only_wait() {
+    $p=\Ptest\browser(); $p->visit('/state.html');
+    $p->click('Start');
+    $p->locator('output')->text(timeoutMs:2000);
+    $p->locator('output')->waitForVisible();
+}
+#[Ptest\Test] function wrong_total() {
+    $p=\Ptest\browser(); $p->visit('/state.html'); $p->click('Start');
+    $r=$p->locator('output'); $r->waitForVisible();
+    $start=hrtime(true);
+    try { $r->assertText('wrong'); }
+    finally { file_put_contents('elapsed',(hrtime(true)-$start)/1e6); }
+}
+""")
+        rows = self.cli("tests/Browser/state.php")
+        self.assertEqual(rows[-1]["passed"], 2, rows)
+        self.assertEqual(rows[2]["failures"][0]["kind"], "no_assertion")
+        failure = rows[3]["failures"][0]
+        self.assertEqual((failure["kind"],failure["actual"]), ("assertion",'"4886"'))
+        print("assertText ms:", (self.root/"elapsed").read_text())
+
+    def test_browser_mismatches(self):
+        self.browser()
+        self.write("public/state.html", '<input value="" data-key="null" type="checkbox"><b></b><b></b>')
+        cases = [
+            ("$e->assertAttribute('missing','x')", "null", "missing attribute"),
+            ("$e->assertAttribute('data-key','x')", '"null"', "data-key"),
+            ("$e->assertValue('x')", '""', "input"),
+            ("$e->assertChecked()", "false", "input"),
+            ("$e->assertDisabled()", "false", "input"),
+            ("$e->assertHidden()", '"visible"', "input"),
+            ("$none->assertUnchecked()", "null", "missing element"),
+            ("$none->assertEnabled()", "null", "missing element"),
+            ("$none->assertDisabled()", "null", "missing element"),
+            ("$none->assertVisible()", "null", "missing element"),
+            ("$none->assertAttribute('k','')", "null", "missing element"),
+            ("$none->expectTextContains('x',timeoutMs:50)", "null", "missing element"),
+            ("$p->locator('b')->assertCount(3)", "2", "assertCount"),
+            ("$p->locator('b')->assertText('')", "2", "multiple"),
+            ("$p->assertPath('/other')", '"/state.html"', "assertPath"),
+        ]
+        tests = """<?php
+#[Ptest\\Test] function mismatch_N() {
+    $p=\\Ptest\\browser(); $p->visit('/state.html');
+    $e=$p->locator('input'); $none=$p->locator('absent');
+    ACTION;
+}
+"""
+        self.write("tests/Browser/errors.php", "<?php\n" + "".join(
+            tests[5:].replace("_N",f"_{i}").replace("ACTION",action)
+            for i,(action,_,_) in enumerate(cases)))
+        rows = self.cli("tests/Browser/errors.php")
+        for i, (action,actual,reason) in enumerate(cases):
+            with self.subTest(action=action):
+                failure = rows[i]["failures"][0]
+                self.assertEqual(failure["kind"], "assertion", failure)
+                self.assertIn("expected", failure)
+                self.assertEqual(failure["actual"], actual)
+                self.assertIn(reason, failure["message"])
+
+    def test_browser_deadlines(self):
+        self.browser()
+        self.write("ptest.toml", self.config+"timeout=2\n[browser]\n")
+        self.write("tests/Browser/limits.php",r"""<?php
+#[Ptest\Test] function limits() {
+    $p=\Ptest\browser(); $p->visit('/');
+    $e=$p->locator('#absent');
+    foreach (['text','click','waitForVisible'] as $op) {
+        try { $e->$op(timeoutMs:40); throw new LogicException('succeeded'); }
+        catch (RuntimeException $error) {
+            \Ptest\assert_true(str_contains($error->getMessage(),$op));
+            \Ptest\assert_true(str_contains($error->getMessage(),'#absent'));
+        }
+    }
+    try { $e->text(timeoutMs:0); throw new LogicException('zero accepted'); }
+    catch (InvalidArgumentException) { \Ptest\assert_true(true); }
+}
+#[Ptest\Test] function overall() {
+    \Ptest\browser()->locator('#absent')->waitForVisible(timeoutMs:10000);
+}
+""")
+        rows = self.cli("tests/Browser/limits.php")
+        self.assertEqual(rows[0]["status"], "passed", rows)
+        self.assertEqual(rows[1]["failures"][0]["kind"], "timeout")
+
     def test_snapshot_rendered_text(self):
         self.browser()
         self.write("public/render.php", """<body><span style="-webkit-text-security:disc">sample</span><div style="display:contents">合計100円</div>
@@ -548,8 +681,8 @@ use Ptest\Test;
             del os.environ["PRICE"]
         self.assertEqual(rows[-1]["passed"], 1)
         self.assertEqual(rows[0]["id"], "fresh")
-        self.assertEqual(rows[1]["failures"][0]["actual"], "25")
-        self.assertEqual(rows[1]["failures"][0]["expected"], "26")
+        self.assertEqual(rows[1]["failures"][0]["actual"], '"25"')
+        self.assertEqual(rows[1]["failures"][0]["expected"], '"26"')
         self.assertIn("expectText", rows[1]["failures"][0]["message"])
         data = rows[1]["diagnostics"]
         self.assertEqual(data["compare"]["status"],"passed")
