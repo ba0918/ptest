@@ -225,8 +225,12 @@ function locate(page, query) {
 
 // Read cardinality and value together, including when the page replaces a node mid-wait.
 function sample(elements, {condition, attribute}) {
+    // Playwright resolves the list before it runs this callback. A detached node
+    // invalidates the entire list: its replacement may already be visible.
+    if (elements.some(el => !el.isConnected)) return {failed:'element replaced', retry:true};
     if (condition === 'Count') return {actual:elements.length};
-    if (!elements.length) return {actual:null, failed:'missing element'};
+    if (!elements.length) return condition === 'Hidden' ? {actual:'hidden'} :
+        {actual:null, failed:'missing element', retry:true};
     if (elements.length > 1) return {actual:elements.length, failed:'multiple elements'};
     const [el] = elements;
     switch (condition) {
@@ -273,14 +277,13 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
             ]);
         } catch (error) {
             if (!/execution context was destroyed|cannot find context/i.test(error.message)) throw error;
-            result = {failed:'navigation'};
+            result = {failed:'navigation', retry:true};
         } finally {
             clearTimeout(timer);
         }
         if (!result) return last;
         const {actual, failed} = result;
-        if (failed === 'missing element' && condition === 'Hidden') return {};
-        if (failed && failed !== 'missing element' && failed !== 'navigation') return result;
+        if (failed && !result.retry) return result;
         if (!failed) {
             if (getter) return {actual};
             const matches = change ? actual !== value :
@@ -289,7 +292,7 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
         }
         last = {actual, failed:failed ?? (condition === 'Attribute' && actual === null ?
             'missing attribute' : result.rendered === false ? 'not rendered' : 'condition not met')};
-        if (op.startsWith('assert')) break;
+        if (op.startsWith('assert') || op === 'count') break;
         await delay(Math.min(25, deadline - performance.now()));
     } while (performance.now() < deadline);
     return last;
