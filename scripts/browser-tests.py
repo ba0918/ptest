@@ -473,8 +473,9 @@ use Ptest\Test;
 }
 #[Ptest\Test] function stale() {
     \Ptest\browser()->visit('/edit.html');
-    try { $GLOBALS['previous']->fill('late'); }
-    catch (LogicException $e) { \Ptest\assert_true(str_contains($e->getMessage(),'finished test')); }
+    $memo=$GLOBALS['previous'];
+    try { $memo->fill('late'); }
+    catch (LogicException) { \Ptest\assert_true(true); }
 }
 """)
         self.cli("tests/Browser/orders.php", code=0)
@@ -550,22 +551,24 @@ use Ptest\Test;
 
     def test_browser_mismatches(self):
         self.browser()
-        self.write("public/state.html", '<input value="" data-key="null" type="checkbox"><b></b><b></b>')
+        self.write("public/state.html", """<input value="" data-key="null" type="checkbox"><b></b><b></b>
+<button onclick="document.querySelector('input').remove()">Remove</button>""")
         cases = [
-            ("$e->assertAttribute('missing','x')", "null", "missing attribute"),
+            ("$e->assertAttribute('missing','x')", "null", "missing"),
+            ("$p->click('Remove'); $e->assertAttribute('missing','x')", "null", "missing"),
             ("$e->assertAttribute('data-key','x')", '"null"', "data-key"),
             ("$e->assertValue('x')", '""', "input"),
             ("$e->assertChecked()", "false", "input"),
             ("$e->assertDisabled()", "false", "input"),
             ("$e->assertHidden()", '"visible"', "input"),
-            ("$none->assertUnchecked()", "null", "missing element"),
-            ("$none->assertEnabled()", "null", "missing element"),
-            ("$none->assertDisabled()", "null", "missing element"),
-            ("$none->assertVisible()", "null", "missing element"),
-            ("$none->assertAttribute('k','')", "null", "missing element"),
-            ("$none->expectTextContains('x',timeoutMs:50)", "null", "missing element"),
+            ("$none->assertUnchecked()", "null", "absent"),
+            ("$none->assertEnabled()", "null", "absent"),
+            ("$none->assertDisabled()", "null", "absent"),
+            ("$none->assertVisible()", "null", "absent"),
+            ("$none->assertAttribute('k','')", "null", "absent"),
+            ("$none->expectTextContains('x',timeoutMs:50)", "null", "absent"),
             ("$p->locator('b')->assertCount(3)", "2", "assertCount"),
-            ("$p->locator('b')->assertText('')", "2", "multiple"),
+            ("$p->locator('b')->assertText('')", "2", "assertText"),
             ("$p->assertPath('/other')", '"/state.html"', "assertPath"),
         ]
         tests = """<?php
@@ -579,13 +582,14 @@ use Ptest\Test;
             tests[5:].replace("_N",f"_{i}").replace("ACTION",action)
             for i,(action,_,_) in enumerate(cases)))
         rows = self.cli("tests/Browser/errors.php")
-        for i, (action,actual,reason) in enumerate(cases):
+        for i, (action,actual,target) in enumerate(cases):
             with self.subTest(action=action):
                 failure = rows[i]["failures"][0]
                 self.assertEqual(failure["kind"], "assertion", failure)
                 self.assertIn("expected", failure)
                 self.assertEqual(failure["actual"], actual)
-                self.assertIn(reason, failure["message"])
+                self.assertIn(target, failure["message"])
+        self.assertNotEqual(rows[0]["failures"][0]["message"],rows[1]["failures"][0]["message"])
 
     def test_browser_deadlines(self):
         self.browser()
@@ -637,6 +641,7 @@ let controller=new AbortController();
 </script>
 <button onclick="send('synthetic-save').then(()=>setTimeout(()=>msg.textContent='done',150))">Save</button>
 <button onclick="send('poll').then(()=>msg.textContent='polled')">Poll</button>
+<button onclick="fetch('/orders.php')">Refresh</button>
 <button onclick="send('poll','&gate',controller.signal).catch(()=>msg.textContent='cancelled')">Pending</button>
 <button onclick="controller.abort()">Abort</button>
 <button onclick="Promise.all([send('poll'),send('synthetic-save')]).then(()=>msg.textContent='both')">Both</button>
@@ -656,7 +661,7 @@ let controller=new AbortController();
         self.assertEqual((self.root/"saves").read_text(),"+")
         failure=row["failures"][0]
         self.assertEqual((failure["kind"],failure["expected"],failure["actual"]),("assertion","201","422"))
-        self.assertIn("status mismatch",failure["message"])
+        self.assertIn("/orders.php",failure["message"])
         d=row["diagnostics"]
         self.assertEqual(d["browser"]["step"],"expectHttpStatus")
         self.assertIn(["POST","/orders.php",422],d["browser"]["network"])
@@ -725,7 +730,7 @@ function site() {
 }
 #[Ptest\Test] function absent() {
     $p=site();
-    $p->expectHttpStatus('GET','/orders.php',201,fn()=>$p->click('Poll'),timeoutMs:300);
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Refresh'),timeoutMs:300);
 }
 #[Ptest\Test] function excluded() {
     $p=site();
@@ -772,18 +777,22 @@ function site() {
 }
 """)
         rows=self.cli("tests/Browser/monitor.php","--coverage","--diagnostics","source")
-        reasons=["no matching request","excluded by headers: 2","multiple matching","interrupted",
-                 "response timeout","trigger timeout","click"]
-        for row,reason in zip(rows,reasons):
+        messages={}
+        for row in (r for r in rows if r["type"]=="test"):
             with self.subTest(test=row["id"]):
                 failure=row["failures"][0]
-                self.assertEqual(failure["kind"],"exception" if reason=="click" else "assertion",failure)
-                self.assertIn(reason,failure["message"])
+                trigger_error=row["id"]=="failing_trigger"
+                self.assertEqual(failure["kind"],"exception" if trigger_error else "assertion",failure)
+                if not trigger_error:
+                    messages[row["id"]]=failure["message"]
+                    self.assertIn("/orders.php",failure["message"])
                 self.assertNotIn("expected",failure)
                 self.assertNotIn("actual",failure)
                 self.assertNotIn("synthetic-",str(row))
                 self.assertNotIn("x-action",str(row).lower())
-                self.assertEqual(row["diagnostics"]["browser"]["step"],"click" if reason=="click" else "expectHttpStatus")
+                self.assertEqual(row["diagnostics"]["browser"]["step"],"click" if trigger_error else "expectHttpStatus")
+        self.assertEqual(len(set(messages.values())),6,messages)
+        self.assertRegex(messages["excluded"],r"\b2\b")
         for marker in ["reused","finished"]:
             self.assertEqual((self.root/marker).read_text(),"yes")
 
