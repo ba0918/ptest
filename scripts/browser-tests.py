@@ -673,7 +673,7 @@ let controller=new AbortController();
 <button onclick="send('poll','&gate',controller.signal).catch(()=>msg.textContent='cancelled')">Pending</button>
 <button onclick="controller.abort()">Abort</button>
 <button onclick="Promise.all([send('poll'),send('synthetic-save')]).then(()=>{
-    msg.textContent='both'; setTimeout(()=>msg.textContent='settled',700);
+    msg.dataset.received='both'; setTimeout(()=>msg.textContent='settled',700);
 })">Both</button>
 <output id="msg"></output>""")
         os.mkfifo(self.root/"gate")
@@ -771,7 +771,7 @@ function site() {
     $p=site();
     try {
         $p->expectHttpStatus('POST','/orders.php',201,function() use($p) {
-            $p->click('Both'); $p->locator('output')->waitForText('both');
+            $p->click('Both'); $p->locator('output')->waitForAttribute('data-received','both');
         });
     } finally {
         $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Poll'));
