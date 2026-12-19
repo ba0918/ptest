@@ -810,13 +810,17 @@ function site() {
     $p=site();
     $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Missing',timeoutMs:100),timeoutMs:5);
 }
+#[Ptest\Test] function invalid_order() {
+    $p=site();
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>throw new RuntimeException('invalid order'));
+}
 """)
         rows=self.cli("tests/Browser/monitor.php","--coverage","--diagnostics","source")
         messages={}
         for row in (r for r in rows if r["type"]=="test"):
             with self.subTest(test=row["id"]):
                 failure=row["failures"][0]
-                trigger_error=row["id"]=="failing_trigger"
+                trigger_error=row["id"] in ("failing_trigger","invalid_order")
                 self.assertEqual(failure["kind"],"exception" if trigger_error else "assertion",failure)
                 if not trigger_error:
                     messages[row["id"]]=failure["message"]
@@ -825,7 +829,10 @@ function site() {
                 self.assertNotIn("actual",failure)
                 self.assertNotIn("synthetic-",str(row))
                 self.assertNotIn("x-action",str(row).lower())
-                self.assertEqual(row["diagnostics"]["browser"]["step"],"click" if trigger_error else "expectHttpStatus")
+                if row["id"]=="invalid_order":
+                    self.assertIn("invalid order",failure["message"])
+                step="click" if row["id"]=="failing_trigger" else "expectHttpStatus"
+                self.assertEqual(row["diagnostics"]["browser"]["step"],step)
         self.assertEqual(len(set(messages.values())),6,messages)
         self.assertEqual(messages["late_multiple"],messages["late_trigger"])
         self.assertRegex(messages["excluded"],r"\b2\b")

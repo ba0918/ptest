@@ -482,7 +482,7 @@ async function open({id, run}) {
                 const error = await session.close();
                 return {ids: bridge.ids, diagnostics, error};
             }
-            step = op;
+            step = op === 'watch' ? 'expectHttpStatus' : op;
             if (op === 'watch') {
                 const watch = ++nextWatch;
                 watches.set(watch, watchStatus(context, origin, message));
