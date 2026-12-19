@@ -1192,6 +1192,40 @@ if ($_SERVER['REQUEST_URI']==='/start') {
         rows=self.cli("--affected",*args)
         self.assertEqual(rows[0]["diagnostics"]["functions"][0]["lines"],[3])
 
+    def kill_browser(self):
+        chrome=self.processes("chrome")
+        self.assertTrue(chrome)
+        for pid in chrome:
+            try:
+                os.kill(int(pid),9)
+            except ProcessLookupError:
+                pass
+
+    def test_browser_loss_during_wait(self):
+        self.browser()
+        self.write("ptest.toml",self.config+"timeout=3\n[browser]\n")
+        self.write("public/wait.html","<script>setTimeout(()=>fetch('/ready.php'),250)</script>")
+        self.write("tests/Browser/wait.php",r"""<?php
+#[Ptest\Test] function awaiting_path() {
+    $p=\Ptest\browser(); $p->visit('/wait.html');
+    $p->expectPath('/done',timeoutMs:10000);
+}
+#[Ptest\Test] function awaiting_status() {
+    $p=\Ptest\browser();
+    $p->expectHttpStatus('POST','/save',201,fn()=>$p->visit('/wait.html'),timeoutMs:10000);
+}
+""")
+        with socket.create_server(("127.0.0.1",0)) as gate:
+            gate.settimeout(10)
+            self.write("public/ready.php",f"<?php fclose(stream_socket_client('tcp://127.0.0.1:{gate.getsockname()[1]}'));")
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                for test in ["awaiting_path","awaiting_status"]:
+                    with self.subTest(test=test):
+                        run=pool.submit(self.cli,"--filter",test,code=2)
+                        gate.accept()[0].close()
+                        self.kill_browser()
+                        self.assertEqual(run.result()[-1]["type"],"error")
+
     def test_lost_page_preserves_failure_and_checks_records(self):
         self.browser()
         with socket.create_server(("127.0.0.1",0)) as gate:
@@ -1209,13 +1243,7 @@ if ($_SERVER['REQUEST_URI']==='/start') {
                     with self.subTest(mode=mode):
                         run=pool.submit(self.cli,"--coverage","--diagnostics","source","--filter","closed_page",code=code)
                         with gate.accept()[0] as client:
-                            chrome=self.processes("chrome")
-                            self.assertTrue(chrome)
-                            for pid in chrome:
-                                try:
-                                    os.kill(int(pid),9)
-                                except ProcessLookupError:
-                                    pass
+                            self.kill_browser()
                             client.sendall((mode+"\n").encode())
                         rows=run.result()
                         if code==2:

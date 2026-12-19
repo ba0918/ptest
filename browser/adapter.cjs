@@ -378,7 +378,7 @@ function watchStatus(context, origin, {method, path, headers, timeoutMs}) {
     context.on('requestfailed', interrupted);
     expire();
     return {
-        cancel: () => stop({}),
+        cancel: () => stop(null),
         finish() {
             if (active()) {
                 finished = true;
@@ -400,8 +400,12 @@ async function open({id, run}) {
     const bridge = await transport(origin, run);
     const watches = new Map();
     let nextWatch = 0;
-    let context, page, cdp, step = null, closing, diagnostics, crashed = false;
-    const unavailable = () => !browser?.isConnected() || page.isClosed() || crashed;
+    let context, page, cdp, step = null, closing, diagnostics, lost = false;
+    const unavailable = () => !browser?.isConnected() || page.isClosed() || lost;
+    function losePage() {
+        lost = true;
+        for (const watch of watches.values()) watch.cancel();
+    }
     async function capture() {
         if (unavailable()) return {step, path:null, network:bridge.network, snapshot:null};
         const current = path();
@@ -473,6 +477,7 @@ async function open({id, run}) {
                 step = op;
                 const result = await watch.finish();
                 watches.delete(message.watch);
+                if (unavailable() || !result) throw Error('browser disconnected');
                 return result;
             }
             if (unavailable() && !(op === 'end' && failed))
@@ -506,7 +511,11 @@ async function open({id, run}) {
                         .or(page.getByRole('combobox',{name:target,exact:true}))
                         .or(page.getByRole('listbox',{name:target,exact:true}))).selectOption({value}, options); break;
                     case 'click': case 'check': case 'uncheck': await element[op](options); break;
-                    default: return await observe(element, path, message);
+                    default: {
+                        const result = await observe(element, path, message);
+                        if (unavailable()) throw Error('browser disconnected');
+                        return result;
+                    }
                 }
                 return {};
             } catch (error) {
@@ -522,6 +531,7 @@ async function open({id, run}) {
         }
     };
     function path() {
+        if (unavailable()) throw Error('browser disconnected');
         try {
             const url = new URL(page.url());
             return ['http:', 'https:'].includes(url.protocol) ? url.pathname : null;
@@ -545,7 +555,8 @@ async function open({id, run}) {
         page = await context.newPage();
         cdp = await context.newCDPSession(page);
         await bridge.authenticate(page, cdp);
-        page.on('crash', () => { crashed = true; });
+        page.on('crash', losePage);
+        page.on('close', losePage);
         return session;
     } catch (error) {
         await session.close();
