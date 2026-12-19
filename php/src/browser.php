@@ -148,9 +148,31 @@ final class BrowserPage
     public function assertPath(string $path): void { $this->step('assertPath', 'page', 5000, $path); }
     public function waitForPath(string $path, int $timeoutMs = 5000): void { $this->step('waitForPath', $path, $timeoutMs, $path); }
 
-    private function step(
-        string $op, string|array $target, int $timeoutMs, string|int|bool|null $value = null, ?string $attribute = null,
-    ): mixed
+    /** @param array<string,string> $headers */
+    public function expectHttpStatus(
+        string $method, string $path, int $status, callable $trigger, array $headers = [], int $timeoutMs = 5000,
+    ): void {
+        $this->validate($timeoutMs);
+        Runtime::countAssertion();
+        $watch = $this->request(['op' => 'watch'] + compact('method', 'path', 'headers', 'timeoutMs'));
+        try {
+            $trigger();
+        } catch (\Throwable $error) {
+            $this->request(['op' => 'cancelWatch'] + $watch);
+            throw $error;
+        }
+        $reply = $this->request(['op' => 'expectHttpStatus'] + $watch);
+        $target = preg_split('/[?#]/', $path)[0];
+        $message = "expectHttpStatus({$method} {$target}) failed: ";
+        if (isset($reply['failed'])) {
+            Runtime::failAssertion($message . $reply['failed']);
+        }
+        if ($reply['status'] !== $status) {
+            Runtime::failAssertion($message . 'status mismatch', (string) $status, (string) $reply['status']);
+        }
+    }
+
+    private function validate(int $timeoutMs): void
     {
         if (self::$page !== $this) {
             throw new \LogicException('Browser page belongs to a finished test');
@@ -158,6 +180,12 @@ final class BrowserPage
         if ($timeoutMs <= 0) {
             throw new \InvalidArgumentException('timeoutMs must be positive');
         }
+    }
+
+    private function step(
+        string $op, string|array $target, int $timeoutMs, string|int|bool|null $value = null, ?string $attribute = null,
+    ): mixed {
+        $this->validate($timeoutMs);
         $verify = str_starts_with($op, 'expect') || str_starts_with($op, 'assert');
         if ($verify) {
             Runtime::countAssertion();

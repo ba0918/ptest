@@ -612,6 +612,181 @@ use Ptest\Test;
         self.assertEqual(rows[0]["status"], "passed", rows)
         self.assertEqual(rows[1]["failures"][0]["kind"], "timeout")
 
+    def status_site(self):
+        self.browser()
+        self.write("src/orders.php", "<?php function saveOrder() { return 422; }")
+        self.write("public/orders.php", r"""<?php
+require dirname(__DIR__).'/src/orders.php';
+if (isset($_GET['gate'])) {
+    $f=fopen(dirname(__DIR__).'/gate','r'); fgets($f); fclose($f);
+}
+if (($_SERVER['HTTP_X_ACTION'] ?? '') === 'synthetic-save') {
+    file_put_contents(dirname(__DIR__).'/saves','+',FILE_APPEND);
+    http_response_code(saveOrder());
+} else {
+    http_response_code(201);
+}
+echo 'synthetic-response';
+""")
+        self.write("public/status.html", """<script>
+function send(action, query='', signal) {
+    return fetch('/orders.php?synthetic-query'+query,{method:'POST',signal,
+        headers:{'X-Action':action,'X-Mode':'exact'},body:'synthetic-body'});
+}
+let controller=new AbortController();
+</script>
+<button onclick="send('synthetic-save').then(()=>setTimeout(()=>msg.textContent='done',150))">Save</button>
+<button onclick="send('poll').then(()=>msg.textContent='polled')">Poll</button>
+<button onclick="send('poll','&gate',controller.signal).catch(()=>msg.textContent='cancelled')">Pending</button>
+<button onclick="controller.abort()">Abort</button>
+<button onclick="Promise.all([send('poll'),send('synthetic-save')]).then(()=>msg.textContent='both')">Both</button>
+<output id="msg"></output>""")
+        os.mkfifo(self.root/"gate")
+
+    def test_http_status(self):
+        self.status_site()
+        self.write("tests/Browser/status.php", r"""<?php
+#[Ptest\Test] function status() {
+    $p=\Ptest\browser(); $p->visit('/status.html');
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Save'),
+        headers:['x-ACTION'=>'synthetic-save','x-mode'=>'exact']);
+}
+""")
+        row=self.cli("tests/Browser/status.php","--coverage","--diagnostics","source")[0]
+        self.assertEqual((self.root/"saves").read_text(),"+")
+        failure=row["failures"][0]
+        self.assertEqual((failure["kind"],failure["expected"],failure["actual"]),("assertion","201","422"))
+        self.assertIn("status mismatch",failure["message"])
+        d=row["diagnostics"]
+        self.assertEqual(d["browser"]["step"],"expectHttpStatus")
+        self.assertIn(["POST","/orders.php",422],d["browser"]["network"])
+        self.assertIn("saveOrder",[f["name"] for f in d["functions"]])
+        for secret in ["synthetic-", "x-action", "x-mode"]:
+            self.assertNotIn(secret,str(row).lower())
+
+    def test_http_selection(self):
+        self.status_site()
+        class External(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(409)
+                self.send_header("Access-Control-Allow-Origin","*")
+                self.end_headers()
+            def log_message(self,*args):
+                pass
+        server=http.server.HTTPServer(("127.0.0.1",0),External)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.shutdown)
+        origin=f"http://127.0.0.1:{server.server_port}"
+        self.write("ptest.toml", self.config+f'[browser]\nallow_origins=["{origin}"]\n')
+        with (self.root/"public/status.html").open("a") as f:
+            f.write("""<button onclick="fetch('ORIGIN/orders.php',{method:'POST'}).then(r=>msg.textContent=r.status)">External</button>
+<button onclick="let interval=setInterval(()=>send('poll').then(()=>msg.textContent='tick'),80);
+    window.stopPoll=()=>clearInterval(interval)">Start</button>
+<button onclick="stopPoll()">Stop</button>""".replace("ORIGIN",origin))
+        self.write("tests/Browser/selection.php",r"""<?php
+#[Ptest\Test] function selection() {
+    $p=\Ptest\browser(); $p->visit('/status.html');
+    $r=$p->getByRole('status');
+    $p->click('Pending');
+    $gate=fopen('gate','w');
+    $p->expectHttpStatus('POST','/orders.php',422,function() use($p,$gate,$r) {
+        fwrite($gate,"go\n"); fclose($gate);
+        $p->click('External'); $r->waitForText('409');
+        $p->click('Save');
+    });
+    $r->expectText('done');
+    $p->expectHttpStatus('POST','/orders.php',422,function() use($p,$r) {
+        $p->click('Start'); $r->waitForText('tick');
+        $p->click('Save'); $p->click('Stop');
+    },headers:['X-Action'=>'synthetic-save']);
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Poll'));
+}
+""")
+        self.cli("tests/Browser/selection.php","--coverage",code=0)
+        self.assertEqual((self.root/"saves").read_text(),"++")
+
+    def test_http_cookie_condition(self):
+        self.status_site()
+        self.write("tests/Browser/cookie.php",r"""<?php
+#[Ptest\Test] function cookie_condition() {
+    $p=\Ptest\browser(); $p->visit('/'); $p->visit('/status.html');
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Poll'),
+        headers:['Cookie'=>'old=1'],timeoutMs:1000);
+}
+""")
+        self.cli("tests/Browser/cookie.php",code=0)
+
+    def test_http_failures(self):
+        self.status_site()
+        self.write("tests/Browser/monitor.php",r"""<?php
+function site() {
+    $p=\Ptest\browser(); $p->visit('/status.html'); return $p;
+}
+#[Ptest\Test] function absent() {
+    $p=site();
+    $p->expectHttpStatus('GET','/orders.php',201,fn()=>$p->click('Poll'),timeoutMs:300);
+}
+#[Ptest\Test] function excluded() {
+    $p=site();
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Both'),
+        headers:['X-Action'=>'synthetic-save','X-Mode'=>'EXACT'],timeoutMs:500);
+}
+#[Ptest\Test] function ambiguous() {
+    $p=site();
+    try {
+        $p->expectHttpStatus('POST','/orders.php',201,function() use($p) {
+            $p->click('Both'); $p->locator('output')->waitForText('both');
+        });
+    } finally {
+        $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Poll'));
+        file_put_contents('reused','yes');
+    }
+}
+#[Ptest\Test] function aborted() {
+    $p=site();
+    $p->expectHttpStatus('POST','/orders.php',201,function() use($p) {
+        $p->click('Pending'); $gate=fopen('gate','w');
+        $p->click('Abort'); $p->locator('output')->waitForText('cancelled');
+        fwrite($gate,"go\n"); fclose($gate);
+    });
+}
+#[Ptest\Test] function pending() {
+    $p=site();
+    try {
+        $p->expectHttpStatus('POST','/orders.php',201,function() use($p,&$gate) {
+            $p->click('Pending'); $gate=fopen('gate','w');
+        },timeoutMs:500);
+    } finally { fwrite($gate,"go\n"); fclose($gate); }
+}
+#[Ptest\Test] function late_trigger() {
+    $p=site();
+    $p->expectHttpStatus('POST','/orders.php',422,function() use($p) {
+        $p->click('Save'); $p->locator('output')->waitForText('done');
+        file_put_contents('finished','yes');
+    },timeoutMs:100);
+}
+#[Ptest\Test] function failing_trigger() {
+    $p=site();
+    $p->expectHttpStatus('POST','/orders.php',201,fn()=>$p->click('Missing',timeoutMs:100),timeoutMs:5);
+}
+""")
+        rows=self.cli("tests/Browser/monitor.php","--coverage","--diagnostics","source")
+        reasons=["no matching request","excluded by headers: 2","multiple matching","interrupted",
+                 "response timeout","trigger timeout","click"]
+        for row,reason in zip(rows,reasons):
+            with self.subTest(test=row["id"]):
+                failure=row["failures"][0]
+                self.assertEqual(failure["kind"],"exception" if reason=="click" else "assertion",failure)
+                self.assertIn(reason,failure["message"])
+                self.assertNotIn("expected",failure)
+                self.assertNotIn("actual",failure)
+                self.assertNotIn("synthetic-",str(row))
+                self.assertNotIn("x-action",str(row).lower())
+                self.assertEqual(row["diagnostics"]["browser"]["step"],"click" if reason=="click" else "expectHttpStatus")
+        for marker in ["reused","finished"]:
+            self.assertEqual((self.root/marker).read_text(),"yes")
+
     def test_snapshot_rendered_text(self):
         self.browser()
         self.write("public/render.php", """<body><span style="-webkit-text-security:disc">sample</span><div style="display:contents">合計100円</div>

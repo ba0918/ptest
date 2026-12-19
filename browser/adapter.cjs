@@ -295,6 +295,91 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
     return last;
 }
 
+// Match at request start, before the proxy injects instrumentation headers.
+// A response is provisional until the PHP trigger returns: another request may still match.
+function watchStatus(context, origin, {method, path, headers, timeoutMs}) {
+    const deadline = performance.now() + timeoutMs;
+    const filters = Object.entries(headers).map(([name,value]) => [name.toLowerCase(),value]);
+    const pending = new Map();
+    let match, timer, resolve, excluded = 0, finished = false, stopped = false;
+    const result = new Promise(done => { resolve = done; });
+
+    function stop(outcome) {
+        stopped = true;
+        clearTimeout(timer);
+        context.off('request', start);
+        context.off('response', received);
+        context.off('requestfailed', interrupted);
+        resolve(outcome);
+    }
+    function expire() {
+        const remaining = deadline - performance.now();
+        if (remaining > 0) {
+            timer = setTimeout(expire, Math.min(remaining, 2147483647));
+            return;
+        }
+        const failed = !finished ? 'trigger timeout' : match || pending.size ? 'response timeout' :
+            excluded ? `excluded by headers: ${excluded}` : 'no matching request';
+        stop({failed});
+    }
+    function active() {
+        if (!stopped && performance.now() >= deadline) expire();
+        return !stopped;
+    }
+    function complete() {
+        if (finished && !pending.size && match?.response) stop(match.response);
+    }
+    async function start(request) {
+        if (!active() || request.method() !== method) return;
+        const url = new URL(request.url());
+        if (url.origin !== origin || url.pathname !== path) return;
+        const candidate = {};
+        pending.set(request, candidate);
+        // Playwright omits some headers (including Cookie) from the synchronous view.
+        let sent = request.headers();
+        if (filters.some(([name]) => !Object.hasOwn(sent, name))) {
+            sent = await request.allHeaders().catch(() => sent);
+            if (!active()) return;
+        }
+        pending.delete(request);
+        if (!filters.every(([name,value]) => sent[name] === value)) {
+            excluded++;
+        } else if (match) {
+            return stop({failed:'multiple matching requests'});
+        } else {
+            match = {request, response:candidate.response};
+        }
+        complete();
+    }
+    function record(request, outcome) {
+        if (!active()) return;
+        const candidate = request === match?.request ? match : pending.get(request);
+        if (!candidate || candidate.response) return;
+        candidate.response = outcome;
+        complete();
+    }
+    function received(reply) {
+        record(reply.request(), {status:reply.status()});
+    }
+    function interrupted(request) {
+        record(request, {failed:'interrupted before response'});
+    }
+    context.on('request', start);
+    context.on('response', received);
+    context.on('requestfailed', interrupted);
+    expire();
+    return {
+        cancel: () => stop({}),
+        finish() {
+            if (active()) {
+                finished = true;
+                complete();
+            }
+            return result;
+        }
+    };
+}
+
 async function open({id, run}) {
     if (!workers.has(id)) {
         const number = Number(id.slice(settings.prefix.length + 1));
@@ -304,6 +389,8 @@ async function open({id, run}) {
     }
     const {origin,php} = workers.get(id);
     const bridge = await transport(origin, run);
+    const watches = new Map();
+    let nextWatch = 0;
     let context, page, cdp, step = null, closing, diagnostics, crashed = false;
     const unavailable = () => !browser?.isConnected() || page.isClosed() || crashed;
     async function capture() {
@@ -351,6 +438,8 @@ async function open({id, run}) {
         },
         close() {
             if (!closing) closing = (async () => {
+                for (const watch of watches.values()) watch.cancel();
+                watches.clear();
                 const drain = bridge.close();
                 await context?.close().catch(() => {});
                 const error = await drain;
@@ -365,6 +454,18 @@ async function open({id, run}) {
                 diagnostics = await capture();
                 return {};
             }
+            if (op === 'cancelWatch' || op === 'expectHttpStatus') {
+                const watch = watches.get(message.watch);
+                if (op === 'cancelWatch') {
+                    watch.cancel();
+                    watches.delete(message.watch);
+                    return {};
+                }
+                step = op;
+                const result = await watch.finish();
+                watches.delete(message.watch);
+                return result;
+            }
             if (unavailable() && !(op === 'end' && failed))
                 throw Error('browser disconnected');
             if (op === 'end') {
@@ -373,6 +474,11 @@ async function open({id, run}) {
                 return {ids: bridge.ids, diagnostics, error};
             }
             step = op;
+            if (op === 'watch') {
+                const watch = ++nextWatch;
+                watches.set(watch, watchStatus(context, origin, message));
+                return {watch};
+            }
             const options = {timeout:timeoutMs};
             try {
                 const element = Array.isArray(target) ? locate(page, target) : null;
