@@ -14,7 +14,7 @@ const timeout = 5000;
 const workers = new Map();
 const sessions = new Set();
 const opening = new Set();
-let settings, browser, lease, idle, resident, releasing = false;
+let settings, browser, lease, idle, resident, captureFailures, releasing = false;
 
 async function serve(number, config) {
     const args = ['-d', 'opcache.enable_cli=0', '-d', 'opcache.enable=0'];
@@ -477,7 +477,7 @@ async function open({id, run}) {
         async action(message) {
             const {op, target, value, failed, timeoutMs} = message;
             if (op === 'capture') {
-                diagnostics = await capture();
+                if (captureFailures) diagnostics = await capture();
                 return {};
             }
             if (op === 'cancelWatch' || op === 'expectHttpStatus') {
@@ -496,8 +496,12 @@ async function open({id, run}) {
             if (unavailable() && !(op === 'end' && failed))
                 throw Error('browser disconnected');
             if (op === 'end') {
-                if (failed) diagnostics ??= await capture();
+                if (failed && captureFailures) diagnostics ??= await capture();
                 const error = await session.close();
+                if (failed && !captureFailures) {
+                    const network = bridge.network.filter(([, , status]) => status >= 400 && status < 600);
+                    if (network.length) diagnostics = {network};
+                }
                 return {ids: bridge.ids, diagnostics, error};
             }
             step = op === 'watch' ? 'expectHttpStatus' : op;
@@ -616,6 +620,7 @@ const server = net.createServer(async socket => {
                 socket.write(`ok ${process.argv[3]}\n`);
                 continue;
             } else if (msg.command === 'configure' && lease === socket) {
+                captureFailures = msg.diagnostics;
                 await configure(msg.settings, msg.count);
             } else if (msg.command === 'release' && lease === socket) {
                 return await release(socket);

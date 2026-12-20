@@ -346,7 +346,7 @@ struct TextReporter {
     files: Vec<output::FileCount>,
     /// テストファイル(出力に使う形)から `files` の位置。
     file_index: std::collections::HashMap<PathBuf, usize>,
-    failed: Vec<TestOutcome>,
+    failed: Vec<(TestOutcome, String)>,
     deprecations: Vec<Deprecation>,
     /// 設定の `sources`(集計で、通っていない位置を見るコマンドに並べる)。
     sources: Vec<PathBuf>,
@@ -365,8 +365,9 @@ impl TextReporter {
         if !self.failed.is_empty() {
             text.push_str(&output::failures_rule(self.paint));
             let mut sources = code::Sources::default();
-            for outcome in &self.failed {
+            for (outcome, network) in &self.failed {
                 text.push_str(&output::failed_test_text(self.paint, &mut sources, outcome));
+                text.push_str(network);
             }
         }
         text
@@ -406,6 +407,10 @@ impl TextReporter {
 }
 
 impl Reporter for TextReporter {
+    fn browser_failure(&mut self, outcome: &TestOutcome, network: &[serde_json::Value]) {
+        self.record(outcome, output::network_text(network));
+    }
+
     fn total(&mut self, total: usize) {
         if let Some(live) = &self.live {
             live.set_total(total);
@@ -419,6 +424,16 @@ impl Reporter for TextReporter {
     }
 
     fn test(&mut self, outcome: &TestOutcome) {
+        self.record(outcome, String::new());
+    }
+
+    fn deprecation(&mut self, deprecation: &Deprecation) {
+        self.deprecations.push(deprecation.clone());
+    }
+}
+
+impl TextReporter {
+    fn record(&mut self, outcome: &TestOutcome, network: String) {
         if let Some(live) = &self.live {
             live.finished(
                 outcome.status == Status::Passed,
@@ -434,12 +449,8 @@ impl Reporter for TextReporter {
         }
         self.count(outcome);
         if outcome.status == Status::Failed {
-            self.failed.push(outcome.clone());
+            self.failed.push((outcome.clone(), network));
         }
-    }
-
-    fn deprecation(&mut self, deprecation: &Deprecation) {
-        self.deprecations.push(deprecation.clone());
     }
 }
 

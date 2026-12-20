@@ -202,6 +202,9 @@ pub fn percent_tenths(covered: u64, total: u64) -> Option<u64> {
 
 /// 結果の受け取り手。起きた順に呼ばれる。
 pub trait Reporter {
+    fn browser_failure(&mut self, outcome: &TestOutcome, _network: &[serde_json::Value]) {
+        self.test(outcome);
+    }
     fn diagnosed(&mut self, outcome: &TestOutcome, _data: serde_json::Value) {
         self.test(outcome);
     }
@@ -469,6 +472,7 @@ pub(crate) fn execute(
                     &mut pool_config,
                     options,
                     jobs.len().min(browser_workers.get()),
+                    state.diagnostics.is_some(),
                 ) {
                     ran = Err(error);
                     break;
@@ -540,7 +544,7 @@ pub(crate) fn execute(
                         process.reports = extra_reports.clone();
                     }
                     if is_browser(file)
-                        && let Err(error) = session.configure(&mut extra, options, 1)
+                        && let Err(error) = session.configure(&mut extra, options, 1, false)
                     {
                         ran = Err(error);
                     } else if let Err(stopped) = pool::run_with_campaign(
@@ -959,6 +963,10 @@ impl State<'_> {
                         &result.hits,
                         result.browser.as_deref().cloned(),
                     );
+                } else if let Some(browser) = result.browser.as_deref()
+                    && let Some(network) = browser["network"].as_array()
+                {
+                    self.reporter.browser_failure(&outcome, network);
                 } else {
                     self.reporter.test(&outcome);
                 }

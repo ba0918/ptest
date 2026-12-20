@@ -791,6 +791,67 @@ let controller=new AbortController();
         for secret in ["synthetic-", "x-action", "x-mode"]:
             self.assertNotIn(secret,str(row).lower())
 
+    def test_failure_network(self):
+        self.browser()
+        class External(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/offline":
+                    self.close_connection=True
+                    return
+                self.send_response(500)
+                self.send_header("Access-Control-Allow-Origin","*")
+                self.end_headers()
+            def log_message(self,*args):
+                pass
+        server=http.server.HTTPServer(("127.0.0.1",0),External)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.shutdown)
+        origin=f"http://127.0.0.1:{server.server_port}"
+        self.write("ptest.toml",self.config+f'[browser]\nallow_origins=["{origin}"]')
+        self.write("public/reject.php","<?php http_response_code(422); echo 'synthetic-body';")
+        self.write("public/errors.html","""<output id="result">pending</output><script>
+(async()=>{
+  for(let i=0;i<2;i++) await fetch('/reject.php?synthetic-query='+i,{method:'POST'});
+  if(location.search){
+    await fetch('ORIGIN/server?synthetic-query');
+    await fetch('ORIGIN/offline').catch(()=>{});
+  }
+  result.textContent='done';
+})();
+</script>""".replace("ORIGIN",origin))
+        self.write("tests/Browser/network.php",r"""<?php
+function load_errors($query) {
+    $p=\Ptest\browser(); $p->visit('/errors.html'.$query);
+    $p->expectText('output','done');
+}
+#[Ptest\Test] function mixed_errors() { load_errors('?all'); \Ptest\fail('original'); }
+#[Ptest\Test] function client_errors() { load_errors(''); \Ptest\fail('client only'); }
+#[Ptest\Test] function allowed_errors() { load_errors('?all'); }
+""")
+        path="tests/Browser/network.php"
+        p=subprocess.run([BIN,"run",path],cwd=self.root,capture_output=True,text=True,timeout=40)
+        self.assertEqual(p.returncode,1,p.stdout+p.stderr)
+        before,client=p.stdout.split("✗ client_errors ")
+        mixed=before.split("original",1)[1]
+        for part in (mixed,client):
+            self.assertEqual(part.count("POST /reject.php 422 (x2)"),1,part)
+        self.assertLess(mixed.index("POST /reject.php"),mixed.index("GET /server 500"))
+        self.assertIn("application logs",mixed)
+        self.assertNotIn("application logs",client)
+        self.assertNotIn("GET /server",client)
+        self.assertNotIn("synthetic-",p.stdout)
+        for flags in ([],["--coverage"]):
+            rows=self.cli(path,*flags)
+            self.assertEqual(rows[-1]["passed"],1)
+            for key in ("diagnostics","snapshot","'network':","application logs","/reject.php"):
+                self.assertNotIn(key,str(rows))
+        rows=self.cli(path,"--coverage","--diagnostics","source")
+        network=rows[0]["diagnostics"]["browser"]["network"]
+        self.assertEqual(network[1:4],[["POST","/reject.php",422]]*2+[["GET","/server",500]])
+        self.assertIn(["GET","/offline",None],network)
+        self.assertNotIn("application logs",str(rows))
+
     def test_http_selection(self):
         self.status_site()
         class External(http.server.BaseHTTPRequestHandler):

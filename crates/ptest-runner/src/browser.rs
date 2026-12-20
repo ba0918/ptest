@@ -220,6 +220,7 @@ impl Session {
         pool: &mut PoolConfig,
         options: &crate::run::RunOptions<'_>,
         count: usize,
+        diagnostics: bool,
     ) -> Result<(), Problem> {
         let Some(b) = &options.config.browser else {
             return Ok(());
@@ -252,7 +253,7 @@ impl Session {
         if let Some(control) = self.control.as_mut() {
             request(
                 control,
-                &json!({"command":"configure","settings":settings,"count":count}),
+                &json!({"command":"configure","settings":settings,"count":count,"diagnostics":diagnostics}),
             )
             .map_err(problem)?;
         }

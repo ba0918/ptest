@@ -21,6 +21,39 @@ use crate::code::Sources;
 use crate::line_diff::{self, Op};
 use crate::style::{self, Paint};
 
+pub fn network_text(network: &[serde_json::Value]) -> String {
+    let mut counts = std::collections::HashMap::new();
+    let mut order = vec![];
+    let mut server_error = false;
+    for row in network {
+        let (Some(method), Some(path), Some(status @ 400..=599)) =
+            (row[0].as_str(), row[1].as_str(), row[2].as_u64())
+        else {
+            continue;
+        };
+        server_error |= status >= 500;
+        let key = (method, path, status);
+        let count = counts.entry(key).or_insert_with(|| {
+            order.push(key);
+            0usize
+        });
+        *count += 1;
+    }
+    let mut text = String::new();
+    for key @ (method, path, status) in order {
+        text.push_str(&format!("   HTTP {method} {path} {status}"));
+        let count = counts[&key];
+        if count > 1 {
+            text.push_str(&format!(" (x{count})"));
+        }
+        text.push('\n');
+    }
+    if server_error {
+        text.push_str("   Check the application logs for server errors.\n");
+    }
+    text
+}
+
 /// 実行前のエラー1件を、text 形式にする(末尾に改行を含む)。
 pub fn error_text(problem: &Problem) -> String {
     let mut text = format!("error[{}]: {}\n", problem.kind.as_str(), problem.message);
