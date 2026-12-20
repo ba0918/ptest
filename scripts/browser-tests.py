@@ -615,6 +615,39 @@ use Ptest\Test;
         print("assertText ms:",elapsed)
         self.assertLess(elapsed,5000)
 
+    def test_empty_text(self):
+        self.browser()
+        self.write("public/empty.html","<p></p>")
+        self.write("tests/Browser/empty.php",r"""<?php
+#[Ptest\Test] function empty_text() {
+    $p=\Ptest\browser(); $p->visit('/empty.html');
+    $e=$p->locator('p');
+    $e->assertHidden();
+    $e->assertText('');
+    \Ptest\assert_same('',$e->text());
+    $e->expectText('');
+}
+""")
+        self.cli("tests/Browser/empty.php",code=0)
+
+    def test_transparent_parent(self):
+        self.browser()
+        self.write("public/transparent.html","""<div style="opacity:0"><p>new</p></div>
+<button onclick="document.querySelector('div').style.opacity=1">Show</button>""")
+        self.write("tests/Browser/transparent.php",r"""<?php
+#[Ptest\Test] function transparent_parent() {
+    $p=\Ptest\browser(); $p->visit('/transparent.html');
+    $e=$p->locator('p');
+    $e->assertVisible();
+    \Ptest\assert_throws(RuntimeException::class,fn()=>$e->text(timeoutMs:100));
+    \Ptest\assert_throws(RuntimeException::class,fn()=>$e->waitForTextChange('old',timeoutMs:100));
+    $p->click('Show');
+    $e->waitForTextChange('old');
+    $e->assertText('new');
+}
+""")
+        self.cli("tests/Browser/transparent.php",code=0)
+
     def test_hidden_text(self):
         self.browser()
         self.write("public/hidden.html","""<output id="x">old</output>
@@ -636,13 +669,17 @@ function hidden_result() {
 }
 #[Ptest\Test] function assert_hidden() { hidden_result()->assertText('new'); }
 #[Ptest\Test] function expect_hidden() { hidden_result()->expectTextContains('new',timeoutMs:100); }
+#[Ptest\Test] function assert_missing() {
+    \Ptest\browser()->locator('output')->assertText('new');
+}
 """)
         rows=self.cli("tests/Browser/hidden.php")
         self.assertEqual(rows[0]["status"],"passed",rows[0])
-        for row in rows[1:3]:
+        for row in rows[1:4]:
             failure=row["failures"][0]
+            self.assertEqual(failure["kind"],"assertion")
             self.assertEqual(failure["actual"],"null")
-            self.assertIn("not rendered",failure["message"])
+        self.assertNotEqual(rows[1]["failures"][0]["message"],rows[3]["failures"][0]["message"])
 
     def test_text_during_transition(self):
         self.browser()

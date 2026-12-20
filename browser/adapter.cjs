@@ -245,14 +245,17 @@ function sample(elements, {condition, attribute, retryMultiple}) {
     if (elements.length > 1) return {actual:elements.length, failed:'multiple elements', retry:retryMultiple};
     const [el] = elements;
     switch (condition) {
-        case 'Visible': case 'Hidden': case 'Text': case 'TextContains': {
+        case 'Visible': case 'Hidden': {
             const box = el.getBoundingClientRect();
             const visible = box.width && box.height && el.checkVisibility({visibilityProperty:true});
-            if (condition.startsWith('Text')) {
-                if (!visible) return {actual:null, failed:'not rendered', retry:true};
-                return {actual:el.innerText ?? el.textContent};
-            }
             return {actual:visible ? 'visible' : 'hidden'};
+        }
+        case 'Text': case 'TextContains': {
+            const rendered = el.checkVisibility({
+                visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
+            });
+            if (!rendered) return {actual:null, failed:'not rendered', retry:true};
+            return {actual:el.innerText ?? el.textContent};
         }
         case 'Enabled': case 'Disabled': {
             const disabled = el.matches(':disabled') ||
