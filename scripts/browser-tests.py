@@ -66,6 +66,22 @@ require_once 'src/lib.php';
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return [json.loads(line) for line in p.stdout.splitlines()]
 
+    def test_missing_browser_dependencies(self):
+        self.browser()
+        for module in (False, True):
+            env=os.environ.copy()
+            if module:
+                env["CHROME"]=str(self.root/"absent-chromium")
+            else:
+                env.pop("CHROME",None)
+                env.pop("NODE_PATH",None)
+            with self.subTest(playwright_present=module):
+                p=subprocess.run([BIN,"run","tests/Browser"],cwd=self.root,env=env,
+                                 capture_output=True,text=True,timeout=40)
+                self.assertEqual(p.returncode,2,p.stdout+p.stderr)
+                self.assertIn("npx playwright install chromium",p.stderr)
+                self.assertEqual("npm install -D playwright" in p.stderr,not module)
+
     def test_socket_timeout(self):
         self.browser()
         self.write("tests/Browser/socket.php",r"""<?php

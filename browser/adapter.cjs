@@ -72,8 +72,19 @@ async function configure(config, count) {
             if (!['http:', 'https:'].includes(u.protocol) || u.pathname !== '/' || u.search || u.hash)
                 throw Error('invalid browser.allow_origins');
         }
-        const { chromium } = require(process.env.CHROME ? 'playwright-core' : 'playwright');
-        browser = await chromium.launch({executablePath: process.env.CHROME, timeout: 15000});
+        let chromium;
+        try {
+            ({chromium} = require(process.env.CHROME ? 'playwright-core' : 'playwright'));
+        } catch (error) {
+            if (error.code !== 'MODULE_NOT_FOUND') throw error;
+            throw Error('Playwright is missing. In the project, run npm install -D playwright then npx playwright install chromium');
+        }
+        try {
+            browser = await chromium.launch({executablePath: process.env.CHROME, timeout: 15000});
+        } catch (error) {
+            if (!/executable doesn't exist/i.test(error.message)) throw error;
+            throw Error('Chromium is missing. In the project, run npx playwright install chromium');
+        }
     }
     for (let n = 1; n <= count; n++) {
         if (!workers.has(`${config.prefix}_${n}`)) await serve(n, config);
