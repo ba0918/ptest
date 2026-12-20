@@ -154,7 +154,25 @@ impl Session {
         if self.control.is_some() {
             return Ok(());
         }
-        let version = format!("{:x}", xxh64(ADAPTER.as_bytes()));
+        // The adapter inherits its environment once and spawns every PHP server.
+        // Compare it at lease time without putting values in the command line.
+        let mut environment: Vec<_> = std::env::vars_os()
+            .filter(|(key, _)| {
+                !matches!(
+                    key.to_str(),
+                    Some("PTEST_BROWSER_ID" | "PTEST_WORKER" | "PHP_CLI_SERVER_WORKERS")
+                )
+            })
+            .collect();
+        environment.sort_unstable();
+        let mut bytes = Vec::new();
+        for (key, value) in environment {
+            bytes.extend_from_slice(key.as_encoded_bytes());
+            bytes.push(b'=');
+            bytes.extend_from_slice(value.as_encoded_bytes());
+            bytes.push(0);
+        }
+        let version = format!("{:x}-{:x}", xxh64(ADAPTER.as_bytes()), xxh64(&bytes));
         let lease = json!({"command":"lease","resident":self.guard.is_some()});
         if let Some(mut stream) = connect(path)? {
             if request(&mut stream, &lease)? == format!("ok {version}") {

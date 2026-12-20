@@ -1362,6 +1362,31 @@ echo cancelled();
                 continue
         return found
 
+    def test_resident_environment(self):
+        self.browser()
+        self.addCleanup(self.stop)
+        self.write("public/env.php", """<output><?= json_encode(getenv('PTEST_SAMPLE_ENV')) ?></output>
+<?php file_put_contents(dirname(__DIR__).'/servers',getmypid()."\\n",FILE_APPEND);""")
+        self.write("tests/Browser/env.php",r"""<?php
+#[Ptest\Test] function environment() {
+    $p=\Ptest\browser();
+    $p->visit('/env.php');
+    $p->locator('output')->assertText(json_encode(getenv('PTEST_SAMPLE_ENV')));
+}
+""")
+        for value in (None,"first","second",None):
+            env=os.environ.copy()
+            env.pop("PTEST_SAMPLE_ENV",None)
+            if value is not None:
+                env["PTEST_SAMPLE_ENV"]=value
+            with self.subTest(value=value):
+                for _ in range(2):
+                    p=subprocess.run([BIN,"run","--browser-resident","--filter","environment"],
+                                     cwd=self.root,env=env,capture_output=True,text=True,timeout=40)
+                    self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+                servers=(self.root/"servers").read_text().splitlines()
+                self.assertEqual(servers[-2],servers[-1])
+
     def test_resident(self):
         self.browser()
         self.addCleanup(self.stop)
@@ -1371,11 +1396,9 @@ echo cancelled();
         self.assertTrue(chrome)
         lib = self.root / "src/lib.php"
         lib.write_text(lib.read_text().replace("= 25", "= 26"))
-        os.environ["PRICE"] = "26"
-        try:
-            self.cli(*args, code=0)
-        finally:
-            del os.environ["PRICE"]
+        page = self.root / "tests/Browser/page.php"
+        page.write_text(page.read_text().replace("'25'", "'26'"))
+        self.cli(*args, code=0)
         pids = (self.root / "pids").read_text().splitlines()
         self.assertEqual(len(set(pids)), 1)
         self.assertTrue(chrome & self.processes("chrome"))
