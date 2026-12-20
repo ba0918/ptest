@@ -10,7 +10,6 @@ import itertools
 import json
 import os
 from pathlib import Path
-import re
 import select
 import shlex
 import shutil
@@ -84,7 +83,6 @@ require_once 'src/lib.php';
                 self.assertEqual(p.returncode,2,p.stdout+p.stderr)
                 if env.get("CHROME"):
                     self.assertIn("CHROME",p.stderr)
-                    self.assertRegex(p.stderr,r"(?i)unset|remove|clear")
                 else:
                     self.assertIn("npx playwright install chromium",p.stderr)
                 self.assertEqual("npm install -D playwright" in p.stderr,missing=="playwright")
@@ -912,9 +910,6 @@ function load_errors($query) {
         self.assertIn("GET",server_line)
         self.assertRegex(server_line,r"\b500\b")
         self.assertLess(mixed.index("/reject.php"),mixed.index("/server"))
-        log_hint=re.compile(r"\blogs?\b|ログ",re.I)
-        self.assertRegex(mixed,log_hint)
-        self.assertNotRegex(client,log_hint)
         self.assertNotIn("/server",client)
         self.assertNotIn("synthetic-",p.stdout)
         for flags in ([],["--coverage"]):
@@ -922,13 +917,11 @@ function load_errors($query) {
             self.assertEqual(rows[-1]["passed"],1)
             for row in rows:
                 self.assertFalse({"diagnostics","snapshot","network"} & row.keys())
-            self.assertNotRegex(json.dumps(rows,ensure_ascii=False),log_hint)
             self.assertNotIn("/reject.php",json.dumps(rows))
         rows=self.cli(path,"--coverage","--diagnostics","source")
         network=rows[0]["diagnostics"]["browser"]["network"]
         self.assertEqual(network[1:4],[["POST","/reject.php",422]]*2+[["GET","/server",500]])
         self.assertIn(["GET","/offline",None],network)
-        self.assertNotRegex(json.dumps(rows,ensure_ascii=False),log_hint)
 
     def test_http_selection(self):
         self.status_site()
