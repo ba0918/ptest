@@ -213,6 +213,9 @@ function home_page(): void
 }
 ```
 
+テキストの検証には、指定した HTML 要素の `innerText` を使います。親を指定すると、`opacity:0` の子の文字も含まれることがあります。
+見出し内のラベルが表示されるのを待つには、`$page->locator('h1 .status')->expectText('Ready')` のようにラベルを直接指定します。
+
 `ptest run tests/Browser` で成功を確認したら、期待値を `Hello` に変えてもう一度実行します。
 失敗すると実際の表示テキストが出ます。HTTP 4xx・5xx の応答があれば、その要約も出ます。
 画面の抜粋、通信の一覧、実行した PHP 関数を調べるには、次を実行します。

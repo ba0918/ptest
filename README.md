@@ -217,6 +217,11 @@ function home_page(): void
 }
 ```
 
+Target the element whose text you want to see. Text checks use the selected HTML
+element's `innerText`, which can include text from a child with `opacity: 0`.
+If the heading fades in a status label, use `$page->locator('h1 .status')->expectText('Ready')`
+to wait for the label itself.
+
 Run `ptest run tests/Browser`. After it passes, change the expected text to `Hello`
 and run again. The failure shows the actual text and summarizes any HTTP 4xx or 5xx
 responses. To see the page excerpt, request history and executed PHP functions, run:

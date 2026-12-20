@@ -169,6 +169,9 @@ function home_page(): void
 
 `ptest run tests/Browser` で実行する。`--browser-resident` で再利用し、`ptest browser stop` で停止する。
 `expectText` は表示まで再試行する。即時検証は `$page->locator('h1')->assertText('Welcome')`。
+`text()`、`waitForTextChange()`、テキストの検証は、指定した HTML 要素の `innerText` を使う。
+親には `opacity:0` の子の文字も含まれ得る。子の表示を待つときは、親の `expectTextContains` や変更待ちで代用せず、
+`$page->locator('h1 .status')->expectText('Ready')` のように変化する要素を直接指定する。
 更新前と同じ値になり得る画面では、更新番号などが変わるのを待ってから検証する。
 
 失敗時は元の失敗と HTTP 4xx・5xx の要約を読み、5xx があればアプリのログを確認する。
