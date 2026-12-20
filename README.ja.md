@@ -39,7 +39,7 @@ mise use -g github:ba0918/ptest
 GitHub Releases から取得する場合:
 
 ```sh
-curl -fsSL https://github.com/ba0918/ptest/releases/download/v0.1.0/ptest-0.1.0-x86_64-unknown-linux-musl.tar.gz \
+curl -fsSL https://github.com/ba0918/ptest/releases/download/v0.2.0/ptest-0.2.0-x86_64-unknown-linux-musl.tar.gz \
   | tar -xz -C /usr/local/bin ptest
 ```
 

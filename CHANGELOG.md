@@ -2,6 +2,27 @@
 
 User-visible changes to ptest are recorded here by release.
 
+## [0.2.0]
+
+If you use the PHP extension, run `ptest setup` after upgrading. The extension must match the ptest binary, including inside containers.
+
+### Browser tests
+
+- Write Chromium tests in PHP with `\Ptest\browser()`. Enable `[browser]` in `ptest.toml` and place tests in `tests/Browser/`. Only browser tests require Node.js, Playwright and Chromium. See the [setup example](README.md#browser-tests).
+- Locate elements by role, label, text, test ID or CSS. Use `expect*` to retry a check, `assert*` to check immediately, and `waitFor*` to wait without recording an assertion. `expectHttpStatus` checks the response triggered by an action.
+- ptest starts the PHP server and gives each test a fresh browser context. Browser tests run after ordinary PHP tests, with one worker by default. Use `PTEST_BROWSER_ID` to separate application data when running in parallel. Requests to other origins are blocked unless explicitly allowed.
+- Use `--browser-resident` to reuse Chromium and the PHP servers between runs. Stop them with `ptest browser stop` or let them shut down after five idle minutes.
+- `--coverage` and `--affected` include PHP requests handled by the managed server. Failed browser tests in text output also show HTTP 4xx and 5xx responses observed during the test.
+
+### Failure diagnostics
+
+- Add `--diagnostics source` to `ptest run --format jsonl` with `--coverage` or `--affected` to include excerpts of executed PHP functions in failed test records. Browser failures also include the current step, page path, request history and a page excerpt when available.
+- Use `--compare <ID>` to prioritize code reached by the failing test but not by a passing example. `--source-bytes` controls the excerpt budget.
+
+### Performance
+
+- Reduced repeated work when planning test runs and collecting and saving coverage, especially for parameterized tests.
+
 ## [0.1.0]
 
 Initial release of ptest, a PHP test runner distributed as a standalone binary.
@@ -28,4 +49,5 @@ Initial release of ptest, a PHP test runner distributed as a standalone binary.
 - Exports the bundled PHP library to `.ptest/lib/current` so PHPStan and IDEs can resolve `Ptest\` symbols.
 - Provides coding-agent skills (`ptest` and `ptest-install`) installable with APM (`apm install --target claude,opencode ba0918/ptest`).
 
+[0.2.0]: https://github.com/ba0918/ptest/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ba0918/ptest/releases/tag/v0.1.0
