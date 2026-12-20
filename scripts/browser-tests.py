@@ -651,6 +651,48 @@ use Ptest\Test;
 """)
         self.cli("tests/Browser/overflow.php",code=0)
 
+    def test_overflow_text_without_a_child_box(self):
+        self.browser()
+        self.write("public/contents.html", """<div style="height:0;overflow:visible"><span style="display:contents">new</span></div>
+<p style="height:0;overflow:visible;white-space:pre">   </p>""")
+        self.write("tests/Browser/contents.php",r"""<?php
+#[Ptest\Test] function contents_text() {
+    $p=\Ptest\browser(); $p->visit('/contents.html');
+    $e=$p->locator('div');
+    $e->assertText('new');
+    $e->waitForTextChange('old',timeoutMs:500);
+    \Ptest\assert_same('new',$e->text(timeoutMs:500));
+}
+#[Ptest\Test] function preserved_spaces() {
+    $p=\Ptest\browser(); $p->visit('/contents.html');
+    $e=$p->locator('p');
+    $e->assertText('   ');
+    \Ptest\assert_same('   ',$e->text(timeoutMs:500));
+}
+""")
+        self.cli("tests/Browser/contents.php",code=0)
+
+    def test_text_uses_the_selected_elements_inner_text(self):
+        self.browser()
+        self.write("public/status.html", """<div>old<span style="opacity:0">new</span></div>
+<p style="height:0;overflow:visible">old<span style="opacity:0">new</span></p>
+<button onclick="document.querySelector('div span').style.opacity=1">Show</button>""")
+        self.write("tests/Browser/status.php",r"""<?php
+#[Ptest\Test] function status_text() {
+    $p=\Ptest\browser(); $p->visit('/status.html');
+    foreach (['div','p'] as $selector) {
+        $parent=$p->locator($selector);
+        $parent->assertText('oldnew');
+        $parent->assertTextContains('new');
+        $child=$parent->locator('span');
+        \Ptest\assert_throws(RuntimeException::class,fn()=>$child->text(timeoutMs:100));
+    }
+    $p->click('Show');
+    $p->locator('div span')->expectText('new',timeoutMs:500);
+}
+""")
+        self.cli("tests/Browser/status.php",code=0)
+
     def test_transparent_overflow_text(self):
         self.browser()
         self.write("public/transparent-overflow.html", """<p style="height:0;overflow:visible"><span style="opacity:0">new</span></p>

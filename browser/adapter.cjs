@@ -254,10 +254,10 @@ function sample(elements, {condition, attribute, retryMultiple}) {
             return {actual:visible ? 'visible' : 'hidden'};
         }
         case 'Text': case 'TextContains': {
-            const rendered = el.checkVisibility({
+            const visibility = {
                 visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
-            });
-            if (rendered) {
+            };
+            if (el.checkVisibility(visibility)) {
                 const actual = el.innerText ?? el.textContent;
                 const box = el.getBoundingClientRect();
                 if (actual === '' || (box.width && box.height)) return {actual};
@@ -267,12 +267,18 @@ function sample(elements, {condition, attribute, retryMultiple}) {
                     (box.height || style.overflowY === 'visible')) {
                     const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
                     const range = document.createRange();
+                    // Preserved spaces count on their own, not as evidence for other text.
+                    const spacesOnly = !actual.trim();
                     while (nodes.nextNode()) {
                         const node = nodes.currentNode;
-                        if (!node.data.trim()) continue;
-                        if (node.parentElement !== el && !node.parentElement.checkVisibility({
-                            visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
-                        })) continue;
+                        if (!spacesOnly && !node.data.trim()) continue;
+                        // display:contents has no box of its own, even when its text paints.
+                        let parent = node.parentElement;
+                        if (getComputedStyle(parent).visibility !== 'visible') continue;
+                        while (parent !== el && getComputedStyle(parent).display === 'contents') {
+                            parent = parent.parentElement;
+                        }
+                        if (parent !== el && !parent.checkVisibility(visibility)) continue;
                         range.selectNodeContents(node);
                         for (const rect of range.getClientRects()) {
                             if (rect.width && rect.height) return {actual};
