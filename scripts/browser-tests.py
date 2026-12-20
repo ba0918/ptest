@@ -635,6 +635,22 @@ use Ptest\Test;
 """)
         self.cli("tests/Browser/empty.php",code=0)
 
+    def test_visible_overflow_text(self):
+        self.browser()
+        self.write("public/overflow.html", """<div style="height:0;overflow:visible">new</div>
+<div style="width:0;overflow:visible;margin-top:40px"><span>next</span></div>""")
+        self.write("tests/Browser/overflow.php",r"""<?php
+#[Ptest\Test] function visible_overflow() {
+    $p=\Ptest\browser(); $p->visit('/overflow.html');
+    $e=$p->locator('div:first-child');
+    $e->assertText('new');
+    $e->waitForTextChange('old',timeoutMs:500);
+    \Ptest\assert_same('new',$e->text());
+    $p->locator('div:last-child')->expectTextContains('next',timeoutMs:500);
+}
+""")
+        self.cli("tests/Browser/overflow.php",code=0)
+
     def test_zero_area_text(self):
         self.browser()
         self.write("public/zero.html", """<p style="transform:scale(0)">new</p>

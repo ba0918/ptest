@@ -261,6 +261,19 @@ function sample(elements, {condition, attribute, retryMultiple}) {
                 const actual = el.innerText ?? el.textContent;
                 const box = el.getBoundingClientRect();
                 if (actual === '' || (box.width && box.height)) return {actual};
+                // Text can extend beyond a zero-sized box unless that axis clips it.
+                const style = getComputedStyle(el);
+                if ((box.width || style.overflowX === 'visible') &&
+                    (box.height || style.overflowY === 'visible')) {
+                    const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    const range = document.createRange();
+                    while (nodes.nextNode()) {
+                        range.selectNodeContents(nodes.currentNode);
+                        for (const rect of range.getClientRects()) {
+                            if (rect.width && rect.height) return {actual};
+                        }
+                    }
+                }
             }
             return {actual:null, failed:'not rendered', retry:true};
         }
