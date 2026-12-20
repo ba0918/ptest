@@ -257,8 +257,12 @@ function sample(elements, {condition, attribute, retryMultiple}) {
             const rendered = el.checkVisibility({
                 visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
             });
-            if (!rendered) return {actual:null, failed:'not rendered', retry:true};
-            return {actual:el.innerText ?? el.textContent};
+            if (rendered) {
+                const actual = el.innerText ?? el.textContent;
+                const box = el.getBoundingClientRect();
+                if (actual === '' || (box.width && box.height)) return {actual};
+            }
+            return {actual:null, failed:'not rendered', retry:true};
         }
         case 'Enabled': case 'Disabled': {
             const disabled = el.matches(':disabled') ||

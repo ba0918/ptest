@@ -637,6 +637,26 @@ use Ptest\Test;
 """)
         self.cli("tests/Browser/empty.php",code=0)
 
+    def test_zero_area_text(self):
+        self.browser()
+        self.write("public/zero.html", """<p style="transform:scale(0)">new</p>
+<div style="height:0;overflow:hidden">new</div>""")
+        self.write("tests/Browser/zero.php",r"""<?php
+#[Ptest\Test] function scaled_text() {
+    $p=\Ptest\browser(); $p->visit('/zero.html');
+    $p->locator('p')->assertText('new');
+}
+#[Ptest\Test] function clipped_text() {
+    $p=\Ptest\browser(); $p->visit('/zero.html');
+    $p->locator('div')->expectTextContains('new',timeoutMs:100);
+}
+""")
+        rows=self.cli("tests/Browser/zero.php")
+        self.assertEqual(rows[-1]["failed"],2)
+        for row in rows[:2]:
+            failure=row["failures"][0]
+            self.assertEqual((failure["kind"],failure["actual"]),("assertion","null"))
+
     def test_transparent_parent(self):
         self.browser()
         self.write("public/transparent.html","""<div style="opacity:0"><p>new</p></div>
