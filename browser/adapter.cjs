@@ -83,6 +83,9 @@ async function configure(config, count) {
             browser = await chromium.launch({executablePath: process.env.CHROME, timeout: 15000});
         } catch (error) {
             if (!/executable doesn't exist/i.test(error.message)) throw error;
+            if (process.env.CHROME) {
+                throw Error('The executable specified by CHROME is missing. Set CHROME to a valid Chromium executable or unset CHROME to use Playwright’s Chromium.');
+            }
             throw Error('Chromium is missing. In the project, run npx playwright install chromium');
         }
     }

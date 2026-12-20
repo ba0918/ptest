@@ -68,19 +68,25 @@ require_once 'src/lib.php';
 
     def test_missing_browser_dependencies(self):
         self.browser()
-        for module in (False, True):
+        for missing in ("playwright","chromium"):
             env=os.environ.copy()
-            if module:
-                env["CHROME"]=str(self.root/"absent-chromium")
-            else:
+            if missing=="playwright":
                 env.pop("CHROME",None)
                 env.pop("NODE_PATH",None)
-            with self.subTest(playwright_present=module):
+            elif env.get("CHROME"):
+                env["CHROME"]=str(self.root/"absent-chromium")
+            else:
+                env["PLAYWRIGHT_BROWSERS_PATH"]=str(self.root/"empty")
+            with self.subTest(missing=missing):
                 p=subprocess.run([BIN,"run","tests/Browser"],cwd=self.root,env=env,
                                  capture_output=True,text=True,timeout=40)
                 self.assertEqual(p.returncode,2,p.stdout+p.stderr)
-                self.assertIn("npx playwright install chromium",p.stderr)
-                self.assertEqual("npm install -D playwright" in p.stderr,not module)
+                if env.get("CHROME"):
+                    self.assertIn("CHROME",p.stderr)
+                    self.assertRegex(p.stderr,r"(?i)unset|remove|clear")
+                else:
+                    self.assertIn("npx playwright install chromium",p.stderr)
+                self.assertEqual("npm install -D playwright" in p.stderr,missing=="playwright")
 
     def test_socket_timeout(self):
         self.browser()
