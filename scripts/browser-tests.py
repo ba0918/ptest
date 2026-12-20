@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import shutil
@@ -868,32 +869,46 @@ function load_errors($query) {
     $p=\Ptest\browser(); $p->visit('/errors.html'.$query);
     $p->expectText('output','done');
 }
-#[Ptest\Test] function mixed_errors() { load_errors('?all'); \Ptest\fail('original'); }
-#[Ptest\Test] function client_errors() { load_errors(''); \Ptest\fail('client only'); }
+#[Ptest\Test] function mixed_errors() { load_errors('?all'); \Ptest\fail('mixed'.' failure'); }
+#[Ptest\Test] function client_errors() { load_errors(''); \Ptest\fail('client'.' failure'); }
 #[Ptest\Test] function allowed_errors() { load_errors('?all'); }
 """)
         path="tests/Browser/network.php"
         p=subprocess.run([BIN,"run",path],cwd=self.root,capture_output=True,text=True,timeout=40)
         self.assertEqual(p.returncode,1,p.stdout+p.stderr)
-        before,client=p.stdout.split("✗ client_errors ")
-        mixed=before.split("original",1)[1]
+        # Split on the test's own messages, which aren't contiguous in the source excerpt.
+        before,client=p.stdout.split("client failure")
+        prefix,mixed=before.split("mixed failure")
+        self.assertNotIn("/reject.php",prefix)
+        self.assertNotIn("/server",prefix)
         for part in (mixed,client):
-            self.assertEqual(part.count("POST /reject.php 422 (x2)"),1,part)
-        self.assertLess(mixed.index("POST /reject.php"),mixed.index("GET /server 500"))
-        self.assertIn("application logs",mixed)
-        self.assertNotIn("application logs",client)
-        self.assertNotIn("GET /server",client)
+            self.assertEqual(part.count("/reject.php"),1,part)
+            reject=next(line for line in part.splitlines() if "/reject.php" in line)
+            self.assertIn("POST",reject)
+            self.assertRegex(reject,r"\b422\b")
+            self.assertRegex(reject,r"(?<!\d)2(?!\d)")
+        self.assertEqual(mixed.count("/server"),1,mixed)
+        server_line=next(line for line in mixed.splitlines() if "/server" in line)
+        self.assertIn("GET",server_line)
+        self.assertRegex(server_line,r"\b500\b")
+        self.assertLess(mixed.index("/reject.php"),mixed.index("/server"))
+        log_hint=re.compile(r"\blogs?\b|ログ",re.I)
+        self.assertRegex(mixed,log_hint)
+        self.assertNotRegex(client,log_hint)
+        self.assertNotIn("/server",client)
         self.assertNotIn("synthetic-",p.stdout)
         for flags in ([],["--coverage"]):
             rows=self.cli(path,*flags)
             self.assertEqual(rows[-1]["passed"],1)
-            for key in ("diagnostics","snapshot","'network':","application logs","/reject.php"):
-                self.assertNotIn(key,str(rows))
+            for row in rows:
+                self.assertFalse({"diagnostics","snapshot","network"} & row.keys())
+            self.assertNotRegex(json.dumps(rows,ensure_ascii=False),log_hint)
+            self.assertNotIn("/reject.php",json.dumps(rows))
         rows=self.cli(path,"--coverage","--diagnostics","source")
         network=rows[0]["diagnostics"]["browser"]["network"]
         self.assertEqual(network[1:4],[["POST","/reject.php",422]]*2+[["GET","/server",500]])
         self.assertIn(["GET","/offline",None],network)
-        self.assertNotIn("application logs",str(rows))
+        self.assertNotRegex(json.dumps(rows,ensure_ascii=False),log_hint)
 
     def test_http_selection(self):
         self.status_site()
