@@ -201,8 +201,33 @@ struct Import {
     function: bool,
 }
 
+fn qualify(visible: &[Import], namespace: &str, s: &str, function: bool) -> String {
+    let first = s.split('\\').next().unwrap_or(s);
+    if first.eq_ignore_ascii_case("namespace") && first != s {
+        format!("{namespace}{}", &s[first.len()..])
+            .trim_start_matches('\\')
+            .to_owned()
+    } else if !first.is_empty()
+        && let Some(import) = visible
+            .iter()
+            .rev()
+            .take_while(|import| !import.local.is_empty())
+            .find(|import| {
+                import.function == (function && first == s)
+                    && import.local.eq_ignore_ascii_case(first)
+            })
+    {
+        format!("{}{}", import.target, &s[first.len()..])
+    } else if namespace.is_empty() || s.starts_with('\\') {
+        s.trim_start_matches('\\').to_owned()
+    } else {
+        format!("{namespace}\\{s}")
+    }
+}
+
 fn integer(
     expr: &php_ast::ast::Expr<'_, '_>,
+    own_class: &impl Fn(&php_ast::ast::Name) -> bool,
     resolve: &mut impl FnMut(&str) -> Option<i64>,
 ) -> Option<i64> {
     use php_ast::ast::{BinaryOp as B, ExprKind as E, UnaryPrefixOp as U};
@@ -213,14 +238,14 @@ fn integer(
             else {
                 return None;
             };
-            if !class.join_parts().eq_ignore_ascii_case("self") {
+            if !own_class(class) {
                 return None;
             }
             resolve(member.as_str())
         }
-        E::Parenthesized(inner) => integer(inner, resolve),
+        E::Parenthesized(inner) => integer(inner, own_class, resolve),
         E::UnaryPrefix(op) => {
-            let n = integer(op.operand, resolve)?;
+            let n = integer(op.operand, own_class, resolve)?;
             match op.op {
                 U::Plus => Some(n),
                 U::Negate => n.checked_neg(),
@@ -229,7 +254,10 @@ fn integer(
             }
         }
         E::Binary(op) => {
-            let (Some(a), Some(b)) = (integer(op.left, resolve), integer(op.right, resolve)) else {
+            let (Some(a), Some(b)) = (
+                integer(op.left, own_class, resolve),
+                integer(op.right, own_class, resolve),
+            ) else {
                 return None;
             };
             match op.op {
@@ -260,6 +288,7 @@ struct Constant {
 fn integer_constants(
     items: Vec<(Constant, &php_ast::ast::Expr<'_, '_>)>,
     constants: &mut Vec<Constant>,
+    own_class: impl Fn(&php_ast::ast::Name) -> bool,
 ) {
     use std::collections::HashMap;
     let names: HashMap<_, _> = items
@@ -273,7 +302,7 @@ fn integer_constants(
     let mut ready = vec![];
     // 両辺の参照を先に集める。循環に依存する式は評価待ちのまま残る。
     for (i, (_, expr)) in items.iter().enumerate() {
-        values[i] = integer(expr, &mut |name| {
+        values[i] = integer(expr, &own_class, &mut |name| {
             let &dep = names.get(name)?;
             users[dep].push(i);
             pending[i] += 1;
@@ -287,7 +316,9 @@ fn integer_constants(
         for &user in &users[i] {
             pending[user] -= 1;
             if pending[user] == 0 {
-                values[user] = integer(items[user].1, &mut |name| values[*names.get(name)?]);
+                values[user] = integer(items[user].1, &own_class, &mut |name| {
+                    values[*names.get(name)?]
+                });
                 if values[user].is_some() {
                     ready.push(user);
                 }
@@ -349,14 +380,37 @@ fn declarations(text: &str) -> (Vec<Import>, Vec<Constant>) {
             }
         }
         if !items.is_empty() {
-            integer_constants(items, constants);
+            let local = match &stmt.kind {
+                StmtKind::Class(c) => c.name.and_then(|n| n.as_str()),
+                StmtKind::Trait(t) => t.name.as_str(),
+                StmtKind::Enum(e) => e.name.as_str(),
+                _ => None,
+            };
+            let namespace = result
+                .iter()
+                .rev()
+                .find(|i| i.local.is_empty())
+                .map_or("", |i| i.target.as_str());
+            let owner = local.map(|name| qualify(&[], namespace, name, false));
+            integer_constants(items, constants, |class| {
+                let span = class.span();
+                let name = &text[span.start as usize..span.end as usize];
+                name.eq_ignore_ascii_case("self")
+                    || owner.as_ref().is_some_and(|own| {
+                        own.eq_ignore_ascii_case(&qualify(result, namespace, name, false))
+                    })
+            });
         }
         match &stmt.kind {
             StmtKind::Namespace(ns) => {
                 result.push(Import {
                     at: stmt.span.start,
                     local: String::new(),
-                    target: String::new(),
+                    target: ns
+                        .name
+                        .as_ref()
+                        .map(|n| n.join_parts().into_owned())
+                        .unwrap_or_default(),
                     function: false,
                 });
                 if let NamespaceBody::Braced(block) = &ns.body {
@@ -414,29 +468,7 @@ pub fn references(text: &str) -> impl Fn((u32, u32), &str) -> (Vec<String>, Vec<
         let class = name.split_once("::").map(|p| p.0);
         let namespace = name.rsplit_once('\\').map_or("", |p| p.0);
         let visible = &imports[..imports.partition_point(|import| import.at < range.0)];
-        let qualify = |s: &str, function: bool| {
-            let first = s.split('\\').next().unwrap_or(s);
-            if first.eq_ignore_ascii_case("namespace") && first != s {
-                format!("{namespace}{}", &s[first.len()..])
-                    .trim_start_matches('\\')
-                    .to_owned()
-            } else if !first.is_empty()
-                && let Some(import) = visible
-                    .iter()
-                    .rev()
-                    .take_while(|import| !import.local.is_empty())
-                    .find(|import| {
-                        import.function == (function && first == s)
-                            && import.local.eq_ignore_ascii_case(first)
-                    })
-            {
-                format!("{}{}", import.target, &s[first.len()..])
-            } else if namespace.is_empty() || s.starts_with('\\') {
-                s.trim_start_matches('\\').to_owned()
-            } else {
-                format!("{namespace}\\{s}")
-            }
-        };
+        let qualify = |s: &str, function: bool| qualify(visible, namespace, s, function);
         let mut calls = vec![];
         let mut refs = Vec::new();
         let word = |i: usize| words.get(i).map_or("", |t| t.2);

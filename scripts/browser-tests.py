@@ -370,6 +370,27 @@ function invoice($x) {
         self.assertEqual(names,[r"Billing\Price::calc",r"Billing\total",r"Shop\named",
                                 r"Shop\imported",r"Shop\method",r"Shop\amount",r"Billing\unrelated"])
 
+    def test_class_constant_expression(self):
+        self.write("src/a.php",r"""<?php
+class B { const BASE=10; }
+class A {
+    const BASE=3;
+    const TAX=A::BASE << 2;
+    const OTHER=B::BASE;
+    static function cost() { return self::TAX; }
+    static function other() { return self::OTHER; }
+}
+""")
+        self.write("tests/a.php",r"""<?php
+#[Ptest\Test] function costs() {
+    require 'src/a.php';
+    \Ptest\assert_eq(0,A::cost()+A::other());
+}
+""")
+        d=self.cli("--coverage","--diagnostics","source","--filter","costs")[0]["diagnostics"]
+        self.assertEqual({f["name"]:f.get("constants",[]) for f in d["functions"]},
+                         {"A::cost":["const TAX=A::BASE << 2;"],"A::other":[]})
+
     def test_namespaced_constants(self):
         self.write("src/price.php", r"""<?php
 namespace Shop\Shop;
