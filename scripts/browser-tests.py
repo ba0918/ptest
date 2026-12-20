@@ -84,6 +84,23 @@ require_once 'src/lib.php';
         (self.root/"tests").symlink_to("real")
         self.cli("--filter","fresh",code=0)
 
+    def test_file_link_phase(self):
+        self.browser()
+        self.write("tests/z.php",r"""<?php
+#[Ptest\Test] function linked_browser() {
+    $p=\Ptest\browser(); $p->visit('/'); $p->expectPath('/');
+}
+""")
+        self.write("tests/Browser/plain.php",r"""<?php
+#[Ptest\Test] function linked_plain() {
+    \Ptest\assert_false(getenv('PTEST_BROWSER_ID'));
+}
+""")
+        (self.root/"tests/Browser/a.php").symlink_to("../z.php")
+        (self.root/"tests/A.php").symlink_to("Browser/plain.php")
+        rows=self.cli("--filter","linked_",code=0)
+        self.assertEqual([r["id"] for r in rows[:-1]],["linked_plain","linked_browser"])
+
     def test_invalid_site_before_plain(self):
         self.browser()
         for setting in ['public="absent"', 'router="absent.php"']:

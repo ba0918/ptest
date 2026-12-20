@@ -399,7 +399,7 @@ fn load_config(
                     .is_ok_and(|t| dir != t && dir.starts_with(t))
             })
         {
-            b.directory = dir;
+            b.directory = crate::discovery::files::resolve(&root.join(&b.directory));
         } else {
             problems.push(Problem::new(
                 ProblemKind::Config,
