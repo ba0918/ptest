@@ -268,7 +268,12 @@ function sample(elements, {condition, attribute, retryMultiple}) {
                     const nodes = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
                     const range = document.createRange();
                     while (nodes.nextNode()) {
-                        range.selectNodeContents(nodes.currentNode);
+                        const node = nodes.currentNode;
+                        if (!node.data.trim()) continue;
+                        if (node.parentElement !== el && !node.parentElement.checkVisibility({
+                            visibilityProperty:true, opacityProperty:true, contentVisibilityAuto:true
+                        })) continue;
+                        range.selectNodeContents(node);
                         for (const rect of range.getClientRects()) {
                             if (rect.width && rect.height) return {actual};
                         }

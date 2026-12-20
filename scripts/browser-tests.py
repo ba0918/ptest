@@ -651,6 +651,26 @@ use Ptest\Test;
 """)
         self.cli("tests/Browser/overflow.php",code=0)
 
+    def test_transparent_overflow_text(self):
+        self.browser()
+        self.write("public/transparent-overflow.html", """<p style="height:0;overflow:visible"><span style="opacity:0">new</span></p>
+<div style="height:0;overflow:visible;white-space:pre">   <span style="opacity:0"><b>new</b></span></div>""")
+        self.write("tests/Browser/transparent-overflow.php",r"""<?php
+#[Ptest\Test] function transparent_child() {
+    $p=\Ptest\browser(); $p->visit('/transparent-overflow.html');
+    $p->locator('p')->assertText('new');
+}
+#[Ptest\Test] function transparent_descendant_with_spaces() {
+    $p=\Ptest\browser(); $p->visit('/transparent-overflow.html');
+    $p->locator('div')->expectTextContains('new',timeoutMs:100);
+}
+""")
+        rows=self.cli("tests/Browser/transparent-overflow.php")
+        self.assertEqual(rows[-1]["failed"],2)
+        for row in rows[:2]:
+            failure=row["failures"][0]
+            self.assertEqual((failure["kind"],failure["actual"]),("assertion","null"))
+
     def test_zero_area_text(self):
         self.browser()
         self.write("public/zero.html", """<p style="transform:scale(0)">new</p>
