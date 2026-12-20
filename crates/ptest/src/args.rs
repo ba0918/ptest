@@ -39,7 +39,21 @@ pub const WRITING: &str = "Writing tests (Ptest namespace; see functions.php and
   fail(message)                   Fail the test immediately
   cleanup(fn)                     Register a callback after the test (last registered runs first)
   context(Type::class)            Return an instance scoped to this test
-  Assertions accept an optional final failure message, except assert_no_exception and fail";
+  Assertions accept an optional final failure message, except assert_no_exception and fail
+
+Browser tests (Node.js, in the project root):
+  npm install -D playwright
+  npx playwright install chromium
+  Add [browser] to ptest.toml. Put the site in public/ and tests using
+  \\Ptest\\browser() in tests/Browser/. ptest starts php -S automatically.
+  ptest run tests/Browser [--browser-resident]   Reuse servers and Chromium with the flag
+  ptest browser stop                             Stop resident processes
+
+Failure diagnostics:
+  ptest setup
+  ptest run --format jsonl --coverage --diagnostics source
+  --diagnostics source requires --format jsonl and either --coverage or --affected.
+  --compare <ID> and --source-bytes <count> require --diagnostics source.";
 
 /// `ptest --help` で、テストの書き方の後に出す `--affected` の限界。
 pub const AFFECTED: &str = "--affected cannot track changes in other processes started without php_args() or process_headers(), or in long-running CLI workers. Tests that use this code may be omitted even without a warning.";

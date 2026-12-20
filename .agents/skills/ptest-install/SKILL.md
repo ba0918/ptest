@@ -165,6 +165,22 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app <イメー
 
 テストが実行され、終わりにカバレッジの集計が出れば完了である。
 
+## ブラウザテストを使う場合
+
+通常の PHP テストと `ptest list` だけなら不要。ブラウザテストも使う場合は、次の手順を利用者に案内する。
+
+1. ptest を実行する環境に Node.js を用意する。プロジェクトのルートで `npm install -D playwright`、
+   `npx playwright install chromium` の順に実行する。Chromium だけが無ければ後者だけでよい。
+2. `ptest.toml` の末尾に `[browser]` を追加する。既定の公開ディレクトリは `public/`、テストは
+   `tests/Browser/`。どちらも作成しておく。ptest が `php -S` を起動するので、このサーバーに
+   `[[containers]]` の設定は不要。テスト作成は `ptest` スキルを参照する。
+3. `ptest run tests/Browser` で対象のテストが成功することを確認する。繰り返す場合は
+   `--browser-resident` で再利用し、`ptest browser stop` で停止できる。
+4. 失敗時の診断には「2. 拡張を置く」の `ptest setup` が必要。
+   `ptest run tests/Browser --coverage --format jsonl --diagnostics source` で実行する。
+   `--diagnostics source` には `--format jsonl` と `--coverage` または `--affected` が必要。
+   `--compare <ID>` と `--source-bytes <数>` は診断時だけ使える。
+
 ## 3. コンテナの中の php と常駐のサーバーにつなぐ
 
 テストが、コンテナの中の php を起動する(`docker compose exec api php ...`)か、常駐の `php -S` のサーバー

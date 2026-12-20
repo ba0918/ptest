@@ -184,6 +184,54 @@ parameters:
     - .ptest/lib/current
 ```
 
+## Browser tests
+
+To drive Chromium from PHP, install Node.js and run these commands in the project root.
+Plain PHP tests and `ptest list` do not need a browser.
+
+```sh
+npm install -D playwright
+npx playwright install chromium
+mkdir -p public tests/Browser src
+```
+
+Add `[browser]` on its own line at the end of `ptest.toml`. By default ptest serves
+`public/` with `php -S` and runs `tests/Browser/` after the ordinary tests.
+For a new project, create these two files:
+
+```php
+<?php
+// public/index.php
+echo '<h1>Welcome</h1>';
+```
+
+```php
+<?php
+// tests/Browser/Home.php
+#[\Ptest\Test]
+function home_page(): void
+{
+    $page = \Ptest\browser();
+    $page->visit('/');
+    $page->expectText('h1', 'Welcome');
+}
+```
+
+Run `ptest run tests/Browser`. After it passes, change the expected text to `Hello`
+and run again. The failure shows the actual text and summarizes any HTTP 4xx or 5xx
+responses. To see the page excerpt, request history and executed PHP functions, run:
+
+```sh
+ptest setup
+ptest run tests/Browser --coverage --format jsonl --diagnostics source
+```
+
+`--diagnostics source` requires `--format jsonl` and either `--coverage` or `--affected`.
+Only diagnostics accept `--compare <ID>` and `--source-bytes <count>`.
+Use `--browser-resident` to reuse Chromium and the PHP servers between runs;
+`ptest browser stop` stops them. See [browser tests](docs/spec/browser.md) for
+locators, waits, HTTP assertions and worker isolation.
+
 ## How ptest differs from PHPUnit
 
 ptest does not aim for compatibility with existing PHPUnit test suites. The main differences in day-to-day usage are:

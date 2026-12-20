@@ -181,6 +181,52 @@ parameters:
     - .ptest/lib/current
 ```
 
+## ブラウザテスト
+
+PHP から Chromium を操作するには、Node.js を用意し、プロジェクトのルートで次を実行します。
+通常の PHP テストと `ptest list` にはブラウザ環境は不要です。
+
+```sh
+npm install -D playwright
+npx playwright install chromium
+mkdir -p public tests/Browser src
+```
+
+`ptest.toml` の末尾に `[browser]` を 1 行追加します。既定では ptest が `php -S` で `public/` を配信し、
+通常テストの後に `tests/Browser/` のテストを実行します。新規プロジェクトなら次の 2 ファイルを作成します。
+
+```php
+<?php
+// public/index.php
+echo '<h1>Welcome</h1>';
+```
+
+```php
+<?php
+// tests/Browser/Home.php
+#[\Ptest\Test]
+function home_page(): void
+{
+    $page = \Ptest\browser();
+    $page->visit('/');
+    $page->expectText('h1', 'Welcome');
+}
+```
+
+`ptest run tests/Browser` で成功を確認したら、期待値を `Hello` に変えてもう一度実行します。
+失敗すると実際の表示テキストが出ます。HTTP 4xx・5xx の応答があれば、その要約も出ます。
+画面の抜粋、通信の一覧、実行した PHP 関数を調べるには、次を実行します。
+
+```sh
+ptest setup
+ptest run tests/Browser --coverage --format jsonl --diagnostics source
+```
+
+`--diagnostics source` には `--format jsonl` と、`--coverage` または `--affected` が必要です。
+`--compare <ID>` と `--source-bytes <数>` は診断時だけ使えます。
+`--browser-resident` を付けると Chromium と PHP サーバーを再利用し、`ptest browser stop` で停止できます。
+要素の検索、待機、HTTP の検証、ワーカーの分離は[ブラウザテスト](docs/spec/browser.md)を参照してください。
+
 ## PHPUnit との使い方の違い
 
 ptest は既存の PHPUnit テストスイートとの互換性を目的としていません。日々の使い方での主な違いは次のとおりです。

@@ -34,6 +34,8 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 
 ### 別のプロセス越しのテストには値を付ける
 
+`\Ptest\browser()` で ptest の専用サーバーにつなぐ場合は、起動と計装を ptest が行う。以下の値は自分で付けない。
+
 ロジックは、テストから同じプロセスで呼んで確かめるのを基本にする。別のプロセス越し(子プロセスの php、`php -S` へのリクエスト)は、HTTP のルーティング、サーバーの起動時の処理、`php -r` で動かすスクリプトのように、そこでしか動かないコードを確かめるときに使う。
 
 別のプロセス越しにするときは、起動する php のコマンドラインに `\Ptest\php_args()` の値を、リクエストに `\Ptest\process_headers()` の値を付ける。付けないと、そこで通った行はどのテストのカバレッジにも入らず、`--affected` も追えない。関数は、リクエストかプロセス1つにつき、送る直前に1回だけ呼ぶ。呼んだのに送らないと、`エラー[process]` で実行が止まる。書き方、`エラー[process]` の直し方、`ptest mutate` での扱いは `references/processes.md` にある。
@@ -146,6 +148,34 @@ function adds_two_numbers(): void
 ```
 
 `ptest list` で `Tests\adds_two_numbers  (tests/CalcTest.php:10)` のように出れば、テストが見つかっている。`ptest run` で実行する。
+
+## ブラウザテストと失敗時の診断
+
+Node.js を用意し、プロジェクトのルートで `npm install -D playwright`、`npx playwright install chromium`
+の順に導入する。未導入なら `ptest-install` の手順を案内する。`ptest.toml` の `[browser]` で有効にすると、
+既定では ptest が `public/` を `php -S` で配信する。通常のテストと `ptest list` にブラウザ環境は要らない。
+`public/index.php` が `<h1>Welcome</h1>` を表示する場合、`tests/Browser/Home.php` に次のように書く。
+
+```php
+<?php
+#[\Ptest\Test]
+function home_page(): void
+{
+    $page = \Ptest\browser();
+    $page->visit('/');
+    $page->expectText('h1', 'Welcome');
+}
+```
+
+`ptest run tests/Browser` で実行する。`--browser-resident` で再利用し、`ptest browser stop` で停止する。
+`expectText` は表示まで再試行する。即時検証は `$page->locator('h1')->assertText('Welcome')`。
+更新前と同じ値になり得る画面では、更新番号などが変わるのを待ってから検証する。
+
+失敗時は元の失敗と HTTP 4xx・5xx の要約を読み、5xx があればアプリのログを確認する。
+`ptest setup` 後、`ptest run tests/Browser --coverage --format jsonl --diagnostics source` で
+失敗行の `diagnostics.functions` と `diagnostics.browser` (操作、パス、通信、画面抜粋) を読む。
+`--diagnostics source` には `--format jsonl` と `--coverage` または `--affected` が必要。
+`--compare <ID>` と `--source-bytes <数>` は診断時だけ使える。
 
 ## 場面ごとに読むファイル
 
