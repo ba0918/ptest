@@ -103,7 +103,8 @@ require_once 'src/lib.php';
 
     def test_invalid_site_before_plain(self):
         self.browser()
-        for setting in ['public="absent"', 'router="absent.php"']:
+        for setting in ['public="absent"', 'router="absent.php"',
+                        'allow_origins=["http://999.999.999.999"]']:
             self.write("ptest.toml", self.config+"[browser]\n"+setting)
             errors=self.cli(code=2)
             self.assertFalse((self.root/"count").exists())

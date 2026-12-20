@@ -106,6 +106,27 @@ pub struct Browser {
     pub allow_origins: Vec<String>,
 }
 
+fn valid_origin(origin: &str) -> bool {
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let host = if !authority.ends_with(']')
+        && let Some((host, port)) = authority.rsplit_once(':')
+    {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    !host.contains(|c: char| c.is_whitespace() || c.is_control()) && url::Host::parse(host).is_ok()
+}
+
 fn browser(value: &DeValue<'_>) -> Result<Browser, &'static str> {
     let DeValue::Table(table) = value else {
         return Err("a [browser] table");
@@ -136,37 +157,9 @@ fn browser(value: &DeValue<'_>) -> Result<Browser, &'static str> {
             }
             "allow_origins" => {
                 for origin in string_array(value).ok_or("an array of HTTP(S) origins")? {
-                    let origin = origin.to_string_lossy();
-                    let authority = origin
-                        .strip_prefix("https://")
-                        .or_else(|| origin.strip_prefix("http://"))
-                        .ok_or("an HTTP(S) origin")?;
-                    let authority = authority.strip_suffix('/').unwrap_or(authority);
-                    let (host, port) = if authority.ends_with(']') {
-                        (authority, None)
-                    } else if let Some((host, port)) = authority.rsplit_once(':') {
-                        (host, Some(port))
-                    } else {
-                        (authority, None)
-                    };
-                    let valid_host = if host.starts_with('[') && host.ends_with(']') {
-                        host[1..host.len() - 1]
-                            .parse::<std::net::Ipv6Addr>()
-                            .is_ok()
-                    } else {
-                        !host.is_empty() && !host.contains(['[', ']', ':'])
-                    };
-                    if authority.is_empty()
-                        || !valid_host
-                        || port.is_some_and(|s| {
-                            !s.bytes().all(|b| b.is_ascii_digit()) || s.parse::<u16>().is_err()
-                        })
-                        || authority.contains(['@', '/', '?', '#', '\\'])
-                        || authority.contains(char::is_whitespace)
-                    {
-                        return Err("an HTTP(S) origin");
-                    }
-                    settings.allow_origins.push(origin.into_owned());
+                    settings
+                        .allow_origins
+                        .push(origin.to_string_lossy().into_owned());
                 }
             }
             _ => {
@@ -371,6 +364,13 @@ fn load_config(
         &written,
     ));
     if let Some(b) = &mut config.browser {
+        if b.allow_origins.iter().any(|origin| !valid_origin(origin)) {
+            problems.push(Problem::new(
+                ProblemKind::Config,
+                "Set browser.allow_origins to an array of HTTP(S) origins.",
+                written.browser_location("allow_origins"),
+            ));
+        }
         if check_site {
             if !root.join(&b.public).is_dir() {
                 problems.push(Problem::new(
