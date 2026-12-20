@@ -224,19 +224,23 @@ function locate(page, query) {
 }
 
 // Read cardinality and value together, including when the page replaces a node mid-wait.
-function sample(elements, {condition, attribute, expect}) {
+function sample(elements, {condition, attribute, retryMultiple}) {
     // Playwright resolves the list before it runs this callback. A detached node
     // invalidates the entire list: its replacement may already be visible.
     if (elements.some(el => !el.isConnected)) return {failed:'element replaced', retry:true};
     if (condition === 'Count') return {actual:elements.length};
     if (!elements.length) return condition === 'Hidden' ? {actual:'hidden'} :
         {actual:null, failed:'missing element', retry:true};
-    if (elements.length > 1) return {actual:elements.length, failed:'multiple elements', retry:expect};
+    if (elements.length > 1) return {actual:elements.length, failed:'multiple elements', retry:retryMultiple};
     const [el] = elements;
     switch (condition) {
-        case 'Visible': case 'Hidden': {
+        case 'Visible': case 'Hidden': case 'Text': case 'TextContains': {
             const box = el.getBoundingClientRect();
             const visible = box.width && box.height && el.checkVisibility({visibilityProperty:true});
+            if (condition.startsWith('Text')) {
+                if (!visible) return {actual:null, failed:'not rendered', retry:true};
+                return {actual:el.innerText ?? el.textContent};
+            }
             return {actual:visible ? 'visible' : 'hidden'};
         }
         case 'Enabled': case 'Disabled': {
@@ -249,8 +253,6 @@ function sample(elements, {condition, attribute, expect}) {
                 String(el.checked) : el.getAttribute('aria-checked');
             return {actual:checked === (condition === 'Checked' ? 'true' : 'false')};
         }
-        case 'Text': case 'TextContains':
-            return {actual:el.innerText ?? el.textContent, rendered:!!el.getClientRects().length};
         case 'Attribute': return {actual:el.getAttribute(attribute)};
         case 'Value':
             if (typeof el.value === 'string') return {actual:el.value};
@@ -270,7 +272,7 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
         let timer, result;
         try {
             result = condition === 'Path' ? {actual:path()} : await Promise.race([
-                element.evaluateAll(sample, {condition, attribute, expect:op.startsWith('expect')}),
+                element.evaluateAll(sample, {condition, attribute, retryMultiple:/^(expect|waitFor)/.test(op)}),
                 new Promise(resolve => {
                     const remaining = deadline - performance.now();
                     if (remaining <= 0) return resolve();
@@ -290,10 +292,10 @@ async function observe(element, path, {op, value, timeoutMs, attribute}) {
             if (getter) return {actual};
             const matches = change ? actual !== value :
                 condition === 'TextContains' ? actual.includes(value) : actual === value;
-            if (matches && (change || result.rendered !== false)) return {};
+            if (matches) return {};
         }
         last = {actual, failed:failed ?? (condition === 'Attribute' && actual === null ?
-            'missing attribute' : result.rendered === false ? 'not rendered' : 'condition not met')};
+            'missing attribute' : 'condition not met')};
         if (op.startsWith('assert') || op === 'count') break;
         const remaining = deadline - performance.now();
         if (remaining <= 0) break;

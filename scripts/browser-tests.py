@@ -560,6 +560,35 @@ use Ptest\Test;
         print("assertText ms:",elapsed)
         self.assertLess(elapsed,5000)
 
+    def test_hidden_text(self):
+        self.browser()
+        self.write("public/hidden.html","""<output id="x">old</output>
+<button onclick="x.hidden=true;x.textContent='new'">Hide</button>
+<button onclick="x.hidden=false">Show</button>""")
+        self.write("tests/Browser/hidden.php",r"""<?php
+function hidden_result() {
+    $p=\Ptest\browser(); $p->visit('/hidden.html'); $p->click('Hide');
+    return $p->locator('output');
+}
+#[Ptest\Test] function read_hidden() {
+    $e=hidden_result();
+    \Ptest\assert_throws(RuntimeException::class,fn()=>$e->text(timeoutMs:100));
+    \Ptest\assert_throws(RuntimeException::class,fn()=>$e->waitForTextChange('old',timeoutMs:100));
+    \Ptest\browser()->click('Show');
+    $e->waitForTextChange('old');
+    \Ptest\assert_same('new',$e->text());
+    $e->assertText('new');
+}
+#[Ptest\Test] function assert_hidden() { hidden_result()->assertText('new'); }
+#[Ptest\Test] function expect_hidden() { hidden_result()->expectTextContains('new',timeoutMs:100); }
+""")
+        rows=self.cli("tests/Browser/hidden.php")
+        self.assertEqual(rows[0]["status"],"passed",rows[0])
+        for row in rows[1:3]:
+            failure=row["failures"][0]
+            self.assertEqual(failure["actual"],"null")
+            self.assertIn("not rendered",failure["message"])
+
     def test_text_during_transition(self):
         self.browser()
         self.write("public/transition.html", """<output>old</output>
@@ -572,6 +601,14 @@ use Ptest\Test;
     $p->click('Update');
     $p->expectText('output','new');
     $p->locator('output')->assertCount(1);
+    $p->click('Update');
+    $p->locator('output')->waitForText('new');
+    $p->locator('output')->assertCount(1);
+    $p->click('Update');
+    $p->locator('output')->waitForTextChange('old');
+    $p->locator('output')->assertCount(1);
+    \Ptest\assert_throws(RuntimeException::class,
+        fn()=>$p->locator('button,output')->waitForVisible(timeoutMs:100));
 }
 """)
         self.cli("tests/Browser/transition.php",code=0)
