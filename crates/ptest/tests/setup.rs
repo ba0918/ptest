@@ -243,6 +243,49 @@ fn setup_builds_the_extension_into_one_file_under_ptest_ext_that_php_loads() {
 }
 
 #[test]
+fn setup_keeps_spaces_in_include_paths() {
+    let project = Project::new();
+    let out = setup_with_headers(&project, "My PHP", "#include_next <php.h>\n");
+    out.assert_success();
+    assert_eq!(
+        loaded_version(&project.placed()[0]),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn setup_with_headers(project: &Project, dir: &str, header: &str) -> Out {
+    use std::os::unix::fs::PermissionsExt;
+
+    project.file(&format!("{dir}/php.h"), header);
+    // 実際の開発環境の前に、この検査用のヘッダーを追加する。
+    project.file(
+        "bin/php-config",
+        r#"#!/bin/sh
+case "$1" in
+    --includes) printf '%s ' "-I$PWD/$HEADERS";;
+    --version) echo 8.4.99; exit 0;;
+esac
+exec "$REAL_CONFIG" "$@"
+"#,
+    );
+    let bin = project.root().join("bin");
+    fs::set_permissions(bin.join("php-config"), fs::Permissions::from_mode(0o755))
+        .expect("実行権限を付けられる");
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&project.path())))
+            .expect("PATH にできる");
+    let config = which("php-config").expect("php-config がある");
+    project.setup_with(
+        &[],
+        path,
+        &[
+            ("HEADERS", dir),
+            ("REAL_CONFIG", config.to_str().expect("UTF-8")),
+        ],
+    )
+}
+
+#[test]
 fn setup_does_not_write_to_the_php_settings_the_extension_directory_or_ptest_toml() {
     let project = Project::new();
     let toml = "extension = \"elsewhere/ptest.so\"\n";

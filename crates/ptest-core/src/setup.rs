@@ -407,7 +407,7 @@ impl Work {
                     "-DCOMPILE_DL_PTEST=1",
                     "-DZEND_COMPILE_DL_EXT=1",
                 ])
-                .args(includes.split_whitespace())
+                .args(include_args(&includes))
                 .arg("-o")
                 .arg(&built)
                 .arg(self.dir.join("ptest.c"))
@@ -417,6 +417,22 @@ impl Work {
         )?;
         Ok(built)
     }
+}
+
+// php-config はパス内の空白を引用せず、各ディレクトリの前に -I を付けて並べる。
+fn include_args(includes: &str) -> impl Iterator<Item = &str> {
+    let includes = includes.trim();
+    let mut start = 0;
+    includes
+        .match_indices(" -I")
+        .map(|(i, _)| i)
+        .chain(std::iter::once(includes.len()))
+        .map(move |end| {
+            let arg = includes[start..end].trim();
+            start = end + 1;
+            arg
+        })
+        .filter(|arg| !arg.is_empty())
 }
 
 /// ビルドの道具 `name` を実行して、標準出力を返す。見つからない、または失敗したら、その内容の問題。
