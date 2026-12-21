@@ -253,6 +253,27 @@ fn setup_keeps_spaces_in_include_paths() {
     );
 }
 
+#[test]
+fn setup_reports_both_versions_when_php_rejects_the_module_api() {
+    let project = Project::new();
+    let out = setup_with_headers(
+        &project,
+        "headers",
+        "#include_next <php.h>\n#undef ZEND_MODULE_API_NO\n#define ZEND_MODULE_API_NO 12345678\n",
+    );
+    assert_eq!(out.code, Some(2), "{}", out.stderr);
+    assert!(project.placed().is_empty());
+    for detail in [
+        "12345678",
+        &php_answer("echo PHP_VERSION;"),
+        "php-config",
+        "8.4.99",
+        "TMPDIR",
+    ] {
+        assert!(out.stderr.contains(detail), "{}", out.stderr);
+    }
+}
+
 fn setup_with_headers(project: &Project, dir: &str, header: &str) -> Out {
     use std::os::unix::fs::PermissionsExt;
 

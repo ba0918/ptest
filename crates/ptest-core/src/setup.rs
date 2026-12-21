@@ -79,7 +79,7 @@ pub fn run(
     output: Option<&Path>,
 ) -> Result<Setup, Vec<Problem>> {
     let config = config::load(root, cpu_count)?;
-    let (_facts, answer) = extension::probe(&config.php, root)?;
+    let (facts, answer) = extension::probe(&config.php, root)?;
     // 拡張を使えない php では、ビルドできても使えないので、ビルドしない
     let unusable = extension::unusable(&answer);
     if !unusable.is_empty() {
@@ -123,7 +123,7 @@ pub fn run(
         });
     }
     if let (Some(output), Some(target)) = (output, output_target) {
-        build(&config.php, root, &target).map_err(|p| vec![p])?;
+        build(&config.php, &facts.version, root, &target).map_err(|p| vec![p])?;
         return Ok(Setup {
             config,
             extension: Placed {
@@ -139,7 +139,7 @@ pub fn run(
     let action = if target.is_file() && extension::loads_current(&config.php, root, &target) {
         Action::Unchanged
     } else {
-        build(&config.php, root, &target).map_err(|p| vec![p])?;
+        build(&config.php, &facts.version, root, &target).map_err(|p| vec![p])?;
         Action::Built
     };
     let config_file = Some(create_template(root)?);
@@ -298,12 +298,17 @@ fn failure(message: String) -> Problem {
 }
 
 /// 拡張をビルドして、設定の `php` で読み込めることを確かめてから、`target` に置く。
-fn build(php: &str, root: &Path, target: &Path) -> Result<(), Problem> {
+fn build(php: &str, version: &str, root: &Path, target: &Path) -> Result<(), Problem> {
     let work = Work::create()?;
     let built = work.compile()?;
     if let Err(reason) = extension::load_current(php, root, &built) {
+        let config_version = run_tool(Command::new("php-config").arg("--version"), "php-config")
+            .ok()
+            .map(|output| bytes_text(output.trim_ascii()))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
         return Err(failure(format!(
-            "The configured php ({php}) cannot load the ptest extension that was just built in the temporary directory {}, or it reports another version.\n{reason}\nIf that directory does not allow loading libraries (for example, it is mounted noexec), set TMPDIR to another directory. Otherwise, check that php-config in PATH belongs to that php.",
+            "The configured php ({php}, PHP {version}) cannot load the ptest extension built in {}, or it reports another extension version.\n{reason}\nCheck that php-config in PATH (version: {config_version}) belongs to the configured php.\nIf the temporary directory does not allow loading libraries (for example, it is mounted noexec), set TMPDIR to another directory.",
             path_text(&work.dir)
         )));
     }
