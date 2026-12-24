@@ -238,13 +238,16 @@ final class Trace
 
     /**
      * 例外の原因(`getPrevious()`)を、近い順に。投げられた場所が ptest 自身のファイルなら、場所は付けない。
+     * リフレクションで原因を循環させた例外は辿り終わらないので、既に出た例外に戻ったら、そこで止める。
      *
      * @return list<array{message: string, file?: string, line?: int}>
      */
     public static function previousOf(\Throwable $error): array
     {
         $causes = [];
-        while (($error = $error->getPrevious()) !== null) {
+        $seen = [spl_object_id($error) => true];
+        while (($error = $error->getPrevious()) !== null && !isset($seen[spl_object_id($error)])) {
+            $seen[spl_object_id($error)] = true;
             $cause = ['message' => self::describe($error)];
             if (!self::isLibraryFile($error->getFile())) {
                 $cause += ['file' => $error->getFile(), 'line' => $error->getLine()];

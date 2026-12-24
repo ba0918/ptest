@@ -559,6 +559,28 @@ fn an_exception_without_a_previous_one_has_no_previous_item() {
 }
 
 #[test]
+fn previous_exceptions_that_lead_back_to_an_earlier_one_are_listed_once() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             $a = new \\RuntimeException('a');\n\
+             $b = new \\LogicException('b', 0, $a);\n\
+             (new \\ReflectionProperty(\\Exception::class, 'previous'))->setValue($a, $b);\n\
+             throw $b;\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    assert_eq!(failure["kind"], "exception", "{failure}");
+    assert_eq!(failure["message"], "LogicException: b");
+    let previous = failure["previous"].as_array().expect("原因の配列");
+    assert_eq!(previous.len(), 1, "{failure}");
+    assert_eq!(previous[0]["message"], "RuntimeException: a");
+}
+
+#[test]
 fn text_shows_the_previous_exceptions_with_their_places() {
     let project = Project::new().tests("A", WRAPPED);
 
