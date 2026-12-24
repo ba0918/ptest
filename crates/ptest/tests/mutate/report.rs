@@ -236,6 +236,42 @@ fn a_mutant_that_only_browser_tests_can_reach_is_no_tests() {
 }
 
 #[test]
+fn a_browser_test_with_cases_from_counts_as_one() {
+    let project = adding_project()
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\n\n[browser]\n",
+        )
+        .file(
+            "tests/Browser/Home.php",
+            "<?php\nnamespace T\\Browser;\nuse Ptest\\{Test, CasesFrom};\n\
+             function rows(): array { return [[1], [2]]; }\n\
+             #[Test, CasesFrom('rows')] function page(int $n): void { \\Ptest\\browser(); }\n",
+        );
+
+    let run = project.mutate(&[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["browser_tests_not_run"], 1);
+}
+
+#[test]
+fn a_directory_whose_name_only_starts_like_the_browser_directory_has_ordinary_tests() {
+    let project = browser_project().file(
+        "tests/BrowserExtra/Add.php",
+        "<?php\nnamespace T\\BrowserExtra;\nuse Ptest\\Test;\n\
+         #[Test] function adds(): void { \\Ptest\\assert_eq(3, \\add(1, 2)); }\n",
+    );
+    fs::remove_file(project.root().join("tests/Add.php")).expect("消せる");
+
+    let run = project.mutate(&[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["killed"], 1);
+    assert_eq!(run.summary()["browser_tests_not_run"], 3);
+}
+
+#[test]
 fn a_project_without_browser_tests_counts_zero_and_does_not_mention_them() {
     let project = adding_project();
 
