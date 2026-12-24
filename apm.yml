@@ -1,5 +1,5 @@
 name: ptest
-version: 0.2.0
+version: 0.2.1
 description: Skills for ptest, a PHP test runner, covering how to write, run, and read tests and how to install it into a project
 author: ba0918
 license: MIT OR Apache-2.0

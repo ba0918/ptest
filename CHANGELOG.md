@@ -2,7 +2,9 @@
 
 User-visible changes to ptest are recorded here by release.
 
-## [Unreleased]
+## [0.2.1]
+
+If you use the PHP extension, run `ptest setup` after upgrading. The extension must match the ptest binary, including inside containers.
 
 - `ptest mutate` no longer fails in projects with browser tests. It does not run tests in `browser.directory` and reports how many were left out (`browser_tests_not_run` in the JSONL summary). Mutants reached only by browser tests are reported as `no_tests`.
 - `ptest fuzz` no longer fails on property tests that use `\Ptest\browser()`. It leaves out tests in `browser.directory` and reports how many (`browser_tests_not_run` in the JSONL summary). `ptest run` still runs them.
@@ -61,5 +63,6 @@ Initial release of ptest, a PHP test runner distributed as a standalone binary.
 - Exports the bundled PHP library to `.ptest/lib/current` so PHPStan and IDEs can resolve `Ptest\` symbols.
 - Provides coding-agent skills (`ptest` and `ptest-install`) installable with APM (`apm install --target claude,opencode ba0918/ptest`).
 
+[0.2.1]: https://github.com/ba0918/ptest/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/ba0918/ptest/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ba0918/ptest/releases/tag/v0.1.0
