@@ -319,12 +319,18 @@ pub fn fuzz_line(outcome: &TestOutcome, stats: ptest_runner::fuzz::Stats) -> Str
     line.to_string()
 }
 
-pub fn fuzz_summary(summary: &Summary, seconds: u64, stats: ptest_runner::fuzz::Stats) -> String {
+pub fn fuzz_summary(
+    summary: &Summary,
+    seconds: u64,
+    stats: ptest_runner::fuzz::Stats,
+    browser_tests_not_run: usize,
+) -> String {
     let mut line = serde_json::json!(counts(summary, None));
     line["duration_secs"] = seconds.into();
     line["trials"] = stats.trials.into();
     line["discarded"] = stats.discarded.into();
     line["corpus"] = stats.corpus.into();
+    line["browser_tests_not_run"] = browser_tests_not_run.into();
     line.to_string()
 }
 

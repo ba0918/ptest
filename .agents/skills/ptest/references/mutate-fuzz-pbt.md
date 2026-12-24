@@ -131,6 +131,7 @@ ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <
 ```
 
 - 既存の PBT のテストを対象に、通った行を手がかりに入力を変えて、決めた時間の中で失敗を探す。`Draw` を受け取らないテストは対象にしない。
+- `[browser]` の専用ディレクトリのテストも対象にせず、`Browser tests not run: N`(JSONL では `summary` の `browser_tests_not_run`)と件数を出す。そこの PBT は `ptest run` で実行する。
 - `--duration` は `30s`、`2m`、`1h` の形で書く。省くと、対象が1件に絞られていれば 5 秒、それ以外は 30 秒である。
 - 失敗すると、最小反例と `Rerun:` の `ptest fuzz ... --filter ...` のコマンドを出す。見つけた入力は `.ptest/fuzz/` に保存し、次の `ptest fuzz` で最初に試す。保存できなかったときはその旨が出て、`Rerun:`で同じ失敗が出るとは限らない。`ptest run` は fuzz の入力を使わない。
 - 値を付けた別のプロセスで通った行も、新しい行を通ったかの判定に入る。サーバー越しの試行は遅いので、探索する関数はできるだけ同じプロセスで呼ぶ(`references/processes.md`)。

@@ -458,7 +458,7 @@ pub(crate) fn execute(
             outside_hits: options.coverage.is_some() && fuzz.is_none(),
             watch: options.watch.clone(),
         };
-        let browser = options.config.browser.as_ref().filter(|_| fuzz.is_none());
+        let browser = options.config.browser.as_ref();
         let is_browser = |file: &RunFile| browser.is_some_and(|b| b.owns(&file.absolute));
         let mut phases = [(vec![], vec![]), (vec![], vec![])];
         for (job, info) in jobs.into_iter().zip(job_files) {

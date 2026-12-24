@@ -41,10 +41,16 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
         args.filter.as_deref(),
         Some((ptest_core::coverage::Instrumentation::Lines, "ptest fuzz")),
     )?;
-    let mut total = 0;
-    let mut active = 0;
     for file in &mut plan.files {
         file.tests.retain(|t| t.property.is_some());
+    }
+    // ブラウザの操作は1回の試行が遅く、時間内に多くの入力を試せないので、ブラウザテストは対象にしない
+    let (files, browser_tests_not_run) =
+        ptest_core::without_browser_tests(&plan.config, std::mem::take(&mut plan.files));
+    plan.files = files;
+    let mut total = 0;
+    let mut active = 0;
+    for file in &plan.files {
         total += file.tests.len();
         active += file
             .tests
@@ -54,9 +60,14 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     }
     let filtered = !args.paths.is_empty() || args.filter.is_some();
     if filtered && total == 0 {
+        let message = if browser_tests_not_run > 0 {
+            "All matching property tests are in browser.directory, which ptest fuzz does not run. Use ptest run for them."
+        } else {
+            "No matching property tests. Check the paths and --filter."
+        };
         return Err(vec![Problem::new(
             ProblemKind::Filter,
-            "No matching property tests. Check the paths and --filter.".to_owned(),
+            message.to_owned(),
             vec![],
         )]);
     }
@@ -119,17 +130,26 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     )
     .map_err(|p| vec![p])?;
     match args.format {
-        Format::Jsonl => print(&(output::fuzz_summary(&summary, seconds, stats) + "\n")),
-        Format::Text => print(&format!(
-            "{} passed, {} failed, {} skipped, {} not run\nTrials: {} ({} discarded), saved corpus entries: {}\n",
-            summary.passed,
-            summary.failed,
-            summary.skipped,
-            summary.not_run,
-            stats.trials,
-            stats.discarded,
-            stats.corpus
-        )),
+        Format::Jsonl => {
+            print(&(output::fuzz_summary(&summary, seconds, stats, browser_tests_not_run) + "\n"))
+        }
+        Format::Text => {
+            print(&format!(
+                "{} passed, {} failed, {} skipped, {} not run\nTrials: {} ({} discarded), saved corpus entries: {}\n",
+                summary.passed,
+                summary.failed,
+                summary.skipped,
+                summary.not_run,
+                stats.trials,
+                stats.discarded,
+                stats.corpus
+            ));
+            if browser_tests_not_run > 0 {
+                print(&format!(
+                    "Browser tests not run: {browser_tests_not_run} (ptest fuzz does not run tests in browser.directory)\n"
+                ));
+            }
+        }
     }
     Ok(ExitCode::from(exit(
         summary.passed,
