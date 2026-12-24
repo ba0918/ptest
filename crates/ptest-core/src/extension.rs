@@ -26,7 +26,8 @@ const MARK: &str = "\0ptest-extension-probe\0";
 /// `opcache.enable_cli` の既定は無効)。API の番号は `phpinfo()` の `PHP Extension` の行から、libc は php の
 /// プロセスが読み込んでいるファイルの名前から得る(分からなければ `unknown`)。`disable_functions` で使えない関数は
 /// 呼ばず、その値は分からないものとする(拡張が既に読み込まれているなど、既定の置き場所が要らない php で、問い合わせ
-/// を失敗させないため)。
+/// を失敗させないため)。印の前の `flush()` は、起動時の警告を最初の出力の後に標準出力へ出す php(PHP 8.6 の
+/// スレッド対応版で確認)で、警告が印の後に入って最初の欄に混ざるのを防ぐ。
 const QUERY: &str = r#"$on = static function (string $name, bool $default): bool {
     $value = ini_get($name);
     if ($value === false) {
@@ -38,6 +39,9 @@ const QUERY: &str = r#"$on = static function (string $name, bool $default): bool
     $value = strtolower(trim((string) $value));
     return in_array($value, ['true', 'yes', 'on'], true) || (int) $value !== 0;
 };
+if (function_exists('flush')) {
+    flush();
+}
 echo "\0ptest-extension-probe\0", implode("\0", [
     extension_loaded('ptest') ? '1' : '0',
     (string) phpversion('ptest'),
