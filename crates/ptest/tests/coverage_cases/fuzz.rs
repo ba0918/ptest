@@ -574,4 +574,56 @@ fn selecting_only_browser_properties_is_a_filter_error_that_names_the_reason() {
         "{}",
         run.stdout
     );
+    assert!(run.stdout.contains("Use ptest run"), "{}", run.stdout);
+}
+
+/// `#[Skip]` の PBT は `browser_tests_not_run` に数えないが、対象が無い理由は同じなので、同じ案内を出す。
+#[test]
+fn selecting_only_a_skipped_browser_property_names_the_same_reason() {
+    let run = with_browser_properties().fuzz(&["--filter", "later"]);
+
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.lines[0]["kind"], "filter", "{}", run.stdout);
+    assert!(run.stdout.contains("Use ptest run"), "{}", run.stdout);
+}
+
+/// `Draw` を受け取らないテストは、どのディレクトリにあっても対象にならないので、専用ディレクトリを理由にしない。
+#[test]
+fn selecting_a_browser_test_that_is_not_a_property_reports_no_matching_property_tests() {
+    let run = with_browser_properties().fuzz(&["tests/Browser", "--filter", "home"]);
+
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.lines[0]["kind"], "filter", "{}", run.stdout);
+    assert!(
+        run.stdout.contains("No matching property tests"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn an_unfiltered_run_with_only_browser_properties_succeeds_without_targets() {
+    let run = with_browser_properties().fuzz(&[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let summary = run.summary();
+    assert_eq!(summary["total"], 0);
+    assert_eq!(summary["browser_tests_not_run"], 1);
+    assert_eq!(summary["duration_secs"], 30);
+}
+
+/// 残った対象が1件なら、外したブラウザテストを数えずに5秒とする。時間枠を待たないように、対象は最初の試行で失敗させる。
+#[test]
+fn browser_properties_do_not_count_toward_the_default_duration() {
+    let p = with_browser_properties().tests(
+        "A",
+        "#[Test] function t(\\Ptest\\Draw $d): void { fail('first'); }\n",
+    );
+
+    let run = p.fuzz(&["tests/A.php", "tests/Browser"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let summary = run.summary();
+    assert_eq!(summary["total"], 1);
+    assert_eq!(summary["browser_tests_not_run"], 1);
+    assert_eq!(summary["duration_secs"], 5);
 }

@@ -44,6 +44,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     for file in &mut plan.files {
         file.tests.retain(|t| t.property.is_some());
     }
+    let any_property = plan.files.iter().any(|file| !file.tests.is_empty());
     // ブラウザの操作は1回の試行が遅く、時間内に多くの入力を試せないので、ブラウザテストは対象にしない
     let (files, browser_tests_not_run) =
         ptest_core::without_browser_tests(&plan.config, std::mem::take(&mut plan.files));
@@ -60,7 +61,7 @@ pub fn run(args: &FuzzArgs, start: Instant) -> CommandResult {
     }
     let filtered = !args.paths.is_empty() || args.filter.is_some();
     if filtered && total == 0 {
-        let message = if browser_tests_not_run > 0 {
+        let message = if any_property {
             "All matching property tests are in browser.directory, which ptest fuzz does not run. Use ptest run for them."
         } else {
             "No matching property tests. Check the paths and --filter."
