@@ -102,6 +102,18 @@ function total_with_tax(int $qty, int $price, int $expected): void { /* ... */ }
 
 `ptest.toml` の `bootstrap`(既定は `vendor/autoload.php`。書かずにそのファイルも無ければ、準備ファイルなし)は、php ワーカーが起動時に1回読み込む。オートローダーの読み込みなど、ワーカーごとに1回で足りる準備を書く。テストごとの準備は書けない(テストファイルの `#[BeforeEach]` に書く)。
 
+`sources` のコードで DB を作り、初期データを入れる準備も、準備ファイルで行う。準備ファイルの読み込み中に通った関数が変わると、`--affected` は全件を実行する。最初に使うテストの中で1回だけ行うと、通った行はそのテストにしか入らず、変えても他のテストが選ばれない。
+
+```php
+<?php
+// tests/bootstrap.php
+require __DIR__ . '/../vendor/autoload.php';
+
+Tests\Support\Database::$connection = new PDO('sqlite::memory:');   // 外の DB なら PTEST_WORKER で名前を分ける
+App\Database::migrate(Tests\Support\Database::$connection);   // sources のコード
+App\Database::seed(Tests\Support\Database::$connection);
+```
+
 ## テストの間で残る状態
 
 - 1つのテストファイルのテストは、同じ php ワーカーで、書いた順に実行する。static 変数、静的プロパティ、グローバル変数は、次のテストに残る。他のテストが残した状態に頼るテストは書かない。

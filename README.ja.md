@@ -251,6 +251,9 @@ PHPUnit から移るときに押さえておきたい既定の挙動は次のと
   同一インスタンスの確認(`===`)には `assert_same` を使います。
 - 検証を 1 回も呼ばずに終わったテスト(`#[Throws]` が付いたものを除く)は `no_assertion` として失敗します。
 - 既定では PHP の warning と notice もテストの失敗になります(`ptest.toml` の `fail_on_warning = true`)。
+- テスト用 DB などワーカーごとの準備は、最初に使うテストの中ではなく `bootstrap` のファイルで行います。1 回だけ動くコードの
+  カバレッジは、それを動かしたテストにしか記録されないため、その準備に頼る他のテストを `--affected` が選べません。
+  `bootstrap` の間に動いたコードが変わると、`--affected` は全件を実行します。
 - property-based testing は `Ptest\Draw` 引数を受け取る通常の `#[Test]` 関数として書き、`ptest fuzz` も同じテストをそのまま使います。
 
 ## ライセンス
