@@ -238,6 +238,23 @@ pub fn plan_with_comparison(
     .map(|plan| (plan, comparison))
 }
 
+/// ブラウザテストの専用ディレクトリのものを除いたテストファイルと、除いたテストの件数(`#[Skip]` のテストを除く)。
+pub fn without_browser_tests(config: &Config, files: Vec<RunFile>) -> (Vec<RunFile>, usize) {
+    let (browser, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
+        config
+            .browser
+            .as_ref()
+            .is_some_and(|b| b.owns(&file.absolute))
+    });
+    let count = browser
+        .iter()
+        .flat_map(|file| &file.tests)
+        .filter(|test| test.skip_reason.is_none())
+        .map(RunTest::initial_count)
+        .sum();
+    (files, count)
+}
+
 /// `ptest mutate` で実行するもの。
 pub struct MutatePlan {
     pub config: Config,
@@ -296,21 +313,11 @@ pub fn plan_mutate(
     match (checked, planned, extension, outside) {
         (Ok(files), Ok(coverage), Ok(extension), Ok(())) => {
             // ブラウザとサーバーは fork した子の間で共有できないので、ブラウザテストは実行しない
-            let (browser, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
-                config
-                    .browser
-                    .as_ref()
-                    .is_some_and(|b| b.owns(&file.absolute))
-            });
+            let (files, browser_tests_not_run) = without_browser_tests(&config, files);
             Ok(MutatePlan {
                 config,
                 files,
-                browser_tests_not_run: browser
-                    .iter()
-                    .flat_map(|file| &file.tests)
-                    .filter(|test| test.skip_reason.is_none())
-                    .map(RunTest::initial_count)
-                    .sum(),
+                browser_tests_not_run,
                 php,
                 coverage,
                 extension,

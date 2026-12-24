@@ -515,3 +515,115 @@ fn candidate_exit_preserves_the_original_failure_and_does_not_count_as_a_trial()
     );
     assert_eq!(run.lines[0]["property"]["saved"], true);
 }
+
+/// 専用ディレクトリの PBT が `browser()` を呼ぶプロジェクト。対象にすると、ブラウザが無い環境でも失敗する。
+fn with_browser_properties() -> Project {
+    let p = Project::new()
+        .file("public/index.php", "<?php\n")
+        .file("ptest.toml", "extension = 'ptest.so'\n\n[browser]\n")
+        .file(
+            "tests/Browser/Home.php",
+            "<?php\nnamespace T\\Browser;\nuse Ptest\\{Test, Skip, Cases, Draw};\n\
+             #[Test] function home(): void { \\Ptest\\browser(); }\n\
+             #[Test] function search(Draw $d): void { $d->int(0, 9); \\Ptest\\browser(); }\n\
+             #[Test, Skip('later')] function later(Draw $d): void { \\Ptest\\browser(); }\n",
+        );
+    fs::copy(support::extension(), p.root().join("ptest.so")).expect("拡張を置ける");
+    p
+}
+
+#[test]
+fn browser_properties_are_left_out_and_counted_without_failing_the_run() {
+    let p = with_browser_properties().tests(
+        "A",
+        "#[Test] function t(\\Ptest\\Draw $d): void { assert_true($d->int(0, 9) < 10); }\n",
+    );
+
+    let run = p.fuzz(&["--duration", "1s"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let lines: Vec<Value> = run
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON の行"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{}", run.stdout);
+    let summary = &lines[1];
+    assert_eq!(
+        (&summary["passed"], &summary["total"]),
+        (&Value::from(1), &Value::from(1))
+    );
+    assert_eq!(summary["browser_tests_not_run"], 1);
+
+    let text = Command::new(env!("CARGO_BIN_EXE_ptest"))
+        .args(["fuzz", "--duration", "1s"])
+        .current_dir(p.root())
+        .output()
+        .expect("実行できる");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("Browser tests not run: 1 "), "{stdout}");
+}
+
+#[test]
+fn selecting_only_browser_properties_is_a_filter_error_that_names_the_reason() {
+    let run = with_browser_properties().fuzz(&["tests/Browser"]);
+
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("in browser.directory, which ptest fuzz does not run"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("Use ptest run"), "{}", run.stdout);
+}
+
+/// `#[Skip]` の PBT は `browser_tests_not_run` に数えないが、対象が無い理由は同じなので、同じ案内を出す。
+#[test]
+fn selecting_only_a_skipped_browser_property_names_the_same_reason() {
+    let run = with_browser_properties().fuzz(&["--filter", "later"]);
+
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.lines[0]["kind"], "filter", "{}", run.stdout);
+    assert!(run.stdout.contains("Use ptest run"), "{}", run.stdout);
+}
+
+/// `Draw` を受け取らないテストは、どのディレクトリにあっても対象にならないので、専用ディレクトリを理由にしない。
+#[test]
+fn selecting_a_browser_test_that_is_not_a_property_reports_no_matching_property_tests() {
+    let run = with_browser_properties().fuzz(&["tests/Browser", "--filter", "home"]);
+
+    assert_eq!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.lines[0]["kind"], "filter", "{}", run.stdout);
+    assert!(
+        run.stdout.contains("No matching property tests"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn an_unfiltered_run_with_only_browser_properties_succeeds_without_targets() {
+    let run = with_browser_properties().fuzz(&[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let summary = run.summary();
+    assert_eq!(summary["total"], 0);
+    assert_eq!(summary["browser_tests_not_run"], 1);
+    assert_eq!(summary["duration_secs"], 30);
+}
+
+/// 残った対象が1件なら、外したブラウザテストを数えずに5秒とする。時間枠を待たないように、対象は最初の試行で失敗させる。
+#[test]
+fn browser_properties_do_not_count_toward_the_default_duration() {
+    let p = with_browser_properties().tests(
+        "A",
+        "#[Test] function t(\\Ptest\\Draw $d): void { fail('first'); }\n",
+    );
+
+    let run = p.fuzz(&["tests/A.php", "tests/Browser"]);
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    let summary = run.summary();
+    assert_eq!(summary["total"], 1);
+    assert_eq!(summary["browser_tests_not_run"], 1);
+    assert_eq!(summary["duration_secs"], 5);
+}

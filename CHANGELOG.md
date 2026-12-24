@@ -5,6 +5,7 @@ User-visible changes to ptest are recorded here by release.
 ## [Unreleased]
 
 - `ptest mutate` no longer fails in projects with browser tests. It does not run tests in `browser.directory` and reports how many were left out (`browser_tests_not_run` in the JSONL summary). Mutants reached only by browser tests are reported as `no_tests`.
+- `ptest fuzz` no longer fails on property tests that use `\Ptest\browser()`. It leaves out tests in `browser.directory` and reports how many (`browser_tests_not_run` in the JSONL summary). `ptest run` still runs them.
 - Failures caused by an exception now list its previous exceptions (`getPrevious()`): `caused by:` in text output and `previous` in JSONL. Up to 10 are listed, with long messages shortened; `previous_stopped` in JSONL tells when more were left out.
 - An exception with a negative or oversized line number no longer aborts the run. It is reported as an ordinary failure without that location.
 - ptest now works with a PHP that prints a startup warning, such as an extension in its settings that cannot be loaded. Before, every command stopped with `cannot parse version output`.
