@@ -7,8 +7,16 @@ use std::process::Command;
 
 use crate::problem::{Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit};
 
-/// 1行目にバージョン、2行目に Xdebug の有効なモードをカンマ区切りで出す(Xdebug が無ければ空)。
-pub(crate) const QUERY: &str = "echo PHP_VERSION, \"\\n\", function_exists('xdebug_info') ? implode(',', xdebug_info('mode')) : '';";
+/// 答えの前に出す印。起動時の警告は、答えと同じ標準出力に出る。
+const MARK: &str = "\0ptest-php-version\0";
+
+/// 印の後に、1行目にバージョン、2行目に Xdebug の有効なモードをカンマ区切りで出し(Xdebug が無ければ空)、NUL で
+/// 終える。起動時の警告を最初の出力の後に出す php(parallel の拡張を読み込んだ PHP 8.6 で確認)があるので、印の前に
+/// `flush()` で警告を出させる。`disable_functions` で使えなければ呼ばない。
+pub(crate) const QUERY: &str = r#"if (function_exists('flush')) {
+    flush();
+}
+echo "\0ptest-php-version\0", PHP_VERSION, "\n", function_exists('xdebug_info') ? implode(',', xdebug_info('mode')) : '', "\0";"#;
 
 /// 設定の `php` に問い合わせて分かったこと。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,9 +68,17 @@ pub fn inspect(php: &str, root: &Path) -> Result<PhpFacts, Problem> {
     parse(php, &output.stdout)
 }
 
+/// 最後の印の後から、答えの終わりの NUL まで。印が無ければ `None`。
+pub(crate) fn marked_answer(stdout: &[u8]) -> Option<&[u8]> {
+    let mark = MARK.as_bytes();
+    let at = stdout.windows(mark.len()).rposition(|w| w == mark)?;
+    stdout[at + mark.len()..].split(|&b| b == 0).next()
+}
+
+/// 問い合わせの答えを読む。印が無ければ、バージョンだけを出すラッパーの答えとして、出力の全体を読む。
 pub(crate) fn parse(php: &str, stdout: &[u8]) -> Result<PhpFacts, Problem> {
     let unavailable = |reason: String| php_problem(php, &reason, CONFIG_HINT);
-    let answer = bytes_text(stdout);
+    let answer = bytes_text(marked_answer(stdout).unwrap_or(stdout));
     let (version, xdebug_modes) = split_answer(&answer);
     match syntax_for_version(version) {
         Some(Ok(syntax)) => Ok(PhpFacts {
@@ -285,6 +301,38 @@ mod tests {
             split_answer("8.5.12\ncoverage\n"),
             ("8.5.12", modes(&["coverage"]))
         );
+    }
+
+    /// 起動時の警告。php が標準出力へ、前後に改行を付けて出す。
+    const STARTUP_WARNING: &str =
+        "\nWarning: PHP Startup: Unable to load dynamic library '/x.so' in Unknown on line 0\n";
+
+    #[test]
+    fn startup_warning_before_the_answer_is_ignored() {
+        let stdout = format!("{STARTUP_WARNING}\0ptest-php-version\08.5.12\ncoverage\0");
+
+        let facts = parse("php", stdout.as_bytes()).expect("バージョンを読める");
+
+        assert_eq!(facts.version, "8.5.12");
+        assert_eq!(facts.xdebug_modes, modes(&["coverage"]));
+    }
+
+    #[test]
+    fn output_after_the_end_of_the_answer_is_not_read_as_xdebug_modes() {
+        let stdout = "\0ptest-php-version\08.5.12\n\0\0ptest-extension-probe\0cli\0";
+
+        let facts = parse("php", stdout.as_bytes()).expect("バージョンを読める");
+
+        assert_eq!(facts.version, "8.5.12");
+        assert_eq!(facts.xdebug_modes, modes(&[]));
+    }
+
+    #[test]
+    fn output_without_the_mark_is_read_as_the_answer_itself() {
+        let facts = parse("php", b"8.5.12\ncoverage").expect("バージョンを読める");
+
+        assert_eq!(facts.version, "8.5.12");
+        assert_eq!(facts.xdebug_modes, modes(&["coverage"]));
     }
 
     #[test]

@@ -26,8 +26,8 @@ const MARK: &str = "\0ptest-extension-probe\0";
 /// `opcache.enable_cli` の既定は無効)。API の番号は `phpinfo()` の `PHP Extension` の行から、libc は php の
 /// プロセスが読み込んでいるファイルの名前から得る(分からなければ `unknown`)。`disable_functions` で使えない関数は
 /// 呼ばず、その値は分からないものとする(拡張が既に読み込まれているなど、既定の置き場所が要らない php で、問い合わせ
-/// を失敗させないため)。印の前の `flush()` は、起動時の警告を最初の出力の後に標準出力へ出す php(PHP 8.6 の
-/// スレッド対応版で確認)で、警告が印の後に入って最初の欄に混ざるのを防ぐ。
+/// を失敗させないため)。印の前の `flush()` は、起動時の警告を最初の出力の後に標準出力へ出す php(parallel の
+/// 拡張を読み込んだ PHP 8.6 で確認)で、警告が印の後に入って最初の欄に混ざるのを防ぐ。
 const QUERY: &str = r#"$on = static function (string $name, bool $default): bool {
     $value = ini_get($name);
     if ($value === false) {
@@ -219,13 +219,9 @@ pub(crate) fn inspect(
         if let Ok(output) = output
             && output.status.success()
             && let Some(answer) = parse(&output.stdout)
-            && let Some(end) = output.stdout.iter().position(|&b| b == 0)
-            && end > 0
+            && php_version::marked_answer(&output.stdout).is_some()
         {
-            return Ok((
-                php_version::parse(php, &output.stdout[..end])?,
-                Some(answer),
-            ));
+            return Ok((php_version::parse(php, &output.stdout)?, Some(answer)));
         }
         // ラッパーが片方にしか答えない場合も、個別に問い合わせて元のエラーを報告する。
     }
@@ -286,6 +282,7 @@ pub(crate) fn load_current(php: &str, root: &Path, file: &Path) -> Result<(), St
 /// 設定の `php` が読み込む設定ファイル(`php_ini_loaded_file()` と `php_ini_scanned_files()`)。`ptest setup`
 /// が、それを書き換えないために使う。
 pub(crate) fn ini_files(php: &str, root: &Path) -> Result<Vec<PathBuf>, Problem> {
+    // 印の前の flush() は、起動時の警告を最初の出力の後に出す php で、警告が最初のパスに混ざるのを防ぐ
     const INI_QUERY: &str = r#"$files = [];
 if (function_exists('php_ini_loaded_file') && is_string(php_ini_loaded_file())) {
     $files[] = php_ini_loaded_file();
@@ -294,6 +291,9 @@ if (function_exists('php_ini_scanned_files') && is_string(php_ini_scanned_files(
     foreach (explode(',', php_ini_scanned_files()) as $file) {
         $files[] = trim($file);
     }
+}
+if (function_exists('flush')) {
+    flush();
 }
 echo "\0ptest-ini-files\0";
 foreach ($files as $file) {

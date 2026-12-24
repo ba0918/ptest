@@ -157,3 +157,21 @@ fn php_command_and_project_paths_with_spaces_start_the_worker() {
 
     assert_passed(&output, 1);
 }
+
+#[test]
+fn php_with_a_startup_warning_runs_the_tests_as_usual() {
+    let project = Project::new().tests("A", PASSES);
+    let scan = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    fs::write(
+        scan.path().join("zz-bad.ini"),
+        "extension=/ptest-no-such-extension.so\n",
+    )
+    .expect("ファイルを書ける");
+
+    let output = bounded(
+        ptest_run(project.dir.path())
+            .env("PHP_INI_SCAN_DIR", format!(":{}", scan.path().display())),
+    );
+
+    assert_passed(&output, 1);
+}

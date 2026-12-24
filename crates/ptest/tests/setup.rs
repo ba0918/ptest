@@ -956,6 +956,36 @@ fn setup_with_output_at_an_ini_file_that_php_scans_is_a_usage_error_that_leaves_
 }
 
 #[test]
+fn setup_with_output_at_the_first_ini_file_of_a_php_with_a_startup_warning_is_a_usage_error() {
+    let project = Project::new();
+    let scan = project.tools.path().join("conf.d");
+    fs::create_dir_all(&scan).expect("作れる");
+    let ini = scan.join("aa-settings.ini");
+    fs::write(&ini, "memory_limit = 256M\n").expect("書ける");
+    fs::write(
+        scan.join("zz-bad.ini"),
+        "extension=/ptest-no-such-extension.so\n",
+    )
+    .expect("書ける");
+    // 後ろの `:` は php の既定のディレクトリを後に読ませる。既定の設定を外すと、警告を最初の出力の後に出す
+    // php(PHP 8.6 のイメージ。parallel の拡張を読み込む)でも、警告が出力より前に出て、この検査にならない
+    let scan_dir = format!("{}:", scan.display());
+
+    let out = project.setup_with(
+        &[
+            "--output",
+            ini.to_str().expect("UTF-8"),
+            "--format",
+            "jsonl",
+        ],
+        project.path(),
+        &[("PHP_INI_SCAN_DIR", scan_dir.as_str())],
+    );
+
+    assert_output_is_refused(&project, &out, &ini, b"memory_limit = 256M\n");
+}
+
+#[test]
 fn setup_with_output_that_names_no_file_is_a_usage_error_that_writes_nothing() {
     let project = Project::new();
     fs::create_dir(project.root().join("existing")).expect("作れる");
