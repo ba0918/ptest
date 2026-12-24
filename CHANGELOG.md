@@ -7,6 +7,10 @@ User-visible changes to ptest are recorded here by release.
 - `ptest mutate` no longer fails in projects with browser tests. It does not run tests in `browser.directory` and reports how many were left out (`browser_tests_not_run` in the JSONL summary). Mutants reached only by browser tests are reported as `no_tests`.
 - Failures caused by an exception now list its previous exceptions (`getPrevious()`): `caused by:` in text output and `previous` in JSONL. Up to 10 are listed, with long messages shortened; `previous_stopped` in JSONL tells when more were left out.
 - An exception with a negative or oversized line number no longer aborts the run. It is reported as an ordinary failure without that location.
+- ptest now works with a PHP that prints a startup warning, such as an extension in its settings that cannot be loaded. Before, every command stopped with `cannot parse version output`.
+- `ptest setup --output` refuses a settings file that PHP reads even when PHP prints a startup warning. Before, with the `parallel` extension loaded, it could overwrite the first settings file with the built extension.
+- `ptest setup` builds the extension when a PHP header path reported by `php-config` contains spaces.
+- When PHP cannot load the extension that `ptest setup` built, the error shows the reason PHP gave, the PHP version and the `php-config` version.
 - The coding-agent skills quote the English messages that ptest prints. Reinstall them with APM to update.
 
 ## [0.2.0]
