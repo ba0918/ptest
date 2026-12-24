@@ -198,6 +198,8 @@ struct FailureLine<'a> {
     trace: Option<Vec<TraceLine<'a>>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     previous: Vec<PreviousLine<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    previous_stopped: bool,
 }
 
 #[derive(Serialize)]
@@ -267,6 +269,7 @@ fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
                 line: cause.location.as_ref().map(|l| l.line),
             })
             .collect(),
+        previous_stopped: failure.previous_stopped,
     }
 }
 

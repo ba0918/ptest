@@ -110,6 +110,8 @@ pub struct FailureOutcome {
     pub trace: Option<Vec<TraceFrame>>,
     /// 例外の原因(`getPrevious()`)。近い順。
     pub previous: Vec<PreviousOutcome>,
+    /// 原因が `previous` の後ろにもあるか。
+    pub previous_stopped: bool,
 }
 
 /// 失敗にした例外の原因1つ。
@@ -1201,6 +1203,7 @@ fn failure_outcome(paths: &Paths, failure: &Failure) -> FailureOutcome {
                 location: cause.place.as_ref().map(|p| paths.location(p)),
             })
             .collect(),
+        previous_stopped: failure.previous_stopped,
     }
 }
 

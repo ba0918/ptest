@@ -133,6 +133,102 @@ fn result_reply_is_read_with_its_failures() {
     assert_eq!(failure.trace.as_ref().unwrap()[0].function, b"t");
 }
 
+/// 例外の失敗を1つ持つ結果。`extra` は、その失敗に足す項目。
+fn exception_result(extra: Vec<(&str, Value)>) -> Value {
+    let mut failure = vec![
+        ("kind", Value::str("exception")),
+        ("message", Value::str("m")),
+    ];
+    failure.extend(extra);
+    result_value(
+        vec![Value::map(failure)],
+        vec![("restart", Value::Bool(false))],
+    )
+}
+
+#[test]
+fn previous_exceptions_of_a_failure_are_read_with_and_without_a_place() {
+    let value = exception_result(vec![(
+        "previous",
+        Value::list(vec![
+            Value::map(vec![
+                ("message", Value::str("near")),
+                ("file", Value::str("/p/t.php")),
+                ("line", Value::Int(3)),
+            ]),
+            Value::map(vec![("message", Value::str("far"))]),
+        ]),
+    )]);
+
+    let Reply::Result(result) = Reply::from_value(&value).unwrap() else {
+        panic!();
+    };
+
+    assert_eq!(
+        result.failures[0].previous,
+        vec![
+            Previous {
+                message: b"near".to_vec(),
+                place: Some(Place {
+                    file: b"/p/t.php".to_vec(),
+                    line: 3,
+                }),
+            },
+            Previous {
+                message: b"far".to_vec(),
+                place: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn failure_tells_whether_more_previous_exceptions_were_left_out() {
+    let stopped = exception_result(vec![("previous_stopped", Value::Bool(true))]);
+    let all = exception_result(vec![]);
+
+    let (Reply::Result(stopped), Reply::Result(all)) = (
+        Reply::from_value(&stopped).unwrap(),
+        Reply::from_value(&all).unwrap(),
+    ) else {
+        panic!();
+    };
+
+    assert!(stopped.failures[0].previous_stopped);
+    assert!(!all.failures[0].previous_stopped);
+}
+
+#[test]
+fn malformed_previous_exceptions_are_an_error_that_names_the_item() {
+    for (name, extra, reason) in [
+        (
+            "not an array",
+            ("previous", Value::str("cause")),
+            "previous",
+        ),
+        (
+            "without a message",
+            (
+                "previous",
+                Value::list(vec![Value::map(vec![
+                    ("file", Value::str("/p/t.php")),
+                    ("line", Value::Int(3)),
+                ])]),
+            ),
+            "message",
+        ),
+        (
+            "stopped is not a boolean",
+            ("previous_stopped", Value::Int(1)),
+            "previous_stopped",
+        ),
+    ] {
+        let error = Reply::from_value(&exception_result(vec![extra])).unwrap_err();
+
+        assert_eq!(error.reason, reason, "{name}");
+    }
+}
+
 #[test]
 fn crash_is_not_a_kind_that_a_worker_can_send() {
     let value = Value::map(vec![

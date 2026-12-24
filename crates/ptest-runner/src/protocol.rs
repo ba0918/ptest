@@ -394,6 +394,8 @@ pub struct Failure {
     pub trace: Option<Vec<Frame>>,
     /// 例外の原因。近い順。
     pub previous: Vec<Previous>,
+    /// 原因が `previous` の後ろにもあるか。
+    pub previous_stopped: bool,
 }
 
 /// `assert_eq` の失敗の、値の違い。違う場所の一覧と、text 形式の差分の元になる行。`T` は文字列の表し方。

@@ -250,6 +250,12 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
                 ));
             }
         }
+        if failure.previous_stopped {
+            text.push_str(&format!(
+                "   {} ... (remaining previous exceptions omitted)\n",
+                paint.yellow("caused by:")
+            ));
+        }
         if let Some(location) = &failure.location {
             text.push_str(&format!(
                 "\n   {} {}:{}\n",

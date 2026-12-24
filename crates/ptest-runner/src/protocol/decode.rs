@@ -48,6 +48,14 @@ fn place(value: &Value) -> Result<Option<Place>, ProtocolError> {
     Ok(Some(Place { file, line }))
 }
 
+/// 真偽値。無ければ `false`。
+fn flag(value: &Value, key: &str) -> Result<bool, ProtocolError> {
+    match value.get(key) {
+        None => Ok(false),
+        Some(flag) => flag.as_bool().ok_or_else(|| invalid(key)),
+    }
+}
+
 fn failure(value: &Value) -> Result<Failure, ProtocolError> {
     let kind = FailureKind::parse(&bytes(value, "kind")?).ok_or_else(|| invalid("kind"))?;
     let trace = match value.get("trace") {
@@ -90,6 +98,7 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
         differences: differences(value)?,
         trace,
         previous,
+        previous_stopped: flag(value, "previous_stopped")?,
     })
 }
 
@@ -132,12 +141,7 @@ fn differences(value: &Value) -> Result<Option<Box<Differences>>, ProtocolError>
             })
         })
         .collect::<Result<Vec<_>, ProtocolError>>()?;
-    let stopped = match value.get("differences_stopped") {
-        None => false,
-        Some(stopped) => stopped
-            .as_bool()
-            .ok_or_else(|| invalid("differences_stopped"))?,
-    };
+    let stopped = flag(value, "differences_stopped")?;
     let diff = value.get("diff").ok_or_else(|| invalid("diff"))?;
     Ok(Some(Box::new(Differences {
         entries,

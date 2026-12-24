@@ -58,7 +58,7 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 - 失敗かスキップのあるファイルだけを1行ずつ出し、残りは`All tests passed in N other files`とまとめる。
 - 失敗したテストごとに、ID、場所、失敗の説明、期待した値と実際の値(`-` が期待、`+` が実際)、失敗した行の前後のコード、呼び出しの履歴を出す。
 - 配列とオブジェクトの `assert_eq` の失敗は、違う所だけを差分で出す。キーの並び順だけの違いは、違いとして出さない。複数行の文字列は行ごとの差分で、`/* line 4 */` が文字列の中の行番号である。
-- 別の例外を包んだ例外(`getPrevious()` があるもの)の失敗では、原因の例外を `caused by:` の行に、近い順に、投げられた場所と一緒に出す。DB や通信の失敗は、ここに元のエラーが出る。
+- 別の例外を包んだ例外(`getPrevious()` があるもの)の失敗では、原因の例外を `caused by:` の行に、近い順に 10 個まで、投げられた場所と一緒に出す。まだ残っていれば、最後に `caused by: ... (remaining previous exceptions omitted)` と出す。DB や通信の失敗は、ここに元のエラーが出る。
 - 失敗したテストが標準出力に書いた内容は、その失敗に添える。成功したテストの出力は捨てる。標準エラー出力は捕まえず、そのまま出る。
 - 最後の2行が集計である。
 
@@ -69,7 +69,7 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 - 失敗したテスト1件につき `{"type":"test", ...}` の行を1つ出す。成功とスキップの行は `--verbose` のときだけ出す。
 - 最後に `{"type":"summary", "total":..., "passed":..., "failed":..., "skipped":..., "not_run":..., ...}` の行を1つ出す。
 - 実行前のエラーでは、`{"type":"error","kind":...,"message":...,"locations":[...]}` を出し、`summary` は出さない。実行を中止したときも、それまでの `test` の行に続けて `error` の行を出し、`summary` は出さない。
-- `test` の行の `failures` は、起きた順の失敗の内容である。`kind` が失敗の種別、`message` が説明、`file` と `line` が場所である。`assert_eq` の失敗で、両方が配列かオブジェクト、または両方が改行を含む文字列のときは、違う所が `differences`(`path` は `['x']['z']` のような PHP の書き方)に入る。それ以外の `assert_eq` の失敗と、`assert_ne`、`assert_same` の失敗では、`expected` と `actual` に入る。例外に原因の例外があれば、`previous`(近い順。要素は `message`、`file`、`line`)に入る。
+- `test` の行の `failures` は、起きた順の失敗の内容である。`kind` が失敗の種別、`message` が説明、`file` と `line` が場所である。`assert_eq` の失敗で、両方が配列かオブジェクト、または両方が改行を含む文字列のときは、違う所が `differences`(`path` は `['x']['z']` のような PHP の書き方)に入る。それ以外の `assert_eq` の失敗と、`assert_ne`、`assert_same` の失敗では、`expected` と `actual` に入る。例外に原因の例外があれば、`previous`(近い順に 10 個まで。要素は `message`、`file`、`line` で、場所を示せなければ `file` と `line` は無い)に入る。まだ残っていれば `previous_stopped` が `true` になる。
 
 失敗の種別(`kind`)。text 形式では、失敗の説明の先頭に `no_assertion:`、`exception:`、`warning:` のように出る(検証の失敗では、`assert_eq:` のように検証の関数の名前が出る)。
 
