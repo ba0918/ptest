@@ -21,7 +21,7 @@ pub mod xxh64;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use check::{RunFile, SelectedTest, Selection};
+use check::{RunFile, RunTest, SelectedTest, Selection};
 use config::{Config, Purpose};
 use coverage::CoveragePlan;
 use extension::ExtensionUse;
@@ -241,8 +241,10 @@ pub fn plan_with_comparison(
 /// `ptest mutate` で実行するもの。
 pub struct MutatePlan {
     pub config: Config,
-    /// 全てのテストファイル(テストは絞り込まない)。
+    /// ブラウザテストの専用ディレクトリのものを除く、全てのテストファイル(テストは絞り込まない)。
     pub files: Vec<RunFile>,
+    /// 実行しないブラウザテストの件数(`#[Skip]` のテストを除く)。
+    pub browser_tests_not_run: usize,
     pub php: PhpFacts,
     /// 計装するもの。各 [`coverage::Target`] は mutant の一覧を持つ。
     pub coverage: CoveragePlan,
@@ -292,13 +294,28 @@ pub fn plan_mutate(
     );
     let outside = mutation::check_paths(root, &config, paths);
     match (checked, planned, extension, outside) {
-        (Ok(files), Ok(coverage), Ok(extension), Ok(())) => Ok(MutatePlan {
-            config,
-            files,
-            php,
-            coverage,
-            extension,
-        }),
+        (Ok(files), Ok(coverage), Ok(extension), Ok(())) => {
+            // ブラウザとサーバーは fork した子の間で共有できないので、ブラウザテストは実行しない
+            let (browser, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| {
+                config
+                    .browser
+                    .as_ref()
+                    .is_some_and(|b| b.owns(&file.absolute))
+            });
+            Ok(MutatePlan {
+                config,
+                files,
+                browser_tests_not_run: browser
+                    .iter()
+                    .flat_map(|file| &file.tests)
+                    .filter(|test| test.skip_reason.is_none())
+                    .map(RunTest::initial_count)
+                    .sum(),
+                php,
+                coverage,
+                extension,
+            })
+        }
         (checked, planned, extension, outside) => {
             let mut problems = checked.err().unwrap_or_default();
             problems.extend(planned.err().unwrap_or_default());

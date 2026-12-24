@@ -180,11 +180,12 @@ mutant を有効にしたテストの実行は、全て、親から fork した�
 
 ## 通過記録を取る実行
 
-mutant を実行する前に、mutant を全て無効にして、全てのテスト(`#[Skip]` のものを除く)を1回実行する。
+mutant を実行する前に、mutant を全て無効にして、全てのテスト(`#[Skip]` のものと、ブラウザテストを除く)を1回実行する。
 
 - 本体は、[`ptest run` の並列実行](test-run.md#並列実行)と同じ数の親を起動して、テストファイルを配る。配り方は、テストファイルをパスの順に並べて、先頭から1つずつ、親に順番に配る形である。
 - 親は、配られたテストファイルを、配られた順に、1つ読み込んでは、そのテストをファイルに書いた順に実行する。fork はしない。テスト1件の実行順、テストの境界、テスト1件の上限時間(設定の `timeout`)、`#[CasesFrom]` の関数の呼び方は、`ptest run` のワーカーと同じである。
 - [`#[Isolated]` のテスト](#isolated-のテスト)は、テストを実行していない親から fork した子で実行する。
+- [ブラウザテストの専用ディレクトリ](browser.md#設定)のテストは実行しない。親から fork した子どうしで、ブラウザとの接続を分けられないためである。実行しなかった件数(`#[Skip]` のものを除く。`#[CasesFrom]` のテストは1件と数える)は[集計](#出力)に出し、終了コードは変えない。ブラウザテストだけが通る行の mutant は `no_tests` になる。
 - この実行で、テストごとの通過記録(前準備、本体、片付けの間に通った行)と、実行時間を取る。
 - この実行で、テストごとに、そのテストが実行した mutant の演算子も記録する(対象の mutant の演算子のうち、前準備、本体、片付けの間に1回でも実行されたもの)。`&&` と `||` の右側のように、行は通っても実行されない演算子は、記録されない。
 - この実行で失敗したテストは、[`ptest run` の失敗と同じ内容](output.md#test-の行)で出力し、mutant の実行には使わない。失敗の種別は問わない。読み込みに失敗したテストファイルのテストと、データの準備に失敗したテストを含む。残りのテストで、最後まで実行する。失敗したテストの通過記録は、[mutant の状態](#mutant-の状態)にだけ使う(タイムアウトか異常終了になったテストの通過記録は、使わない)。
@@ -193,6 +194,7 @@ mutant を実行する前に、mutant を全て無効にして、全てのテス
 
 確認: 同じファイルの前のテストが静的プロパティに入れた値を読むテストは、`ptest mutate` の通過記録を取る実行で成功し、失敗したテストとして出力されない。
 確認: 検証が失敗するテストが1件と、survived になる mutant が1件あるプロジェクトで、`ptest mutate` は、そのテストを失敗として出力し、その mutant の survived の行も同じ実行で出力して、終了コード 1 で終わる。
+確認: 全ての mutant が killed になり、専用ディレクトリに `\Ptest\browser()` を呼ぶテストが1件あるプロジェクトで、`ptest mutate` は終了コード 0 で終わり、`browser_tests_not_run` は 1 である。
 反例: 通過記録を取る実行で失敗したテストが1件あるだけで、mutant を1件も実行せずに終わってはならない。
 
 ### 親を起動し直す場合
@@ -388,7 +390,7 @@ JSONL の行:
 | `test` | 通過記録を取る実行で失敗したテスト1件([`ptest run` の `test` の行](output.md#test-の行)と同じ項目で、`status` は `"failed"`)。または、2回目に失敗するテスト1件(同じ項目で、`status` は `"fails_when_repeated"`、`failures` は mutant なしでの実行の失敗の内容) |
 | `record` | 確認済みの記録1件。`id`、`reason`、`state`(`"stale"`、`"unneeded"`、`"missing"`。`ptest accept` では `"recorded"`) |
 | `notice` | 通知。`kind`(`"connection_check_unavailable"`)、`message`、`locations` |
-| `summary` | 集計。`mutants`(対象の件数)、状態ごとの件数(`killed`、`survived`、`accepted`、`excluded_tests`、`load_only`、`no_tests`。合計は `mutants` に等しい)、`tests_failed`(通過記録を取る実行で失敗したテストの件数)、`tests_fail_when_repeated`(2回目に失敗するテストの件数)、`duration_ms`、`workers`(同時に子を持っていた親の数の最大) |
+| `summary` | 集計。`mutants`(対象の件数)、状態ごとの件数(`killed`、`survived`、`accepted`、`excluded_tests`、`load_only`、`no_tests`。合計は `mutants` に等しい)、`tests_failed`(通過記録を取る実行で失敗したテストの件数)、`tests_fail_when_repeated`(2回目に失敗するテストの件数)、`browser_tests_not_run`(実行しなかったブラウザテストの件数。text 形式では 0 なら出さない)、`duration_ms`、`workers`(同時に子を持っていた親の数の最大) |
 
 `mutant` の行の項目:
 

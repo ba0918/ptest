@@ -204,16 +204,19 @@ final class Runtime
             'message' => Trace::describe($error),
             'class' => $error::class,
         ];
-        if (Trace::isLibraryFile($error->getFile())) {
-            if ($trace !== []) {
-                $failure['file'] = $trace[0]['file'];
-                $failure['line'] = $trace[0]['line'];
-            }
-        } else {
-            $failure['file'] = $error->getFile();
-            $failure['line'] = $error->getLine();
+        // 履歴の先頭は、示せるなら投げられた場所、示せなければ、それを呼んだ場所
+        if ($trace !== []) {
+            $failure['file'] = $trace[0]['file'];
+            $failure['line'] = $trace[0]['line'];
         }
         $failure['trace'] = $trace;
+        [$previous, $stopped] = Trace::previousOf($error);
+        if ($previous !== []) {
+            $failure['previous'] = $previous;
+        }
+        if ($stopped) {
+            $failure['previous_stopped'] = true;
+        }
         return $failure;
     }
 }
@@ -221,15 +224,68 @@ final class Runtime
 /** 呼び出しの履歴。要素は、実行していた場所と、その場所を含む関数。 */
 final class Trace
 {
+    /** 原因の例外を書く数の上限。 */
+    private const MAX_PREVIOUS = 10;
+    /** 原因の例外1つの、クラス名とメッセージの長さ(バイト)の上限。 */
+    private const MAX_PREVIOUS_MESSAGE = 4096;
+
     public static function isLibraryFile(string $file): bool
     {
         return Runtime::$libraryDir !== '' && str_starts_with($file, Runtime::$libraryDir);
+    }
+
+    /**
+     * 結果に書く場所か。ptest 自身のファイルは書かない。例外の行は利用者のコードが決められる(`ErrorException` の
+     * 引数など)ので、本体が行として読めない値(負の数、32 ビットに収まらない数)のことがある。
+     */
+    private static function isShown(string $file, int $line): bool
+    {
+        return $line >= 0 && $line <= 0xFFFFFFFF && !self::isLibraryFile($file);
     }
 
     /** 例外のクラス名とメッセージ。 */
     public static function describe(\Throwable $error): string
     {
         return $error::class . ': ' . $error->getMessage();
+    }
+
+    /**
+     * 例外の原因(`getPrevious()`)を、近い順に `MAX_PREVIOUS` 個まで。その後ろにも原因があれば、2つ目の値を
+     * true にする。場所は、示せるときだけ付ける。
+     * リフレクションで原因を循環させた例外は辿り終わらないので、既に出た例外に戻ったら、そこで止める。
+     *
+     * @return array{list<array{message: string, file?: string, line?: int}>, bool}
+     */
+    public static function previousOf(\Throwable $error): array
+    {
+        $causes = [];
+        $seen = [spl_object_id($error) => true];
+        while (($error = $error->getPrevious()) !== null && !isset($seen[spl_object_id($error)])) {
+            if (count($causes) === self::MAX_PREVIOUS) {
+                return [$causes, true];
+            }
+            $seen[spl_object_id($error)] = true;
+            $cause = ['message' => self::describeBriefly($error)];
+            if (self::isShown($error->getFile(), $error->getLine())) {
+                $cause += ['file' => $error->getFile(), 'line' => $error->getLine()];
+            }
+            $causes[] = $cause;
+        }
+        return [$causes, false];
+    }
+
+    /** `describe()` を `MAX_PREVIOUS_MESSAGE` バイトまでにしたもの。 */
+    private static function describeBriefly(\Throwable $error): string
+    {
+        $room = self::MAX_PREVIOUS_MESSAGE - strlen($error::class . ': ');
+        $message = $error->getMessage();
+        if (strlen($message) <= $room) {
+            return self::describe($error);
+        }
+        // 長いメッセージでだけ使うので、入口では読み込まない。つなげる前に切るのは、メモリの上限に近い長さの
+        // メッセージの写しを作らないため
+        require_once __DIR__ . '/difference_view.php';
+        return $error::class . ': ' . DifferenceView::cut($message, $room);
     }
 
     /** @return list<array{file: string, line: int, function: string}> */
@@ -249,11 +305,11 @@ final class Trace
     public static function fromFrames(array $frames, ?array $innermost): array
     {
         $trace = [];
-        if ($innermost !== null && !self::isLibraryFile($innermost['file'])) {
+        if ($innermost !== null && self::isShown($innermost['file'], $innermost['line'])) {
             $trace[] = $innermost + ['function' => self::functionOf($frames[0] ?? null)];
         }
         foreach ($frames as $index => $frame) {
-            if (!isset($frame['file'], $frame['line']) || self::isLibraryFile($frame['file'])) {
+            if (!isset($frame['file'], $frame['line']) || !self::isShown($frame['file'], $frame['line'])) {
                 continue;
             }
             $trace[] = [

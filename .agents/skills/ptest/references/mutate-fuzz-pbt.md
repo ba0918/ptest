@@ -10,7 +10,7 @@ ptest mutate [パス...] [--id <mutant の ID>]... [--since <コミット>]
 ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 ```
 
-`php_args()` か `process_headers()` の値を付けた子プロセスやサーバーへのリクエストでも、mutant は有効になる。そこで止まる場合と `エラー[process]` は `references/processes.md` にある。
+`php_args()` か `process_headers()` の値を付けた子プロセスやサーバーへのリクエストでも、mutant は有効になる。そこで止まる場合と `error[process]` は `references/processes.md` にある。
 
 `sources` のコードの算術と比較の二項演算子を1つずつ置き換えた mutant(`+` → `-`、`>` → `>=` と `<=` など)と、条件の mutant を作り、テストがそれを検出する(失敗する)かを調べる。
 
@@ -28,10 +28,10 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
    -  17 │         if (strlen($s) > $max) {
    +  17 │         if (strlen($s) >= $max) {
       18 │             $s = rtrim(substr($s, 0, $max), '-');
-   テスト 1 件: Tests\slug_basic
+   tests (1): Tests\slug_basic
    ID src/Slug.php#Shop\Slug::of#>>>=#3f9548962616762d#1
 
- mutant 3 件  1 killed  2 survived  0 accepted  0 excluded_tests  0 load_only  0 no_tests
+ mutants: 3  1 killed  2 survived  0 accepted  0 excluded_tests  0 load_only  0 no_tests
 ```
 
 | 状態 | 意味 | すること |
@@ -43,14 +43,14 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 | `load_only` | 準備ファイルかテストファイルの読み込み中にだけ実行される | テストを足しても killed にならない |
 | `accepted` | `ptest accept` で確認済みとして記録した survived | 何もしない |
 
-- 「テスト N 件」は、その行を通るテストである。足すテストの元にする。
+- `tests (N): ...` は、その行を通るテストである。足すテストの元にする。
 - 条件の mutant が survived のとき: 置き換え後の行は、条件を `true` か `false` に書き換えた形で出る。
 
   ```text
    ✗ survived  src/Order.php:12  Shop\Order::canShip
      -  12 │         return $this->paid() && $this->inStock();
      +  12 │         return $this->paid() && true;
-     テスト 2 件: Tests\ship_paid, Tests\ship_unpaid
+     tests (2): Tests\ship_paid, Tests\ship_unpaid
      ID src/Order.php#Shop\Order::canShip#condition>true#9c31225757260064#1
   ```
 
@@ -63,12 +63,13 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 
   この例では、`paid()` が真で `inStock()` が偽の組である。原因は2つあるので、両方を確認する。
   - その組の入力のテストが無い。その組のテストを足す。
-  - その組の入力のテストはある(「テスト N 件」に出ている)が、結果の検証が弱い(戻り値を確かめていない、など)。そのテストに、結果が変わる値の検証を足す。
-- 「判定に使えるテストの結果が無い」(JSONL では `"unexecuted":true`)と出た survived は、判定に使えるテストの結果が1件も無いまま survived にしたものである。原因は2つある。
+  - その組の入力のテストはある(`tests (N): ...` に出ている)が、結果の検証が弱い(戻り値を確かめていない、など)。そのテストに、結果が変わる値の検証を足す。
+- `no usable test results`(JSONL では `"unexecuted":true`)と出た survived は、判定に使えるテストの結果が1件も無いまま survived にしたものである。原因は2つある。
   - その演算子(条件の mutant では条件)を評価したテストが無い(行は通るが、`&&` の短絡などで式まで届いていない)。その式が評価される入力のテストを足す。
   - 演算子を評価したテストが、全て「2回目に失敗するテスト」だった。入力を足しても変わらないので、そのテストを直す(下の「2回目に失敗するテスト」の項目)。
-- `tests_not_reaching` に出たテストは、2回目の実行ではキャッシュなどのために演算子まで届かなかったテストである。
-- 「2回目に失敗するテスト」が出たら、そのテストは mutant が無くても、同じプロセスでの2回目の実行で失敗した。前の実行が残した状態(static 変数など)に頼っていないかを確認して直す。mutate は、テストが互いに独立していて、2回実行しても成功することを前提にしている。
+- `tests that did not execute the operator in the child`(JSONL では `tests_not_reaching`)に出たテストは、2回目の実行ではキャッシュなどのために演算子まで届かなかったテストである。
+- `failed on repeat` のテスト(2回目に失敗するテスト。JSONL では `"status":"fails_when_repeated"`)が出たら、そのテストは mutant が無くても、同じプロセスでの2回目の実行で失敗した。前の実行が残した状態(static 変数など)に頼っていないかを確認して直す。mutate は、テストが互いに独立していて、2回実行しても成功することを前提にしている。
+- `ptest.toml` の `[browser]` の専用ディレクトリ(既定は `tests/Browser`)のテストは実行しない。`browser tests not run: N`(JSONL では `summary` の `browser_tests_not_run`)と出る。ブラウザテストだけが通るコードの mutant は `no_tests` になる。同じプロセスで呼ぶテストを足すと判定できる。
 - 終了コードは、survived(確認済みを除く)があるか、mutant を有効にしない最初の実行で失敗したテストがあると 1、無ければ 0、実行前のエラーは 2 である。
 
 ### どの入力でも結果が変わらない mutant
@@ -81,7 +82,7 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 ptest accept '<mutant の ID>' --reason '前で末尾の - を trim 済みなので、max ちょうどの長さでは rtrim しても同じ文字列になる'
 ```
 
-記録はプロジェクトのルートの `ptest-accepted.toml` に書かれる(バージョン管理に入れるファイル)。関数の中身を変えると、記録は `確認済みの記録 stale`(JSONL では `"state":"stale"` の `record` の行)と出て、その mutant は survived に戻る。
+記録はプロジェクトのルートの `ptest-accepted.toml` に書かれる(バージョン管理に入れるファイル)。関数の中身を変えると、記録は `Accepted mutant record: stale`(JSONL では `"state":"stale"` の `record` の行)と出て、その mutant は survived に戻る。
 
 ## PBT のテスト
 
@@ -113,13 +114,13 @@ function total_is_sum_of_lines(Draw $d): void
 ### 失敗の読み方と再現
 
 ```text
-   最小反例(1 件目の試行、縮小 5 回)
+   Minimal counterexample (trial 1, shrinks: 5)
    a = 499
-   再現: ptest run tests/PbtTest.php --filter 'Tests\Pbt\add_small_bug' --seed 0000000000000000
+   Reproduce: ptest run tests/PbtTest.php --filter 'Tests\Pbt\add_small_bug' --seed 0000000000000000
 ```
 
 - 失敗した入力は、同じ失敗を保ったまま小さくした値(最小反例)で出る。
-- 「再現:」のコマンドで、同じ入力をもう一度試せる。
+- `Reproduce:` のコマンドで、同じ入力をもう一度試せる。
 - 何も付けない実行は、毎回同じ入力を使う。`--random-seed` で新しい入力を試す。
 - 失敗した seed は `.ptest/` に保存され、次からの実行では(`--random-seed` を付けても)、そのテストの全ての試行が成功するまでその seed を使う。`--seed` を付けた実行だけは、保存した seed を使わず、成功しても消さない。
 
@@ -131,6 +132,6 @@ ptest fuzz [パス...] [--filter <文字列>] [--duration <時間>] [--workers <
 
 - 既存の PBT のテストを対象に、通った行を手がかりに入力を変えて、決めた時間の中で失敗を探す。`Draw` を受け取らないテストは対象にしない。
 - `--duration` は `30s`、`2m`、`1h` の形で書く。省くと、対象が1件に絞られていれば 5 秒、それ以外は 30 秒である。
-- 失敗すると、最小反例と「再実行:」の `ptest fuzz ... --filter ...` のコマンドを出す。見つけた入力は `.ptest/fuzz/` に保存し、次の `ptest fuzz` で最初に試す。保存できなかったときはその旨が出て、「再実行:」で同じ失敗が出るとは限らない。`ptest run` は fuzz の入力を使わない。
+- 失敗すると、最小反例と `Rerun:` の `ptest fuzz ... --filter ...` のコマンドを出す。見つけた入力は `.ptest/fuzz/` に保存し、次の `ptest fuzz` で最初に試す。保存できなかったときはその旨が出て、`Rerun:`で同じ失敗が出るとは限らない。`ptest run` は fuzz の入力を使わない。
 - 値を付けた別のプロセスで通った行も、新しい行を通ったかの判定に入る。サーバー越しの試行は遅いので、探索する関数はできるだけ同じプロセスで呼ぶ(`references/processes.md`)。
 - 終了コードは、実行前のエラー、実行の中止、または対象があるのに時間内に有効な試行も失敗も1件も無かったときは 2、失敗したテストがあると 1、それ以外は 0 である(スキップだけのときも 0)。

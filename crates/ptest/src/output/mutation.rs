@@ -21,6 +21,8 @@ pub struct MutateSummary {
     pub tests_failed: usize,
     /// 2回目に失敗するテストの件数。
     pub tests_fail_when_repeated: usize,
+    /// 実行しなかったブラウザテストの件数。
+    pub browser_tests_not_run: usize,
     pub duration_ms: u64,
     /// 同時に子を持っていた親の数の最大。
     pub workers: usize,
@@ -46,8 +48,17 @@ pub fn mutate_summary_line(summary: &MutateSummary) -> String {
 /// `ptest mutate` の集計の text の行(前に空行、末尾に改行を含む)。
 pub fn mutate_summary_text(paint: Paint, summary: &MutateSummary) -> String {
     let duration = std::time::Duration::from_millis(summary.duration_ms);
+    let browser = if summary.browser_tests_not_run > 0 {
+        let line = format!(
+            "browser tests not run: {} (ptest mutate does not run tests in browser.directory)",
+            summary.browser_tests_not_run
+        );
+        format!(" {}\n", paint.gray(&line))
+    } else {
+        String::new()
+    };
     format!(
-        "\n {}  {}  {}  {}  {}\n {}\n",
+        "\n {}  {}  {}  {}  {}\n {}\n{browser}",
         paint.bold(&format!("mutants: {}", summary.mutants)),
         paint.green(&format!("{} killed", summary.killed)),
         paint.red_bold(&format!("{} survived", summary.survived)),

@@ -124,6 +124,16 @@ pub struct RunTest {
     pub property: Option<Property>,
 }
 
+impl RunTest {
+    /// テストの件数の初めの値。`#[CasesFrom]` のテストは、組が分かるまで1件と数える。
+    pub fn initial_count(&self) -> usize {
+        match &self.cases {
+            RunCases::Listed { selected, .. } => selected.len(),
+            RunCases::None | RunCases::From(_) => 1,
+        }
+    }
+}
+
 /// PBT のテストの、試行の数の指定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Property {

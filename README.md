@@ -258,6 +258,10 @@ A few behavioral defaults to know when coming from PHPUnit:
   and property values; use `assert_same` for `===` (same object instance).
 - A test that runs no assertion (without `#[Throws]`) fails as `no_assertion`.
 - PHP warnings and notices fail the test by default (`fail_on_warning = true` in `ptest.toml`).
+- Prepare per-worker state such as a test database in the `bootstrap` file, not lazily in the first test that uses it.
+  Coverage of code that runs once is recorded only for the test that ran it, so `--affected` can miss the other tests
+  that depend on it. When code executed during `bootstrap` changes, `--affected` selects every test whose coverage was
+  saved before the change.
 - Property-based tests are regular `#[Test]` functions taking a `Ptest\Draw` parameter, and `ptest fuzz` reuses the
   same tests.
 

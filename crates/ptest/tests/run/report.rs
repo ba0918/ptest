@@ -500,3 +500,351 @@ fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
         assert_no_absolute_root(project, &lines);
     }
 }
+
+const WRAPPED: &str = "#[Test] function wraps(): void {\n\
+    try {\n\
+        try { throw new \\DomainException('root cause'); }\n\
+        catch (\\Throwable $e) { throw new \\LogicException('middle', 0, $e); }\n\
+    } catch (\\Throwable $e) { throw new \\RuntimeException('outer', 0, $e); }\n\
+}\n";
+
+#[test]
+fn an_exception_lists_its_previous_exceptions_from_the_nearest_with_their_places() {
+    let project = Project::new().tests("A", WRAPPED);
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    let line = failure["line"].as_u64().expect("行");
+    assert_eq!(failure["message"], "RuntimeException: outer");
+    assert_eq!(
+        failure["previous"],
+        serde_json::json!([
+            {"message": "LogicException: middle", "file": "tests/A.php", "line": line - 1},
+            {"message": "DomainException: root cause", "file": "tests/A.php", "line": line - 2},
+        ])
+    );
+}
+
+#[test]
+fn an_exception_in_the_preparation_lists_its_previous_exceptions_too() {
+    let project = Project::new().tests(
+        "A",
+        "#[BeforeEach] function prepare(): void {\n\
+             throw new \\RuntimeException('no db', 0, new \\DomainException('refused'));\n\
+         }\n\
+         #[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    assert_eq!(failure["kind"], "setup");
+    assert_eq!(
+        failure["previous"][0]["message"],
+        "DomainException: refused"
+    );
+}
+
+#[test]
+fn an_exception_without_a_previous_one_has_no_previous_item() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void { throw new \\RuntimeException('alone'); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert!(lines[0]["failures"][0].get("previous").is_none());
+}
+
+#[test]
+fn previous_exceptions_that_lead_back_to_an_earlier_one_are_listed_once() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             $a = new \\RuntimeException('a');\n\
+             $b = new \\LogicException('b', 0, $a);\n\
+             (new \\ReflectionProperty(\\Exception::class, 'previous'))->setValue($a, $b);\n\
+             throw $b;\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    assert_eq!(failure["kind"], "exception", "{failure}");
+    assert_eq!(failure["message"], "LogicException: b");
+    let previous = failure["previous"].as_array().expect("原因の配列");
+    assert_eq!(previous.len(), 1, "{failure}");
+    assert_eq!(previous[0]["message"], "RuntimeException: a");
+}
+
+#[test]
+fn text_shows_the_previous_exceptions_with_their_places() {
+    let project = Project::new().tests("A", WRAPPED);
+
+    let (stdout, _, _) = text(&project, &[]);
+
+    let causes = "   caused by: LogicException: middle\n     at tests/A.php:8\n   \
+                  caused by: DomainException: root cause\n     at tests/A.php:7\n";
+    assert!(stdout.contains(causes), "{stdout}");
+}
+
+#[test]
+fn a_previous_exception_thrown_inside_ptest_has_no_place() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             try { \\Ptest\\browser(); }\n\
+             catch (\\LogicException $e) { throw new \\RuntimeException('outer', 0, $e); }\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(
+        lines[0]["failures"][0]["previous"],
+        serde_json::json!([{
+            "message": "LogicException: Ptest\\browser() requires a test in browser.directory",
+        }])
+    );
+}
+
+/// 負の行と、32 ビットに収まらない行。
+const LINES_OUT_OF_RANGE: [i64; 2] = [-1, 4_294_967_296];
+
+#[test]
+fn a_previous_exception_whose_line_is_out_of_range_has_no_place_and_later_tests_run() {
+    for out in LINES_OUT_OF_RANGE {
+        let project = Project::new().tests(
+            "A",
+            &format!(
+                "#[Test] function t(): void {{ throw new \\RuntimeException('outer', 0, new \\ErrorException('root', 0, 1, 'foo.php', {out})); }}\n\
+                 #[Test] function later(): void {{ assert_true(true); }}\n"
+            ),
+        );
+
+        let (lines, code) = project.jsonl(&[]);
+
+        assert_eq!(code, Some(1), "{out}: {lines:?}");
+        assert_eq!(summary(&lines)["passed"], 1, "{out}");
+        let failure = &test_line(&lines, "T\\A\\t")["failures"][0];
+        assert_eq!(failure["kind"], "exception", "{out}");
+        assert_eq!(failure["line"], 5, "{out}");
+        assert_eq!(
+            failure["previous"],
+            serde_json::json!([{"message": "ErrorException: root"}]),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn an_exception_whose_line_is_out_of_range_has_no_place_and_later_tests_run() {
+    for out in LINES_OUT_OF_RANGE {
+        let project = Project::new().tests(
+            "A",
+            &format!(
+                "#[Test] function t(): void {{ throw new \\ErrorException('root', 0, 1, 'foo.php', {out}); }}\n\
+                 #[Test] function later(): void {{ assert_true(true); }}\n"
+            ),
+        );
+
+        let (lines, code) = project.jsonl(&[]);
+
+        assert_eq!(code, Some(1), "{out}: {lines:?}");
+        assert_eq!(summary(&lines)["passed"], 1, "{out}");
+        assert_eq!(
+            test_line(&lines, "T\\A\\t")["failures"],
+            serde_json::json!([{"kind": "exception", "message": "ErrorException: root", "trace": []}]),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn an_exception_whose_line_is_out_of_range_is_placed_where_its_thrower_was_called() {
+    let project = Project::new().tests(
+        "A",
+        "function fails(): void { throw new \\ErrorException('root', 0, 1, 'foo.php', -1); }\n\
+         #[Test] function t(): void { fails(); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    assert_eq!(failure["file"], "tests/A.php", "{failure}");
+    assert_eq!(failure["line"], 6, "{failure}");
+}
+
+#[test]
+fn a_trace_frame_whose_line_is_out_of_range_is_left_out() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             $e = new \\RuntimeException('x');\n\
+             (new \\ReflectionProperty(\\Exception::class, 'trace'))->setValue($e, [\n\
+                 ['file' => 'foo.php', 'line' => -1, 'function' => 'f'],\n\
+                 ['file' => 'bar.php', 'line' => 3, 'function' => 'g'],\n\
+             ]);\n\
+             throw $e;\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(
+        lines[0]["failures"][0]["trace"],
+        serde_json::json!([
+            {"file": "tests/A.php", "line": 6, "function": "f"},
+            {"file": "bar.php", "line": 3, "function": "{main}"},
+        ])
+    );
+}
+
+/// 原因の例外が `count` 個連なる例外を投げるテスト。原因のメッセージは、近い順に `1`、`2`、…。
+fn chained(count: usize) -> Project {
+    Project::new().tests(
+        "A",
+        &format!(
+            "#[Test] function t(): void {{\n\
+                 $e = null;\n\
+                 for ($i = {count}; $i >= 0; $i--) {{ $e = new \\RuntimeException((string) $i, 0, $e); }}\n\
+                 throw $e;\n\
+             }}\n"
+        ),
+    )
+}
+
+#[test]
+fn only_the_nearest_ten_previous_exceptions_are_listed() {
+    let (lines, _) = chained(11).jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    let messages: Vec<&str> = failure["previous"]
+        .as_array()
+        .expect("原因の配列")
+        .iter()
+        .map(|cause| cause["message"].as_str().expect("文字列"))
+        .collect();
+    let nearest: Vec<String> = (1..=10).map(|i| format!("RuntimeException: {i}")).collect();
+    assert_eq!(messages, nearest);
+    assert_eq!(failure["previous_stopped"], true, "{failure}");
+}
+
+#[test]
+fn ten_previous_exceptions_are_all_listed_without_being_marked_as_stopped() {
+    let (lines, _) = chained(10).jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    let previous = failure["previous"].as_array().expect("原因の配列");
+    assert_eq!(previous.len(), 10, "{failure}");
+    assert!(failure.get("previous_stopped").is_none(), "{failure}");
+}
+
+#[test]
+fn text_tells_that_further_previous_exceptions_are_omitted() {
+    let (stopped, _, _) = text(&chained(11), &[]);
+    let (all, _, _) = text(&chained(10), &[]);
+
+    let note = "caused by: ... (remaining previous exceptions omitted)\n";
+    let last = stopped
+        .find("caused by: RuntimeException: 10\n")
+        .expect("10 個目の原因");
+    assert!(stopped[last..].contains(note), "{stopped}");
+    assert!(!all.contains(note), "{all}");
+}
+
+#[test]
+fn long_messages_of_many_previous_exceptions_do_not_exhaust_the_memory_of_the_worker() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             ini_set('memory_limit', '128M');\n\
+             $long = str_repeat('x', 1 << 20);\n\
+             $e = null;\n\
+             for ($i = 0; $i < 61; $i++) { $e = new \\RuntimeException($long, 0, $e); }\n\
+             throw new \\LogicException('outer', 0, $e);\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    assert_eq!(failure["kind"], "exception");
+    assert_eq!(failure["message"], "LogicException: outer");
+}
+
+#[test]
+fn a_previous_message_that_can_be_held_only_once_does_not_exhaust_the_memory_of_the_worker() {
+    // memory_limit が 128 MiB だと、70 MiB のメッセージの写しを作ると足りなくなる
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             ini_set('memory_limit', '128M');\n\
+             throw new \\LogicException('outer', 0, new \\RuntimeException(str_repeat('x', 70 << 20)));\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(lines[0]["failures"][0]["message"], "LogicException: outer");
+}
+
+#[test]
+fn a_long_previous_message_is_cut_between_characters_with_the_omitted_size() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void {\n\
+             throw new \\LogicException('outer', 0, new \\RuntimeException(str_repeat('あ', 2000)));\n\
+         }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let message = lines[0]["failures"][0]["previous"][0]["message"]
+        .as_str()
+        .expect("文字列");
+    assert!(message.len() <= 4096, "{}", message.len());
+    let (kept, omitted) = message
+        .strip_prefix("RuntimeException: ")
+        .and_then(|text| text.split_once(" /* last "))
+        .expect("省いたことの注記");
+    assert!(kept.chars().all(|c| c == 'あ'), "{kept}");
+    assert_eq!(omitted, format!("{} bytes omitted */", 6000 - kept.len()));
+}
+
+#[test]
+fn a_previous_message_of_4096_bytes_is_not_cut() {
+    let length = 4096 - "RuntimeException: ".len();
+    let project = Project::new().tests(
+        "A",
+        &format!(
+            "#[Test] function t(): void {{ throw new \\LogicException('outer', 0, new \\RuntimeException(str_repeat('x', {length}))); }}\n"
+        ),
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert_eq!(
+        lines[0]["failures"][0]["previous"][0]["message"],
+        format!("RuntimeException: {}", "x".repeat(length))
+    );
+}
+
+#[test]
+fn previous_messages_of_a_load_failure_have_relative_paths() {
+    let project = Project::new().tests(
+        "A",
+        "try { (function (int $x) {})(); } catch (\\Throwable $e) { throw new \\RuntimeException('init failed', 0, $e); }\n\
+         #[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&["--workers", "1"]);
+
+    let failure = &test_line(&lines, "T\\A\\t")["failures"][0];
+    let message = failure["previous"][0]["message"].as_str().expect("文字列");
+    assert!(message.contains("{closure:tests/A.php:5}"), "{message}");
+    assert_no_absolute_root(&project, &lines);
+}

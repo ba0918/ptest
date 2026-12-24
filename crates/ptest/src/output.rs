@@ -233,6 +233,29 @@ fn failure_details(paint: Paint, sources: &mut Sources, outcome: &TestOutcome) -
         if let Some(actual) = &failure.actual {
             text.push_str(&value_lines(paint, "+ Actual ", actual, false));
         }
+        for cause in &failure.previous {
+            text.push_str(&format!(
+                "   {} {}\n",
+                paint.yellow("caused by:"),
+                cause.message
+            ));
+            if let Some(location) = &cause.location {
+                text.push_str(&format!(
+                    "     {}\n",
+                    paint.gray(&format!(
+                        "at {}:{}",
+                        path_text(&location.file),
+                        location.line
+                    ))
+                ));
+            }
+        }
+        if failure.previous_stopped {
+            text.push_str(&format!(
+                "   {} ... (remaining previous exceptions omitted)\n",
+                paint.yellow("caused by:")
+            ));
+        }
         if let Some(location) = &failure.location {
             text.push_str(&format!(
                 "\n   {} {}:{}\n",

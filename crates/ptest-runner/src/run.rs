@@ -108,6 +108,17 @@ pub struct FailureOutcome {
     /// `assert_eq` の失敗の、値の違い。あるときは `expected` と `actual` が無い。
     pub differences: Option<Differences<String>>,
     pub trace: Option<Vec<TraceFrame>>,
+    /// 例外の原因(`getPrevious()`)。近い順。
+    pub previous: Vec<PreviousOutcome>,
+    /// 原因が `previous` の後ろにもあるか。
+    pub previous_stopped: bool,
+}
+
+/// 失敗にした例外の原因1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousOutcome {
+    pub message: String,
+    pub location: Option<Location>,
 }
 
 /// 呼び出しの履歴の要素1つ。
@@ -298,7 +309,11 @@ pub(crate) fn execute(
             .map(|(s, p)| crate::diagnostics::Diagnostics::new(s, options.root, p)),
         paths: &paths,
         reporter,
-        total: files.iter().flat_map(|f| &f.tests).map(initial_count).sum(),
+        total: files
+            .iter()
+            .flat_map(|f| &f.tests)
+            .map(RunTest::initial_count)
+            .sum(),
         passed: 0,
         failed: 0,
         skipped: 0,
@@ -444,8 +459,7 @@ pub(crate) fn execute(
             watch: options.watch.clone(),
         };
         let browser = options.config.browser.as_ref().filter(|_| fuzz.is_none());
-        let is_browser =
-            |file: &RunFile| browser.is_some_and(|b| file.absolute.starts_with(&b.directory));
+        let is_browser = |file: &RunFile| browser.is_some_and(|b| b.owns(&file.absolute));
         let mut phases = [(vec![], vec![]), (vec![], vec![])];
         for (job, info) in jobs.into_iter().zip(job_files) {
             let phase = &mut phases[usize::from(is_browser(info.0))];
@@ -701,14 +715,6 @@ fn absolute(root: &Path, path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         root.join(path)
-    }
-}
-
-/// テストの件数の初めの値。`#[CasesFrom]` のテストは、組が分かるまで1件と数える。
-fn initial_count(test: &RunTest) -> usize {
-    match &test.cases {
-        RunCases::Listed { selected, .. } => selected.len(),
-        RunCases::None | RunCases::From(_) => 1,
     }
 }
 
@@ -1189,6 +1195,15 @@ fn failure_outcome(paths: &Paths, failure: &Failure) -> FailureOutcome {
                 })
                 .collect()
         }),
+        previous: failure
+            .previous
+            .iter()
+            .map(|cause| PreviousOutcome {
+                message: bytes_text(&cause.message),
+                location: cause.place.as_ref().map(|p| paths.location(p)),
+            })
+            .collect(),
+        previous_stopped: failure.previous_stopped,
     }
 }
 

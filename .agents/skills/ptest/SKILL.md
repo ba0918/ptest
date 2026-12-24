@@ -1,6 +1,6 @@
 ---
 name: ptest
-description: PHP のテストランナー ptest の使い方。ptest.toml があるプロジェクトで、テストを書く、テストを実行する、テストの結果を読む、カバレッジ(ptest run --coverage、ptest coverage)、影響のあるテストの実行(ptest run --affected)、ptest mutate、ptest fuzz、PBT を使うときに、最初に読む。検証の関数と属性の選び方、別のプロセス越しのテスト(php_args()、process_headers()、エラー[process])、--affected の限界、出力の読み方を扱う。ptest をプロジェクトに入れる作業は ptest-install スキルが扱う。
+description: PHP のテストランナー ptest の使い方。ptest.toml があるプロジェクトで、テストを書く、テストを実行する、テストの結果を読む、カバレッジ(ptest run --coverage、ptest coverage)、影響のあるテストの実行(ptest run --affected)、ptest mutate、ptest fuzz、PBT を使うときに、最初に読む。検証の関数と属性の選び方、別のプロセス越しのテスト(php_args()、process_headers()、error[process])、--affected の限界、出力の読み方を扱う。ptest をプロジェクトに入れる作業は ptest-install スキルが扱う。
 ---
 
 # ptest の使い方
@@ -17,18 +17,18 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 - テストが `\Ptest\php_args()` か `\Ptest\process_headers()` の値を付けずに動かした別のプロセスのコード(`proc_open`、`exec`、`shell_exec` で、値を付けずに `php src/cli.php` などを起動するテスト、値を付けずにサーバーへ送ったリクエスト)。そのプロセスで通った行は、どのテストのカバレッジにも入らない。値を付ければ追える(`references/processes.md`)
 - 常駐の CLI ワーカー(キューのジョブを処理し続ける `php bin/app worker` など)で動くコード
 - 文字列や変数でクラスを指すコード(`$name::RATE`、設定ファイルにクラス名を書く DI コンテナなど)
-- static プロパティなどで、前のテストが作った状態を使うコード
+- static プロパティなどで、前のテストが作った状態を使うコード。DB の作成や初期データの投入を、最初に使うテストの中で1回だけ行う作りも当たる(通った行はそのテストにしか入らない)。この準備は `bootstrap` の準備ファイルで行う(`references/writing.md` の「準備ファイル」)
 - `sources` とテストのディレクトリの外にあるファイルと、`sources` の中の `.php` 以外のファイル(テンプレート、fixture など)。`ptest.toml` の `affected_watch` に書けば、変わったときに全件を実行する
 
 例: テストが `shell_exec` で、値を付けずに `bin/report.php` を起動して出力を検証するプロジェクトで、`bin/report.php` からだけ呼ばれる関数 `App\Report::header` を変えると、次のように出て終了コード 0 で終わる。それでも全件の `ptest run` では、その出力を検証するテストが失敗する。
 
 ```text
- 影響のあるテスト: 2 件のうち 0 件を実行(変わった関数 1 個、関数の外が変わったファイル 0 個)
- 注意: どのテストも通っていない関数が変わりました(1 個): App\Report::header
-       php_args() や process_headers() を付けずに動かした別のプロセスのコード、常駐の CLI ワーカーのコード、テストの無いコードは、全件を実行するまで確かめられません。
+ Affected tests: running 0 of 2 (changed functions: 1; files with changes outside functions: 0)
+ Warning: changed functions not covered by any test (1): App\Report::header
+       Run all tests to check changes in processes without php_args() or process_headers(), long-running CLI workers, and untested code.
 ```
 
-`注意:` の行は、変わった関数を、保存したどのテストも通っていないときに出る。この行が出たら、全件の `ptest run` を実行する。行が出なくても、安全とは言えない。文字列や変数で指すクラス、前のテストが作った状態、`.php` 以外のファイルの変更では、この行は出ない。値を付けずに動かした別のプロセスのコードも、ほかのテストが同じ関数を同じプロセスで通っていれば、この行は出ない。
+`Warning:` の行は、変わった関数を、保存したどのテストも通っていないときに出る。この行が出たら、全件の `ptest run` を実行する。行が出なくても、安全とは言えない。文字列や変数で指すクラス、前のテストが作った状態、`.php` 以外のファイルの変更では、この行は出ない。値を付けずに動かした別のプロセスのコードも、ほかのテストが同じ関数を同じプロセスで通っていれば、この行は出ない。
 
 変えたコードがこの形で動く可能性があるとき、または変更が安全だと結論する前には、全件の `ptest run` を実行する。全件を実行できないときは、0 件や少ない件数を根拠にせず、追えていない理由を報告する。
 
@@ -38,7 +38,7 @@ ptest は、`#[Test]` を付けた PHP の関数をテストとして実行す�
 
 ロジックは、テストから同じプロセスで呼んで確かめるのを基本にする。別のプロセス越し(子プロセスの php、`php -S` へのリクエスト)は、HTTP のルーティング、サーバーの起動時の処理、`php -r` で動かすスクリプトのように、そこでしか動かないコードを確かめるときに使う。
 
-別のプロセス越しにするときは、起動する php のコマンドラインに `\Ptest\php_args()` の値を、リクエストに `\Ptest\process_headers()` の値を付ける。付けないと、そこで通った行はどのテストのカバレッジにも入らず、`--affected` も追えない。関数は、リクエストかプロセス1つにつき、送る直前に1回だけ呼ぶ。呼んだのに送らないと、`エラー[process]` で実行が止まる。書き方、`エラー[process]` の直し方、`ptest mutate` での扱いは `references/processes.md` にある。
+別のプロセス越しにするときは、起動する php のコマンドラインに `\Ptest\php_args()` の値を、リクエストに `\Ptest\process_headers()` の値を付ける。付けないと、そこで通った行はどのテストのカバレッジにも入らず、`--affected` も追えない。関数は、リクエストかプロセス1つにつき、送る直前に1回だけ呼ぶ。呼んだのに送らないと、`error[process]` で実行が止まる。書き方、`error[process]` の直し方、`ptest mutate` での扱いは `references/processes.md` にある。
 
 ### `assert_eq` と `assert_same` は比べ方が違う
 
@@ -77,10 +77,10 @@ function rejects_zero_quantity_with_message(): void
 |---|---|
 | `ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` | `ptest run`、`ptest list`、`ptest coverage` |
 
-拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `エラー[extension]` を出して終了コード 2 で終わる。拡張が入っていないときは、次のように、実行した操作の名前と、拡張の要らない操作が出る。
+拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `error[extension]` を出して終了コード 2 で終わる。拡張が入っていないときは、次のように、実行した操作の名前と、拡張の要らない操作が出る。
 
 ```text
-エラー[extension]: ptest mutate には ptest の拡張が要りますが、設定の php に入っていません。ptest setup を実行してください。拡張が要らないのは ptest run(--coverage と --affected を付けない)、ptest list、ptest coverage です。
+error[extension]: ptest mutate requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list and ptest coverage work without the extension.
 ```
 
 そのときは、利用者に確認してから、プロジェクトのルートで `ptest setup` を実行する。`ptest setup` は、ptest に埋め込まれた拡張のソースを設定の php でビルドして `.ptest/ext/` の下に置く。C のコンパイラと `php-config` が要り、無ければ足りないものを示して止まる。そのときは、出たメッセージを利用者に伝える。ptest を更新した後に、拡張のバージョンが違うというエラーが出たときも、`ptest setup` を実行し直す。ただし、エラーが `ptest setup` を案内していないとき(php の設定で読み込んだ拡張か、`ptest.toml` の `extension` のファイルが古いとき)は、`ptest setup` では直らないので、エラーの内容を利用者に伝える。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。
@@ -188,4 +188,4 @@ function home_page(): void
 | テストを実行する、失敗の出力や JSONL を読む、`--affected` の結果を読む、終了コード | `references/running.md` |
 | カバレッジの割合を読む、`ptest coverage` で通っていない行と分岐を辿ってテストを足す | `references/coverage.md` |
 | `ptest mutate` の結果を読む、PBT のテストを書く、`ptest fuzz` を使う | `references/mutate-fuzz-pbt.md` |
-| 子プロセスの php やサーバーへのリクエストを通すテストを書く、`エラー[process]` を直す | `references/processes.md` |
+| 子プロセスの php やサーバーへのリクエストを通すテストを書く、`error[process]` を直す | `references/processes.md` |

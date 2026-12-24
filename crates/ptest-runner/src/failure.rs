@@ -19,6 +19,9 @@ pub(crate) fn load_failure(paths: &Paths, mut failure: Failure, fatal: bool) -> 
         );
     }
     failure.message = message;
+    for cause in &mut failure.previous {
+        cause.message = paths.relative_in(&cause.message);
+    }
     failure
 }
 
@@ -31,6 +34,8 @@ pub(crate) fn simple_failure(kind: FailureKind, message: String) -> Failure {
         actual: None,
         differences: None,
         trace: None,
+        previous: Vec::new(),
+        previous_stopped: false,
     }
 }
 

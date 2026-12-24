@@ -106,6 +106,13 @@ pub struct Browser {
     pub allow_origins: Vec<String>,
 }
 
+impl Browser {
+    /// テストファイル(発見で採用した絶対パス)が、ブラウザテストの専用ディレクトリに属するか。
+    pub fn owns(&self, file: &Path) -> bool {
+        file.starts_with(&self.directory)
+    }
+}
+
 fn valid_origin(origin: &str) -> bool {
     let Some(authority) = origin
         .strip_prefix("https://")

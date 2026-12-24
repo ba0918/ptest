@@ -233,6 +233,7 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
         live.finish();
     }
     let mut summary = reporter.summary;
+    summary.browser_tests_not_run = plan.browser_tests_not_run;
     summary.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let out = match args.format {
         Format::Jsonl => output::mutate_summary_line(&summary) + "\n",
