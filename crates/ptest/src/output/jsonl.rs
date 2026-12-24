@@ -196,6 +196,17 @@ struct FailureLine<'a> {
     differences_stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     trace: Option<Vec<TraceLine<'a>>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<PreviousLine<'a>>,
+}
+
+#[derive(Serialize)]
+struct PreviousLine<'a> {
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -247,6 +258,15 @@ fn failure_line(failure: &FailureOutcome) -> FailureLine<'_> {
                 })
                 .collect()
         }),
+        previous: failure
+            .previous
+            .iter()
+            .map(|cause| PreviousLine {
+                message: &cause.message,
+                file: cause.location.as_ref().map(|l| path_text(&l.file)),
+                line: cause.location.as_ref().map(|l| l.line),
+            })
+            .collect(),
     }
 }
 

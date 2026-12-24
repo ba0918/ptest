@@ -181,3 +181,65 @@ fn a_test_in_a_file_outside_the_path_filter_kills_the_mutant() {
     assert_eq!(add["status"], "killed", "{}", run.stdout);
     assert_eq!(add["killed_by"], "T\\Outside\\adds");
 }
+
+/// `tests/Browser` を専用ディレクトリにした、全ての mutant が killed になるプロジェクト。
+fn browser_project() -> Project {
+    adding_project()
+        .file("public/index.php", "<?php\n")
+        .file(
+            "ptest.toml",
+            "bootstrap = \"tests/bootstrap.php\"\n\n[browser]\n",
+        )
+        .file(
+            "tests/Browser/Home.php",
+            "<?php\nnamespace T\\Browser;\nuse Ptest\\{Test, Skip, Cases};\n\
+             #[Test] function home(): void { \\Ptest\\browser()->visit('/'); }\n\
+             #[Test, Cases([[1], [2]])] function page(int $n): void { \\Ptest\\browser(); }\n\
+             #[Test, Skip('later')] function later(): void {}\n",
+        )
+}
+
+#[test]
+fn browser_tests_are_left_out_and_counted_without_failing_the_run() {
+    let project = browser_project();
+
+    let run = project.mutate(&[]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(run.of_type("test").is_empty(), "{}", run.stdout);
+    let summary = run.summary();
+    assert_eq!(summary["killed"], 1);
+    assert_eq!(summary["tests_failed"], 0);
+    assert_eq!(summary["browser_tests_not_run"], 3);
+
+    let text = project.command(&["mutate"]);
+    assert!(
+        text.stdout.contains("browser tests not run: 3"),
+        "{}",
+        text.stdout
+    );
+}
+
+#[test]
+fn a_mutant_that_only_browser_tests_can_reach_is_no_tests() {
+    let project = browser_project();
+    for entry in fs::read_dir(project.root().join("tests")).expect("ある") {
+        let path = entry.expect("読める").path();
+        if path.is_file() && !path.ends_with("bootstrap.php") {
+            fs::remove_file(path).expect("消せる");
+        }
+    }
+
+    let run = project.mutate(&[]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["no_tests"], 1);
+}
+
+#[test]
+fn a_project_without_browser_tests_counts_zero_and_does_not_mention_them() {
+    let project = adding_project();
+
+    assert_eq!(project.mutate(&[]).summary()["browser_tests_not_run"], 0);
+    let text = project.command(&["mutate"]);
+    assert!(!text.stdout.contains("browser"), "{}", text.stdout);
+}

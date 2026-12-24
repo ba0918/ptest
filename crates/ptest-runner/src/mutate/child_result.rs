@@ -29,6 +29,7 @@ pub(super) fn first_result(ran: &ForkRun, limit: Duration) -> CaseResult {
                         actual: None,
                         differences: None,
                         trace: None,
+                        previous: Vec::new(),
                     },
                     Vec::new(),
                     ran.elapsed,

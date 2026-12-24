@@ -1,7 +1,8 @@
 //! ワーカーの返事の型と必須項目を検査し、本体で扱う型に変換する。
 use super::{
     CaseResult, Counterexample, Difference, Differences, Drawn, Failure, FailureKind, Frame,
-    Notice, NoticeKind, Place, ProcessProblem, ProtocolError, Reply, SentValues, parse_seed,
+    Notice, NoticeKind, Place, Previous, ProcessProblem, ProtocolError, Reply, SentValues,
+    parse_seed,
 };
 use crate::wire::{self, Value};
 
@@ -67,6 +68,19 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
                 .collect::<Result<Vec<_>, ProtocolError>>()?,
         ),
     };
+    let previous = match value.get("previous") {
+        None => Vec::new(),
+        Some(causes) => causes
+            .items()
+            .ok_or_else(|| invalid("previous"))?
+            .map(|cause| {
+                Ok(Previous {
+                    message: bytes(cause, "message")?,
+                    place: place(cause)?,
+                })
+            })
+            .collect::<Result<Vec<_>, ProtocolError>>()?,
+    };
     Ok(Failure {
         kind,
         message: bytes(value, "message")?,
@@ -75,6 +89,7 @@ fn failure(value: &Value) -> Result<Failure, ProtocolError> {
         actual: optional_bytes(value, "actual")?,
         differences: differences(value)?,
         trace,
+        previous,
     })
 }
 

@@ -374,6 +374,13 @@ pub struct Frame {
     pub function: Vec<u8>,
 }
 
+/// 失敗にした例外の原因(`getPrevious()`)1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Previous {
+    pub message: Vec<u8>,
+    pub place: Option<Place>,
+}
+
 /// 失敗の内容1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -385,6 +392,8 @@ pub struct Failure {
     /// `assert_eq` の失敗の、値の違い。あるときは `expected` と `actual` が無い。
     pub differences: Option<Box<Differences>>,
     pub trace: Option<Vec<Frame>>,
+    /// 例外の原因。近い順。
+    pub previous: Vec<Previous>,
 }
 
 /// `assert_eq` の失敗の、値の違い。違う場所の一覧と、text 形式の差分の元になる行。`T` は文字列の表し方。

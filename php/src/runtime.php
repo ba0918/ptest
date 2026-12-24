@@ -214,6 +214,10 @@ final class Runtime
             $failure['line'] = $error->getLine();
         }
         $failure['trace'] = $trace;
+        $previous = Trace::previousOf($error);
+        if ($previous !== []) {
+            $failure['previous'] = $previous;
+        }
         return $failure;
     }
 }
@@ -230,6 +234,24 @@ final class Trace
     public static function describe(\Throwable $error): string
     {
         return $error::class . ': ' . $error->getMessage();
+    }
+
+    /**
+     * 例外の原因(`getPrevious()`)を、近い順に。投げられた場所が ptest 自身のファイルなら、場所は付けない。
+     *
+     * @return list<array{message: string, file?: string, line?: int}>
+     */
+    public static function previousOf(\Throwable $error): array
+    {
+        $causes = [];
+        while (($error = $error->getPrevious()) !== null) {
+            $cause = ['message' => self::describe($error)];
+            if (!self::isLibraryFile($error->getFile())) {
+                $cause += ['file' => $error->getFile(), 'line' => $error->getLine()];
+            }
+            $causes[] = $cause;
+        }
+        return $causes;
     }
 
     /** @return list<array{file: string, line: int, function: string}> */

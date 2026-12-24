@@ -500,3 +500,71 @@ fn anonymous_class_names_in_a_trace_have_relative_paths_after_their_nul_byte() {
         assert_no_absolute_root(project, &lines);
     }
 }
+
+const WRAPPED: &str = "#[Test] function wraps(): void {\n\
+    try {\n\
+        try { throw new \\DomainException('root cause'); }\n\
+        catch (\\Throwable $e) { throw new \\LogicException('middle', 0, $e); }\n\
+    } catch (\\Throwable $e) { throw new \\RuntimeException('outer', 0, $e); }\n\
+}\n";
+
+#[test]
+fn an_exception_lists_its_previous_exceptions_from_the_nearest_with_their_places() {
+    let project = Project::new().tests("A", WRAPPED);
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    let line = failure["line"].as_u64().expect("行");
+    assert_eq!(failure["message"], "RuntimeException: outer");
+    assert_eq!(
+        failure["previous"],
+        serde_json::json!([
+            {"message": "LogicException: middle", "file": "tests/A.php", "line": line - 1},
+            {"message": "DomainException: root cause", "file": "tests/A.php", "line": line - 2},
+        ])
+    );
+}
+
+#[test]
+fn an_exception_in_the_preparation_lists_its_previous_exceptions_too() {
+    let project = Project::new().tests(
+        "A",
+        "#[BeforeEach] function prepare(): void {\n\
+             throw new \\RuntimeException('no db', 0, new \\DomainException('refused'));\n\
+         }\n\
+         #[Test] function t(): void { assert_true(true); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    let failure = &lines[0]["failures"][0];
+    assert_eq!(failure["kind"], "setup");
+    assert_eq!(
+        failure["previous"][0]["message"],
+        "DomainException: refused"
+    );
+}
+
+#[test]
+fn an_exception_without_a_previous_one_has_no_previous_item() {
+    let project = Project::new().tests(
+        "A",
+        "#[Test] function t(): void { throw new \\RuntimeException('alone'); }\n",
+    );
+
+    let (lines, _) = project.jsonl(&[]);
+
+    assert!(lines[0]["failures"][0].get("previous").is_none());
+}
+
+#[test]
+fn text_shows_the_previous_exceptions_with_their_places() {
+    let project = Project::new().tests("A", WRAPPED);
+
+    let (stdout, _, _) = text(&project, &[]);
+
+    let middle = stdout.find("LogicException: middle");
+    let root = stdout.find("DomainException: root cause");
+    assert!(middle.is_some() && middle < root, "{stdout}");
+}

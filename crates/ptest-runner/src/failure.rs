@@ -31,6 +31,7 @@ pub(crate) fn simple_failure(kind: FailureKind, message: String) -> Failure {
         actual: None,
         differences: None,
         trace: None,
+        previous: Vec::new(),
     }
 }
 

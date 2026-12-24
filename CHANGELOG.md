@@ -2,6 +2,12 @@
 
 User-visible changes to ptest are recorded here by release.
 
+## [Unreleased]
+
+- `ptest mutate` no longer fails in projects with browser tests. It does not run tests in `browser.directory` and reports how many were left out (`browser_tests_not_run` in the JSONL summary). Mutants reached only by browser tests are reported as `no_tests`.
+- Failures caused by an exception now list its previous exceptions (`getPrevious()`): `caused by:` in text output and `previous` in JSONL.
+- The coding-agent skills quote the English messages that ptest prints. Reinstall them with APM to update.
+
 ## [0.2.0]
 
 If you use the PHP extension, run `ptest setup` after upgrading. The extension must match the ptest binary, including inside containers.
