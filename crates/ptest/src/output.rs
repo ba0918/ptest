@@ -12,7 +12,7 @@ pub(crate) use mutation::*;
 pub(crate) use report::{coverage_notice_line, coverage_notice_text, report_lines, report_text};
 
 use ptest_core::check::SelectedTest;
-use ptest_core::problem::{Problem, path_text};
+use ptest_core::problem::{Location, Notice, Problem, path_text};
 use ptest_runner::property::seed_text;
 use ptest_runner::protocol::Differences;
 use ptest_runner::run::{self, Deprecation, FailureOutcome, Status, Summary, TestOutcome};
@@ -56,15 +56,30 @@ pub fn network_text(network: &[serde_json::Value]) -> String {
 
 /// 実行前のエラー1件を、text 形式にする(末尾に改行を含む)。
 pub fn error_text(problem: &Problem) -> String {
-    let mut text = format!("error[{}]: {}\n", problem.kind.as_str(), problem.message);
-    for location in &problem.locations {
-        text.push_str(&format!(
-            "  --> {}:{}\n",
-            path_text(&location.file),
-            location.line
-        ));
-    }
-    text
+    format!(
+        "error[{}]: {}\n{}",
+        problem.kind.as_str(),
+        problem.message,
+        locations_text(&problem.locations)
+    )
+}
+
+/// 実行前の警告1件を、text 形式にする(末尾に改行を含む)。
+pub fn warning_text(notice: &Notice) -> String {
+    format!(
+        "warning[{}]: {}\n{}",
+        notice.kind,
+        notice.message,
+        locations_text(&notice.locations)
+    )
+}
+
+/// 場所を1行に1つずつ並べたもの。
+fn locations_text(locations: &[Location]) -> String {
+    locations
+        .iter()
+        .map(|l| format!("  --> {}:{}\n", path_text(&l.file), l.line))
+        .collect()
 }
 
 /// 対象のテスト1件を、`ptest list` の text 形式にする(末尾に改行を含む)。

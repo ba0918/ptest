@@ -33,7 +33,8 @@ use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
 use ptest_core::php_version::{PhpFacts, worker_xdebug_mode};
 use ptest_core::problem::{
-    Location, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit, path_text,
+    Location, Notice, Problem, ProblemKind, RESOURCE_LIMIT_HINT, bytes_text, is_resource_limit,
+    path_text,
 };
 
 use crate::failure::{failed_result, load_failure, simple_failure};
@@ -213,15 +214,6 @@ struct Shared<'a> {
     busy: AtomicUsize,
     /// 同時に子を持っていた親の数の最大。
     peak: AtomicUsize,
-}
-
-/// 実行の通知1件(開いた接続について)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notice {
-    /// JSONL の `kind` の値。
-    pub kind: &'static str,
-    pub message: String,
-    pub locations: Vec<Location>,
 }
 
 impl Shared<'_> {

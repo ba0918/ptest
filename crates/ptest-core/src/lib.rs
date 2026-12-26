@@ -26,7 +26,7 @@ use config::{Config, Purpose};
 use coverage::CoveragePlan;
 use extension::ExtensionUse;
 use php_version::PhpFacts;
-use problem::Problem;
+use problem::{Notice, Problem};
 
 /// `ptest list` の対象のテストを求める。設定の誤りと「php が使えない」は、その時点で返す。
 pub fn list_tests(
@@ -70,6 +70,17 @@ pub struct RunPlan {
     pub test_ids: Vec<String>,
     /// 計装する実行の、今の内容(版と名前の索引)。計装しない実行では `None`。
     pub current: Option<affected::version::Current>,
+    /// `sources` の中どうしの名前の重複の通知(`isolate_files` が `true` なら空)。複数のテストファイルを同じ
+    /// ワーカーで実行する `ptest run` だけが出す。
+    pub duplicate_sources: Vec<Notice>,
+}
+
+/// `sources` の中どうしの名前の重複の通知。テストファイルごとにワーカーを分けるなら、結果に影響しないので無い。
+fn duplicate_sources(config: &Config, discovery: &discovery::Discovery) -> Vec<Notice> {
+    if config.isolate_files {
+        return Vec::new();
+    }
+    check::duplicate_source_notices(discovery)
 }
 
 /// テストのディレクトリの全ての PBT のテストの ID。
@@ -205,6 +216,7 @@ pub fn plan_with_comparison(
         }
         test_ids.push(test.id);
     }
+    let duplicate_sources = duplicate_sources(&config, &discovery);
     match (checked, planned, extension) {
         (Ok(files), None, None) if problems.is_empty() => Ok(RunPlan {
             config,
@@ -215,6 +227,7 @@ pub fn plan_with_comparison(
             pbt_tests,
             test_ids,
             current: None,
+            duplicate_sources,
         }),
         (Ok(files), Some(Ok(plan)), Some(Ok(extension))) if problems.is_empty() => {
             let current =
@@ -228,6 +241,7 @@ pub fn plan_with_comparison(
                 pbt_tests,
                 test_ids,
                 current: Some(current),
+                duplicate_sources,
             })
         }
         (checked, planned, extension) => {
@@ -271,6 +285,8 @@ pub struct MutatePlan {
     /// 計装するもの。各 [`coverage::Target`] は mutant の一覧を持つ。
     pub coverage: CoveragePlan,
     pub extension: ExtensionUse,
+    /// [`RunPlan::duplicate_sources`]。
+    pub duplicate_sources: Vec<Notice>,
 }
 
 /// `ptest mutate` の実行前の確認と計装。`ptest run --coverage` の実行前のエラー(絞り込みの誤りを除く)に
@@ -320,6 +336,7 @@ pub fn plan_mutate(
             // ブラウザとサーバーは fork した子の間で共有できないので、ブラウザテストは実行しない
             let (files, browser_tests_not_run) = without_browser_tests(&config, files);
             Ok(MutatePlan {
+                duplicate_sources: duplicate_sources(&config, &discovery),
                 config,
                 files,
                 browser_tests_not_run,

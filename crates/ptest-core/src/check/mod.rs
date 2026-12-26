@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::discovery::collect::{Facts, Placement, TestInfo};
 use crate::discovery::files::WalkError;
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
-use crate::problem::{Location, Problem, ProblemKind, path_text};
+use crate::problem::{Location, Notice, Problem, ProblemKind, path_text};
 
 /// 引数で指定した絞り込み。
 #[derive(Debug, Clone, Copy)]
@@ -305,63 +305,101 @@ pub(crate) fn content_problem(file: &DiscoveredFile) -> Option<Problem> {
     Some(problem)
 }
 
-/// 読み込み時に宣言されうる関数どうし、クラスなどどうしの名前の重複。テストのディレクトリの中どうしと、
-/// テストのディレクトリと `sources` の間を調べる。`sources` の中どうしは調べない。
-fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
-    /// 名前ごとの、最初に書かれた形の名前と、全ての場所と、そのうちテストのディレクトリの中の場所の数。
-    #[derive(Default)]
-    struct Declared {
-        name: String,
-        locations: Vec<Location>,
-        in_tests: usize,
-    }
-    let mut functions: HashMap<String, Declared> = HashMap::new();
-    let mut class_likes: HashMap<String, Declared> = HashMap::new();
+/// 2か所以上で、読み込み時に宣言されうる名前1つ(関数どうし、クラスなどどうし)。
+struct Duplicate {
+    /// 名前の種類(出力に使う)。
+    what: &'static str,
+    /// 最初に書かれた形の名前。
+    name: String,
+    /// 全ての場所。テストのディレクトリの中、`sources` の中の順。
+    locations: Vec<Location>,
+    /// テストのディレクトリの中の場所の数。
+    in_tests: usize,
+}
+
+/// テストのディレクトリと `sources` の中の、名前の重複の全て。
+fn duplicates(discovery: &Discovery) -> Vec<Duplicate> {
+    let mut functions: HashMap<String, Duplicate> = HashMap::new();
+    let mut class_likes: HashMap<String, Duplicate> = HashMap::new();
     let declared = |placement: Placement| placement != Placement::InFunctionBody;
     let in_tests = parsed(discovery).map(|pair| (pair, true));
     let in_sources = parsed_files(&discovery.source_files).map(|pair| (pair, false));
     for ((file, facts), is_test_dir) in in_tests.chain(in_sources) {
-        let add = |names: &mut HashMap<String, Declared>, name: &str, line: u32| {
-            let entry = names.entry(name.to_ascii_lowercase()).or_default();
-            if entry.name.is_empty() {
-                entry.name = name.to_owned();
-            }
+        let add = |names: &mut HashMap<String, Duplicate>, what, name: &str, line: u32| {
+            let entry = names
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| Duplicate {
+                    what,
+                    name: name.to_owned(),
+                    locations: Vec::new(),
+                    in_tests: 0,
+                });
             entry.locations.push(location(file, line));
             entry.in_tests += usize::from(is_test_dir);
         };
         for function in facts.functions.iter().filter(|f| declared(f.placement)) {
-            add(&mut functions, &function.qualified_name, function.line);
+            add(
+                &mut functions,
+                "function",
+                &function.qualified_name,
+                function.line,
+            );
         }
         for class in facts.class_likes.iter().filter(|c| declared(c.placement)) {
-            add(&mut class_likes, &class.qualified_name, class.line);
+            add(
+                &mut class_likes,
+                "class, interface, trait or enum name",
+                &class.qualified_name,
+                class.line,
+            );
         }
     }
-    let duplicates = |what: &str, names: HashMap<String, Declared>| {
-        names
-            .into_values()
-            .filter(|d| d.locations.len() > 1 && d.in_tests > 0)
-            .map(|d| {
-                let count = d.locations.len();
-                let name = d.name;
-                let message = if d.in_tests == count {
-                    format!(
-                        "{what} {name} is declared in {count} places. Use separate namespaces or rename the declarations."
-                    )
-                } else {
-                    format!(
-                        "{what} {name} is declared in {count} places across test directories and sources. Load order can affect test results. Use a separate namespace or rename the test declaration."
-                    )
-                };
-                Problem::new(ProblemKind::DuplicateName, message, d.locations)
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut problems = duplicates("function", functions);
-    problems.extend(duplicates(
-        "class, interface, trait or enum name",
-        class_likes,
-    ));
-    problems
+    functions
+        .into_values()
+        .chain(class_likes.into_values())
+        .filter(|d| d.locations.len() > 1)
+        .collect()
+}
+
+/// テストのディレクトリの中どうしと、テストのディレクトリと `sources` の間の、名前の重複。
+fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
+    duplicates(discovery)
+        .into_iter()
+        .filter(|d| d.in_tests > 0)
+        .map(|Duplicate { what, name, locations, in_tests }| {
+            let count = locations.len();
+            let message = if in_tests == count {
+                format!(
+                    "{what} {name} is declared in {count} places. Use separate namespaces or rename the declarations."
+                )
+            } else {
+                format!(
+                    "{what} {name} is declared in {count} places across test directories and sources. Load order can affect test results. Use a separate namespace or rename the test declaration."
+                )
+            };
+            Problem::new(ProblemKind::DuplicateName, message, locations)
+        })
+        .collect()
+}
+
+/// `sources` の中どうしの、名前の重複の通知。最初の場所の順。
+pub fn duplicate_source_notices(discovery: &Discovery) -> Vec<Notice> {
+    let mut found: Vec<Duplicate> = duplicates(discovery)
+        .into_iter()
+        .filter(|d| d.in_tests == 0)
+        .collect();
+    found.sort_by(|a, b| (&a.locations, a.what).cmp(&(&b.locations, b.what)));
+    found
+        .into_iter()
+        .map(|Duplicate { what, name, locations, .. }| Notice {
+            kind: "duplicate_source_name",
+            message: format!(
+                "{what} {name} is declared in {} places in sources. Test files that run in the same php worker can load only one of them, so results can depend on the order of the test files. Set isolate_files = true to run each test file in its own worker, or leave out the unused declarations with sources_exclude.",
+                locations.len()
+            ),
+            locations,
+        })
+        .collect()
 }
 
 /// 種類の順、最初の場所の順に並べる。

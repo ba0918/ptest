@@ -3,6 +3,8 @@
 //!
 //! php には、検査の初めにビルドした ptest の拡張を読み込ませる(`tests/fixtures/php-with-ptest`)。
 
+#[path = "legacy_cases/duplicates.rs"]
+mod duplicates;
 #[path = "legacy_cases/exclude.rs"]
 mod exclude;
 

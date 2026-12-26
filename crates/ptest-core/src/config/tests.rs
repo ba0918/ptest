@@ -29,6 +29,7 @@ fn defaults_apply_without_a_config_file() {
             record_wait_secs: NonZeroU64::new(1).unwrap(),
             fail_on_warning: true,
             mutate_conditions: true,
+            isolate_files: false,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).unwrap(),
             affected_watch: Vec::new(),
@@ -72,6 +73,27 @@ fn mutate_conditions_other_than_a_boolean_is_a_config_error() {
     for text in ["\"false\"", "0", "[]"] {
         let dir = project();
         write_config(&dir, &format!("mutate_conditions = {text}\n"));
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
+    }
+}
+
+#[test]
+fn isolate_files_reads_true_and_false_and_rejects_anything_else() {
+    for (text, expected) in [("true", true), ("false", false)] {
+        let dir = project();
+        write_config(&dir, &format!("isolate_files = {text}\n"));
+
+        let config = load(dir.path(), CPUS).unwrap();
+
+        assert_eq!(config.isolate_files, expected, "{text}");
+    }
+    for text in ["1", "\"true\"", "[true]"] {
+        let dir = project();
+        write_config(&dir, &format!("isolate_files = {text}\n"));
 
         let problems = problems(&dir);
 

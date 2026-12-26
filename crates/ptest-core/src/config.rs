@@ -58,6 +58,10 @@ pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out
 ## Whether `ptest mutate` makes mutants that replace the value of each condition.
 # mutate_conditions = true
 
+## Whether to start a new php worker for each test file. Set it to true when sources declare
+## the same class or function in more than one file and the test files load different ones.
+# isolate_files = false
+
 ## Files and directories (wildcards allowed) whose change makes
 ## `ptest run --affected` run every test.
 # affected_watch = []
@@ -101,6 +105,8 @@ pub struct Config {
     pub fail_on_warning: bool,
     /// `ptest mutate` で条件の mutant を作るか。
     pub mutate_conditions: bool,
+    /// テストファイルごとに php ワーカーを分けるか。
+    pub isolate_files: bool,
     pub spin: Spin,
     /// PBT のテスト1件で試す試行の数(`#[Runs]` の無いテスト)。
     pub pbt_runs: NonZeroU64,
@@ -252,6 +258,7 @@ enum Key {
     RecordWait,
     FailOnWarning,
     MutateConditions,
+    IsolateFiles,
     Spin,
     PbtRuns,
     AffectedWatch,
@@ -259,7 +266,7 @@ enum Key {
 }
 
 impl Key {
-    const ALL: [Key; 16] = [
+    const ALL: [Key; 17] = [
         Key::Tests,
         Key::Sources,
         Key::SourcesExclude,
@@ -271,6 +278,7 @@ impl Key {
         Key::RecordWait,
         Key::FailOnWarning,
         Key::MutateConditions,
+        Key::IsolateFiles,
         Key::Spin,
         Key::PbtRuns,
         Key::AffectedWatch,
@@ -291,6 +299,7 @@ impl Key {
             Key::RecordWait => "record_wait",
             Key::FailOnWarning => "fail_on_warning",
             Key::MutateConditions => "mutate_conditions",
+            Key::IsolateFiles => "isolate_files",
             Key::Spin => "spin",
             Key::PbtRuns => "pbt_runs",
             Key::AffectedWatch => "affected_watch",
@@ -326,6 +335,7 @@ impl Config {
             record_wait_secs: NonZeroU64::new(1).expect("1 is nonzero"),
             fail_on_warning: true,
             mutate_conditions: true,
+            isolate_files: false,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).expect("100 is nonzero"),
             affected_watch: Vec::new(),
@@ -654,6 +664,10 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         },
         Key::MutateConditions => match value {
             DeValue::Boolean(b) => config.mutate_conditions = *b,
+            _ => return Err("a boolean (true or false)"),
+        },
+        Key::IsolateFiles => match value {
+            DeValue::Boolean(b) => config.isolate_files = *b,
             _ => return Err("a boolean (true or false)"),
         },
         Key::AffectedWatch => config.affected_watch = path_patterns(value)?,

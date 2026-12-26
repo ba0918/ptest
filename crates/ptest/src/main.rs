@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use args::{Command, Format, ListArgs, RunArgs, SeedOption};
-use ptest_core::problem::{Problem, ProblemKind};
+use ptest_core::problem::{Notice, Problem, ProblemKind};
 use ptest_runner::run::{self, Deprecation, Reporter, RunOptions, Status, TestOutcome};
 use ptest_runner::share::Share;
 use ptest_runner::watching::Watching;
@@ -134,6 +134,21 @@ fn tell_short_tag_files(files: &[PathBuf]) {
     }
 }
 
+/// `sources` の中どうしの名前の重複を、テストの実行の前に知らせる。text 形式では標準エラー出力に出す。
+fn tell_duplicate_sources(format: Format, notices: &[Notice]) {
+    let text: String = notices
+        .iter()
+        .map(|notice| match format {
+            Format::Jsonl => output::notice_line(notice) + "\n",
+            Format::Text => output::warning_text(notice),
+        })
+        .collect();
+    match format {
+        Format::Jsonl => write_all(&mut std::io::stdout().lock(), &text),
+        Format::Text => write_all(&mut std::io::stderr().lock(), &text),
+    }
+}
+
 /// `--seed` と `--random-seed` から決めた、実行の seed。
 pub(crate) fn run_seed(seed: SeedOption) -> u64 {
     match seed {
@@ -162,6 +177,7 @@ fn run_tests(args: &RunArgs) -> CommandResult {
     if let Some(coverage) = &plan.coverage {
         tell_short_tag_files(&coverage.short_tag_files);
     }
+    tell_duplicate_sources(args.format, &plan.duplicate_sources);
     let mut session = if args.resident && plan.config.browser.is_some() {
         ptest_runner::browser::Session::resident(&root).map_err(|e| vec![e])?
     } else {

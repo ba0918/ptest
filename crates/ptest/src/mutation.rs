@@ -2,11 +2,11 @@
 use crate::args::{AcceptArgs, Format, MutateArgs};
 use crate::{
     CommandResult, EXIT_TEST_FAILED, StderrSink, code, cpu_count, live, output, project_root,
-    style, tell_short_tag_files, write_all,
+    style, tell_duplicate_sources, tell_short_tag_files, write_all,
 };
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
-use ptest_core::problem::{Problem, ProblemKind};
+use ptest_core::problem::{Notice, Problem, ProblemKind};
 use ptest_runner::coverage::{Prepared, Reports, Setup, prepare};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
@@ -170,6 +170,7 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
     let root = project_root().map_err(|p| vec![p])?;
     let plan = ptest_core::plan_mutate(&root, cpu_count(), &args.paths)?;
     tell_short_tag_files(&plan.coverage.short_tag_files);
+    tell_duplicate_sources(args.format, &plan.duplicate_sources);
     let share = Share::acquire(&root, &plan.config.containers).map_err(|p| vec![p])?;
     let (prepared, mut chosen) = prepare_selection(
         &root,
@@ -399,7 +400,7 @@ impl MutateReporter for MutateOutput<'_> {
         self.print(&text);
     }
 
-    fn notice(&mut self, notice: &mutate::Notice) {
+    fn notice(&mut self, notice: &Notice) {
         let text = match self.format {
             Format::Jsonl => output::notice_line(notice) + "\n",
             Format::Text => output::notice_text(self.paint, notice),
