@@ -126,7 +126,9 @@ App\Database::seed(Tests\Support\Database::$connection);
 `sources` の中の2つ以上のファイルが、同じ名前のクラス(インターフェース、トレイト、enum、関数も同じ)を宣言していると、`ptest run` と `ptest mutate` は、実行の前に次の警告を出す(JSONL では `kind` が `"duplicate_source_name"` の `notice` の行)。警告だけで、終了コードは変わらない。
 
 ```text
-warning[duplicate_source_name]: class Foo is declared in 2 places in sources. ...
+warning[duplicate_source_name]: class, interface, trait or enum name Foo is declared in 2 places in sources. Test files that run in the same php worker can load only one of them, so results can depend on the order of the test files. Set isolate_files = true to run each test file in its own worker, or leave out the unused declarations with sources_exclude.
+  --> src/Foo.php:2
+  --> src/old/Foo.php:2
 ```
 
 php は、同じ名前のクラスを1つのプロセスに1つしか読み込めない。別々の宣言を読み込むテストファイルが同じワーカーで動くと、後のファイルが `Cannot redeclare class` で失敗するか、先に読み込まれた方のクラスを使う。どのファイルが同じワーカーになるかは実行ごとに変わるので、結果も変わり得る。直し方は次のどちらかである。
