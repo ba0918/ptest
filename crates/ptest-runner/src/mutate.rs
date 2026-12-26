@@ -316,8 +316,8 @@ pub fn run(
     files: &[RunFile],
     reporter: &mut dyn MutateReporter,
 ) -> Result<MutateSummary, Problem> {
-    let shared = start_session(options, files)?;
     let dealt = deal(files, options.workers, options.config.isolate_files);
+    let shared = start_session(options, files, dealt.len())?;
     reporter.workers(dealt.len());
     let mut tests_failed = 0;
     let mut report = |event: Event| match event {
@@ -376,9 +376,11 @@ fn single_servers(recorded: &[Recorded], judgments: &Judgments) -> Result<(), Pr
     ))
 }
 
+/// `threads` は、テストファイルを配ったスレッドの数。
 fn start_session<'a>(
     options: &'a MutateOptions<'a>,
     files: &'a [RunFile],
+    threads: usize,
 ) -> Result<Shared<'a>, Problem> {
     let library = library::export(options.root).map_err(|e| e.problem())?;
     let ticker = Ticker::start().map_err(|error| thread_problem(&error))?;
@@ -390,7 +392,6 @@ fn start_session<'a>(
         )
     })?;
     let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-    let threads = options.workers.get().min(files.len()).max(1);
     Ok(Shared {
         options,
         seeds: Seeds::load(options.root),
