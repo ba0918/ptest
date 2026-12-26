@@ -522,6 +522,8 @@ pub struct MissingRecords {
     /// `[[containers]]` の全ての名前。`process_headers()` のリクエストを受け得たサーバーとして示す(ヘッダーからは、
     /// どのサーバーに送ったか分からない)。
     pub servers: Vec<String>,
+    /// mutant を有効にした子のテストに、記録が返ってこなかったことのほかには、失敗が無かったか。
+    pub passed: bool,
 }
 
 /// `ptest mutate` の通過記録を取る実行で、テストが値を渡した別のプロセスのうち、プロセス1つのサーバーが mutant の

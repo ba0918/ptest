@@ -11,6 +11,7 @@ mod fork;
 mod fpm_cases;
 mod isolated;
 mod line_hits;
+mod no_record;
 mod operators;
 mod pbt;
 mod processes;

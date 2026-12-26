@@ -171,9 +171,10 @@ impl Judgments {
                 .state
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner);
-            let (status, killed_by) = match state.verdict {
-                Verdict::Killed(id, kind) => (MutantStatus::Killed, Some((id, kind))),
-                Verdict::Pending | Verdict::TimedOut => (MutantStatus::Survived, None),
+            let status = state.status();
+            let killed_by = match state.verdict {
+                Verdict::Killed(id, kind) => Some((id, kind)),
+                Verdict::Pending | Verdict::TimedOut => None,
             };
             let survived = status == MutantStatus::Survived;
             report(Event::Mutant(MutantOutcome {
@@ -227,6 +228,19 @@ struct Judging {
     usable: bool,
     /// 子の中で成功し、mutant の演算子を1回も実行しなかったテストの ID。
     not_reaching: BTreeSet<String>,
+    /// 子の中で成功したのに、別のプロセスの記録が返ってこなかったテストがあったか。
+    record_missing: bool,
+}
+
+impl Judging {
+    /// 全ての親が見終えて、実行し直しも済んだときの状態。
+    fn status(&self) -> MutantStatus {
+        match self.verdict {
+            Verdict::Killed(..) => MutantStatus::Killed,
+            Verdict::Pending | Verdict::TimedOut if self.record_missing => MutantStatus::NoRecord,
+            Verdict::Pending | Verdict::TimedOut => MutantStatus::Survived,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -303,6 +317,13 @@ impl Judged {
         self.tell_running();
     }
 
+    /// 子の中で成功したテストの、別のプロセスの記録が返ってこなかった。killed にする理由にはせず、残りのテストを
+    /// 続ける。応答の後の処理が上限時間で打ち切られて、記録が間に合わなかっただけのことがあり、mutant が
+    /// プロセスを止めた場合と区別できない。
+    pub(super) fn leave_undecided(&self) {
+        self.state().record_missing = true;
+    }
+
     /// タイムアウトになったので、最後に実行し直すことにする。他の親で決まった後なら何もしない。実行中の他の子
     /// には、終わりを指示する。
     pub(super) fn time_out(&self) {
@@ -325,11 +346,13 @@ impl Judged {
         if self.left.fetch_sub(1, Ordering::Relaxed) != 1 {
             return None;
         }
-        match self.state().verdict {
-            Verdict::Killed(..) => Some(MutantStatus::Killed),
-            Verdict::Pending => Some(MutantStatus::Survived),
-            Verdict::TimedOut => None,
-        }
+        let state = self.state();
+        (state.verdict != Verdict::TimedOut).then(|| state.status())
+    }
+
+    /// 実行し直した後の状態。
+    pub(super) fn status(&self) -> MutantStatus {
+        self.state().status()
     }
 
     /// 実行中の子に、実行中のテスト1件の後で終わるよう指示する(子は、結果を返すたびに確かめる)。
@@ -381,6 +404,21 @@ mod tests {
         mutant.kill("second", FailureKind::Assertion);
         assert_eq!(mutant.lane_finished(), Some(MutantStatus::Killed));
         assert!(!mutant.timed_out());
+    }
+
+    #[test]
+    fn a_missing_record_decides_nothing_until_another_test_kills_or_the_mutant_is_run_again() {
+        let mutant = Judged::new(0, 1, 1, false, vec![0, 1], 1);
+        mutant.passed("other", Some(1));
+        mutant.leave_undecided();
+        assert!(!mutant.decided());
+        assert_eq!(mutant.status(), MutantStatus::NoRecord);
+        mutant.time_out();
+        mutant.again();
+        assert_eq!(mutant.status(), MutantStatus::Survived);
+        mutant.leave_undecided();
+        mutant.kill("later", FailureKind::Assertion);
+        assert_eq!(mutant.lane_finished(), Some(MutantStatus::Killed));
     }
 
     #[test]

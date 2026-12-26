@@ -99,6 +99,7 @@ pub(super) fn exit_text(exited: Option<i64>, signal: Option<i64>) -> String {
 /// 失敗したテストで終わった子([`read_batch`] が `UnitEnd::Failed` を返したもの)の、その失敗の種別(複数あれば
 /// 最初のもの)。別のプロセスから記録が返ってこなかったテスト(子は、そのことを結果の前に知らせ、そのテストを
 /// 失敗にして終わる)は、テストの失敗によらず異常終了とする(mutant がそのプロセスを止めたのかもしれない)。
+/// そのほかに失敗が無かったかは、[`only_record_missing`] で分かる。
 pub(super) fn failure_kind(ran: &ForkRun) -> FailureKind {
     for reply in &ran.replies {
         match reply {
@@ -116,6 +117,19 @@ pub(super) fn failure_kind(ran: &ForkRun) -> FailureKind {
         ChildEnd::TimedOut { .. } => FailureKind::Timeout,
         ChildEnd::Done | ChildEnd::Crashed { .. } => FailureKind::Crash,
     }
+}
+
+/// 失敗したテストで終わった子の、そのテストの失敗が、別のプロセスから記録が返ってこなかったことだけか。
+pub(super) fn only_record_missing(ran: &ForkRun) -> bool {
+    let missing = ran.replies.iter().any(
+        |reply| matches!(reply, Reply::Process(ProcessProblem::Missing(found)) if found.passed),
+    );
+    // テストの後の、省いた回収の失敗や異常終了は、そのテストの失敗である
+    let failed_later = ran
+        .replies
+        .iter()
+        .any(|reply| matches!(reply, Reply::Collected(result) if !result.failures.is_empty()));
+    missing && !failed_later && matches!(ran.end, ChildEnd::Done)
 }
 
 pub(super) fn duration_text(limit: Duration) -> String {
@@ -213,6 +227,7 @@ pub(super) fn read_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::MissingRecords;
 
     fn success(restart: bool) -> Reply {
         Reply::Result(CaseResult {
@@ -335,5 +350,30 @@ mod tests {
             Ok(UnitEnd::Failed { at: 1 })
         );
         assert_eq!(failure_kind(&run), FailureKind::Crash);
+        assert!(!only_record_missing(&run));
+    }
+
+    #[test]
+    fn only_a_missing_record_of_a_test_that_failed_neither_before_nor_after_it_is_told_apart() {
+        let missing = || {
+            Reply::Process(ProcessProblem::Missing(Box::new(MissingRecords {
+                passed: true,
+                ..MissingRecords::default()
+            })))
+        };
+        let harness = || {
+            failed_result(
+                simple_failure(FailureKind::Harness, String::new()),
+                Vec::new(),
+                Duration::ZERO,
+            )
+        };
+        let replies = || vec![missing(), Reply::Result(harness())];
+
+        assert!(only_record_missing(&ran(replies(), ChildEnd::Done)));
+        assert!(!only_record_missing(&ran(replies(), crashed())));
+        let mut collected = replies();
+        collected.push(Reply::Collected(harness()));
+        assert!(!only_record_missing(&ran(collected, ChildEnd::Done)));
     }
 }

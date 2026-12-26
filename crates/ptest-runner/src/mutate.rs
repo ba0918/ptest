@@ -13,7 +13,9 @@ mod fork;
 mod judgment;
 mod restart;
 use baseline::record_baseline;
-use child_result::{UnitEnd, duration_text, failure_kind, first_result, read_batch};
+use child_result::{
+    UnitEnd, duration_text, failure_kind, first_result, only_record_missing, read_batch,
+};
 use fork::{Child, fork_tests};
 use judgment::{Judged, Judgments};
 use restart::{Restart, restart_warm};
@@ -93,6 +95,8 @@ pub struct MutateOptions<'a> {
 pub enum MutantStatus {
     Killed,
     Survived,
+    /// killed でなく、テストは成功したのに別のプロセスの記録が返ってこなかった。
+    NoRecord,
     ExcludedTests,
     LoadOnly,
     NoTests,
@@ -512,14 +516,7 @@ fn retry_timeouts(
             }
         }
         if shared.options.watch.is_some() && !shared.stopping() {
-            report(Event::Decided(
-                mutant.chosen,
-                if mutant.killed() {
-                    MutantStatus::Killed
-                } else {
-                    MutantStatus::Survived
-                },
-            ));
+            report(Event::Decided(mutant.chosen, mutant.status()));
         }
         finish_phase(shared, report)?;
     }
@@ -797,6 +794,7 @@ fn run_mutant(
                 let unit = batch[at];
                 let id = &recorded[unit].unit.id;
                 let kind = failure_kind(&ran);
+                let only_missing = only_record_missing(&ran);
                 if kind == FailureKind::Timeout && !again {
                     mutant.time_out();
                     break;
@@ -817,11 +815,14 @@ fn run_mutant(
                     parent.after_child(shared, cold, &ran.end, recorded, events)?;
                     let result = first_result(&ran, limit);
                     let passed = result.failures.is_empty();
-                    if passed {
+                    if !passed {
+                        report_repeated(shared, &recorded[unit], unit, number, &result, events);
+                    } else if only_missing {
+                        mutant.leave_undecided();
+                    } else {
                         mutant.kill(id, kind);
                         break;
                     }
-                    report_repeated(shared, &recorded[unit], unit, number, &result, events);
                 }
                 done(&mut remaining, at + 1);
             }

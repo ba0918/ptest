@@ -419,6 +419,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 targets,
                 unwritten,
                 servers,
+                passed: _,
             } = &**missing;
             let mut causes = Vec::new();
             if !unwritten.is_empty() {

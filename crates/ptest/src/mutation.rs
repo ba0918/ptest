@@ -375,6 +375,8 @@ impl<'a> MutateOutput<'a> {
         let (mutant, _) = mutant_of(self.plan, chosen);
         match self.records.get(mutant.id.as_str()) {
             None => Confirmation::Absent,
+            // 判定できていないので、記録が要るかどうかも分からない
+            Some(_) if status == MutantStatus::NoRecord => Confirmation::Absent,
             Some(record) if status != MutantStatus::Survived => Confirmation::Unneeded(record),
             Some(record) if record.function_hash != function_hash(self.plan, chosen) => {
                 Confirmation::Stale(record)
@@ -458,6 +460,10 @@ impl MutateReporter for MutateOutput<'_> {
             MutantStatus::Survived => {
                 self.summary.survived += 1;
                 "survived"
+            }
+            MutantStatus::NoRecord => {
+                self.summary.no_record += 1;
+                "no_record"
             }
             MutantStatus::ExcludedTests => {
                 self.summary.excluded_tests += 1;

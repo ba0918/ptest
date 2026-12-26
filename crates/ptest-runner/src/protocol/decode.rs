@@ -480,6 +480,10 @@ impl Reply {
                             targets: names,
                             unwritten: list("unwritten")?,
                             servers: list("servers")?,
+                            passed: value
+                                .get("passed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         },
                     )))),
                     _ => Err(invalid("problem")),
