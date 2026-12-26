@@ -296,6 +296,21 @@ web:
   数えるので、`disable_functions` に入れない。
 - `ptest run --coverage` と `--affected` では、プールの種類にも `pm.max_requests` にも条件は無い。
 
+### Web サーバーに `.ptest/` を配らせない
+
+Web サーバーのドキュメントルートがプロジェクトのルートなら、`/.ptest/` へのリクエストを拒否する設定にする。計装する
+実行の間、`.ptest/share/` には対応表と計装済みコードがあり、そのままでは HTTP で読める。ドキュメントルートが
+`public/` のように `.ptest/` を含まないディレクトリなら要らない。利用者に見せてから変える。nginx なら、`server` の中に書く:
+
+```nginx
+location ^~ /.ptest/ {
+    deny all;
+}
+```
+
+`^~` は、`location ~ \.php$` のような正規表現の `location` より先に、この設定を使わせる。Apache では、Apache の書き方で
+同じ拒否の設定を別に書く。
+
 ### 応答の後に続く処理があるとき
 
 記録は、リクエストの処理が全て終わったときに書き出される。`fastcgi_finish_request()` の後や、応答を送り終えた後に
