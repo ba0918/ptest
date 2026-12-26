@@ -244,8 +244,8 @@ share = "/ptest"                    # .ptest/share がコンテナの中で見�
 paths = { "src" = "/app/src" }      # コンテナの中のパスがホストと違うときだけ書く
 ```
 
-- 同じマシンで動かす `php -S` は、`share = ".ptest/share"`(プロジェクトのルートからの相対パス)と書き、
-  `paths` は書かない。そのサーバーは、プロジェクトのルートで
+- 同じマシンで動かすサーバーは、`share = ".ptest/share"`(プロジェクトのルートからの相対パス)と書き、
+  `paths` は書かない。`php -S` なら、プロジェクトのルートで
   `php -d extension="$PWD/<手順 2 で置いた拡張>" -d ptest.share="$PWD/.ptest/share/<名前>" -S 127.0.0.1:8080 public/index.php`
   のように、絶対パスを渡して起動する。`<手順 2 で置いた拡張>` は、`ptest setup` の出力に出た
   `.ptest/ext/.../ptest.so` のパスである。同じマシンの php-fpm でも、`php-fpm` に同じ2つの `-d` を渡す。
