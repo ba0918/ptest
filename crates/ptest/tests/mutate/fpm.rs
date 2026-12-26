@@ -270,7 +270,7 @@ fn a_mutant_whose_work_after_the_response_of_php_fpm_is_cut_by_the_time_limit_su
     if !fpm::available() {
         return;
     }
-    let project = answering_first("record_wait = 10\n", LOOPING_WHEN_MUTATED);
+    let project = answering_first("record_wait = 3\n", LOOPING_WHEN_MUTATED);
     let fpm = start_fpm_with(&project, STATIC_2, &["log_errors=1"]);
 
     let run = project.mutate(&["src/late.php", "--workers", "1", "--verbose"]);
