@@ -1994,7 +1994,10 @@ static bool ptest_config_bool(const char *name, bool fallback)
  * length of the record store, and 1 for a map of ptest mutate (0 otherwise). Its identifier is the XXH64 of the
  * whole file, which every record written out carries, so that ptest finds a process that ran another map.
  *
- * The value of the test (ptest.tag for a process, the X-Ptest header for a request of php -S) is the ID ptest's PHP
+ * In this file "server" means a php that serves requests one after another: php -S, whose processes are started by
+ * PHP_CLI_SERVER_WORKERS, and php-fpm, whose master runs the startup and starts and ends its processes as the pool says.
+ *
+ * The value of the test (ptest.tag for a process, the X-Ptest header for a request to a server) is the ID ptest's PHP
  * library issued, optionally followed by ",<mutant>,<limit in seconds>". A process or request with an ID writes out
  * its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
  * ptest never reads half of one:
@@ -2018,7 +2021,7 @@ static zend_long ptest_tag_limit;
 static unsigned long ptest_out_count;
 /* The processes of php -S (0 elsewhere). */
 static zend_long ptest_server_workers;
-/* Whether this is php -S given ptest.share, which reads the map again at the start of every request. */
+/* Whether this is a server given ptest.share, which reads the map again at the start of every request. */
 static bool ptest_server;
 /* The map as last seen (by stat), so that a request reads it again only when it changed. */
 static struct stat ptest_server_seen;
@@ -2232,7 +2235,7 @@ static void ptest_write_out(void)
 }
 
 
-/* The class of the record store, as php keeps it in the class table, for php -S to hide it while there is no map. */
+/* The class of the record store, as php keeps it in the class table, for a server to hide it while there is no map. */
 #define PTEST_CLASS_KEY "ptest\\internal\\coverage"
 
 /*
@@ -2246,7 +2249,7 @@ static zend_string *ptest_class_hidden_key;
 static zend_module_entry *ptest_class_module;
 
 /*
- * php -S hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
+ * A server hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
  * テストから見える違い) and shows it again when the map comes. The entry is renamed in place, not taken out and put
  * back: when it was taken out and put back at the end of the table, the classes a request declared stayed into the
  * next request of the process, which then failed with "Cannot redeclare class". It is shown again at the end of every
@@ -2277,7 +2280,7 @@ static void ptest_class_visible(bool visible)
 }
 
 /*
- * The two names of ptest_class_visible(), at the startup of php -S. Not interned: the strings must stay valid and in
+ * The two names of ptest_class_visible(), at the startup of a server. Not interned: the strings must stay valid and in
  * place for the life of the process, whatever OPcache does with the interned strings of the startup.
  */
 static void ptest_class_keys(void)
@@ -2321,10 +2324,10 @@ static void ptest_add_originals(HashTable *originals)
 }
 
 /*
- * What OPcache holds, shared by the processes of php -S. OPcache is shared by them, so a process that served no request
+ * What OPcache holds, shared by the processes of a server. OPcache is shared by them, so a process that served no request
  * while a map came and went must still know which files another process compiled with which instrumentation: the map
  * OPcache was last brought in line with (by stat), its identifier, and its originals (paths, each ending in NUL).
- * Allocated before php -S starts its processes, so that they all see the same memory. Pages are taken as written.
+ * Allocated before the server starts its processes, so that they all see the same memory. Pages are taken as written.
  */
 #define PTEST_SERVER_STATE_SIZE ((size_t) 64 << 20)
 
@@ -2454,7 +2457,7 @@ static void ptest_server_sync(const char *share, bool exists, const struct stat 
 }
 
 /*
- * At the start of a request of php -S: reads the map again when it changed (or appeared or went away). When OPcache was
+ * At the start of a request of a server: reads the map again when it changed (or appeared or went away). When OPcache was
  * not yet brought in line with that change by any process, removes from OPcache every file of the old and the new map,
  * so that no compiled code of another instrumentation stays.
  */
@@ -2535,7 +2538,7 @@ static void ptest_server_refresh(const char *share)
 }
 
 /*
- * At the end of a request of php -S: when another process brought OPcache in line with another map while this request
+ * At the end of a request of a server: when another process brought OPcache in line with another map while this request
  * ran, the files this request compiled with the map it started under are not what OPcache is recorded to hold. Removes
  * from OPcache every file of this request's map and of the recorded one, so that they are compiled again.
  */
@@ -2573,7 +2576,7 @@ static void ptest_server_settle(void)
 }
 
 /*
- * Another process (php -S, and a process run with the cli SAPI) compiles the files of the map outside OPcache while
+ * Another process (a server, and a process run with the cli SAPI) compiles the files of the map outside OPcache while
  * its map is active, so that OPcache, its file cache included, only ever holds original code: a request of another
  * process, whatever map it started under and whenever it ends, and a later process run under another map, never pick
  * up code of another map from OPcache. OPcache puts its compiler around the others once the modules started and
@@ -2641,7 +2644,7 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 	return op_array;
 }
 
-/* The value of the test of a request of php -S, in the X-Ptest header. */
+/* The value of the test of a request to a server, in the X-Ptest header. */
 static void ptest_server_tag(void)
 {
 	zval *server;
@@ -2670,7 +2673,7 @@ static zend_long ptest_read_server_workers(void)
 	return workers > 1 ? workers : 1;
 }
 
-/* The startup of php -S given ptest.share: the class and the hooks are there from the start, the map comes per request. */
+/* The startup of a server given ptest.share: the class and the hooks are there from the start, the map comes per request. */
 static void ptest_share_startup_server(void)
 {
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
@@ -2707,7 +2710,7 @@ static void ptest_share_startup_cli(const char *share)
 	if (ptest_share_mutate) {
 		ptest_install_operators();
 	}
-	/* As for php -S: the files of the map are compiled by this compiler, outside OPcache (see ptest_outside_compile_file()). */
+	/* As for a server: the files of the map are compiled by this compiler, outside OPcache (see ptest_outside_compile_file()). */
 	ptest_outside_opcache = true;
 	ptest_next_compile_file = zend_compile_file;
 	ptest_next_stream_open = zend_stream_open_function;
@@ -2728,10 +2731,10 @@ static PHP_MINIT_FUNCTION(ptest)
 	if (!map || !*map) {
 		const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 
-		/* Other SAPIs (php-fpm, php-cgi) are not served: nothing is done, and their startup does not fail. */
+		/* Other SAPIs (php-cgi, Apache) are not served: nothing is done, and their startup does not fail. */
 		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
 			ptest_share_startup_cli(share);
-		} else if (share && *share && strcmp(sapi_module.name, "cli-server") == 0) {
+		} else if (share && *share && (strcmp(sapi_module.name, "cli-server") == 0 || strcmp(sapi_module.name, "fpm-fcgi") == 0)) {
 			ptest_share_startup_server();
 		}
 		return SUCCESS;

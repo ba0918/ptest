@@ -1,0 +1,185 @@
+//! テストが `process_headers()` の値を付けて、同じマシンの php-fpm に送ったリクエストの記録が、同じアプリを
+//! `php -S` で動かしたときと同じになる。
+
+use std::collections::BTreeMap;
+use std::process::Command;
+
+use crate::fpm::{self, CLIENT, Fpm, Options, STATIC_2};
+use crate::project::{Project, read_tree};
+use crate::server_cases::{CONTAINER, ROUTER, ROUTES, start};
+
+/// `/left`、`/right`、どちらも通らない `/none` を、値を付けて呼ぶテスト。
+const TESTS: &str = "#[Test]\nfunction left(): void { assert_eq('left', \\Client\\call('/left', \\Ptest\\process_headers())); }\n#[Test]\nfunction right(): void { assert_eq('right', \\Client\\call('/right', \\Ptest\\process_headers())); }\n#[Test]\nfunction none(): void { assert_eq('none', \\Client\\call('/none', \\Ptest\\process_headers())); }\n";
+
+fn project(tests: &str) -> Project {
+    Project::new(CONTAINER)
+        .file("client.php", CLIENT)
+        .file("src/routes.php", ROUTES)
+        .file("public/index.php", ROUTER)
+        .tests(
+            "app",
+            &format!("require_once __DIR__ . '/../client.php';\n{tests}"),
+        )
+}
+
+/// 拡張と `ptest.share` を `php-fpm -d` で渡して起動する。
+fn start_fpm(project: &Project, pool: &[&str]) -> Fpm {
+    Fpm::start(
+        project.root(),
+        &Options {
+            pool,
+            settings: &fpm::instrumented(project.root()),
+            ini: None,
+        },
+    )
+}
+
+/// 保存したカバレッジのファイルの中身と、`left()` だけを変えた後に `--affected` が選んだテスト。終わったら、
+/// どちらも元に戻す。
+fn recorded(project: &Project) -> (Vec<u8>, Vec<String>) {
+    let _ignored = std::fs::remove_dir_all(project.root().join(".ptest/coverage"));
+    project.ptest(&["run", "--coverage"]).assert_passed(3);
+    let saved = read_tree(&project.root().join(".ptest/coverage"));
+    assert!(!saved.is_empty());
+    let (old, new) = ("return 'left';", "return 'le' . 'ft';");
+    project.edit("src/routes.php", old, new);
+    let run = project.ptest(&["run", "--affected", "--verbose"]);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    project.edit("src/routes.php", new, old);
+    (saved, run.ran())
+}
+
+#[test]
+fn coverage_and_affected_are_the_same_as_php_s_in_every_kind_of_pool() {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(TESTS);
+    let server = start(&project, Some(2));
+    let expected = recorded(&project);
+    drop(server);
+    assert_eq!(expected.1, ["T\\app\\left"]);
+
+    for pool in [
+        STATIC_2,
+        &[
+            "pm = dynamic",
+            "pm.max_children = 4",
+            "pm.start_servers = 1",
+            "pm.min_spare_servers = 1",
+            "pm.max_spare_servers = 2",
+        ],
+        &["pm = ondemand", "pm.max_children = 2"],
+        // リクエスト1つごとに、プロセスが入れ替わる
+        &["pm = static", "pm.max_children = 2", "pm.max_requests = 1"],
+    ] {
+        let _fpm = start_fpm(&project, pool);
+        assert_eq!(recorded(&project), expected, "{pool:?}");
+    }
+}
+
+#[test]
+fn settings_in_an_ini_file_of_php_work_as_those_on_the_command_line() {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(TESTS);
+    let server = start(&project, Some(2));
+    let expected = recorded(&project);
+    drop(server);
+
+    let _fpm = Fpm::start(
+        project.root(),
+        &Options {
+            pool: STATIC_2,
+            settings: &[],
+            ini: Some(&fpm::instrumented(project.root()).join("\n")),
+        },
+    );
+
+    assert_eq!(recorded(&project), expected);
+}
+
+#[test]
+fn a_request_to_php_fpm_without_the_extension_or_the_share_stops_the_run() {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(TESTS);
+    for settings in [
+        vec![fpm::share(&project.root().join(".ptest/share/web"))],
+        vec![fpm::extension()],
+    ] {
+        let _fpm = Fpm::start(
+            project.root(),
+            &Options {
+                pool: STATIC_2,
+                settings: &settings,
+                ini: None,
+            },
+        );
+
+        project.ptest(&["run"]).assert_passed(3);
+        for mode in ["--coverage", "--affected"] {
+            let run = project.ptest(&["run", mode, "--verbose"]);
+            run.assert_stopped("process");
+            assert_eq!(run.ran(), Vec::<String>::new(), "{settings:?} {mode}");
+        }
+    }
+}
+
+/// サーバーからの応答の全体(ヘッダーと本文)。`headers` は、送る `X-Ptest` の値。
+fn response(project: &Project, path: &str, value: Option<&str>) -> String {
+    let headers = value.map_or("[]".to_owned(), |v| format!("['X-Ptest' => '{v}']"));
+    let output = Command::new("php")
+        .args([
+            "-r",
+            &format!("require 'client.php'; echo \\Client\\raw('{path}', {headers});"),
+        ])
+        .env("XDEBUG_MODE", "off")
+        .current_dir(project.root())
+        .output()
+        .expect("php を起動できる");
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).expect("UTF-8")
+}
+
+fn outputs(shared: &BTreeMap<String, Vec<u8>>) -> Vec<&String> {
+    shared.keys().filter(|p| p.contains("/web/")).collect()
+}
+
+#[test]
+fn a_plain_run_changes_neither_the_responses_nor_the_share() {
+    if !fpm::available() {
+        return;
+    }
+    // 計装する実行で受け取った値を残し、計装しない実行と、実行の外で送り直す
+    let project = project(
+        "#[Test]\nfunction left(): void {\n    $headers = \\Ptest\\process_headers();\n    if ($headers !== []) {\n        file_put_contents(getcwd() . '/value', $headers['X-Ptest']);\n    } else {\n        file_put_contents(getcwd() . '/plain', \\Client\\raw('/visible', []));\n    }\n    assert_eq('left', \\Client\\call('/left', $headers));\n}\n",
+    );
+    let bare = Fpm::start(
+        project.root(),
+        &Options {
+            pool: &["pm = static", "pm.max_children = 1"],
+            settings: &[],
+            ini: None,
+        },
+    );
+    let expected = response(&project, "/visible", None);
+    assert!(expected.ends_with("hidden"), "{expected}");
+    drop(bare);
+
+    // プロセス1つのプールで、計装済みコードをコンパイルしたプロセスに、計装しないリクエストも届ける
+    let _fpm = start_fpm(&project, &["pm = static", "pm.max_children = 1"]);
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+    let value = std::fs::read_to_string(project.root().join("value")).expect("テストが書いた");
+    let shared = project.shared();
+
+    project.ptest(&["run"]).assert_passed(1);
+    let plain = std::fs::read_to_string(project.root().join("plain")).expect("テストが書いた");
+
+    assert_eq!(plain, expected);
+    assert_eq!(response(&project, "/visible", Some(&value)), expected);
+    assert_eq!(project.shared(), shared);
+    assert_eq!(outputs(&shared), Vec::<&String>::new());
+}
