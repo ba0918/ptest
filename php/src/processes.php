@@ -81,7 +81,7 @@ namespace Ptest\Internal {
         private static array $outsideIds = [];
 
         /**
-         * テストの間に記録が返った、プロセス1つのサーバーの、SAPI の名前(`cli-server` か `fpm-fcgi`)ごとの
+         * テストの間に記録が返った、プロセス1つのサーバー(`isSingle()`)の、SAPI の名前(`cli-server` か `fpm-fcgi`)ごとの
          * `[[containers]]` の名前と、そこで実行した mutant の演算子の番号。
          *
          * @var array<string, array<string, list<int>>>
@@ -309,8 +309,8 @@ namespace Ptest\Internal {
                             self::browserReport($record['browser'], $record['path']);
                         }
                         self::absorb($record);
-                        // プロセス1つのサーバー(CLI のプロセスは 0)で mutant の演算子を実行したら、本体が止めるか決める
-                        if ($record['workers'] === 1 && $record['operators'] !== []) {
+                        // プロセス1つのサーバーで mutant の演算子を実行したら、本体が止めるか決める
+                        if ($record['operators'] !== [] && self::isSingle($record)) {
                             self::$single[$record['sapi']][(string) $name] = [...self::$single[$record['sapi']][(string) $name] ?? [], ...$record['operators']];
                         }
                     }
@@ -320,6 +320,18 @@ namespace Ptest\Internal {
                 }
             }
             return ['missing' => $missing, 'mismatched' => $mismatched];
+        }
+
+        /**
+         * プロセス1つのサーバーの記録か(CLI のプロセスは 0)。php-fpm の `static` のプールは、`pm.max_requests` で
+         * プロセスが入れ替わる瞬間に 1 と読めることがあるので、同時に2つ以上が処理中だったことがあれば、そうみなさない。
+         * プールの種類か処理中の数を読めなかった記録には、その行が無い。
+         *
+         * @param array{workers: int, pool: string, active: int} $record
+         */
+        private static function isSingle(array $record): bool
+        {
+            return $record['workers'] === 1 && !($record['pool'] === 'static' && $record['active'] >= 2);
         }
 
         private static function browserReport(?string $reason, string $path): void
@@ -339,8 +351,9 @@ namespace Ptest\Internal {
 
         /**
          * 書き出し1つ。形が違えば null。`sapi` は、書き出さない古い拡張の記録では空。
+         * `pool` と `active` は、それを読めた php-fpm の記録だけにある(無ければ空と 0)。
          *
-         * @return array{map: string, version: string, sapi: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
+         * @return array{map: string, version: string, sapi: string, workers: int, pool: string, active: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
          */
         private static function read(string $file): ?array
         {
@@ -378,6 +391,8 @@ namespace Ptest\Internal {
                 'version' => $fields['version'],
                 'sapi' => $fields['sapi'] ?? '',
                 'workers' => (int) $fields['workers'],
+                'pool' => $fields['pool'] ?? '',
+                'active' => (int) ($fields['active'] ?? 0),
                 'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
                 'executed' => (int) $fields['executed'],
                 'keys' => $keys,

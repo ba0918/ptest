@@ -9,6 +9,7 @@ use super::processes::{
 };
 use super::*;
 use crate::fpm::{self, CLIENT, Fpm, Options, STATIC_2};
+use crate::records::FORGE;
 
 /// `client.php` でサーバーに送る `call_app()`。
 const IN_ANY_SERVER: &str = "require_once __DIR__ . '/../client.php';\nfunction call_app(string $name, array $args): mixed {\n    $query = http_build_query(['name' => $name, 'args' => json_encode($args)]);\n    return json_decode(\\Client\\call(\"/call?{$query}\", \\Ptest\\process_headers()), true);\n}\n";
@@ -213,6 +214,100 @@ fn a_pool_whose_processes_cannot_be_counted_stops_before_any_mutant() {
 
     // プロセスを増やしても直らないので、数を読めない原因も案内する
     assert!(run.stdout.contains("fpm_get_status"), "{}", run.stdout);
+}
+
+/// プロセスが入れ替わる瞬間に当たるのはまれなので、php-fpm を動かさずに、その瞬間の記録を与える。
+#[test]
+fn only_a_static_pool_that_was_seen_running_two_processes_may_be_counted_as_one() {
+    let project = process_project("timeout = 20\n")
+        .file("src/calc.php", CALC)
+        .tests(
+            "app",
+            &format!("{FORGE}require_once __DIR__ . '/../src/calc.php';\n#[Test]\nfunction picks(): void {{\n    forge_record('web', array_values(\\Ptest\\process_headers())[0], sapi: 'fpm-fcgi', operators: implode(',', range(1, 20)), server: file_get_contents(__DIR__ . '/../server'));\n    assert_eq(5, \\App\\pick(true, 4));\n}}\n"),
+        );
+    for (server, stops) in [
+        ("workers 1\npool static\nactive 2\n", false),
+        ("workers 1\npool static\nactive 9\n", false),
+        ("workers 1\npool static\nactive 1\n", true),
+        ("workers 1\npool dynamic\nactive 2\n", true),
+        ("workers 1\npool ondemand\nactive 2\n", true),
+        // 種類か、同時に処理中だったプロセスの数の最大を読めないとき
+        ("workers 1\n", true),
+        ("workers 1\npool static\n", true),
+        ("workers 1\nactive 2\n", true),
+        ("workers 2\npool static\nactive 1\n", false),
+        ("workers 2\npool dynamic\nactive 1\n", false),
+        ("workers 2\npool ondemand\nactive 1\n", false),
+        ("workers 2\n", false),
+    ] {
+        fs::write(project.root().join("server"), server).expect("書ける");
+
+        let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+        if stops {
+            run.assert_error("process");
+            assert!(
+                run.mutants().iter().all(|m| m["status"] == "no_tests"),
+                "{server}: {}",
+                run.stdout
+            );
+        } else {
+            assert_eq!(run.summary()["killed"], 1, "{server}: {}", run.stdout);
+        }
+    }
+}
+
+#[test]
+fn a_static_pool_replacing_its_processes_runs_the_mutants_to_the_end() {
+    if !fpm::available() {
+        return;
+    }
+    // 2つのリクエストが互いを待つので、同時に処理中のプロセスが2つになる
+    let project = calc_project()
+        .file(
+            "public/index.php",
+            &ROUTER.replace(
+                "if ($path === '/call') {",
+                "if ($path === '/meet') {\n    touch($_GET['mine']);\n    for ($i = 0; $i < 1000 && !file_exists($_GET['other']); $i++) {\n        usleep(10000);\n        clearstatcache();\n    }\n    echo 'met';\n} elseif ($path === '/call') {",
+            ),
+        )
+        .file(
+            "meet.php",
+            "<?php\nrequire __DIR__ . '/client.php';\necho \\Client\\call('/meet?' . http_build_query(['mine' => $argv[1], 'other' => $argv[2]]), []);\n",
+        )
+        .tests(
+            "record",
+            "require_once __DIR__ . '/../client.php';\n#[Test]\nfunction reads_the_record(): void {\n    \\Client\\call('/call?name=pick&args=[true,4]', \\Ptest\\process_headers());\n    for ($i = 0; $i < 1000 && ($found = glob(getcwd() . '/.ptest/share/web/*.out')) === []; $i++) {\n        usleep(10000);\n    }\n    file_put_contents(getenv('MARKS') . '/record', preg_replace('/\\nkeys .*/s', '', file_get_contents($found[0])));\n    assert_true(true);\n}\n",
+        );
+    let _fpm = start_fpm(
+        &project,
+        &["pm = static", "pm.max_children = 2", "pm.max_requests = 3"],
+    );
+    let marks = [project.root().join("met-1"), project.root().join("met-2")];
+    let meet = |mine: &Path, other: &Path| {
+        std::process::Command::new("php")
+            .arg(project.root().join("meet.php"))
+            .args([mine, other])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("起動できる")
+    };
+    let both = [meet(&marks[0], &marks[1]), meet(&marks[1], &marks[0])];
+    for client in both {
+        let output = client.wait_with_output().expect("終わる");
+        assert_eq!(output.stdout, b"met");
+    }
+
+    let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+    assert_eq!(run.of_type("error"), Vec::<&Value>::new(), "{}", run.stdout);
+    assert!(
+        run.summary()["killed"].as_u64() >= Some(1),
+        "{}",
+        run.stdout
+    );
+    let record = fs::read_to_string(project.marks().join("record")).expect("テストが書いた");
+    assert!(record.contains("\npool static\nactive 2\n"), "{record}");
 }
 
 #[test]
