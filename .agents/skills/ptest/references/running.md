@@ -26,6 +26,8 @@ ptest list [パス...] [--filter <文字列>] [--format <text|jsonl>]
 
 終了コード 2 のときは、テストの結果ではなく、エラーと、示された場所を読む。エラーは、text 形式では標準エラー出力の `error[<種類>]: ...`、JSONL 形式では標準出力の `error` の行である。`error[process]`(JSONL の `kind` が `"process"`)は、別のプロセスの記録の問題で実行を止めたことを示す。直し方は `references/processes.md` にある。
 
+エラーのほかに、実行の前に `warning[<種類>]: ...` が標準エラー出力に出ることがある(JSONL では標準出力の `notice` の行)。警告では実行は止まらず、終了コードも変わらない。`warning[duplicate_source_name]` は、`sources` の中の2つ以上のファイルが同じ名前のクラスや関数を宣言していることを示す。直し方は `references/writing.md` の「同じ名前のクラスを宣言するファイルがあるプロジェクト」にある。
+
 ## text 形式の出力
 
 ```text
