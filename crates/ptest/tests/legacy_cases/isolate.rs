@@ -1,0 +1,252 @@
+//! `isolate_files`: テストファイルごとに php ワーカーを分ける。
+//!
+//! 題材は、`legacy/a/Foo.php` と `legacy/b/Foo.php` が、同じ名前の `class Foo` を違う計算で宣言し、テストファイル
+//! 2つが、それぞれ先頭で片方を読み込んで、その計算の結果を検証するプロジェクト。
+
+use super::*;
+
+const SOURCES: &str = "sources = [\"legacy\"]\n";
+const ISOLATE: &str = "sources = [\"legacy\"]\nisolate_files = true\n";
+
+/// `value()` が `$n {operator} 3` を返す `Foo`。
+fn foo(operator: &str) -> String {
+    format!(
+        "<?php\nclass Foo\n{{\n    public function value(int $n): int\n    {{\n        return $n {operator} 3;\n    }}\n}}\n"
+    )
+}
+
+/// 先頭で `load`(`DIR` は、`Foo.php` のあるディレクトリの式に置き換える)を実行するテストファイル2つの
+/// プロジェクト。
+fn project(config: &str, load: &str) -> Project {
+    let project = Project::new(config);
+    project
+        .file("legacy/a/Foo.php", &foo("+"))
+        .file("legacy/b/Foo.php", &foo("*"));
+    for (name, expected) in [("a", 7), ("b", 12)] {
+        project.tests(
+            &format!("{name}Test"),
+            &load.replace("DIR", &format!("__DIR__ . '/../legacy/{name}'")),
+            &format!("#[Test] function uses_{name}(): void {{ assert_eq({expected}, (new \\Foo())->value(4)); }}\n"),
+        );
+    }
+    project
+}
+
+const REQUIRE: &str = "require_once DIR . '/Foo.php';";
+
+const TESTS: [&str; 2] = ["T\\aTest\\uses_a", "T\\bTest\\uses_b"];
+
+/// 結果が `status` のテストの ID。
+fn with_status(run: &Run, status: &str) -> BTreeSet<String> {
+    let lines: Vec<&Value> = run
+        .of_type("test")
+        .into_iter()
+        .filter(|l| l["status"] == status)
+        .collect();
+    texts(&lines, "id")
+}
+
+#[test]
+fn test_files_loading_different_classes_of_one_name_pass_only_in_separate_workers() {
+    let project = project(SOURCES, REQUIRE);
+    let shared = project.jsonl(&["run", "--workers", "1"]);
+    shared.assert_code(1);
+    assert_eq!(with_status(&shared, "failed"), set(&TESTS[1..]));
+    assert_eq!(
+        shared
+            .of_type("test")
+            .iter()
+            .find(|l| l["status"] == "failed")
+            .expect("失敗がある")["failures"][0]["kind"],
+        "load"
+    );
+
+    project.config(ISOLATE);
+    let isolated = project.jsonl(&["run", "--workers", "1"]);
+
+    isolated.assert_code(0);
+    assert_eq!(with_status(&isolated, "passed"), set(&TESTS));
+    assert_eq!(isolated.summary()["workers"], 1);
+}
+
+#[test]
+fn guarded_and_autoloaded_classes_come_from_the_file_each_test_file_loads() {
+    for load in [
+        "if (!class_exists('Foo', false)) { require_once DIR . '/Foo.php'; }",
+        "spl_autoload_register(function (string $class): void { require_once DIR . \"/{$class}.php\"; });",
+    ] {
+        let project = project(SOURCES, load);
+        // エラーは出ないまま、先に読み込まれた方の計算で動く
+        let shared = project.jsonl(&["run", "--workers", "1"]);
+        shared.assert_code(1);
+        assert_eq!(with_status(&shared, "failed"), set(&TESTS[1..]), "{load}");
+
+        project.config(ISOLATE);
+        let isolated = project.jsonl(&["run", "--workers", "1"]);
+
+        isolated.assert_code(0);
+        assert_eq!(with_status(&isolated, "passed"), set(&TESTS), "{load}");
+    }
+}
+
+#[test]
+fn coverage_of_both_files_is_recorded_and_affected_selects_the_tests_of_the_edited_one() {
+    let project = project(ISOLATE, REQUIRE);
+
+    let run = project.jsonl(&["run", "--coverage", "--workers", "1"]);
+
+    run.assert_code(0);
+    let coverage = &run.summary()["coverage"];
+    assert_eq!(coverage["lines_covered"], 2, "{}", run.stdout);
+    assert_eq!(coverage["lines_total"], 2, "{}", run.stdout);
+
+    project.edit("legacy/b/Foo.php", "$n * 3", "3 * $n");
+    let run = project.jsonl(&["run", "--affected", "--workers", "1"]);
+    run.assert_code(0);
+    assert_eq!(run.summary()["affected"]["full_reason"], Value::Null);
+    assert_eq!(with_status(&run, "passed"), set(&TESTS[1..]));
+
+    project.edit("legacy/a/Foo.php", "$n + 3", "3 + $n");
+    let run = project.jsonl(&["run", "--affected", "--workers", "1"]);
+    run.assert_code(0);
+    assert_eq!(with_status(&run, "passed"), set(&TESTS[..1]));
+}
+
+#[test]
+fn a_static_property_set_by_one_test_file_is_not_seen_by_another() {
+    let project = Project::new(SOURCES);
+    project.file(
+        "legacy/memo.php",
+        "<?php\nclass Memo { public static int $value = 0; }\n",
+    );
+    for name in ["A", "B"] {
+        project.tests(
+            name,
+            "require_once __DIR__ . '/../legacy/memo.php';",
+            "#[Test] function first(): void { assert_eq(0, \\Memo::$value); \\Memo::$value = 1; }\n#[Test] function second(): void { assert_eq(1, \\Memo::$value); }\n",
+        );
+    }
+    project.jsonl(&["run", "--workers", "1"]).assert_code(1);
+
+    project.config(ISOLATE);
+
+    // 同じファイルのテストは、同じプロセスで状態を引き継ぐ
+    project.jsonl(&["run", "--workers", "1"]).assert_code(0);
+}
+
+/// 実行中のテストが書いた1行: (プロセスの ID, `PTEST_WORKER`, 始まり, 終わり)。
+type Span = (u32, usize, u64, u64);
+
+/// `files` 個のテストファイルが、短い間 sleep して、その区間を書き出すプロジェクト。
+fn spans_project(config: &str, files: usize) -> Project {
+    let project = Project::new(config);
+    project.file(
+        "bootstrap.php",
+        "<?php\nfunction span(int $n): int\n{\n    $from = hrtime(true);\n    usleep(30000);\n    $line = getmypid() . ' ' . getenv('PTEST_WORKER') . \" {$from} \" . hrtime(true) . \"\\n\";\n    file_put_contents(getenv('PTEST_TEST_MARKS') . '/spans', $line, FILE_APPEND | LOCK_EX);\n    return $n;\n}\n",
+    );
+    project.config(&format!("{config}bootstrap = \"bootstrap.php\"\n"));
+    for file in 0..files {
+        project
+            .file(
+                &format!("legacy/f{file}.php"),
+                &format!("<?php\nfunction f{file}(int $n): int\n{{\n    return $n + {file};\n}}\n"),
+            )
+            .tests(
+                &format!("F{file}"),
+                &format!("require_once __DIR__ . '/../legacy/f{file}.php';"),
+                &format!(
+                    "#[Test] function t(): void {{ \\span(1); assert_eq({file}, \\f{file}(0)); }}\n"
+                ),
+            );
+    }
+    project
+}
+
+fn spans(project: &Project) -> Vec<Span> {
+    fs::read_to_string(project.logs.path().join("spans"))
+        .expect("読める")
+        .lines()
+        .map(|line| {
+            let mut parts = line.split(' ');
+            let mut next = || parts.next().expect("4つある");
+            (
+                next().parse().expect("整数"),
+                next().parse().expect("整数"),
+                next().parse().expect("整数"),
+                next().parse().expect("整数"),
+            )
+        })
+        .collect()
+}
+
+/// 番号が 1 から `workers` までで、同じ番号のものが時間で重ならないこと。
+fn assert_numbers(spans: &[Span], workers: usize) {
+    for (at, a) in spans.iter().enumerate() {
+        assert!((1..=workers).contains(&a.1), "{spans:?}");
+        for b in &spans[at + 1..] {
+            assert!(a.1 != b.1 || a.3 <= b.2 || b.3 <= a.2, "{a:?} {b:?}");
+        }
+    }
+}
+
+fn processes(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.0).collect::<BTreeSet<_>>().len()
+}
+
+#[test]
+fn ptest_run_uses_one_process_for_each_file_and_numbers_up_to_the_workers() {
+    let project = spans_project(ISOLATE, 7);
+
+    let run = project.jsonl(&["run", "--workers", "3"]);
+
+    run.assert_code(0);
+    assert_eq!(run.summary()["workers"], 3);
+    let isolated = spans(&project);
+    assert_eq!(isolated.len(), 7);
+    assert_eq!(processes(&isolated), 7);
+    assert_numbers(&isolated, 3);
+
+    // 設定が無ければ、ワーカーの数を超えて起動しない
+    let project = spans_project(SOURCES, 7);
+    project.jsonl(&["run", "--workers", "3"]).assert_code(0);
+    let shared = spans(&project);
+    assert_eq!(shared.len(), 7);
+    assert!(processes(&shared) <= 3, "{shared:?}");
+}
+
+#[test]
+fn a_number_is_reused_only_after_the_process_of_the_previous_file_has_ended() {
+    let project = spans_project(ISOLATE, 4);
+    // 準備ファイルが、番号ごとの目印を、プロセスの終わりまで持つ
+    let bootstrap = fs::read_to_string(project.root().join("bootstrap.php")).expect("読める");
+    project.file(
+        "bootstrap.php",
+        &format!(
+            "{bootstrap}$held = getenv('PTEST_TEST_MARKS') . '/held-' . getenv('PTEST_WORKER');\nif (!@mkdir($held)) {{ throw new \\RuntimeException('in use'); }}\nregister_shutdown_function(function () use ($held): void {{ usleep(50000); rmdir($held); }});\n"
+        ),
+    );
+
+    project.jsonl(&["run", "--workers", "2"]).assert_code(0);
+}
+
+#[test]
+fn fail_fast_stops_the_files_left_in_separate_workers_too() {
+    let project = spans_project(ISOLATE, 5);
+    project.tests("A", "", "#[Test] function a(): void { fail('stop'); }\n");
+
+    let run = project.jsonl(&["run", "--workers", "1", "--fail-fast"]);
+
+    run.assert_code(1);
+    assert_eq!(run.summary()["not_run"], 5, "{}", run.stdout);
+}
+
+#[test]
+fn a_value_other_than_a_boolean_is_an_error_before_running() {
+    let project = project("sources = [\"legacy\"]\nisolate_files = \"yes\"\n", REQUIRE);
+    for command in ["run", "mutate"] {
+        let run = project.jsonl(&[command]);
+        run.assert_code(2);
+        assert_eq!(run.error_kinds(), set(&["config"]));
+        assert_eq!(run.lines.len(), 1, "{}", run.stdout);
+    }
+}

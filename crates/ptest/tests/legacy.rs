@@ -7,6 +7,8 @@
 mod duplicates;
 #[path = "legacy_cases/exclude.rs"]
 mod exclude;
+#[path = "legacy_cases/isolate.rs"]
+mod isolate;
 
 #[path = "support/execution.rs"]
 mod execution;

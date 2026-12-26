@@ -41,6 +41,9 @@ pub struct PoolConfig {
     pub fail_on_warning: bool,
     /// 起動するワーカーの数の上限。配るファイルの数を超えては起動しない。
     pub workers: NonZeroUsize,
+    /// テストファイル1つごとに、新しいワーカーで実行するか。前のファイルのワーカーが終わってから、同じ番号の
+    /// 新しいワーカーを起動するので、`workers` は、同時に実行するファイルの数の上限になる。
+    pub isolate_files: bool,
     /// 返事を待つとき、眠る前にスピン待ちするか。`worker.spin` は使わず、実際に起動するワーカーの数と
     /// CPU のコア数から、実行ごとに1回決める。
     pub spin: Spin,
@@ -303,11 +306,13 @@ fn run_until_spawning(
     })?);
     // `#[Isolated]` のテストのプロセスも、この待つソケットに接続させる。待ち始める処理は環境によっては
     // 1回 10 ミリ秒ほどかかり(WSL2 で測った)、同時に作ると直列になるので、プロセスごとに作ると
-    // `#[Isolated]` のテスト1件ごとにその分遅れる。`#[Isolated]` のテストが無ければ、全てのワーカーが
-    // 接続したら閉じる
-    let isolated = jobs
-        .iter()
-        .any(|job| job.tests.iter().any(|t| matches!(t, JobTest::Isolated(_))));
+    // `#[Isolated]` のテスト1件ごとにその分遅れる。ファイルごとに起動するワーカーも同じである。どちらも
+    // 無ければ、全てのワーカーが接続したら閉じる
+    let shares_listener = fuzz.is_some()
+        || config.isolate_files
+        || jobs
+            .iter()
+            .any(|job| job.tests.iter().any(|t| matches!(t, JobTest::Isolated(_))));
     let queue = Mutex::new(jobs.into_iter().enumerate().collect::<VecDeque<_>>());
     let stop = AtomicBool::new(false);
     let halt = AtomicBool::new(false);
@@ -321,7 +326,7 @@ fn run_until_spawning(
             let listener = Arc::clone(&listener);
             let (queue, stop, halt, paths) = (&queue, &stop, &halt, &paths);
             let registry = Arc::clone(&stoppers);
-            let shared = (isolated || fuzz.is_some()).then(|| Arc::clone(&listener));
+            let shared = shares_listener.then(|| Arc::clone(&listener));
             let drive = move || {
                 let sink = |message: Message| {
                     let _ignored = sender.send(message);
@@ -497,7 +502,7 @@ struct Driver<'a> {
     paths: &'a Paths,
     /// 実行を中止するときに止めるもの。
     stoppers: Arc<Stoppers>,
-    /// `#[Isolated]` のテストのプロセスが接続する、全てのワーカーで共有する待つソケット。このワーカーに
+    /// `#[Isolated]` のテストのプロセスと、ファイルごとに起動するワーカーが接続する、全てのワーカーで共有する待つソケット。このワーカーに
     /// 配るファイルが無くなったら手放す。
     listener: Option<Arc<Listener>>,
     /// `PoolConfig::timeout`。
@@ -744,17 +749,13 @@ impl Driver<'_> {
         let served = self.serve(config, queue, &mut live);
         self.listener = None;
         let served = match served {
-            Ok(true) => self.collect(&mut live).map(|()| true),
+            Ok(true) => self.finish(&mut live).map(|()| true),
             other => other,
         };
         // 実行を中止するときも、受け取った結果は渡す
         self.release();
         match (served, live) {
-            (Ok(true), Some(live)) => live
-                .worker
-                .quit_unless(&|| self.stopping())
-                .map_err(|error| self.stopped(None, StopReason::Worker(error))),
-            (Ok(true | false), None) => Ok(()),
+            (Ok(true | false), None) | (Ok(true), Some(_)) => Ok(()),
             // 実行を中止するところ。それまでに書かれたテストの外の出力は流す
             (Ok(false), Some(mut live)) => {
                 live.worker.read_outside();
@@ -768,6 +769,19 @@ impl Driver<'_> {
                 }
                 Err(stopped)
             }
+        }
+    }
+
+    /// これ以上ファイルを配らないワーカーに、省いた回収を行わせ、持っておいた結果を渡して、終わるのを待つ。
+    fn finish(&self, live: &mut Option<Live>) -> Result<(), Stopped> {
+        self.collect(live)?;
+        self.release();
+        match live.take() {
+            Some(live) => live
+                .worker
+                .quit_unless(&|| self.stopping())
+                .map_err(|error| self.stopped(None, StopReason::Worker(error))),
+            None => Ok(()),
         }
     }
 
@@ -980,6 +994,10 @@ impl Driver<'_> {
             if finished {
                 self.file_done(index);
             }
+            // 親は、ファイルごとに別のスレッドが動かすので、終わらせない
+            if config.isolate_files && self.parent.is_none() {
+                self.finish(live)?;
+            }
         }
         Ok(true)
     }
@@ -1059,7 +1077,8 @@ impl Driver<'_> {
                 Some(current) => current,
                 None => {
                     let abandon = || self.stopping();
-                    let worker = match (&self.listener, isolated, self.parent) {
+                    let shares = isolated || config.isolate_files;
+                    let worker = match (&self.listener, shares, self.parent) {
                         (Some(listener), true, _) => {
                             Worker::start_on(listener, &config.worker, self.number, &abandon)
                         }

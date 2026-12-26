@@ -63,6 +63,7 @@ fn config_in(dir: &Path, workers: usize, php: &str) -> PoolConfig {
         bootstrap: None,
         fail_on_warning: true,
         workers: NonZeroUsize::new(workers).expect("1 以上"),
+        isolate_files: false,
         spin: Spin::Auto,
         timeout: Duration::from_secs(60),
         fail_fast: false,

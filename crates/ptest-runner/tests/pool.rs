@@ -73,6 +73,7 @@ impl Project {
             bootstrap: None,
             fail_on_warning: true,
             workers: NonZeroUsize::new(workers).expect("1 以上"),
+            isolate_files: false,
             spin: Spin::Auto,
             timeout: std::time::Duration::from_secs(60),
             fail_fast: false,
@@ -769,6 +770,29 @@ fn spin_auto_is_off_when_twice_the_started_workers_exceed_the_cores() {
     for worker in 1..=count {
         assert_eq!(project.spin_values(worker), vec!["0"], "{worker}");
     }
+}
+
+#[test]
+fn with_a_worker_for_each_file_spin_auto_and_the_count_are_of_the_files_run_at_once() {
+    if cores() < 2 {
+        return;
+    }
+    let project = Project::new();
+    let (body, functions) = recording_tests(1);
+    let functions: Vec<&str> = functions.iter().map(String::as_str).collect();
+    // 起動するプロセスの総数で決めれば、2 倍がコア数を超える
+    let names: Vec<String> = (0..=cores()).map(|i| format!("F{i}")).collect();
+    let jobs = names
+        .iter()
+        .map(|name| project.job(name, &body, &functions))
+        .collect();
+    let mut config = project.recording_spin(1, Spin::Auto);
+    config.isolate_files = true;
+
+    let workers = pool::run(&config, jobs, &mut |_| {}).expect("全て実行できる");
+
+    assert_eq!(workers, 1);
+    assert_eq!(project.spin_values(1), vec!["1"; names.len()]);
 }
 
 #[test]

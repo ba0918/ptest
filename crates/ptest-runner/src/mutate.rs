@@ -270,6 +270,7 @@ impl Shared<'_> {
             bootstrap: self.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
             workers: self.options.workers,
+            isolate_files: false,
             spin: config.spin,
             timeout: self.timeout(),
             fail_fast: false,
