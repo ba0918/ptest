@@ -12,7 +12,8 @@ use crate::affected::version::SourceRecord;
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::collect::{SyntaxCause, TestInfo};
-use crate::discovery::files::{SourceFile, php_files, resolve};
+use crate::discovery::files::{SourceFile, resolve};
+use crate::discovery::sources::SourceTree;
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
     Analyzed, FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count,
@@ -51,6 +52,22 @@ pub struct CoveragePlan {
     pub short_tag_files: Vec<PathBuf>,
     /// 読んだ `sources` のファイル(計装しなかったものを含む)の、版に入れる形。パスのバイト列の昇順。
     pub sources: Vec<SourceRecord>,
+}
+
+impl CoveragePlan {
+    /// `dirs`(`root` からの相対パス)のうち、計装の対象のファイルを1つ以上含むもの。
+    pub fn dirs_with_targets(&self, root: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        dirs.iter()
+            .filter(|dir| {
+                fs::canonicalize(root.join(dir)).is_ok_and(|dir| {
+                    self.targets
+                        .iter()
+                        .any(|target| !target.excluded && target.real.starts_with(&dir))
+                })
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -140,7 +157,7 @@ impl Fingerprint {
     }
 }
 
-/// `config.sources` 以下の `.php` ファイルのうち、テストファイル(`discovery` で見つけたもの)、準備ファイル、
+/// `config.sources` 以下の `.php` ファイルのうち、`sources_exclude` に当たるもの、テストファイル(`discovery` で見つけたもの)、準備ファイル、
 /// ルートの `vendor/` と `.ptest/` 以下を除いたものを、`syntax` の構文で計装する。開始タグが1つも無い
 /// ファイルは除く。解析できないファイルと読めないディレクトリは、構文エラーとして返す。
 ///
@@ -157,14 +174,15 @@ pub fn plan(
     let mutating = instrumentation == Instrumentation::Mutants;
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
-    let (files, walk_errors) = php_files(root, &config.sources);
-    let mut problems: Vec<Problem> = walk_errors
+    let sources = SourceTree::find(root, config.source_dirs());
+    let mut problems: Vec<Problem> = sources
+        .walk_errors
         .iter()
         .filter(|error| !excluded.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
     let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
-        files.into_iter().partition(|f| !excluded.file(f));
+        sources.files.into_iter().partition(|f| !excluded.file(f));
     // ルートの `vendor/` の下のファイルは計装しないが、版には入れる(計装しないファイルとして、関数の本体の外の
     // 変更で比べる)。`ptest mutate` は版を作らない
     let vendor: Vec<SourceFile> = if mutating {

@@ -576,8 +576,8 @@ pub fn ratios_text(lines: (u64, u64), branches: (u64, u64)) -> String {
     format!("lines {}  branches {}", ratio(lines), ratio(branches))
 }
 
-/// 集計を text 形式にする(前に空行、末尾に改行を含む)。`sources` は設定の `sources` で、穴のあるファイルが
-/// あるときに、通っていない位置を見る `ptest coverage` のコマンドに並べる。
+/// 集計を text 形式にする(前に空行、末尾に改行を含む)。`sources` は、設定の `sources` のうち計装の対象のファイルが
+/// あるもので、穴のあるファイルがあるときに、通っていない位置を見る `ptest coverage` のコマンドに並べる。
 pub fn summary_text(paint: Paint, summary: &Summary, sources: &[std::path::PathBuf]) -> String {
     let duration = std::time::Duration::from_secs_f64(summary.duration_ms.max(0.0) / 1000.0);
     let mut text = format!(

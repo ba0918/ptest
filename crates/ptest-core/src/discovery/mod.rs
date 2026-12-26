@@ -3,6 +3,7 @@
 pub mod attribute;
 pub mod collect;
 pub mod files;
+pub mod sources;
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,6 +15,7 @@ use crate::problem::{Problem, ProblemKind};
 use attribute::AttrKind;
 use collect::{Facts, SyntaxError, Target, TestInfo};
 use files::{SourceFile, WalkError};
+use sources::{SourceDirs, SourceTree};
 
 /// ファイルの中身を解析した結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,8 +73,8 @@ pub struct Discovery {
     pub files: Vec<DiscoveredFile>,
     /// 読めなかったディレクトリ。
     pub walk_errors: Vec<WalkError>,
-    /// 設定の `sources` 以下の、解析できた PHP ファイル。テストのディレクトリにあるファイルと、ルートの
-    /// `vendor/` と `.ptest/` 以下は除く。テストファイルとの名前の重複を調べるのにだけ使う。解析できない
+    /// 設定の `sources` 以下の、解析できた PHP ファイル。`sources_exclude` に当たるファイル、テストのディレクトリに
+    /// あるファイルと、ルートの `vendor/` と `.ptest/` 以下は除く。宣言の名前を調べるのに使う。解析できない
     /// ファイルと読めないディレクトリは、ここでは誤りにせず除く(`--coverage` と `ptest mutate` では、
     /// 計装の計画が誤りにする)。パスのバイト列の昇順。
     pub source_files: Vec<DiscoveredFile>,
@@ -107,13 +109,13 @@ pub fn discover(
     })
 }
 
-/// [`discover`] に加えて、`source_dirs`(設定の `sources`)以下の PHP ファイルも解析して
-/// [`Discovery::source_files`] に入れる。`source_dirs` のディレクトリが無くても誤りにしない。
+/// [`discover`] に加えて、`sources` の PHP ファイルも解析して [`Discovery::source_files`] に入れる。`sources` の
+/// ディレクトリが無くても誤りにしない。
 /// `sources` の解析は、`threads` 個までのスレッドで分け合う。
 pub fn discover_with_sources(
     root: &Path,
     test_dirs: &[PathBuf],
-    source_dirs: &[PathBuf],
+    sources: SourceDirs<'_>,
     syntax: SyntaxVersion,
     threads: NonZeroUsize,
 ) -> Result<Discovery, Problem> {
@@ -129,8 +131,8 @@ pub fn discover_with_sources(
         .iter()
         .flat_map(|dir| [resolved.join(dir), real.join(dir)])
         .collect();
-    let (sources, _) = files::php_files(root, source_dirs);
-    let sources: Vec<SourceFile> = sources
+    let sources: Vec<SourceFile> = SourceTree::find(root, sources)
+        .files
         .into_iter()
         .filter(|file| {
             !in_tests.contains(file.real.as_path())

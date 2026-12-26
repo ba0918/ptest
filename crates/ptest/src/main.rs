@@ -228,7 +228,9 @@ fn run_tests(args: &RunArgs) -> CommandResult {
         file_index: std::collections::HashMap::new(),
         failed: Vec::new(),
         deprecations: Vec::new(),
-        sources: plan.config.sources.clone(),
+        sources: plan.coverage.as_ref().map_or_else(Vec::new, |coverage| {
+            coverage.dirs_with_targets(&root, &plan.config.sources)
+        }),
     };
     let reporter: &mut dyn Reporter = match args.format {
         Format::Jsonl => &mut jsonl,
@@ -348,7 +350,7 @@ struct TextReporter {
     file_index: std::collections::HashMap<PathBuf, usize>,
     failed: Vec<(TestOutcome, String)>,
     deprecations: Vec<Deprecation>,
-    /// 設定の `sources`(集計で、通っていない位置を見るコマンドに並べる)。
+    /// 設定の `sources` のうち、計装の対象のファイルがあるもの(集計で、通っていない位置を見るコマンドに並べる)。
     sources: Vec<PathBuf>,
 }
 

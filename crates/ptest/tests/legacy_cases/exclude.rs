@@ -1,0 +1,293 @@
+//! `sources_exclude` で除外したファイルは、`sources` の外のファイルと同じに扱う。
+
+use super::*;
+
+const EXCLUDE: &str = "sources_exclude = [\"src/controllers\", \"src/**/legacy_*.php\"]\n";
+
+/// `$name($n)` が `$n + $add` を返すファイル。
+fn adds(name: &str, add: u32) -> String {
+    format!("<?php\nfunction {name}(int $n): int\n{{\n    return $n + {add};\n}}\n")
+}
+
+/// 除外する前の設定のプロジェクト。`src/kept.php` は除外せず、`src/controllers/page.php` と
+/// `src/deep/legacy_old.php` は、[`EXCLUDE`] で除外される。
+fn project(config: &str) -> Project {
+    let project = Project::new(config);
+    project
+        .file("src/kept.php", &adds("kept", 1))
+        .file("src/controllers/page.php", &adds("page", 2))
+        .file("src/deep/legacy_old.php", &adds("old", 3))
+        .tests(
+            "Kept",
+            "require_once __DIR__ . '/../src/kept.php';",
+            "#[Test] function kept(): void { assert_eq(3, \\kept(2)); }\n",
+        )
+        .tests(
+            "Page",
+            "require_once __DIR__ . '/../src/controllers/page.php';\nrequire_once __DIR__ . '/../src/deep/legacy_old.php';",
+            "#[Test] function page(): void { assert_eq(4, \\page(2)); assert_eq(5, \\old(2)); }\n",
+        );
+    project
+}
+
+/// `.ptest/coverage/` の下の全てのファイルの中身のどれかに `text` があるか。
+fn saved_contains(project: &Project, text: &str) -> bool {
+    fn below(dir: &Path, text: &[u8]) -> bool {
+        fs::read_dir(dir).expect("読める").any(|entry| {
+            let path = entry.expect("読める").path();
+            if path.is_dir() {
+                return below(&path, text);
+            }
+            let bytes = fs::read(path).expect("読める");
+            bytes.windows(text.len()).any(|w| w == text)
+        })
+    }
+    below(&project.root().join(".ptest/coverage"), text.as_bytes())
+}
+
+/// `file` の行のファイル。
+fn files(run: &Run) -> BTreeSet<String> {
+    texts(&run.of_type("file"), "path")
+}
+
+#[test]
+fn excluded_files_run_but_are_left_out_of_coverage() {
+    let project = project("");
+    // 穴のあるファイルだけが行に出る
+    project.file(
+        "src/kept.php",
+        &format!(
+            "{}function unused(): int\n{{\n    return 0;\n}}\n",
+            adds("kept", 1)
+        ),
+    );
+    let page = format!(
+        "{}function unused2(): int\n{{\n    return 0;\n}}\n",
+        adds("page", 2)
+    );
+    project.file("src/controllers/page.php", &page);
+    let before = project.jsonl(&["run", "--coverage"]);
+    before.assert_code(0);
+    assert_eq!(
+        files(&before),
+        set(&["src/controllers/page.php", "src/kept.php"])
+    );
+    assert!(saved_contains(&project, "src/controllers/page.php"));
+
+    project.config(EXCLUDE);
+    let report = project.jsonl(&["coverage", "src"]);
+    report.assert_code(0);
+    assert!(!report.stdout.contains("page.php"), "{}", report.stdout);
+    assert!(
+        !report.stdout.contains("legacy_old.php"),
+        "{}",
+        report.stdout
+    );
+    assert!(report.stdout.contains("src/kept.php"), "{}", report.stdout);
+
+    let after = project.jsonl(&["run", "--coverage"]);
+    after.assert_code(0);
+    assert_eq!(after.ran(), before.ran());
+    assert_eq!(files(&after), set(&["src/kept.php"]));
+    let kept = |run: &Run| {
+        run.of_type("file")
+            .into_iter()
+            .find(|l| l["path"] == "src/kept.php")
+            .cloned()
+    };
+    assert_eq!(kept(&after), kept(&before));
+    assert_eq!(after.summary()["coverage"]["lines_total"], 2);
+    assert_eq!(after.summary()["coverage"]["lines_covered"], 1);
+    assert!(!saved_contains(&project, "src/controllers/page.php"));
+    assert!(!saved_contains(&project, "src/deep/legacy_old.php"));
+    assert!(saved_contains(&project, "src/kept.php"));
+}
+
+#[test]
+fn excluded_files_have_no_mutants_and_the_others_are_judged_as_before() {
+    let project = project("");
+    let before = project.jsonl(&["mutate", "--workers", "1"]);
+    let kept = |run: &Run| -> Vec<Value> {
+        run.of_type("mutant")
+            .into_iter()
+            .filter(|m| m["file"] == "src/kept.php")
+            .cloned()
+            .collect()
+    };
+    assert_eq!(before.of_type("mutant").len(), 3, "{}", before.stdout);
+    let old = before
+        .of_type("mutant")
+        .into_iter()
+        .find(|m| m["file"] == "src/controllers/page.php")
+        .expect("mutant がある")["id"]
+        .as_str()
+        .expect("文字列")
+        .to_owned();
+    project.edit("tests/Page.php", "assert_eq(4, \\page(2))", "\\page(2)");
+    let survived = project.jsonl(&["mutate", "--workers", "1"]);
+    survived.assert_code(1);
+    project
+        .text(&["accept", &old, "--reason", "not checked"])
+        .assert_code(0);
+
+    project.config(EXCLUDE);
+    let after = project.jsonl(&["mutate", "--workers", "1"]);
+
+    after.assert_code(0);
+    assert_eq!(
+        texts(&after.of_type("mutant"), "file"),
+        set(&["src/kept.php"])
+    );
+    assert_eq!(kept(&after), kept(&before));
+    let accepted = after.of_type("record");
+    assert_eq!(accepted.len(), 1, "{}", after.stdout);
+    assert_eq!(accepted[0]["state"], "missing");
+    assert_eq!(accepted[0]["id"], old.as_str());
+}
+
+#[test]
+fn only_inputs_reaching_files_left_in_enter_the_corpus() {
+    let choose = "<?php\nfunction choose(bool $b): int\n{\n    if ($b) {\n        return 1;\n    }\n    return 2;\n}\n";
+    let corpus = |config: &str| {
+        let project = Project::new(config);
+        project.file("src/controllers/choose.php", choose).tests(
+            "Fuzz",
+            "require_once __DIR__ . '/../src/controllers/choose.php';",
+            "#[Test] function reaches(\\Ptest\\Draw $d): void { \\choose($d->bool()); assert_true(true); }\n",
+        );
+        let run = project.jsonl(&["fuzz", "--duration", "1s"]);
+        run.assert_code(0);
+        run.of_type("test")[0]["corpus"].as_u64().expect("整数")
+    };
+    assert_eq!(corpus(""), 2);
+    assert_eq!(corpus(EXCLUDE), 0);
+}
+
+#[test]
+fn changes_of_excluded_files_select_nothing_unless_they_are_watched() {
+    let project = project(EXCLUDE);
+    project.jsonl(&["run", "--coverage"]).assert_code(0);
+
+    project.edit("src/controllers/page.php", "$n + 2", "2 + $n");
+    project.edit("src/deep/legacy_old.php", "$n + 3", "3 + $n");
+    let run = project.jsonl(&["run", "--affected"]);
+    run.assert_code(0);
+    assert_eq!(run.ran(), set(&[]), "{}", run.stdout);
+    assert_eq!(run.summary()["affected"]["full_reason"], Value::Null);
+
+    // 除外していないファイルの変更で選ばれるテストは、除外しない場合と同じ
+    project.edit("src/kept.php", "$n + 1", "1 + $n");
+    let run = project.jsonl(&["run", "--affected"]);
+    assert_eq!(run.ran(), set(&["T\\Kept\\kept"]), "{}", run.stdout);
+
+    project.config(&format!(
+        "{EXCLUDE}affected_watch = [\"src/controllers\", \"src/**/legacy_*.php\"]\n"
+    ));
+    project.jsonl(&["run", "--coverage"]).assert_code(0);
+    let run = project.jsonl(&["run", "--affected"]);
+    assert_eq!(run.ran(), set(&[]), "{}", run.stdout);
+    project.edit("src/controllers/page.php", "2 + $n", "$n + 2");
+    let run = project.jsonl(&["run", "--affected"]);
+    run.assert_code(0);
+    assert!(
+        run.summary()["affected"]["full_reason"].is_string(),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(run.ran(), set(&["T\\Kept\\kept", "T\\Page\\page"]));
+}
+
+#[test]
+fn a_syntax_error_or_a_name_used_by_the_tests_in_an_excluded_file_does_not_stop_the_run() {
+    let project = project("");
+    project
+        .file("src/controllers/broken.php", "<?php\nfunction broken( {\n")
+        .file(
+            "src/controllers/same.php",
+            "<?php\nnamespace T\\Kept;\nfunction kept(): void {}\n",
+        );
+    for command in [
+        vec!["run", "--coverage"],
+        vec!["mutate", "--workers", "1"],
+        vec!["coverage", "src"],
+    ] {
+        let run = project.jsonl(&command);
+        run.assert_code(2);
+        assert_eq!(run.error_kinds(), set(&["duplicate_name", "syntax"]));
+    }
+
+    project.config(EXCLUDE);
+
+    project.jsonl(&["run", "--coverage"]).assert_code(0);
+    project.jsonl(&["mutate", "--workers", "1"]).assert_code(0);
+    project.jsonl(&["coverage", "src"]).assert_code(0);
+    project.jsonl(&["run", "--affected"]).assert_code(0);
+}
+
+#[test]
+fn patterns_that_match_nothing_or_lie_outside_sources_are_not_errors() {
+    let project = project(
+        "sources_exclude = [\"src/none\", \"src/*.txt\", \"elsewhere/**\", \"../other\", \"tests\"]\n",
+    );
+
+    let run = project.jsonl(&["run", "--coverage"]);
+
+    run.assert_code(0);
+    assert_eq!(run.summary()["coverage"]["lines_total"], 3);
+}
+
+#[test]
+fn paths_naming_only_excluded_files_are_handled_as_paths_outside_sources() {
+    let project = project(EXCLUDE);
+    project.file("lib/outside.php", &adds("outside", 1));
+    project.jsonl(&["run", "--coverage"]).assert_code(0);
+    for command in ["mutate", "coverage"] {
+        let outside = project.jsonl(&[command, "lib/outside.php"]);
+        outside.assert_code(2);
+        for path in [
+            "src/controllers/page.php",
+            "src/controllers",
+            // 除外したファイルだけがあるディレクトリ
+            "src/deep",
+            "src/deep/legacy_old.php",
+        ] {
+            let run = project.jsonl(&[command, path]);
+            run.assert_code(2);
+            assert_eq!(
+                run.stdout.replace(path, "PATH"),
+                outside.stdout.replace("lib/outside.php", "PATH"),
+                "{command} {path}"
+            );
+        }
+        for path in ["src", "src/kept.php"] {
+            project.jsonl(&[command, path]).assert_code(0);
+        }
+    }
+}
+
+#[test]
+fn the_command_showing_uncovered_places_lists_only_sources_with_files_to_instrument() {
+    let project =
+        Project::new("sources = [\"src\", \"old\", \"empty\"]\nsources_exclude = [\"old/**\"]\n");
+    project
+        .file("src/unused.php", &adds("unused", 1))
+        .file("old/page.php", &adds("page", 1))
+        .file("empty/readme.txt", "")
+        .tests(
+            "A",
+            "",
+            "#[Test] function a(): void { assert_true(true); }\n",
+        );
+
+    let run = project.text(&["run", "--coverage"]);
+
+    run.assert_code(0);
+    let command = run
+        .stdout
+        .lines()
+        .find_map(|l| l.split_once("ptest coverage "))
+        .expect("コマンドの行がある")
+        .1;
+    assert_eq!(command, "src", "{}", run.stdout);
+    project.jsonl(&["coverage", "src"]).assert_code(0);
+}

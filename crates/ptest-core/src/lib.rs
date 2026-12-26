@@ -37,9 +37,14 @@ pub fn list_tests(
 ) -> Result<Vec<SelectedTest>, Vec<Problem>> {
     let config = config::load_for_tests(root, cpu_count, Purpose::Plain)?;
     let syntax = php_version::syntax_version_of(&config.php, root).map_err(|p| vec![p])?;
-    let discovery =
-        discovery::discover_with_sources(root, &config.tests, &config.sources, syntax, cpu_count)
-            .map_err(|p| vec![p])?;
+    let discovery = discovery::discover_with_sources(
+        root,
+        &config.tests,
+        config.source_dirs(),
+        syntax,
+        cpu_count,
+    )
+    .map_err(|p| vec![p])?;
     check::check(
         root,
         &config.tests,
@@ -127,7 +132,7 @@ pub fn plan_with_comparison(
     let discovery = discovery::discover_with_sources(
         root,
         &config.tests,
-        &config.sources,
+        config.source_dirs(),
         php.syntax,
         cpu_count,
     )
@@ -280,7 +285,7 @@ pub fn plan_mutate(
     let discovery = discovery::discover_with_sources(
         root,
         &config.tests,
-        &config.sources,
+        config.source_dirs(),
         php.syntax,
         cpu_count,
     )
@@ -368,7 +373,7 @@ pub fn plan_report(
     let discovery = discovery::discover_with_sources(
         root,
         &config.tests,
-        &config.sources,
+        config.source_dirs(),
         php.syntax,
         cpu_count,
     )

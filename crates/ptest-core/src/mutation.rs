@@ -471,18 +471,29 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
     Mutations { mutants, functions }
 }
 
-/// `ptest mutate` の引数のパスが、存在して `sources` の中にあるか。無いものは、絞り込みの誤り。
+/// `ptest mutate` の引数のパスが、存在して `sources` の中にあるか。無いものと、`sources_exclude` で除外した
+/// ファイルだけを指すものは、絞り込みの誤り。
 pub fn check_paths(
     root: &std::path::Path,
     config: &crate::config::Config,
     paths: &[std::path::PathBuf],
 ) -> Result<(), Vec<crate::problem::Problem>> {
+    use crate::discovery::sources::SourceTree;
     use crate::problem::{Problem, ProblemKind, path_text};
     let sources: Vec<std::path::PathBuf> = config
         .sources
         .iter()
         .filter_map(|source| std::fs::canonicalize(root.join(source)).ok())
         .collect();
+    // 除外の設定が無ければ、`sources` のファイルを探さない
+    let tree = (!config.sources_exclude.is_empty() && !paths.is_empty())
+        .then(|| SourceTree::find(root, config.source_dirs()));
+    let outside = |real: &std::path::Path| {
+        !sources.iter().any(|source| real.starts_with(source))
+            || tree
+                .as_ref()
+                .is_some_and(|tree| tree.names_only_excluded(real))
+    };
     let problems: Vec<Problem> = paths
         .iter()
         .filter_map(|path| {
@@ -491,7 +502,7 @@ pub fn check_paths(
                     "Path {} does not exist. Specify a file or directory under sources.",
                     path_text(path)
                 ),
-                Ok(real) if !sources.iter().any(|source| real.starts_with(source)) => format!(
+                Ok(real) if outside(&real) => format!(
                     "Path {} is outside sources. Specify a file or directory under sources.",
                     path_text(path)
                 ),

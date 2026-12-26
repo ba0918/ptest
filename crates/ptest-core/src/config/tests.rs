@@ -20,6 +20,7 @@ fn defaults_apply_without_a_config_file() {
         Config {
             tests: vec![PathBuf::from("tests")],
             sources: vec![PathBuf::from("src")],
+            sources_exclude: Vec::new(),
             php: "php".to_owned(),
             bootstrap: None,
             extension: None,
@@ -71,6 +72,25 @@ fn mutate_conditions_other_than_a_boolean_is_a_config_error() {
     for text in ["\"false\"", "0", "[]"] {
         let dir = project();
         write_config(&dir, &format!("mutate_conditions = {text}\n"));
+
+        let problems = problems(&dir);
+
+        assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+        assert!(config_problem_at(1)(&problems[0]), "{text}: {problems:?}");
+    }
+}
+
+#[test]
+fn sources_exclude_reads_an_array_of_strings_and_rejects_anything_else() {
+    let dir = project();
+    write_config(&dir, "sources_exclude = [\"src/a\", \"src/**/b_*.php\"]\n");
+
+    let config = load(dir.path(), CPUS).unwrap();
+
+    assert_eq!(config.sources_exclude, ["src/a", "src/**/b_*.php"]);
+    for text in ["\"src/a\"", "true", "[1]"] {
+        let dir = project();
+        write_config(&dir, &format!("sources_exclude = {text}\n"));
 
         let problems = problems(&dir);
 

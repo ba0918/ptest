@@ -1,4 +1,79 @@
-//! 見張るファイル: 設定の `affected_watch` の書き方の照合。
+//! 設定の `affected_watch` と `sources_exclude` の書き方の照合。
+
+use std::path::{Path, PathBuf};
+
+use crate::discovery::files::resolve;
+
+/// 設定に書いたパス1つ。ワイルドカードを含まない先頭の部分を、ルートにつないで、`..` を OS と同じ規則で解決した
+/// もの(リンクをたどってから親へ移る)。
+pub struct Pattern {
+    /// 先頭の部分が指すファイルかディレクトリ。
+    pub top: PathBuf,
+    /// ワイルドカードを含む残りの部分。ワイルドカードが無ければ `None`。
+    rest: Option<Vec<String>>,
+}
+
+impl Pattern {
+    pub fn new(root: &Path, pattern: &str) -> Pattern {
+        let (fixed, rest) = split(pattern);
+        Pattern {
+            top: resolve(
+                &fixed
+                    .iter()
+                    .fold(root.to_path_buf(), |path, part| path.join(part)),
+            ),
+            rest: has_wildcard(pattern)
+                .then(|| rest.iter().map(|part| (*part).to_owned()).collect()),
+        }
+    }
+
+    /// 先頭の部分が指すものだけを `top` に変えたもの。
+    pub fn with_top(&self, top: PathBuf) -> Pattern {
+        Pattern {
+            top,
+            rest: self.rest.clone(),
+        }
+    }
+
+    /// `file`([`resolve`] した絶対パス)に当たるか。
+    pub fn matches(&self, file: &Path) -> bool {
+        self.below(file).is_some_and(|below| match &self.rest {
+            None => true,
+            // 先頭の部分が指すファイルそのものは、その下のファイルではない(`a.php/**` は `a.php` に当たらない)
+            Some(rest) => !below.is_empty() && below_matches(&strs(rest), &strs(&below)),
+        })
+    }
+
+    /// `dir`([`resolve`] した絶対パス)の下の全てのファイルに、名前によらず当たるか。
+    pub fn covers(&self, dir: &Path) -> bool {
+        match &self.rest {
+            None => dir.starts_with(&self.top),
+            // 最後の `**` は0個以上の部分に当たるので、ディレクトリに当たれば、その下の全てに当たる
+            Some(rest) => {
+                rest.last().is_some_and(|part| part == "**")
+                    && self
+                        .below(dir)
+                        .is_some_and(|below| below_matches(&strs(rest), &strs(&below)))
+            }
+        }
+    }
+
+    /// 先頭の部分が指すディレクトリからの、`file` の相対パスの部分。UTF-8 として不正なバイトは U+FFFD に
+    /// 置き換える(`*` と `?` には当たる)。
+    fn below(&self, file: &Path) -> Option<Vec<String>> {
+        let relative = file.strip_prefix(&self.top).ok()?;
+        Some(
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect(),
+        )
+    }
+}
+
+fn strs(parts: &[String]) -> Vec<&str> {
+    parts.iter().map(String::as_str).collect()
+}
 
 /// `affected_watch` に書いたパス `pattern` が、プロジェクトのルートからの相対パス `path`(`/` 区切り)の
 /// ファイルに当たるか。リンクと `..` を解決しない、字句の上での照合。
@@ -16,13 +91,13 @@ pub fn matches(pattern: &str, path: &str) -> bool {
 }
 
 /// `pattern` にワイルドカードがあるか。
-pub fn has_wildcard(pattern: &str) -> bool {
+fn has_wildcard(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
 /// `/` で区切った部分(空の部分と `.` を除く)を、ワイルドカードを含まない先頭の部分と、残りに分ける。
 /// 先頭の部分は、ルートにつないで、`..` を OS と同じ規則で解決するためのもの(字句の上で打ち消さない)。
-pub fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
+fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
     let parts: Vec<&str> = pattern
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -35,7 +110,7 @@ pub fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
 }
 
 /// [`split`] の残りの部分 `rest` が、先頭の部分が指すディレクトリからの相対パスの部分 `below` に当たるか。
-pub fn below_matches(rest: &[&str], below: &[&str]) -> bool {
+fn below_matches(rest: &[&str], below: &[&str]) -> bool {
     parts_match(rest, below)
 }
 
