@@ -12,7 +12,7 @@ use super::shape::{FunctionShape, Shape};
 use super::watch;
 use crate::config::{CONFIG_FILE, Config};
 use crate::discovery::collect::Facts;
-use crate::discovery::files::display_path;
+use crate::discovery::files::{display_path, resolve};
 use crate::discovery::{Discovery, FileContent};
 use crate::php_version::SyntaxVersion;
 use crate::xxh64::xxh64;
@@ -318,6 +318,11 @@ fn watched(
     }
     // テストファイルは、別名(リンク)や `..` を含むパスで見つけても除く
     files.retain(|file| !fs::canonicalize(file).is_ok_and(|real| test_files.contains(&real)));
+    let sources: Vec<PathBuf> = config
+        .sources
+        .iter()
+        .map(|dir| resolve(&root.join(dir)))
+        .collect();
     for pattern in &config.affected_watch {
         let pattern = watch::Pattern::new(root, pattern);
         if pattern.top.is_file() {
@@ -326,6 +331,14 @@ fn watched(
         }
         let mut below = Vec::new();
         all_files(&pattern.top, &mut below);
+        // `sources_exclude` は、`sources` を探したときのパスとも照合する。同じファイルに当たるように、上でたどらない
+        // リンクのうち、`sources` が通るものだけは、その `sources` から先を探す(ほかのリンクもたどると、当たる
+        // ファイルが `sources_exclude` と違ってくるうえに、リンクの循環やプロジェクトの外にも入る)
+        for dir in &sources {
+            if through_link(&pattern.top, dir) {
+                all_files(dir, &mut below);
+            }
+        }
         files.extend(below.into_iter().filter(|file| pattern.matches(file)));
     }
     files
@@ -336,6 +349,13 @@ fn watched(
             (stored_path(root, &display_path(root, &file)), hash)
         })
         .collect()
+}
+
+/// `top` の下の `dir` までの途中(`dir` 自身を含む)に、リンクがあるか。
+fn through_link(top: &Path, dir: &Path) -> bool {
+    dir.ancestors()
+        .take_while(|path| path.starts_with(top) && *path != top)
+        .any(Path::is_symlink)
 }
 
 /// 通常のファイル(リンクの先を含む)なら、その内容。FIFO などの特殊なファイルは開かない(開くと止まる
@@ -515,6 +535,70 @@ mod tests {
                 before,
                 "sources = {source}, {pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn files_the_sources_reach_through_a_linked_directory_are_matched_by_both_settings() {
+        // `src/loop` は自分の上を指すリンク、`unrelated` は `sources` が通らないディレクトリへのリンク
+        for (source, pattern, expected) in [
+            ("alias", "al*/a.php", &["alias/a.php"][..]),
+            ("alias", "*/a.php", &["alias/a.php", "src/a.php"]),
+            ("alias/x", "al*/**", &["alias/x/b.php"]),
+            ("lib/in", "lib", &["lib/in/a.php", "lib/in/x/b.php"]),
+            ("lib/in", "lib/*/a.php", &["lib/in/a.php"]),
+            ("alias", "un*/c.php", &[]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            for file in ["src/a.php", "src/x/b.php", "other/c.php"] {
+                let path = root.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "<?php\n").unwrap();
+            }
+            fs::create_dir(root.join("tests")).unwrap();
+            fs::create_dir(root.join("lib")).unwrap();
+            for (target, link) in [
+                ("src", "alias"),
+                ("../src", "lib/in"),
+                ("..", "src/loop"),
+                ("other", "unrelated"),
+            ] {
+                std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+            }
+            fs::write(
+                root.join(CONFIG_FILE),
+                format!(
+                    "sources = ['{source}']\nsources_exclude = ['{pattern}']\naffected_watch = ['{pattern}']\n"
+                ),
+            )
+            .unwrap();
+            let config = crate::config::load(root, std::num::NonZeroUsize::MIN).unwrap();
+
+            let watched: Vec<PathBuf> = watched(root, &config, &HashSet::new())
+                .into_keys()
+                .filter(|path| path != Path::new(CONFIG_FILE))
+                .collect();
+            let real = |path: &Path| fs::canonicalize(root.join(path)).unwrap();
+            let exclude = &config.sources_exclude;
+            let left = SourceTree::find(root, config.source_dirs()).files;
+            let all = crate::discovery::sources::SourceDirs {
+                exclude: &[],
+                ..config.source_dirs()
+            };
+
+            assert_eq!(
+                watched,
+                expected.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                "sources = {source}, {exclude:?}"
+            );
+            for file in SourceTree::find(root, all).files {
+                assert_eq!(
+                    !left.contains(&file),
+                    watched.iter().any(|path| real(path) == file.real),
+                    "sources = {source}, {exclude:?}: {file:?}"
+                );
+            }
         }
     }
 
