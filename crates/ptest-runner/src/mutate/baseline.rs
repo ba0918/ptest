@@ -2,8 +2,8 @@
 use super::child_result::{exit_text, first_result};
 use super::fork::{Child, fork_requests};
 use super::{
-    Baseline, CasesLabels, Event, Kept, Loaded, Recorded, Restart, Shared, Unit, Unloadable,
-    connected_now, count_before, exchange, file_job, finish_phase, in_parents, internal,
+    Baseline, CasesLabels, Dealt, Event, Kept, Lane, Loaded, Recorded, Restart, Shared, Unit,
+    Unloadable, connected_now, count_before, exchange, file_job, finish_phase, in_lanes, internal,
     recorded_unit, restart_cold, restart_warm, start_loaded, stopped_problem, unavailable_problem,
     worker_problem,
 };
@@ -20,41 +20,49 @@ use std::time::{Duration, Instant};
 
 pub(super) fn record_baseline(
     shared: &Shared<'_>,
-    dealt: &[Vec<usize>],
+    dealt: &[Lane],
     report: &mut dyn FnMut(Event),
 ) -> Result<Baseline, Problem> {
-    let finished = in_parents(shared, dealt, report, |number, files, events| {
-        record_parent(shared, number, files, events)
+    let finished = in_lanes(shared, dealt, report, |number, lane, events| {
+        // 親は、次の親を起動した後も、mutant の実行のために残す
+        lane.iter()
+            .map(|dealt| record_parent(shared, number, dealt, events))
+            .collect::<Option<Vec<_>>>()
     });
     finish_phase(shared, report)?;
     let mut recorded = Vec::new();
     let mut load_hits = HashSet::new();
-    let mut parents = Vec::with_capacity(finished.len());
+    let mut lanes = Vec::with_capacity(finished.len());
     for result in finished {
-        let Some(parent) = result else {
+        let Some(parents) = result else {
             return Err(internal(
                 "Cannot retrieve coverage from the PHP worker.".to_owned(),
             ));
         };
-        recorded.extend(parent.tests);
-        load_hits.extend(parent.load_hits);
-        // 最初の子を fork する前に、準備ファイルの読み込み前と接続数を比べる。
-        let worker = if let Some(mut worker) = parent.worker {
-            let Some(connected) = connected_now(shared, parent.before, &mut worker) else {
-                finish_phase(shared, report)?;
-                return Err(internal(
-                    "Lost communication with the PHP worker.".to_owned(),
-                ));
+        let mut lane = Vec::with_capacity(parents.len());
+        for parent in parents {
+            recorded.extend(parent.tests);
+            load_hits.extend(parent.load_hits);
+            // 最初の子を fork する前に、準備ファイルの読み込み前と接続数を比べる。
+            let worker = if let Some(mut worker) = parent.worker {
+                let Some(connected) = connected_now(shared, parent.before, &mut worker) else {
+                    finish_phase(shared, report)?;
+                    return Err(internal(
+                        "Lost communication with the PHP worker.".to_owned(),
+                    ));
+                };
+                Some(Loaded { worker, connected })
+            } else {
+                None
             };
-            Some(Loaded { worker, connected })
-        } else {
-            None
-        };
-        parents.push(Kept {
-            worker,
-            cold: parent.cold,
-            restart: parent.restart,
-        });
+            lane.push(Kept {
+                index: parent.index,
+                worker,
+                cold: parent.cold,
+                restart: parent.restart,
+            });
+        }
+        lanes.push(lane);
     }
     recorded.sort_by(|a, b| a.unit.id.cmp(&b.unit.id));
     let ids = recorded
@@ -63,11 +71,15 @@ pub(super) fn record_baseline(
         .map(|(index, r)| (r.unit.id.clone(), index))
         .collect();
     // 途中でワーカーを取り替えた親だけ、テストを実行し終えた状態に戻す。
-    if parents.iter().any(|kept| kept.worker.is_none()) {
-        in_parents(shared, &mut parents, report, |number, kept, events| {
-            if kept.worker.is_none() {
+    if lanes.iter().flatten().any(|kept| kept.worker.is_none()) {
+        in_lanes(shared, &mut lanes, report, |number, lane, events| {
+            for kept in lane.iter_mut().filter(|kept| kept.worker.is_none()) {
                 kept.worker =
                     restart_warm(shared, number, &mut kept.restart, (&recorded, &ids), events);
+                // 起動し直せなければ、実行は中止になっている
+                if kept.worker.is_none() {
+                    break;
+                }
             }
         });
     }
@@ -75,13 +87,15 @@ pub(super) fn record_baseline(
     Ok(Baseline {
         recorded,
         load_hits,
-        parents,
+        lanes,
         ids,
     })
 }
 
 /// 親1つの、通過記録を取る実行の結果。
 struct RecordedParent {
+    /// 全ての親の中での位置。
+    index: usize,
     tests: Vec<Recorded>,
     /// 親が、準備ファイルとテストファイルの読み込みの間に通った行。
     load_hits: Vec<u32>,
@@ -95,15 +109,16 @@ struct RecordedParent {
     before: Option<i64>,
 }
 
-/// 番号 `number` の親に、テストファイル `files` を配った順に読み込ませ、そのテストを `ptest run` のワーカーと
+/// 番号 `number` の親に、`dealt` のテストファイルを配った順に読み込ませ、そのテストを `ptest run` のワーカーと
 /// 同じく自分で実行させて、テストごとの通過記録、実行した mutant の演算子、時間を取る。失敗したテストは
 /// `events` に送る。続けられなければ、実行を中止して `None`。
 fn record_parent(
     shared: &Shared<'_>,
     number: usize,
-    files: &[usize],
+    dealt: &Dealt,
     events: &Sender<Event>,
 ) -> Option<RecordedParent> {
+    let files = &dealt.files;
     let pool_config = shared.parent_config(shared.options.watch.clone());
     let jobs = files
         .iter()
@@ -162,7 +177,7 @@ fn record_parent(
             tests.push(Recorded {
                 isolated: shared.files[file].tests[test].isolated.is_some(),
                 unit,
-                parent: number - 1,
+                parent: dealt.parent,
                 order,
                 passed,
                 hits,
@@ -210,6 +225,7 @@ fn record_parent(
         }
     }
     Some(RecordedParent {
+        index: dealt.parent,
         tests: tests.into_inner(),
         load_hits: recorder.load_hits.into_inner(),
         worker,

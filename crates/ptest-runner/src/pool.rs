@@ -994,8 +994,7 @@ impl Driver<'_> {
             if finished {
                 self.file_done(index);
             }
-            // 親は、ファイルごとに別のスレッドが動かすので、終わらせない
-            if config.isolate_files && self.parent.is_none() {
+            if config.isolate_files {
                 self.finish(live)?;
             }
         }

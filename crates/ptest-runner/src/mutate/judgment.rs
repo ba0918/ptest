@@ -107,7 +107,7 @@ impl Judgments {
         options: &MutateOptions<'_>,
         recorded: &mut [Recorded],
         load_hits: &HashSet<u32>,
-        parents: usize,
+        lanes: usize,
         report: &mut dyn FnMut(Event),
     ) -> Result<Self, Problem> {
         // テストで判定しない mutant の状態を決め、判定が要るものを集める
@@ -153,7 +153,7 @@ impl Judgments {
                         key,
                         also_in_load,
                         units,
-                        parents,
+                        lanes,
                     ));
                 }
             }
@@ -207,7 +207,7 @@ pub(super) struct Judged {
     running: Mutex<Vec<RunningChild>>,
     /// 次に登録する子の番号。
     next: AtomicUsize,
-    /// この mutant をまだ見終えていない親の数(実行中の表示のため)。
+    /// この mutant をまだ見終えていない、親を動かすスレッドの数(実行中の表示のため)。
     left: AtomicUsize,
 }
 
@@ -247,7 +247,7 @@ impl Judged {
         key: u32,
         also_in_load: bool,
         units: Vec<usize>,
-        parents: usize,
+        lanes: usize,
     ) -> Self {
         Self {
             chosen,
@@ -258,7 +258,7 @@ impl Judged {
             state: Mutex::default(),
             running: Mutex::default(),
             next: AtomicUsize::new(0),
-            left: AtomicUsize::new(parents),
+            left: AtomicUsize::new(lanes),
         }
     }
 
@@ -320,8 +320,8 @@ impl Judged {
         matches!(self.state().verdict, Verdict::Killed(..))
     }
 
-    /// 全ての親が見終えた後の状態。タイムアウトで実行し直すなら `None`。
-    pub(super) fn parent_finished(&self) -> Option<MutantStatus> {
+    /// 親を動かすスレッドの1つが、その全ての親で見終えた。全てのスレッドが見終えたら、その状態。タイムアウトで実行し直すなら `None`。
+    pub(super) fn lane_finished(&self) -> Option<MutantStatus> {
         if self.left.fetch_sub(1, Ordering::Relaxed) != 1 {
             return None;
         }
@@ -377,9 +377,9 @@ mod tests {
     fn a_failure_in_another_parent_overrides_a_timeout_before_the_retry() {
         let mutant = Judged::new(0, 1, 1, false, vec![0, 1], 2);
         mutant.time_out();
-        assert_eq!(mutant.parent_finished(), None);
+        assert_eq!(mutant.lane_finished(), None);
         mutant.kill("second", FailureKind::Assertion);
-        assert_eq!(mutant.parent_finished(), Some(MutantStatus::Killed));
+        assert_eq!(mutant.lane_finished(), Some(MutantStatus::Killed));
         assert!(!mutant.timed_out());
     }
 
@@ -388,7 +388,7 @@ mod tests {
         let mutant = Judged::new(0, 1, 1, false, vec![0, 1], 1);
         mutant.passed("first", Some(0));
         mutant.time_out();
-        assert_eq!(mutant.parent_finished(), None);
+        assert_eq!(mutant.lane_finished(), None);
         mutant.again();
         assert!(!mutant.decided());
         let judgments = Judgments {

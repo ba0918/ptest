@@ -69,7 +69,7 @@ pub struct MutateOptions<'a> {
     pub root: &'a Path,
     pub config: &'a Config,
     pub php: &'a PhpFacts,
-    /// 同時に動かす親の数の上限。
+    /// 同時にテストを実行する親の数の上限。
     pub workers: NonZeroUsize,
     pub output: Arc<dyn OutputSink>,
     pub plan: &'a CoveragePlan,
@@ -270,6 +270,7 @@ impl Shared<'_> {
             bootstrap: self.bootstrap.clone(),
             fail_on_warning: config.fail_on_warning,
             workers: self.options.workers,
+            // 親ごとのファイルは、配るときに決めてある([`deal`])
             isolate_files: false,
             spin: config.spin,
             timeout: self.timeout(),
@@ -312,7 +313,7 @@ pub fn run(
     reporter: &mut dyn MutateReporter,
 ) -> Result<MutateSummary, Problem> {
     let shared = start_session(options, files)?;
-    let dealt = deal(files, options.workers);
+    let dealt = deal(files, options.workers, options.config.isolate_files);
     reporter.workers(dealt.len());
     let mut tests_failed = 0;
     let mut report = |event: Event| match event {
@@ -331,13 +332,13 @@ pub fn run(
         options,
         &mut baseline.recorded,
         &baseline.load_hits,
-        baseline.parents.len(),
+        baseline.lanes.len(),
         &mut report,
     )?;
     single_servers(&baseline.recorded, &judgments)?;
     run_parallel(&shared, &mut baseline, &judgments, &mut report)?;
     retry_timeouts(&shared, &mut baseline, &judgments, &mut report)?;
-    for kept in baseline.parents {
+    for kept in baseline.lanes.into_iter().flatten() {
         for loaded in kept.worker.into_iter().chain(kept.cold.into_values()) {
             let _ignored = loaded.worker.quit_unless(&|| shared.stopping());
         }
@@ -418,10 +419,23 @@ fn start_session<'a>(
     })
 }
 
+/// 1つのスレッドが順に動かす親と、そのそれぞれに配るテストファイル(配る順)。同じスレッドの親は、同じ
+/// `PTEST_WORKER`(スレッドの番号)を持つ。テストを実行するのは、いつも1つのスレッドに1つなので、残っている
+/// 親の数が `workers` を超えても、同時に実行しているテストどうしで番号は重ならない。
+type Lane = Vec<Dealt>;
+
+/// 親1つに配るもの。
+struct Dealt {
+    /// 全ての親の中での位置。
+    parent: usize,
+    files: Vec<usize>,
+}
+
 struct Baseline {
     recorded: Vec<Recorded>,
     load_hits: HashSet<u32>,
-    parents: Vec<Kept>,
+    /// スレッドごとの親([`Lane`] の順)。
+    lanes: Vec<Vec<Kept>>,
     ids: HashMap<String, usize>,
 }
 
@@ -431,31 +445,30 @@ fn run_parallel(
     judgments: &Judgments,
     report: &mut dyn FnMut(Event),
 ) -> Result<(), Problem> {
-    in_parents(
+    in_lanes(
         shared,
-        &mut baseline.parents,
+        &mut baseline.lanes,
         report,
-        |number, kept, events| {
-            let mut parent = kept.parent(number - 1, &baseline.ids);
+        |number, lane, events| {
             for mutant in &judgments.pending {
-                if shared.stopping() {
-                    break;
+                for kept in lane.iter_mut() {
+                    if shared.stopping()
+                        || watched_mutant(
+                            shared,
+                            &mut kept.parent(number, &baseline.ids),
+                            mutant,
+                            &baseline.recorded,
+                            false,
+                            events,
+                        )
+                        .is_none()
+                    {
+                        return;
+                    }
                 }
-                if watched_mutant(
-                    shared,
-                    &mut parent,
-                    mutant,
-                    &baseline.recorded,
-                    false,
-                    events,
-                )
-                .is_none()
-                {
-                    break;
-                }
-                // 全ての親が終えた mutant は、タイムアウトで実行し直すもの以外、状態が決まった
+                // 全てのスレッドが終えた mutant は、タイムアウトで実行し直すもの以外、状態が決まった
                 if shared.options.watch.is_some()
-                    && let Some(status) = mutant.parent_finished()
+                    && let Some(status) = mutant.lane_finished()
                 {
                     let _ignored = events.send(Event::Decided(mutant.chosen, status));
                 }
@@ -479,11 +492,13 @@ fn retry_timeouts(
         }
         mutant.again();
         let (sender, receiver) = mpsc::channel();
-        for (index, kept) in baseline.parents.iter_mut().enumerate() {
-            let mut parent = kept.parent(index, &baseline.ids);
+        let lanes = baseline.lanes.iter_mut().enumerate();
+        let parents =
+            lanes.flat_map(|(lane, parents)| parents.iter_mut().map(move |kept| (lane + 1, kept)));
+        for (number, kept) in parents {
             let ran = watched_mutant(
                 shared,
-                &mut parent,
+                &mut kept.parent(number, &baseline.ids),
                 mutant,
                 &baseline.recorded,
                 true,
@@ -513,6 +528,8 @@ fn retry_timeouts(
 
 /// 通過記録を取る実行の後も持っておく、親1つ分の php ワーカー。
 struct Kept {
+    /// 全ての親の中での位置。
+    index: usize,
     /// テストを実行した親。
     worker: Option<Loaded>,
     /// テストを実行していない親(テストファイルごと)。
@@ -522,9 +539,10 @@ struct Kept {
 }
 
 impl Kept {
-    fn parent<'a>(&'a mut self, index: usize, ids: &'a HashMap<String, usize>) -> Parent<'a> {
+    fn parent<'a>(&'a mut self, number: usize, ids: &'a HashMap<String, usize>) -> Parent<'a> {
         Parent {
-            index,
+            index: self.index,
+            number,
             worker: &mut self.worker,
             cold: &mut self.cold,
             restart: &mut self.restart,
@@ -535,8 +553,10 @@ impl Kept {
 
 /// 作業のスレッドが持つ親。
 struct Parent<'p> {
-    /// 親の位置(0 から)。`PTEST_WORKER` は、これに 1 を足した値。
+    /// 全ての親の中での位置([`Recorded::parent`])。
     index: usize,
+    /// `PTEST_WORKER` の値。
+    number: usize,
     /// 通過記録を取る実行を終えた親(テストを実行した親)。
     worker: &'p mut Option<Loaded>,
     /// `#[Isolated]` のテストのあるテストファイルごとの、テストを実行していない親。
@@ -548,14 +568,10 @@ struct Parent<'p> {
 }
 
 impl Parent<'_> {
-    fn number(&self) -> usize {
-        self.index + 1
-    }
-
     /// 子を fork させる親: `cold` が `Some(ファイル)` なら、そのファイルのテストを実行していない親(まだ無ければ
     /// 起動する)、`None` ならテストを実行した親。続けられなければ、実行を中止して `None`。
     fn worker(&mut self, shared: &Shared<'_>, cold: Option<usize>) -> Option<&mut Worker> {
-        let number = self.number();
+        let number = self.number;
         let loaded = match cold {
             Some(file) => match self.cold.entry(file) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -587,7 +603,7 @@ impl Parent<'_> {
         if *end == ChildEnd::Done {
             return Some(());
         }
-        let number = self.number();
+        let number = self.number;
         let slot = match cold {
             Some(file) => self.cold.get_mut(&file),
             None => self.worker.as_mut(),
@@ -656,7 +672,7 @@ fn watched_mutant(
     }
     let watch = shared.options.watch.as_ref();
     if let Some(watch) = watch {
-        watch.start(parent.number(), Doing::Mutant(mutant.chosen));
+        watch.start(parent.number, Doing::Mutant(mutant.chosen));
     }
     let ran = run_mutant(
         shared,
@@ -668,7 +684,7 @@ fn watched_mutant(
         events,
     );
     if let Some(watch) = watch {
-        watch.stop(parent.number());
+        watch.stop(parent.number);
     }
     ran
 }
@@ -733,7 +749,7 @@ fn run_mutant(
                 }
             })
             .collect();
-        let number = parent.number();
+        let number = parent.number;
         let child = Child::Mutant {
             isolated: cold.is_some(),
             mutant,
@@ -1105,29 +1121,40 @@ fn exchange(worker: &mut Worker, command: &Command) -> Result<Reply, WorkerError
     }
 }
 
-/// 通過記録を取る実行で、親ごとに配るテストファイル(配る順)。`#[Skip]` でないテストを1件以上持つファイルを、
-/// パスの順に並べて、先頭から1つずつ親に順番に配る。親の数は、`workers` と配るファイルの数の小さい方。
-fn deal(files: &[RunFile], workers: NonZeroUsize) -> Vec<Vec<usize>> {
+/// 通過記録を取る実行で、スレッドごとに動かす親と、その親に配るテストファイル。`#[Skip]` でないテストを1件以上
+/// 持つファイルを、パスの順に並べて、先頭から1つずつスレッドに順番に配る。スレッドの数は、`workers` と配る
+/// ファイルの数の小さい方。スレッドは、配られたファイルの全てを1つの親で、`isolate_files` ならファイル1つに
+/// つき1つの親で実行する。
+fn deal(files: &[RunFile], workers: NonZeroUsize, isolate_files: bool) -> Vec<Lane> {
     let mut dealt: Vec<usize> = (0..files.len())
         .filter(|&f| files[f].tests.iter().any(|t| t.skip_reason.is_none()))
         .collect();
     dealt.sort_by(|&a, &b| files[a].path.cmp(&files[b].path));
-    let parents = workers.get().min(dealt.len());
-    (0..parents)
-        .map(|parent| {
-            dealt
-                .iter()
-                .copied()
-                .skip(parent)
-                .step_by(parents)
-                .collect()
+    let lanes = workers.get().min(dealt.len());
+    (0..lanes)
+        .map(|lane| {
+            let files = dealt.iter().copied().enumerate().skip(lane).step_by(lanes);
+            if isolate_files {
+                files
+                    .map(|(parent, file)| Dealt {
+                        parent,
+                        files: vec![file],
+                    })
+                    .collect()
+            } else {
+                vec![Dealt {
+                    parent: lane,
+                    files: files.map(|(_, file)| file).collect(),
+                }]
+            }
         })
         .collect()
 }
 
-/// 親1つにつき作業のスレッドを1つ作り、`work(親の番号, その親の作業, 送り先)` を行う(番号は 1 から)。
-/// 届いたものは、このスレッドで `report` に渡す。親ごとの結果を返す。
-fn in_parents<J: Send, T: Send>(
+/// `jobs` の1つにつき作業のスレッドを1つ作り、`work(スレッドの番号, その作業, 送り先)` を行う(番号は 1 からで、
+/// そのスレッドが動かす親の `PTEST_WORKER`)。届いたものは、このスレッドで `report` に渡す。スレッドごとの結果を
+/// 返す。
+fn in_lanes<J: Send, T: Send>(
     shared: &Shared<'_>,
     jobs: impl IntoIterator<Item = J>,
     report: &mut dyn FnMut(Event),

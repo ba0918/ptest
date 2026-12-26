@@ -250,3 +250,151 @@ fn a_value_other_than_a_boolean_is_an_error_before_running() {
         assert_eq!(run.lines.len(), 1, "{}", run.stdout);
     }
 }
+
+#[test]
+fn mutants_of_both_files_are_judged_by_the_tests_loading_them_only_in_separate_parents() {
+    let project = project(SOURCES, REQUIRE);
+    let shared = project.jsonl(&["mutate", "--workers", "1"]);
+    let judged = |run: &Run| -> Vec<(String, String, Value)> {
+        run.of_type("mutant")
+            .iter()
+            .map(|m| {
+                (
+                    m["file"].as_str().expect("文字列").to_owned(),
+                    m["status"].as_str().expect("文字列").to_owned(),
+                    m["killed_by"].clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        judged(&shared),
+        [
+            (
+                "legacy/b/Foo.php".to_owned(),
+                "no_tests".to_owned(),
+                Value::Null
+            ),
+            (
+                "legacy/a/Foo.php".to_owned(),
+                "killed".to_owned(),
+                TESTS[0].into()
+            ),
+        ],
+        "{}",
+        shared.stdout
+    );
+
+    project.config(ISOLATE);
+    let isolated = project.jsonl(&["mutate", "--workers", "1"]);
+
+    isolated.assert_code(0);
+    let mut found = judged(&isolated);
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        found,
+        [
+            (
+                "legacy/a/Foo.php".to_owned(),
+                "killed".to_owned(),
+                TESTS[0].into()
+            ),
+            (
+                "legacy/b/Foo.php".to_owned(),
+                "killed".to_owned(),
+                TESTS[1].into()
+            ),
+        ]
+    );
+    assert_eq!(isolated.summary()["workers"], 1);
+}
+
+#[test]
+fn ptest_mutate_keeps_numbers_up_to_the_workers_and_apart_among_running_tests() {
+    // 接続を開く準備ファイルでは、子が止まるたびに親を起動し直す。起動し直す親も、同じ番号で動く
+    for connect in [
+        "",
+        "$GLOBALS['server'] = stream_socket_server('tcp://127.0.0.1:0');\n",
+    ] {
+        let project = spans_project(ISOLATE, 5);
+        let bootstrap = fs::read_to_string(project.root().join("bootstrap.php")).expect("読める");
+        project
+            .file(
+                "bootstrap.php",
+                &format!("{bootstrap}{connect}file_put_contents(getenv('PTEST_TEST_MARKS') . '/bootstraps', getenv('PTEST_WORKER') . \"\\n\", FILE_APPEND | LOCK_EX);\n"),
+            )
+            .file(
+                "legacy/shared.php",
+                "<?php\nfunction shared(int $n): int\n{\n    return $n + 1;\n}\nfunction stops(int $n): int\n{\n    if ($n < 0) {\n        exit(3);\n    }\n    return $n + 2;\n}\n",
+            );
+        for file in 0..5 {
+            project.tests(
+                &format!("G{file}"),
+                "require_once __DIR__ . '/../legacy/shared.php';",
+                "#[Test] function weak(): void { \\span(1); assert_true(\\shared(4) !== 0); }\n\
+                 #[Test] #[Isolated] function alone(): void { \\span(1); assert_true(\\shared(4) !== 0); }\n\
+                 #[Test] function calls_stops(): void { \\span(1); assert_true(\\stops(0) !== 5); }\n",
+            );
+        }
+
+        let run = project.jsonl(&["mutate", "--workers", "3"]);
+
+        // `shared()` の mutant は、全てのテストを実行して survived になる
+        run.assert_code(1);
+        assert!(
+            run.summary()["killed"].as_u64() >= Some(5),
+            "{}",
+            run.stdout
+        );
+        assert!(
+            run.summary()["survived"].as_u64() >= Some(1),
+            "{}",
+            run.stdout
+        );
+        assert_eq!(run.of_type("test"), Vec::<&Value>::new(), "{}", run.stdout);
+        assert!(
+            run.summary()["workers"].as_u64() <= Some(3),
+            "{}",
+            run.stdout
+        );
+        let spans = spans(&project);
+        assert_numbers(&spans, 3);
+        assert_eq!(
+            spans.iter().map(|s| s.1).collect::<BTreeSet<_>>(),
+            BTreeSet::from([1, 2, 3])
+        );
+        let bootstraps = fs::read_to_string(project.logs.path().join("bootstraps"))
+            .expect("読める")
+            .lines()
+            .count();
+        // テストファイルごとの親と、`#[Isolated]` のテストのあるファイルごとの、テストを実行していない親
+        if connect.is_empty() {
+            assert_eq!(bootstraps, 10 + 5);
+        } else {
+            assert!(bootstraps > 10 + 5, "{bootstraps}");
+        }
+    }
+}
+
+#[test]
+fn a_parent_replaced_during_the_baseline_run_is_restarted_with_its_own_file_only() {
+    let project = project(ISOLATE, REQUIRE);
+    // 1回目だけ、プロセスを終わらせるテスト
+    project.tests(
+        "aaStops",
+        "require_once __DIR__ . '/../legacy/a/Foo.php';",
+        "#[Test] function stops(): void { exit(3); }\n#[Test] function goes_on(): void { assert_eq(5, (new \\Foo())->value(2)); }\n",
+    );
+
+    let run = project.jsonl(&["mutate", "--workers", "1"]);
+
+    run.assert_code(1);
+    assert_eq!(run.summary()["tests_failed"], 1, "{}", run.stdout);
+    assert_eq!(run.summary()["killed"], 2, "{}", run.stdout);
+    assert_eq!(
+        run.summary()["tests_fail_when_repeated"],
+        0,
+        "{}",
+        run.stdout
+    );
+}
