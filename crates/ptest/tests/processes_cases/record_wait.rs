@@ -195,10 +195,10 @@ fn a_trial_after_one_that_waited_for_a_record_is_still_cut_at_the_time_limit_of_
 
 #[test]
 fn a_candidate_after_one_that_waited_for_a_record_is_still_cut_at_the_time_limit_of_the_test() {
-    // 1番目の試行の失敗を縮小する。2番目は記録を待つ候補、3番目は上限時間を超える候補
+    // 1番目の試行の失敗を縮小する。2番目は、上限時間より長く記録を待つ候補、3番目は上限時間を超える候補
     let project = property(
-        "timeout = 1\nrecord_wait = 30\n",
-        "        1 => false,\n        2 => returns_later(300) ?? true,\n        3 => sleep(3) !== 0 || touch(getcwd() . '/overran') === false,\n        default => false,\n",
+        "timeout = 2\nrecord_wait = 30\n",
+        "        1 => false,\n        2 => returns_later(2500) ?? true,\n        3 => sleep(5) !== 0 || touch(getcwd() . '/overran') === false,\n        default => false,\n",
     );
 
     let run = project.ptest(&["run", "--coverage"]);

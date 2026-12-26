@@ -35,6 +35,7 @@ final class PropertyRun
         $discarded = 0;
         $executions = 0;
         $fuzz = isset($this->property['fuzz']);
+        $waited = Processes::$waited;
         $limit = null;
         $previous = null;
         do {
@@ -80,7 +81,7 @@ final class PropertyRun
                 break;
             }
             if ($outcome['failures'] !== []) {
-                $outcome = $this->shrink($channel, $choices, $outcome, $run, $start, $limit);
+                $outcome = $this->shrink($channel, $choices, $outcome, $run, $start, $waited, $limit);
                 break;
             }
             if ($fuzz) {
@@ -127,12 +128,14 @@ final class PropertyRun
      * `$run` 件目の試行で失敗した入力 `$choices` を、元と同じ失敗のまま縮小し、最小反例での実行の結果を返す。
      * 縮小を始める前と、より小さい反例を採るたびに、その反例を本体に送る(候補の途中でワーカーが止まっても、
      * 本体がそれまでで一番小さい反例を報告できるように)。テスト関数の実行を始めた `$start` から上限時間の
-     * 90% が過ぎたら、新しい候補を始めない。
+     * 90% が過ぎたら、新しい候補を始めない。別のプロセスの記録を待った時間は、本体と同じく数えない(`$waited` は、
+     * `$start` のときの `Processes::$waited`)。`ptest fuzz` の `$limit` は本体が決めた探索の終わりなので、待った時間も
+     * 数える。
      *
      * @param array<string, mixed> $outcome 失敗した試行の結果
      * @return array<string, mixed>
      */
-    private function shrink(Channel $channel, Choices $choices, array $outcome, int $run, int $start, int|float|null $limit): array
+    private function shrink(Channel $channel, Choices $choices, array $outcome, int $run, int $start, int $waited, int|float|null $limit): array
     {
         $outcome['property'] = self::property($run, 0, $choices->entries);
         if (!$this->property['shrink']) {
@@ -181,8 +184,9 @@ final class PropertyRun
             $this->sendCounterexample($channel, $best);
             return $candidate->used;
         };
-        $more = static function () use (&$restart, &$limit): bool {
-            return $restart === null && hrtime(true) < $limit;
+        $more = static function () use (&$restart, &$limit, $fuzz, $waited): bool {
+            $uncounted = $fuzz ? 0 : Processes::$waited - $waited;
+            return $restart === null && hrtime(true) - $uncounted < $limit;
         };
         (new Shrinker($choices->used, $try, $more))->run();
         if ($restart !== null) {

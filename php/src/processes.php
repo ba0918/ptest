@@ -88,6 +88,9 @@ namespace Ptest\Internal {
          */
         private static array $single = [];
 
+        /** このプロセスが記録を待った時間の合計(ナノ秒)。本体に知らせた時間の合計と同じ。 */
+        public static int $waited = 0;
+
         /** 子の中の有効な mutant と、そのテスト1件の上限時間(秒)。無ければ 0。 */
         public static int $mutant = 0;
         public static int $limit = 0;
@@ -211,7 +214,9 @@ namespace Ptest\Internal {
                     $found['missing'] = $again['missing'];
                     $found['mismatched'] = [...$found['mismatched'], ...$again['mismatched']];
                 } while ($found['missing'] !== [] && microtime(true) < $until);
-                Worker::recordWaited(hrtime(true) - $started);
+                $waited = hrtime(true) - $started;
+                self::$waited += $waited;
+                Worker::recordWaited($waited);
             }
             return self::problem($found);
         }
