@@ -41,7 +41,8 @@ use crate::library;
 use crate::paths::Paths;
 use crate::pool::{FileJob, PoolConfig, StopReason, Stopped};
 use crate::protocol::{
-    CaseResult, CasesRequest, Command, Failure, FailureKind, ProcessProblem, Reply,
+    CaseResult, CasesRequest, Command, Failure, FailureKind, ProcessProblem, Reply, ServerKind,
+    SingleServer,
 };
 use crate::request::{Mode, Requests};
 use crate::run::{Status, TestOutcome, outcome_of};
@@ -172,8 +173,8 @@ struct Recorded {
     elapsed: Duration,
     /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
     operators: Option<Vec<u64>>,
-    /// テストの間に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
-    single: Vec<(String, Vec<u64>)>,
+    /// テストの間に記録が返った、プロセス1つのサーバー。
+    single: Vec<SingleServer>,
 }
 
 /// 出力の `tests` に入れるテストの ID の数の上限。
@@ -356,23 +357,23 @@ pub fn run(
     })
 }
 
-/// 通過記録を取る実行で、対象の mutant の演算子をプロセス1つの `php -S` が実行していたら、mutant を始めずに
+/// 通過記録を取る実行で、対象の mutant の演算子をプロセス1つのサーバーが実行していたら、mutant を始めずに
 /// 止める問題。止まらなくなった mutant 1件がそのプロセスを使い続け、以後の mutant が誤って survived になる。
 fn single_servers(recorded: &[Recorded], judgments: &Judgments) -> Result<(), Problem> {
     let pending: HashSet<u64> = judgments.pending.iter().map(|m| m.number).collect();
-    let mut names: Vec<String> = recorded
+    let mut servers: Vec<(ServerKind, String)> = recorded
         .iter()
         .flat_map(|test| &test.single)
-        .filter(|(_, operators)| operators.iter().any(|n| pending.contains(n)))
-        .map(|(name, _)| name.clone())
+        .filter(|server| server.operators.iter().any(|n| pending.contains(n)))
+        .map(|server| (server.kind, server.name.clone()))
         .collect();
-    names.sort();
-    names.dedup();
-    if names.is_empty() {
+    servers.sort();
+    servers.dedup();
+    if servers.is_empty() {
         return Ok(());
     }
     Err(crate::share::process_problem(
-        &ProcessProblem::Single(names),
+        &ProcessProblem::Single(servers),
         "",
     ))
 }

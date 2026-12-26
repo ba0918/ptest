@@ -81,9 +81,10 @@ namespace Ptest\Internal {
         private static array $outsideIds = [];
 
         /**
-         * テストの間に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+         * テストの間に記録が返った、プロセス1つのサーバーの、SAPI の名前(`cli-server` か `fpm-fcgi`)ごとの
+         * `[[containers]]` の名前と、そこで実行した mutant の演算子の番号。
          *
-         * @var array<string, list<int>>
+         * @var array<string, array<string, list<int>>>
          */
         private static array $single = [];
 
@@ -166,9 +167,9 @@ namespace Ptest\Internal {
         }
 
         /**
-         * 前に呼んだ後に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+         * 前に呼んだ後に記録が返った、プロセス1つのサーバー(`$single`)。
          *
-         * @return array<string, list<int>>
+         * @return array<string, array<string, list<int>>>
          */
         public static function single(): array
         {
@@ -187,7 +188,7 @@ namespace Ptest\Internal {
 
         /**
          * テスト(PBT では試行)の終わり。その間に発行した ID の記録を読んで、このプロセスの記録に足す。書き出しの
-         * 無い ID があれば、揃うか本体が決めた時間がたつまで読み直す(`php -S` は、応答を送った後に書き出す)。
+         * 無い ID があれば、揃うか設定の `record_wait` がたつまで読み直す(常駐のサーバーは、応答を送った後に書き出す)。
          *
          * @return array<string, mixed>|null 記録が食い違ったか返ってこなかったときの、本体に送る返事
          */
@@ -294,7 +295,7 @@ namespace Ptest\Internal {
                         self::absorb($record);
                         // プロセス1つのサーバー(CLI のプロセスは 0)で mutant の演算子を実行したら、本体が止めるか決める
                         if ($record['workers'] === 1 && $record['operators'] !== []) {
-                            self::$single[(string) $name] = [...self::$single[(string) $name] ?? [], ...$record['operators']];
+                            self::$single[$record['sapi']][(string) $name] = [...self::$single[$record['sapi']][(string) $name] ?? [], ...$record['operators']];
                         }
                     }
                 }
@@ -323,7 +324,7 @@ namespace Ptest\Internal {
         /**
          * 書き出し1つ。形が違えば null。
          *
-         * @return array{map: string, version: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
+         * @return array{map: string, version: string, sapi: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
          */
         private static function read(string $file): ?array
         {
@@ -341,7 +342,7 @@ namespace Ptest\Internal {
                 [$key, $value] = explode(' ', $line, 2) + [1 => ''];
                 $fields[$key] = $value;
             }
-            foreach (['map', 'version', 'workers', 'operators', 'executed', 'keys'] as $key) {
+            foreach (['map', 'version', 'sapi', 'workers', 'operators', 'executed', 'keys'] as $key) {
                 if (!isset($fields[$key])) {
                     return null;
                 }
@@ -359,6 +360,7 @@ namespace Ptest\Internal {
             return [
                 'map' => $fields['map'],
                 'version' => $fields['version'],
+                'sapi' => $fields['sapi'],
                 'workers' => (int) $fields['workers'],
                 'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
                 'executed' => (int) $fields['executed'],

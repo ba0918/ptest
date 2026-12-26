@@ -2001,7 +2001,8 @@ static bool ptest_config_bool(const char *name, bool fallback)
  * library issued, optionally followed by ",<mutant>,<limit in seconds>". A process or request with an ID writes out
  * its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
  * ptest never reads half of one:
- *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n workers <processes of php -S, or 0>\n
+ *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n sapi <the name of the SAPI>\n
+ *   workers <processes of the server, or 0>\n
  *   operators <the mutants whose operator ran, by commas>\n executed <runs of the active mutant's operator>\n
  *   keys <count>\n and then the keys of the records, 4 bytes each, little-endian.
  */
@@ -2019,7 +2020,7 @@ static zend_long ptest_tag_mutant;
 static zend_long ptest_tag_limit;
 /* How many records this process wrote out, for their names. */
 static unsigned long ptest_out_count;
-/* The processes of php -S (0 elsewhere). */
+/* The processes of the server: as started for php -S, at the start of the request for php-fpm (0 for a process). */
 static zend_long ptest_server_workers;
 /* Whether this is a server given ptest.share, which reads the map again at the start of every request. */
 static bool ptest_server;
@@ -2186,8 +2187,8 @@ static void ptest_write_out(void)
 		}
 	}
 	ok = ptest_append(&buffer, &length, &capacity, "ptest-out-1\n", sizeof("ptest-out-1\n") - 1);
-	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nworkers " ZEND_LONG_FMT "\noperators ",
-		ptest_tag_id, (unsigned long long) ptest_share_identifier, PHP_PTEST_VERSION, ptest_server_workers);
+	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nsapi %s\nworkers " ZEND_LONG_FMT "\noperators ",
+		ptest_tag_id, (unsigned long long) ptest_share_identifier, PHP_PTEST_VERSION, sapi_module.name, ptest_server_workers);
 	ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
 	if (ptest_recording) {
 		zend_ulong mutant;
@@ -2673,6 +2674,38 @@ static zend_long ptest_read_server_workers(void)
 	return workers > 1 ? workers : 1;
 }
 
+static bool ptest_is_fpm(void)
+{
+	return strcmp(sapi_module.name, "fpm-fcgi") == 0;
+}
+
+/*
+ * The processes of the php-fpm pool running now, busy or not, counted from the "procs" of fpm_get_status(): php-fpm
+ * exports nothing of this to extensions in C, and no function tells pm.max_children. 1 when they cannot be read (the
+ * function is disabled), so that ptest mutate stops rather than trusting a pool that may have one process.
+ */
+static zend_long ptest_fpm_processes(void)
+{
+	zend_function *status = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("fpm_get_status"));
+	zval result;
+	zend_long count = 0;
+
+	if (!status) {
+		return 1;
+	}
+	ZVAL_UNDEF(&result);
+	zend_call_known_function(status, NULL, NULL, &result, 0, NULL, NULL);
+	if (Z_TYPE(result) == IS_ARRAY) {
+		zval *processes = zend_hash_str_find(Z_ARRVAL(result), ZEND_STRL("procs"));
+
+		if (processes && Z_TYPE_P(processes) == IS_ARRAY) {
+			count = zend_hash_num_elements(Z_ARRVAL_P(processes));
+		}
+	}
+	zval_ptr_dtor(&result);
+	return count > 1 ? count : 1;
+}
+
 /* The startup of a server given ptest.share: the class and the hooks are there from the start, the map comes per request. */
 static void ptest_share_startup_server(void)
 {
@@ -2680,7 +2713,9 @@ static void ptest_share_startup_server(void)
 	ptest_map_ready = true;
 	ptest_server = true;
 	ptest_outside_opcache = true;
-	ptest_server_workers = ptest_read_server_workers();
+	if (!ptest_is_fpm()) {
+		ptest_server_workers = ptest_read_server_workers();
+	}
 	ptest_server_share_state();
 	ptest_register_coverage_class();
 	ptest_class_keys();
@@ -2734,7 +2769,7 @@ static PHP_MINIT_FUNCTION(ptest)
 		/* Other SAPIs (php-cgi, Apache) are not served: nothing is done, and their startup does not fail. */
 		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
 			ptest_share_startup_cli(share);
-		} else if (share && *share && (strcmp(sapi_module.name, "cli-server") == 0 || strcmp(sapi_module.name, "fpm-fcgi") == 0)) {
+		} else if (share && *share && (strcmp(sapi_module.name, "cli-server") == 0 || ptest_is_fpm())) {
 			ptest_share_startup_server();
 		}
 		return SUCCESS;
@@ -3005,6 +3040,9 @@ static PHP_RINIT_FUNCTION(ptest)
 			return SUCCESS;
 		}
 		ptest_server_tag();
+		if (ptest_tag_id[0] && ptest_is_fpm()) {
+			ptest_server_workers = ptest_fpm_processes();
+		}
 	}
 	path = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);
 	if (path && *path) {

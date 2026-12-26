@@ -492,15 +492,33 @@ pub enum ProcessProblem {
         targets: Vec<String>,
         servers: Vec<String>,
     },
-    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つの `php -S` の名前。
-    Single(Vec<String>),
+    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つのサーバーの種類と
+    /// 名前。
+    Single(Vec<(ServerKind, String)>),
 }
 
 /// `ptest mutate` の通過記録を取る実行で、テストが値を渡した別のプロセスのうち、プロセス1つのサーバーが mutant の
 /// 演算子を実行したこと。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SentValues {
-    /// テストの間に記録が返った、プロセス1つの `php -S` の `[[containers]]` の名前と、そこで実行した mutant の
-    /// 演算子の番号。
-    pub single: Vec<(String, Vec<u64>)>,
+    pub single: Vec<SingleServer>,
+}
+
+/// リクエストを受けたときに、プロセスが1つだけのサーバー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleServer {
+    pub kind: ServerKind,
+    /// `[[containers]]` の名前。
+    pub name: String,
+    /// そこで実行した mutant の演算子の番号。
+    pub operators: Vec<u64>,
+}
+
+/// 常駐のサーバーの種類。プロセスを増やす方法が違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServerKind {
+    /// `php -S`(SAPI は `cli-server`)。
+    BuiltIn,
+    /// php-fpm(SAPI は `fpm-fcgi`)。
+    Fpm,
 }

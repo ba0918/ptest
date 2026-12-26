@@ -12,7 +12,7 @@ function forge_record(string $name, string $tag, ?string $map = null, ?string $v
     $version ??= (string) phpversion('ptest');
     file_put_contents(
         "{$dir}/{$id}.1.1.out",
-        "ptest-out-1\nid {$id}\nmap {$map}\nversion {$version}\nworkers 1\noperators \nexecuted 0\nkeys 0\n"
+        "ptest-out-1\nid {$id}\nmap {$map}\nversion {$version}\nsapi cli-server\nworkers 1\noperators \nexecuted 0\nkeys 0\n"
     );
 }
 "#;

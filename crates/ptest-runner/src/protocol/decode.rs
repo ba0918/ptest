@@ -2,7 +2,7 @@
 use super::{
     CaseResult, Counterexample, Difference, Differences, Drawn, Failure, FailureKind, Frame,
     Notice, NoticeKind, Place, Previous, ProcessProblem, ProtocolError, Reply, SentValues,
-    parse_seed,
+    ServerKind, SingleServer, parse_seed,
 };
 use crate::wire::{self, Value};
 
@@ -276,21 +276,34 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
     })
 }
 
-/// プロセス1つのサーバーの名前から、そこで実行した mutant の演算子の番号の並びへの配列。
-fn single_servers(value: &Value) -> Result<Vec<(String, Vec<u64>)>, ProtocolError> {
-    let Value::Array(entries) = value else {
+/// プロセス1つのサーバー。SAPI の名前から、サーバーの名前から、そこで実行した mutant の演算子の番号の並びへの
+/// 配列。
+fn single_servers(value: &Value) -> Result<Vec<SingleServer>, ProtocolError> {
+    let Value::Array(kinds) = value else {
         return Err(invalid("single"));
     };
-    entries
-        .iter()
-        .map(|(key, numbers)| {
-            let name = match key {
-                wire::Key::Str(name) => String::from_utf8_lossy(name).into_owned(),
-                wire::Key::Int(name) => name.to_string(),
-            };
-            Ok((name, operators(numbers)?))
-        })
-        .collect()
+    let mut servers = Vec::new();
+    for (sapi, named) in kinds {
+        let kind = match sapi {
+            wire::Key::Str(sapi) if sapi == b"cli-server" => ServerKind::BuiltIn,
+            wire::Key::Str(sapi) if sapi == b"fpm-fcgi" => ServerKind::Fpm,
+            _ => return Err(invalid("single")),
+        };
+        let Value::Array(named) = named else {
+            return Err(invalid("single"));
+        };
+        for (key, numbers) in named {
+            servers.push(SingleServer {
+                kind,
+                name: match key {
+                    wire::Key::Str(name) => String::from_utf8_lossy(name).into_owned(),
+                    wire::Key::Int(name) => name.to_string(),
+                },
+                operators: operators(numbers)?,
+            });
+        }
+    }
+    Ok(servers)
 }
 
 /// 後で決まった分岐の側の並び(1つ [`wire::LATE_SIZE`] バイト: テストの番号とキー、リトルエンディアン)。

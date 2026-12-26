@@ -5,6 +5,7 @@
 //! (`php_args()` が同じ読み込みの指定を返す)。
 
 use super::*;
+use crate::fpm::CLIENT;
 use crate::records::FORGE;
 use crate::server::{Options, Server};
 use std::io::{ErrorKind, Read, Write};
@@ -12,10 +13,10 @@ use std::net::TcpStream;
 
 /// テストが互いに状態を残さない題材。`count_up` の `+` を `-` にすると止まらなくなる。`positive` の mutant は
 /// テストが弱いので残る。`pick` の `+` は、`$more` のときだけ実行する。`unused` はどのテストも呼ばない。
-const CALC: &str = "<?php\nnamespace App;\n\nfunction count_up(int $n): int\n{\n    $i = 0;\n    while ($i < $n) {\n        $i = $i + 1;\n    }\n    return $i;\n}\n\nfunction positive(int $a): bool\n{\n    return $a * 2 > 0;\n}\n\nfunction pick(bool $more, int $a): int\n{\n    if ($more) {\n        return $a + 1;\n    }\n    return $a;\n}\n\nfunction unused(int $a): int\n{\n    return $a - 3;\n}\n";
+pub const CALC: &str = "<?php\nnamespace App;\n\nfunction count_up(int $n): int\n{\n    $i = 0;\n    while ($i < $n) {\n        $i = $i + 1;\n    }\n    return $i;\n}\n\nfunction positive(int $a): bool\n{\n    return $a * 2 > 0;\n}\n\nfunction pick(bool $more, int $a): int\n{\n    if ($more) {\n        return $a + 1;\n    }\n    return $a;\n}\n\nfunction unused(int $a): int\n{\n    return $a - 3;\n}\n";
 
 /// `call_app()` を使うテスト。
-const TESTS: &str = "#[Test]\nfunction counts(): void { assert_eq(3, call_app('count_up', [3])); }\n#[Test]\nfunction positive(): void { assert_true(call_app('positive', [2])); }\n#[Test]\nfunction picks_less(): void { assert_eq(4, call_app('pick', [false, 4])); }\n#[Test]\nfunction picks_more(): void { assert_true(call_app('pick', [true, 4]) > 4); }\n";
+pub const TESTS: &str = "#[Test]\nfunction counts(): void { assert_eq(3, call_app('count_up', [3])); }\n#[Test]\nfunction positive(): void { assert_true(call_app('positive', [2])); }\n#[Test]\nfunction picks_less(): void { assert_eq(4, call_app('pick', [false, 4])); }\n#[Test]\nfunction picks_more(): void { assert_true(call_app('pick', [true, 4]) > 4); }\n";
 
 /// 同じプロセスで呼ぶ `call_app()`。
 const IN_PROCESS: &str = "require_once __DIR__ . '/../src/calc.php';\nfunction call_app(string $name, array $args): mixed { return ('\\\\App\\\\' . $name)(...$args); }\n";
@@ -28,12 +29,12 @@ const BIN: &str = "<?php\nrequire __DIR__ . '/../src/calc.php';\necho json_encod
 /// `php -S` で呼ぶ `call_app()`(サーバーの URL は `server-url` に書く)。
 const IN_SERVER: &str = "function call_app(string $name, array $args): mixed {\n    $lines = [];\n    foreach (\\Ptest\\process_headers() as $key => $value) {\n        $lines[] = \"{$key}: {$value}\";\n    }\n    $context = stream_context_create(['http' => ['header' => implode(\"\\r\\n\", $lines), 'ignore_errors' => true]]);\n    $url = trim((string) file_get_contents(dirname(__DIR__) . '/server-url')) . '/call?' . http_build_query(['name' => $name, 'args' => json_encode($args)]);\n    return json_decode((string) file_get_contents($url, false, $context), true);\n}\n";
 
-const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/calc.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\nif ($path === '/call') {\n    echo json_encode(('\\\\App\\\\' . $_GET['name'])(...json_decode($_GET['args'], true)));\n}\n";
+pub const ROUTER: &str = "<?php\nrequire __DIR__ . '/../src/calc.php';\n$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);\nif ($path === '/call') {\n    echo json_encode(('\\\\App\\\\' . $_GET['name'])(...json_decode($_GET['args'], true)));\n}\n";
 
 pub const CONTAINER: &str = "[[containers]]\nname = \"web\"\nshare = \".ptest/share\"\n";
 
 /// 拡張を設定の `extension` で読み込み、`[[containers]]` に `web` を書いたプロジェクト。
-fn process_project(config: &str) -> Project {
+pub fn process_project(config: &str) -> Project {
     Project::new().file(
         "ptest.toml",
         &format!(
@@ -51,7 +52,7 @@ fn calc_project(call: &str) -> Project {
         .tests("app", &format!("{call}{TESTS}"))
 }
 
-fn start_server(project: &Project, workers: Option<u32>) -> Server {
+pub fn start_server(project: &Project, workers: Option<u32>) -> Server {
     let server = Server::start(
         project.root(),
         "public/index.php",
@@ -85,7 +86,7 @@ fn judgments(run: &Run) -> Vec<Value> {
     found
 }
 
-fn judge(project: &Project) -> Vec<Value> {
+pub fn judge(project: &Project) -> Vec<Value> {
     judgments(&project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]))
 }
 
@@ -136,7 +137,7 @@ fn condition_mutants_of_conditions_evaluated_in_a_child_process_are_recorded_and
 }
 
 /// 実行の結果のうちカバレッジに関わるもの(ファイルごとの行と集計)と、保存したカバレッジのファイル。
-fn coverage_of(project: &Project) -> (Vec<Value>, Value, Vec<u8>) {
+pub fn coverage_of(project: &Project) -> (Vec<Value>, Value, Vec<u8>) {
     let run = project.command(&["run", "--coverage", "--format", "jsonl"]);
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
     let files = run.of_type("file").into_iter().cloned().collect();
@@ -381,12 +382,12 @@ fn read_tree(dir: &Path) -> Vec<u8> {
         .collect()
 }
 
-/// 検査のテストがサーバーにリクエストを送るための PHP のファイル。
-const CLIENT: &str = include_str!("../fixtures/client.php");
+/// [`answering_first`] の `after()` の本体。1で呼ぶので何もしないが、`>` を反対にする mutant では止まらなくなる。
+pub const LOOPING_WHEN_MUTATED: &str = "    while ($more > 5) {\n        $more = 1;\n    }\n";
 
-/// 応答を先に返し、その後に `after()` を実行するサーバー。`$more > 5` を反対にする mutant は、応答の後に止まら
-/// なくなる。
-fn answering_first(config: &str, after: &str) -> Project {
+/// 応答を先に返し、その後に、本体が `after` の関数 `after()` を実行するサーバー。`before()` の mutant はテストが
+/// 見つけ、`loose()` の mutant は見つからない。
+pub fn answering_first(config: &str, after: &str) -> Project {
     process_project(config)
         .file("client.php", CLIENT)
         .file(
@@ -404,7 +405,7 @@ fn answering_first(config: &str, after: &str) -> Project {
 }
 
 /// mutant の、行、状態、`killed_kind`(行の順)。
-fn verdicts(run: &Run) -> Vec<(u64, String, String)> {
+pub fn verdicts(run: &Run) -> Vec<(u64, String, String)> {
     let mut found: Vec<(u64, String, String)> = run
         .mutants()
         .into_iter()
@@ -441,10 +442,7 @@ fn work_after_the_response_does_not_change_the_verdicts_within_record_wait() {
 
 #[test]
 fn a_mutant_whose_work_after_the_response_is_cut_by_the_time_limit_survives() {
-    let project = answering_first(
-        "record_wait = 10\n",
-        "    while ($more > 5) {\n        $more = 9;\n    }\n",
-    );
+    let project = answering_first("record_wait = 10\n", LOOPING_WHEN_MUTATED);
     let _server = start_server(&project, Some(3));
 
     let run = project.mutate(&["src/late.php", "--workers", "1", "--verbose"]);

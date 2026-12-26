@@ -28,7 +28,7 @@ use ptest_core::xxh64;
 use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
 use crate::library::{PTEST_DIR, reject_link};
-use crate::protocol::ProcessProblem;
+use crate::protocol::{ProcessProblem, ServerKind};
 
 /// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
 pub const SHARE_DIR: &str = "share";
@@ -379,14 +379,26 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
             )
         }
-        ProcessProblem::Single(names) => {
-            let who = names
+        ProcessProblem::Single(servers) => {
+            let who = servers
                 .iter()
-                .map(|name| format!("php -S in container {name}"))
+                .map(|(kind, name)| match kind {
+                    ServerKind::BuiltIn => format!("php -S in container {name}"),
+                    ServerKind::Fpm => format!("php-fpm in container {name}"),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let mut fixes = Vec::new();
+            if servers.iter().any(|(kind, _)| *kind == ServerKind::BuiltIn) {
+                fixes.push("Restart with PHP_CLI_SERVER_WORKERS set to at least 2.");
+            }
+            // ondemand は、上限が 2 以上でも、リクエストを受けたときに1つしか動いていないことがあるので勧めない
+            if servers.iter().any(|(kind, _)| *kind == ServerKind::Fpm) {
+                fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm.");
+            }
             format!(
-                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. Restart with PHP_CLI_SERVER_WORKERS set to at least 2.{during}"
+                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. {}{during}",
+                fixes.join(" ")
             )
         }
     }
