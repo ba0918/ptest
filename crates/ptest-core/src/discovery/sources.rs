@@ -62,13 +62,22 @@ struct Exclude {
     real: Vec<Pattern>,
 }
 
+/// リンクを解決した `path`。リンク切れや循環するリンクで解決できなければ、途中のディレクトリのリンクだけを解決する
+/// (そのリンクは読めない項目として見つかり、同じ形のパスを持つ)。
+fn real_path(path: &Path) -> Option<PathBuf> {
+    fs::canonicalize(path).ok().or_else(|| {
+        let dir = fs::canonicalize(path.parent()?).ok()?;
+        Some(dir.join(path.file_name()?))
+    })
+}
+
 impl Exclude {
     fn new(root: &Path, patterns: &[String]) -> Exclude {
         let root = resolve(root);
         let written: Vec<Pattern> = patterns.iter().map(|p| Pattern::new(&root, p)).collect();
         let real = written
             .iter()
-            .filter_map(|p| Some(p.with_top(fs::canonicalize(&p.top).ok()?)))
+            .filter_map(|p| Some(p.with_top(real_path(&p.top)?)))
             .collect();
         Exclude { written, real }
     }

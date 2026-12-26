@@ -20,8 +20,8 @@ pub struct SourceFile {
     pub utf8_path: bool,
     /// 実体が同じなので1回だけ扱うために省いた、ほかのパス(`absolute` と同じ形)。
     pub aliases: Vec<PathBuf>,
-    /// ファイルへのリンクで見つけたとき、そのリンクの、途中のディレクトリのリンクだけを解決したパス
-    /// (`aliases` に省いたものの分も含む)。
+    /// ファイルへのリンクか、`unreadable` に理由のある項目のとき、その項目の、途中のディレクトリのリンクだけを
+    /// 解決したパス(`aliases` に省いたものの分も含む)。
     pub links: Vec<PathBuf>,
 }
 
@@ -115,16 +115,16 @@ fn walk(
             }
         };
         let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) => {
-                found.push(unreadable(root, path, error.to_string()));
-                continue;
-            }
-        };
         // リンクでない項目の実体は、ディレクトリの実体の下の同じ名前(ファイルごとにリンクを解決し直すと、
         // 深いディレクトリの多いプロジェクトで時間がかかった)
         let real = real_dir.map(|real| real.join(entry.file_name()));
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                found.push(unreadable(root, path, real, error.to_string()));
+                continue;
+            }
+        };
         if file_type.is_dir() {
             walk(root, &path, real.as_deref(), found, errors);
         } else if file_type.is_file()
@@ -153,14 +153,20 @@ fn walk(
                     links: real.into_iter().collect(),
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => found.push(unreadable(root, path, "not a regular file".to_owned())),
-                Err(error) => found.push(unreadable(root, path, error.to_string())),
+                Ok(_) => found.push(unreadable(
+                    root,
+                    path,
+                    real,
+                    "not a regular file".to_owned(),
+                )),
+                Err(error) => found.push(unreadable(root, path, real, error.to_string())),
             }
         }
     }
 }
 
-fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
+/// `real` は、`path` の途中のディレクトリのリンクだけを解決したパス(分からなければ `None`)。
+fn unreadable(root: &Path, path: PathBuf, real: Option<PathBuf>, reason: String) -> SourceFile {
     SourceFile {
         path: display_path(root, &path),
         real: path.clone(),
@@ -168,7 +174,7 @@ fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
         unreadable: Some(reason),
         utf8_path: true,
         aliases: Vec::new(),
-        links: Vec::new(),
+        links: real.into_iter().collect(),
     }
 }
 
