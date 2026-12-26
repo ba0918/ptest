@@ -20,6 +20,9 @@ pub struct SourceFile {
     pub utf8_path: bool,
     /// 実体が同じなので1回だけ扱うために省いた、ほかのパス(`absolute` と同じ形)。
     pub aliases: Vec<PathBuf>,
+    /// ファイルへのリンクで見つけたとき、そのリンクの、途中のディレクトリのリンクだけを解決したパス
+    /// (`aliases` に省いたものの分も含む)。
+    pub links: Vec<PathBuf>,
 }
 
 /// 探す途中で読めなかったディレクトリ。
@@ -68,7 +71,11 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
             &file.absolute
         };
         match seen.entry((file.utf8_path, key.clone())) {
-            Entry::Occupied(first) => kept[*first.get()].aliases.push(file.absolute),
+            Entry::Occupied(first) => {
+                let first = &mut kept[*first.get()];
+                first.aliases.push(file.absolute);
+                first.links.extend(file.links);
+            }
             Entry::Vacant(slot) => {
                 slot.insert(kept.len());
                 kept.push(file);
@@ -121,8 +128,8 @@ fn walk(
         if file_type.is_dir() {
             walk(root, &path, real.as_deref(), found, errors);
         } else if file_type.is_file()
-            && let Some(real) = real
             && path.extension().is_some_and(|e| e == "php")
+            && let Some(real) = real.clone()
         {
             found.push(SourceFile {
                 path: display_path(root, &path),
@@ -131,6 +138,7 @@ fn walk(
                 unreadable: None,
                 utf8_path: true,
                 aliases: Vec::new(),
+                links: Vec::new(),
             });
         } else if path.extension().is_some_and(|e| e == "php") {
             // リンクをたどった先で判定する。通常のファイルでないものは、読むと止まりうるので開かない
@@ -142,6 +150,7 @@ fn walk(
                     unreadable: None,
                     utf8_path: true,
                     aliases: Vec::new(),
+                    links: real.into_iter().collect(),
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
                 Ok(_) => found.push(unreadable(root, path, "not a regular file".to_owned())),
@@ -159,6 +168,7 @@ fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
         unreadable: Some(reason),
         utf8_path: true,
         aliases: Vec::new(),
+        links: Vec::new(),
     }
 }
 

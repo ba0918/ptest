@@ -76,7 +76,9 @@ impl Exclude {
         std::iter::once(&file.absolute)
             .chain(&file.aliases)
             .any(|path| self.written.iter().any(|p| p.matches(path)))
-            || self.real(&file.real)
+            || std::iter::once(&file.real)
+                .chain(&file.links)
+                .any(|path| self.real(path))
     }
 
     fn real(&self, real: &Path) -> bool {

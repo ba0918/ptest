@@ -472,6 +472,53 @@ mod tests {
     }
 
     #[test]
+    fn a_link_below_a_linked_directory_is_matched_by_both_settings() {
+        // `alias` は `src` へのリンク、`src/link.php` は `src/kept.php` へのリンク
+        for (source, pattern) in [
+            ("alias", "src/link*.php"),
+            ("src", "alias/link*.php"),
+            ("alias", "alias/link*.php"),
+            ("alias", "src/link.php"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::create_dir(root.join("src")).unwrap();
+            fs::create_dir(root.join("tests")).unwrap();
+            fs::write(root.join("src/kept.php"), "<?php\n").unwrap();
+            fs::write(root.join("src/other.php"), "<?php\n").unwrap();
+            std::os::unix::fs::symlink("src", root.join("alias")).unwrap();
+            std::os::unix::fs::symlink("kept.php", root.join("src/link.php")).unwrap();
+            fs::write(
+                root.join(CONFIG_FILE),
+                format!(
+                    "sources = ['{source}']\nsources_exclude = ['{pattern}']\naffected_watch = ['{pattern}']\n"
+                ),
+            )
+            .unwrap();
+            let config = crate::config::load(root, std::num::NonZeroUsize::MIN).unwrap();
+
+            let left: Vec<PathBuf> = SourceTree::find(root, config.source_dirs())
+                .files
+                .into_iter()
+                .map(|file| file.path)
+                .collect();
+            assert_eq!(
+                left,
+                [Path::new(source).join("other.php")],
+                "sources = {source}, {pattern}"
+            );
+
+            let before = watched(root, &config, &HashSet::new());
+            fs::write(root.join("src/kept.php"), "<?php\n// changed\n").unwrap();
+            assert_ne!(
+                watched(root, &config, &HashSet::new()),
+                before,
+                "sources = {source}, {pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_bodies_do_not_expose_the_rest_of_the_outer_body() {
         let found = words(b"A B C D E", &[(4, 5), (2, 8)]);
         assert_eq!(found.outside, HashSet::from([b"a".to_vec(), b"e".to_vec()]));
