@@ -432,9 +432,10 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
             if servers.iter().any(|(kind, _)| *kind == ServerKind::BuiltIn) {
                 fixes.push("Restart with PHP_CLI_SERVER_WORKERS set to at least 2.");
             }
+            // 拡張は、fpm_get_status を無効にしたプールの数を読めず、1 として書き出す。
             // ondemand は、上限が 2 以上でも、リクエストを受けたときに1つしか動いていないことがあるので勧めない
             if servers.iter().any(|(kind, _)| *kind == ServerKind::Fpm) {
-                fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm.");
+                fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm. If the pool already runs at least 2 processes, check that disable_functions does not contain fpm_get_status: ptest counts the processes with it and assumes one when it is disabled.");
             }
             format!(
                 "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. {}{during}",

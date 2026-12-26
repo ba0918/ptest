@@ -100,7 +100,7 @@ fn a_value_issued_by_an_earlier_run_does_not_change_the_time_limit_fixed_by_the_
     only_values_of_the_current_run_make_a_mutant_active(&project);
 }
 
-fn stops_before_any_mutant(project: &Project, pool: &[&str], settings: &[&str]) {
+fn stops_before_any_mutant(project: &Project, pool: &[&str], settings: &[&str]) -> Run {
     let _fpm = start_fpm_with(project, pool, settings);
 
     let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
@@ -118,6 +118,7 @@ fn stops_before_any_mutant(project: &Project, pool: &[&str], settings: &[&str]) 
         "{pool:?}: {}",
         run.stdout
     );
+    run
 }
 
 #[test]
@@ -154,11 +155,14 @@ fn a_pool_whose_processes_cannot_be_counted_stops_before_any_mutant() {
     if !fpm::available() {
         return;
     }
-    stops_before_any_mutant(
+    let run = stops_before_any_mutant(
         &calc_project(),
         STATIC_2,
         &["disable_functions=fpm_get_status"],
     );
+
+    // プロセスを増やしても直らないので、数を読めない原因も案内する
+    assert!(run.stdout.contains("fpm_get_status"), "{}", run.stdout);
 }
 
 #[test]

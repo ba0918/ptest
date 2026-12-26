@@ -68,7 +68,7 @@ compose(...$args);
 |---|---|
 | `No data returned by ...`(記録が返ってこなかった) | 関数を呼んだのに値を送っていない箇所が無いかを確かめる(呼ぶのは送る直前に1回)。値を送っているなら、そのサーバーかプロセスが ptest の拡張と `ptest.share` を付けて動いているかを確かめ、起動し直す。php-fpm なら、下の「php-fpm の場合」も確かめる。サーバーが応答を返した後も処理を続けるなら、`ptest.toml` の `record_wait` を延ばす(下の「応答の後に続く処理」) |
 | `Data from ... does not match the current instrumentation`(記録が今回の計装と違う) | そのサーバーかプロセスの php に、今の ptest の拡張と `ptest.share` を付けて起動し直す。ptest を更新した後なら、拡張を置き直してから起動し直す。コンテナの php なら、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行する。同じマシンの php なら、プロジェクトのルートで `ptest setup` を実行する(ptest-install) |
-| `Single-process server: ...`(サーバーがプロセス1つで動いている。`ptest mutate` だけ) | `php -S` なら、`PHP_CLI_SERVER_WORKERS` を 2 以上にして起動し直す。php-fpm なら、`pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にして起動し直す(リクエストを受けたときに起動しているプロセスを数えるので、`pm.max_children` だけを増やしても直らないことがある) |
+| `Single-process server: ...`(サーバーがプロセス1つで動いている。`ptest mutate` だけ) | `php -S` なら、`PHP_CLI_SERVER_WORKERS` を 2 以上にして起動し直す。php-fpm なら、`pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にして起動し直す(リクエストを受けたときに起動しているプロセスを数えるので、`pm.max_children` だけを増やしても直らないことがある)。既に 2 つ以上起動しているのに止まるなら、php の設定の `disable_functions` に `fpm_get_status` が入っていないかを確かめ、入っていれば外して起動し直す(ptest はこの関数でプロセスを数え、無効だと 1 つとして扱う) |
 
 テストを直すのはエージェントの作業だが、サーバーの起動し直しと拡張の置き直しは、利用者の環境を変えるので、利用者に伝えて確認してから行う。
 
