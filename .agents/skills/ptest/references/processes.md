@@ -1,6 +1,6 @@
 # 別のプロセス越しのテスト
 
-テストが起動する php の子プロセスや、テストがリクエストを送る `php -S` のサーバーで動くコードを、カバレッジ、`--affected`、`ptest mutate`、`ptest fuzz` に入れる方法。
+テストが起動する php の子プロセスや、テストがリクエストを送る `php -S` や php-fpm のサーバーで動くコードを、カバレッジ、`--affected`、`ptest mutate`、`ptest fuzz` に入れる方法。
 ここで「別のプロセス」は、ptest が起動する php ワーカー(と `#[Isolated]` のテストのプロセス、`ptest mutate` の親と子)のどれでもない php のプロセスを指す。
 
 ## 同じプロセスで呼ぶのが基本
@@ -22,7 +22,7 @@ ptest のライブラリの2つの関数が、別のプロセスに渡す値を�
 | 関数 | 返すもの | 付ける先 |
 |---|---|---|
 | `\Ptest\php_args(?string $container = null)` | php のコマンドラインに付ける引数(文字列の配列) | テストが起動する、1回だけ動いて終わる php |
-| `\Ptest\process_headers()` | HTTP のヘッダー(名前から値への連想配列) | 常駐の `php -S` へのリクエスト |
+| `\Ptest\process_headers()` | HTTP のヘッダー(名前から値への連想配列) | 常駐のサーバー(`php -S`、php-fpm)へのリクエスト |
 
 ```php
 // 同じマシンの子プロセス
@@ -54,9 +54,9 @@ compose(...$args);
 
 ## サーバーとコンテナの準備
 
-常駐のサーバーは `php -S` だけが対象である(php-fpm などは対象外)。サーバーは、利用者が ptest の拡張と `ptest.share` を付けて起動し、`ptest.toml` の `[[containers]]` に名前を書く。同じマシンで動かす `php -S` も同じである。コンテナの中で php を起動するときも、`[[containers]]` に名前と、パスが違えば `paths` を書く。
+対象の常駐のサーバーは `php -S` と php-fpm である(php-cgi と Apache の mod_php は対象外)。サーバーは、利用者が ptest の拡張と `ptest.share` を付けて起動し、`ptest.toml` の `[[containers]]` に名前を書く。同じマシンで動かすサーバーも同じである。コンテナの中で php を起動するときも、`[[containers]]` に名前と、パスが違えば `paths` を書く。
 
-この準備(サーバーに渡す拡張。コンテナの中の php には、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行して置き、同じマシンの `php -S` には `ptest setup` が置いた拡張を渡す。`[[containers]]`、サーバーの起動の仕方)は、ptest-install スキルが扱う。準備ができていないプロジェクトで別のプロセス越しのテストを書くときは、利用者に ptest-install の手順を案内する。
+この準備(サーバーに渡す拡張。コンテナの中の php には、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行して置き、同じマシンのサーバーには `ptest setup` が置いた拡張を渡す。`[[containers]]`、サーバーの起動の仕方)は、ptest-install スキルが扱う。準備ができていないプロジェクトで別のプロセス越しのテストを書くときは、利用者に ptest-install の手順を案内する。
 
 一度起動したサーバーは、ソースを変えても、`ptest run --coverage` と `ptest mutate` を交互に実行しても、起動し直さなくてよい。
 
@@ -66,19 +66,30 @@ compose(...$args);
 
 | エラーの内容 | 直し方 |
 |---|---|
-| `No data returned by ...`(記録が返ってこなかった) | 関数を呼んだのに値を送っていない箇所が無いかを確かめる(呼ぶのは送る直前に1回)。値を送っているなら、そのサーバーかプロセスが ptest の拡張と `ptest.share` を付けて `php -S` で動いているかを確かめ、起動し直す |
+| `No data returned by ...`(記録が返ってこなかった) | 関数を呼んだのに値を送っていない箇所が無いかを確かめる(呼ぶのは送る直前に1回)。値を送っているなら、そのサーバーかプロセスが ptest の拡張と `ptest.share` を付けて動いているかを確かめ、起動し直す。php-fpm なら、下の「php-fpm の場合」も確かめる。サーバーが応答を返した後も処理を続けるなら、`ptest.toml` の `record_wait` を延ばす(下の「応答の後に続く処理」) |
 | `Data from ... does not match the current instrumentation`(記録が今回の計装と違う) | そのサーバーかプロセスの php に、今の ptest の拡張と `ptest.share` を付けて起動し直す。ptest を更新した後なら、拡張を置き直してから起動し直す。コンテナの php なら、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行する。同じマシンの php なら、プロジェクトのルートで `ptest setup` を実行する(ptest-install) |
-| `Single-process server: ...`(php -S がプロセス1つで動いている。`ptest mutate` だけ) | `PHP_CLI_SERVER_WORKERS` を 2 以上にしてサーバーを起動し直す |
+| `Single-process server: ...`(サーバーがプロセス1つで動いている。`ptest mutate` だけ) | `php -S` なら、`PHP_CLI_SERVER_WORKERS` を 2 以上にして起動し直す。php-fpm なら、`pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にして起動し直す(リクエストを受けたときに起動しているプロセスを数えるので、`pm.max_children` だけを増やしても直らないことがある) |
 
 テストを直すのはエージェントの作業だが、サーバーの起動し直しと拡張の置き直しは、利用者の環境を変えるので、利用者に伝えて確認してから行う。
 
 例(値を作ったのに子プロセスのコマンドラインに付けなかったテスト):
 
 ```text
-error[process]: No data returned by local PHP started with php_args(). Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. Call php_args() or process_headers() exactly once immediately before each process or request. Running test: Tests\prints_the_header.
+error[process]: No data returned by local PHP started with php_args(). Check that the server or process uses the ptest extension and ptest.share (with php-fpm, pass both with php-fpm -d, not in the pool configuration, and let the pool user write to the share). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request. Running test: Tests\prints_the_header.
 ```
 
 同じプロジェクトで計装する実行(`--coverage` か `--affected` の `ptest run`、`ptest mutate`、`ptest fuzz`)を2つ同時には動かせない。2つ目は、別の実行が動いていることを示すエラーで終わる。終わるのを待ってから実行し直す。
+
+### php-fpm の場合
+
+記録が返ってこないときは、次の2つを確かめる。どちらも、php のログに `ptest:` で始まる行が、プロセスごとに1回出る(php-fpm のログの設定によっては出ない)。
+
+- `ptest.share` を、プールの設定(`php_admin_value` など)にだけ書いていないか。php-fpm の起動時に要るので、`php-fpm -d` で渡す。
+- プールの実行ユーザー(公式のイメージでは `www-data`)が、`.ptest/share/<名前>/` に書き込めるか。
+
+### 応答の後に続く処理
+
+サーバーは、`fastcgi_finish_request()` の後の処理なども含めて、リクエストの処理が全て終わったときに記録を書き出す。そこで通った行も、そのテストの記録に入る。ptest は、テストの終わりに、記録が揃うまで `ptest.toml` の `record_wait`(秒。1 以上の整数で、既定値は 1)を上限に待つ。応答の後の処理がそれより長いと、`No data returned by ...` になる。処理の時間より長い値にする。記録が揃えばすぐに進み、待つ間はテストの `timeout` で失敗にならない。
 
 ## `ptest mutate` と `ptest fuzz`
 

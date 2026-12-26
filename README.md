@@ -10,7 +10,7 @@ machines.
 - Per-test line and branch coverage (`ptest run --coverage`) and file-level uncovered locations (`ptest coverage`)
 - Running only the tests that a change can affect (`ptest run --affected`)
 - Mutation testing (`ptest mutate`), coverage-guided fuzzing (`ptest fuzz`), and property-based tests (`Ptest\Draw`)
-- Coverage and mutation testing across child PHP processes, PHP inside containers, and long-running `php -S` servers
+- Coverage and mutation testing across child PHP processes, PHP inside containers, and long-running `php -S` and php-fpm servers
 - Built-in assertion functions and attributes bundled in the binary; nothing is added to your Composer dependencies
 
 ## Requirements
