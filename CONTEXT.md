@@ -13,7 +13,7 @@
 | mutant の切り替え | 全ての mutant を1つの計装済みコードに埋め込み、実行時の値で有効な mutant を1つ選ぶ仕組み。どの mutant も選ばない状態を「mutant が無効」と呼ぶ | mutant スキーマ |
 | 条件の mutant | `ptest mutate` で、`&&`、`\|\|`、`and`、`or` の被演算子のうち、それ自身がこの4つの演算子の式でないもの(条件)の値を、条件の式を評価したうえで `true` か `false` にする mutant。`if` などの条件の式全体を指す「条件」とは別のもの([条件の mutant](docs/spec/mutation.md#条件の-mutant)) | 真偽値の mutant、論理の mutant |
 | php ワーカー | Rust のプログラムが子プロセスとして起動する php プロセス。テストの実行はここで行う | ランナー |
-| 別のプロセス | php ワーカー、`#[Isolated]` のテストのプロセス、`ptest mutate` の親と子のどれでもない php のプロセス。テストが起動する子プロセスや `docker compose exec` の CLI、テストがリクエストを送る `php -S` など。テストが `\Ptest\php_args()` か `\Ptest\process_headers()` の値を付けると、そこで通った行がそのテストの記録に入る([別のプロセスのカバレッジ](docs/spec/processes.md)) | 外部プロセス、サブプロセス |
+| 別のプロセス | php ワーカー、`#[Isolated]` のテストのプロセス、`ptest mutate` の親と子のどれでもない php のプロセス。テストが起動する子プロセスや `docker compose exec` の CLI、テストがリクエストを送る `php -S` や php-fpm のサーバーなど。テストが `\Ptest\php_args()` か `\Ptest\process_headers()` の値を付けると、そこで通った行がそのテストの記録に入る([別のプロセスのカバレッジ](docs/spec/processes.md)) | 外部プロセス、サブプロセス |
 | 計装する実行 | `--coverage` か `--affected` を付けた `ptest run`、`ptest mutate`、`ptest fuzz`。別のプロセスに値を渡し、記録を集めるのは、これだけである | |
 | 常駐ワーカー | テストや mutant を1件処理しても終了せず、次の指示を待つ php ワーカー | デーモン |
 | killed | mutant を有効にした子の中で、テスト失敗、fatal error、異常終了のどれかが起き、そのテストが、mutant を無効にした同じ親の子では成功したこと。または、最後の実行し直しで、テストが上限時間を超え、そのテストが、mutant を無効にした同じ親の子では、同じ上限時間の中で成功したこと | 検出 |

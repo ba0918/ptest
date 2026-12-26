@@ -28,7 +28,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [入れ方](spec/install.md):本体の入れ方、`ptest setup`、スキル、PHPStan と IDE
 - [使い方のスキル](spec/usage-skill.md):ptest を使うエージェント向けのスキルの範囲と置き場所
 - [リリース](spec/release.md):版、変更履歴、リリースの手順と配るもの、CI、ライセンス
-- [別のプロセスのカバレッジ](spec/processes.md):子プロセス、コンテナの中の CLI、`php -S` のサーバーで通った行を、テスト、mutant、fuzz の試行の記録に入れる
+- [別のプロセスのカバレッジ](spec/processes.md):子プロセス、コンテナの中の CLI、`php -S` と php-fpm のサーバーで通った行を、テスト、mutant、fuzz の試行の記録に入れる
 - [mutation](spec/mutation.md):`ptest mutate` での mutant の実行と判定、確認済みの記録、差分の実行、速さの基準
 
 ### PoC
