@@ -243,15 +243,11 @@ fn case_result(value: &Value) -> Result<CaseResult, ProtocolError> {
         hits: hits(value)?,
         operators: value.get("operators").map(operators).transpose()?,
         executed: optional_counter(value, "executed")?,
-        processes: match value.get("issued") {
+        processes: match value.get("single") {
             None => None,
-            Some(issued) if issued.as_bool() == Some(true) => Some(Box::new(SentValues {
-                single: match value.get("single") {
-                    None => Vec::new(),
-                    Some(single) => single_servers(single)?,
-                },
+            Some(single) => Some(Box::new(SentValues {
+                single: single_servers(single)?,
             })),
-            Some(_) => return Err(invalid("issued")),
         },
         outputs: match value.get("outputs") {
             None => None,

@@ -248,8 +248,8 @@ pub struct CaseResult {
     /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
-    /// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したときの、そのこと。渡して
-    /// いなければ `None`。
+    /// `ptest mutate` の通過記録を取る実行で、プロセス1つのサーバーが mutant の演算子を実行したときの、そのこと。
+    /// 無ければ `None`。
     pub processes: Option<Box<SentValues>>,
     /// PBT のテストの結果で、前の返事の後にワーカーが終わりの区切りまで書いたテストの出力の数。最後のものが
     /// この結果の出力になる。PBT のテストでなければ `None`(出力は1つ)。
@@ -496,7 +496,8 @@ pub enum ProcessProblem {
     Single(Vec<String>),
 }
 
-/// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したこと。
+/// `ptest mutate` の通過記録を取る実行で、テストが値を渡した別のプロセスのうち、プロセス1つのサーバーが mutant の
+/// 演算子を実行したこと。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SentValues {
     /// テストの間に記録が返った、プロセス1つの `php -S` の `[[containers]]` の名前と、そこで実行した mutant の

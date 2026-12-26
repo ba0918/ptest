@@ -399,7 +399,7 @@ final class TestFunction
         if (Cycles::pending()) {
             $result['deferred'] = true;
         }
-        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions', 'single', 'issued', 'browser'] as $key) {
+        foreach (['operators', 'executed', 'hits', 'epoch', 'outputs', 'seed', 'property', 'executions', 'single', 'browser'] as $key) {
             if (isset($outcome[$key])) {
                 $result[$key] = $outcome[$key];
             }
@@ -604,7 +604,6 @@ final class TestFunction
      */
     private function beginCounting(): void
     {
-        Processes::count();
         Processes::begin();
         if (Worker::$coverage) {
             Hits::clear();
@@ -634,10 +633,6 @@ final class TestFunction
             $single = Processes::single();
             if ($single !== []) {
                 $outcome['single'] = $single;
-            }
-            // ID を発行したテストは、mutant の子で、記録を待つ時間を上限時間に足す
-            if (Processes::issued()) {
-                $outcome['issued'] = true;
             }
         }
         if (Worker::$coverage) {
