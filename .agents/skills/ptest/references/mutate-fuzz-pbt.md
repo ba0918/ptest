@@ -76,7 +76,7 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
 - `tests that did not execute the operator in the child`(JSONL では `tests_not_reaching`)に出たテストは、2回目の実行ではキャッシュなどのために演算子まで届かなかったテストである。
 - `failed on repeat` のテスト(2回目に失敗するテスト。JSONL では `"status":"fails_when_repeated"`)が出たら、そのテストは mutant が無くても、同じプロセスでの2回目の実行で失敗した。前の実行が残した状態(static 変数など)に頼っていないかを確認して直す。mutate は、テストが互いに独立していて、2回実行しても成功することを前提にしている。
 - `ptest.toml` の `[browser]` の専用ディレクトリ(既定は `tests/Browser`)のテストは実行しない。`browser tests not run: N`(JSONL では `summary` の `browser_tests_not_run`)と出る。ブラウザテストだけが通るコードの mutant は `no_tests` になる。同じプロセスで呼ぶテストを足すと判定できる。
-- `ptest.toml` に `isolate_files = true` と書いたプロジェクトでは、テストファイルごとに php のプロセスを1つ起動し、最後まで残す。テストファイルの数だけメモリを使う。
+- `ptest.toml` に `isolate_files = true` と書いたプロジェクトでは、テストファイルごとに php のプロセスを1つ起動し、最後まで残す。テストファイルの数だけメモリを使う。開くファイルの数も増えるので、`Too many open files` で止まったら `ulimit -n` を増やす(テストファイル 400 個で約 1,600 個を開いた)。
   - 準備ファイルもテストファイルごとに1回読み込む。準備ファイルが `PTEST_WORKER` の番号ごとの DB を作り直すと、同じ番号を使う前のテストファイルが、読み込みのときやテストの間に入れたデータは消える。そのデータに頼るテストは「2回目に失敗するテスト」になるか、何も見つけないまま成功する。テストに要るデータは、`#[BeforeEach]` かテストの中で入れる。
   - 番号ごとの DB を、接続が残っていると作り直せない作り(他の接続があると失敗する `DROP DATABASE` など)では、2つ目のテストファイルの準備ファイルが失敗して実行が止まることがある。準備ファイルでは DB を無ければ作るだけにして、中身はテストごとに空にする。
 - 終了コードは、survived(確認済みを除く)があるか、mutant を有効にしない最初の実行で失敗したテストがあると 1、無ければ 0、実行前のエラーは 2 である。
