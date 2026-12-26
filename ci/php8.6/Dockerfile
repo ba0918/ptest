@@ -1,6 +1,10 @@
 # The image that runs the repository checks with the latest supported php, thread-safe (ZTS), on x86_64 and aarch64.
 # scripts/in-image.sh --php 8.6 builds it (the build context is ci/) and runs a command inside it.
 
+# php-fpm, for the tests that send requests to it. The cli image has no php-fpm, and the fpm image has no php-cgi,
+# which another test runs. The same release as the cli image below (8.6.0-fpm-trixie, thread-safe), on the same Debian.
+FROM php:8.6-fpm@sha256:df9ead21fc3a43c80587a5461db3b859b0f6e3effe5da33a22fc762d5d8a4364 AS fpm
+
 # php:8.6-cli (8.6.0-cli-trixie, thread-safe from PHP 8.6 on). The digest is the multi-platform index, so the same
 # line works on both CPUs.
 FROM php:8.6-cli@sha256:9bc69093cdff73d2dcf12bc34f4c308b8496a27dc3e6a4d0c332877289c6bf13
@@ -33,6 +37,11 @@ RUN set -eux; \
 
 # The tests that start php threads run only where php has parallel; in this image, skipping them fails the check.
 ENV PTEST_TEST_REQUIRE_PARALLEL=1
+
+# The tests that start php-fpm run only where it is; in this image, skipping them fails the check.
+COPY --from=fpm /usr/local/sbin/php-fpm /usr/local/sbin/php-fpm
+RUN php-fpm -v
+ENV PTEST_TEST_REQUIRE_PHP_FPM=1
 
 ARG RUST_TOOLCHAIN
 ENV RUSTUP_HOME=/usr/local/rustup \

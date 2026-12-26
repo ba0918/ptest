@@ -45,7 +45,7 @@ namespace Ptest\Internal {
 
         /**
          * 本体の初期化の指示の `processes`: `names`(`[[containers]]` の名前)と、計装する実行では `run`(実行の
-         * ID)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
+         * ID)、`token`(実行の合言葉)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
          * `extension`、`identifiers`(名前ごとの対応表の識別子)、`version`(求める拡張のバージョン)。
          *
          * 受け取ったまま持つ。中の配列を取り出して作り直すと、計装するかどうかで、テストから見える GC の根の数が
@@ -81,14 +81,15 @@ namespace Ptest\Internal {
         private static array $outsideIds = [];
 
         /**
-         * テストの間に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+         * テストの間に記録が返った、プロセス1つのサーバーの、SAPI の名前(`cli-server` か `fpm-fcgi`)ごとの
+         * `[[containers]]` の名前と、そこで実行した mutant の演算子の番号。
          *
-         * @var array<string, list<int>>
+         * @var array<string, array<string, list<int>>>
          */
         private static array $single = [];
 
-        /** `count()` の後に終わったテスト(PBT では全ての試行)が、ID を発行したか。 */
-        private static bool $sent = false;
+        /** このプロセスが記録を待った時間の合計(ナノ秒)。本体に知らせた時間の合計と同じ。 */
+        public static int $waited = 0;
 
         /** 子の中の有効な mutant と、そのテスト1件の上限時間(秒)。無ければ 0。 */
         public static int $mutant = 0;
@@ -133,7 +134,9 @@ namespace Ptest\Internal {
             if (!isset(self::$settings['run'])) {
                 return [];
             }
-            return [self::HEADER => self::tag('')];
+            $tag = self::tag('');
+            // ヘッダーは誰でも送れるので、サーバーは、この実行の合言葉があるときだけ mutant を有効にする
+            return [self::HEADER => self::$mutant > 0 ? $tag . ',' . self::$settings['token'] : $tag];
         }
 
         public static function browserRun(): ?string
@@ -169,30 +172,15 @@ namespace Ptest\Internal {
         }
 
         /**
-         * 前に呼んだ後に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
+         * 前に呼んだ後に記録が返った、プロセス1つのサーバー(`$single`)。
          *
-         * @return array<string, list<int>>
+         * @return array<string, array<string, list<int>>>
          */
         public static function single(): array
         {
             $single = self::$single;
             self::$single = [];
             return $single;
-        }
-
-        /**
-         * `count()` の後に終わったテスト(PBT では全ての試行)が、`php_args()` か `process_headers()` で ID を発行
-         * したか。
-         */
-        public static function issued(): bool
-        {
-            return self::$sent;
-        }
-
-        /** テスト1件(PBT では全ての試行をまとめた1件)の始まり。`issued()` が見る範囲を始める。 */
-        public static function count(): void
-        {
-            self::$sent = false;
         }
 
         /** テスト(PBT では試行)の始まり。 */
@@ -205,7 +193,7 @@ namespace Ptest\Internal {
 
         /**
          * テスト(PBT では試行)の終わり。その間に発行した ID の記録を読んで、このプロセスの記録に足す。書き出しの
-         * 無い ID があれば、揃うか本体が決めた時間がたつまで読み直す(`php -S` は、応答を送った後に書き出す)。
+         * 無い ID があれば、揃うか設定の `record_wait` がたつまで読み直す(常駐のサーバーは、応答を送った後に書き出す)。
          *
          * @return array<string, mixed>|null 記録が食い違ったか返ってこなかったときの、本体に送る返事
          */
@@ -214,10 +202,10 @@ namespace Ptest\Internal {
             self::$inTest = false;
             $ids = self::$testIds;
             self::$testIds = [];
-            self::$sent = self::$sent || $ids !== [];
             $found = self::collect($ids);
             if ($found['missing'] !== []) {
                 // 本体は、待つ間をテストの上限時間に数えない
+                $started = hrtime(true);
                 Worker::recordWait();
                 $until = microtime(true) + self::$settings['wait_ms'] / 1000;
                 do {
@@ -226,6 +214,9 @@ namespace Ptest\Internal {
                     $found['missing'] = $again['missing'];
                     $found['mismatched'] = [...$found['mismatched'], ...$again['mismatched']];
                 } while ($found['missing'] !== [] && microtime(true) < $until);
+                $waited = hrtime(true) - $started;
+                self::$waited += $waited;
+                Worker::recordWaited($waited);
             }
             return self::problem($found);
         }
@@ -303,7 +294,8 @@ namespace Ptest\Internal {
                             continue;
                         }
                         $found = true;
-                        if ($record['map'] !== $identifier || $record['version'] !== $settings['version']) {
+                        // SAPI の名前が無いのは、それを書き出さない古い拡張の記録
+                        if ($record['map'] !== $identifier || $record['version'] !== $settings['version'] || $record['sapi'] === '') {
                             $mismatched[] = (string) $name;
                             continue;
                         }
@@ -313,7 +305,7 @@ namespace Ptest\Internal {
                         self::absorb($record);
                         // プロセス1つのサーバー(CLI のプロセスは 0)で mutant の演算子を実行したら、本体が止めるか決める
                         if ($record['workers'] === 1 && $record['operators'] !== []) {
-                            self::$single[(string) $name] = [...self::$single[(string) $name] ?? [], ...$record['operators']];
+                            self::$single[$record['sapi']][(string) $name] = [...self::$single[$record['sapi']][(string) $name] ?? [], ...$record['operators']];
                         }
                     }
                 }
@@ -340,9 +332,9 @@ namespace Ptest\Internal {
         }
 
         /**
-         * 書き出し1つ。形が違えば null。
+         * 書き出し1つ。形が違えば null。`sapi` は、書き出さない古い拡張の記録では空。
          *
-         * @return array{map: string, version: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
+         * @return array{map: string, version: string, sapi: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
          */
         private static function read(string $file): ?array
         {
@@ -378,6 +370,7 @@ namespace Ptest\Internal {
             return [
                 'map' => $fields['map'],
                 'version' => $fields['version'],
+                'sapi' => $fields['sapi'] ?? '',
                 'workers' => (int) $fields['workers'],
                 'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
                 'executed' => (int) $fields['executed'],

@@ -40,6 +40,10 @@ pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out
 ## Time limit of one test, in seconds.
 # timeout = 60
 
+## How long to wait at the end of a test for other processes (php_args() and process_headers()) to
+## write their records, in seconds. Raise it when a server keeps working after it has responded.
+# record_wait = 1
+
 ## Number of inputs to try in a property-based test without #[Runs].
 # pbt_runs = 100
 
@@ -85,6 +89,8 @@ pub struct Config {
     pub extension: Option<PathBuf>,
     pub workers: NonZeroUsize,
     pub timeout_secs: NonZeroU64,
+    /// テストの終わりに、別のプロセスの記録を待つ時間の上限(秒)。
+    pub record_wait_secs: NonZeroU64,
     pub fail_on_warning: bool,
     /// `ptest mutate` で条件の mutant を作るか。
     pub mutate_conditions: bool,
@@ -235,6 +241,7 @@ enum Key {
     Extension,
     Workers,
     Timeout,
+    RecordWait,
     FailOnWarning,
     MutateConditions,
     Spin,
@@ -244,7 +251,7 @@ enum Key {
 }
 
 impl Key {
-    const ALL: [Key; 14] = [
+    const ALL: [Key; 15] = [
         Key::Tests,
         Key::Sources,
         Key::Php,
@@ -252,6 +259,7 @@ impl Key {
         Key::Extension,
         Key::Workers,
         Key::Timeout,
+        Key::RecordWait,
         Key::FailOnWarning,
         Key::MutateConditions,
         Key::Spin,
@@ -270,6 +278,7 @@ impl Key {
             Key::Extension => "extension",
             Key::Workers => "workers",
             Key::Timeout => "timeout",
+            Key::RecordWait => "record_wait",
             Key::FailOnWarning => "fail_on_warning",
             Key::MutateConditions => "mutate_conditions",
             Key::Spin => "spin",
@@ -295,6 +304,7 @@ impl Config {
             extension: None,
             workers: cpu_count,
             timeout_secs: NonZeroU64::new(60).expect("60 is nonzero"),
+            record_wait_secs: NonZeroU64::new(1).expect("1 is nonzero"),
             fail_on_warning: true,
             mutate_conditions: true,
             spin: Spin::Auto,
@@ -610,6 +620,10 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         }
         Key::Timeout => {
             config.timeout_secs = positive_integer(value).ok_or("a positive integer (seconds)")?;
+        }
+        Key::RecordWait => {
+            config.record_wait_secs =
+                positive_integer(value).ok_or("a positive integer (seconds)")?;
         }
         Key::PbtRuns => {
             config.pbt_runs = positive_integer(value).ok_or("a positive integer")?;

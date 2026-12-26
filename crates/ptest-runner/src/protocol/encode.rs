@@ -16,6 +16,7 @@ fn processes_value(settings: &crate::share::ProcessSettings) -> Value {
     if let Some(instrumented) = &settings.instrumented {
         entries.extend([
             ("run", Value::str(&instrumented.run)),
+            ("token", Value::str(&instrumented.token)),
             ("host", path_value(&instrumented.host)),
             (
                 "shares",
@@ -47,9 +48,7 @@ fn processes_value(settings: &crate::share::ProcessSettings) -> Value {
             ("version", Value::str(&instrumented.version)),
             (
                 "wait_ms",
-                Value::Int(
-                    i64::try_from(crate::share::RECORD_WAIT.as_millis()).unwrap_or(i64::MAX),
-                ),
+                Value::Int(i64::try_from(instrumented.record_wait.as_millis()).unwrap_or(i64::MAX)),
             ),
         ]);
     }

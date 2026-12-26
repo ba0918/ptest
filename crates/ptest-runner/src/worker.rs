@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
-use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout, waits_for_records};
+use crate::protocol::{Command, ProtocolError, RecordWait, Reply, asks_to_read_stdout};
+use crate::share::WaitingDeadline;
 use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
@@ -156,6 +157,8 @@ pub struct Worker {
     read_requests: usize,
     /// `WorkerConfig::spin`。
     spin: bool,
+    /// 別のプロセスの記録を、ワーカーが待つ時間の上限。
+    record_wait: Duration,
     /// 返事を待つ上限の時刻。過ぎたらワーカーを止める。
     deadline: Option<Instant>,
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
@@ -294,6 +297,7 @@ impl Worker {
             collecting: false,
             read_requests: 0,
             spin: config.spin,
+            record_wait: config.processes.record_wait(),
             deadline: None,
             check_deadline: false,
             counterexample_output: None,
@@ -376,6 +380,7 @@ impl Worker {
         if self.check_deadline && self.past_deadline() {
             return Err(self.time_out());
         }
+        let mut waiting = WaitingDeadline::default();
         let value = loop {
             // 読み込み済みのメッセージがあれば、待たずに読める
             if self.spin && self.reader.buffer().is_empty() {
@@ -401,10 +406,10 @@ impl Worker {
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             self.process.stdout.active();
-            if waits_for_records(&value) {
-                self.deadline = self
-                    .deadline
-                    .map(|deadline| crate::share::after_record_wait(deadline, Instant::now()));
+            if let Some(message) = RecordWait::from_value(&value) {
+                self.deadline = self.deadline.map(|deadline| {
+                    waiting.after(message, deadline, Instant::now(), self.record_wait)
+                });
                 continue;
             }
             if !asks_to_read_stdout(&value) {
@@ -1156,7 +1161,7 @@ fn spin_until_readable(stream: &TcpStream) -> io::Result<bool> {
 }
 
 /// 推測されにくい合言葉。
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());

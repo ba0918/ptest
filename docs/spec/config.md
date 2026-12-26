@@ -17,7 +17,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 
 - 設定ファイルが無ければ、全ての項目が既定値で動く。
 - 設定ファイルに書いた項目だけが、既定値を上書きする。
-- 知らない項目や、型の違う値があれば、[実行前のエラー](test-run.md#実行前のエラー)になる。`workers`、`timeout`、`pbt_runs` が 1 未満の場合も同じである。
+- 知らない項目や、型の違う値があれば、[実行前のエラー](test-run.md#実行前のエラー)になる。`workers`、`timeout`、`pbt_runs`、`record_wait` が 1 未満の場合も同じである。
 
 ### 設定の項目
 
@@ -32,6 +32,7 @@ ptest の設定と、ptest がプロジェクトの中に作るファイルの�
 | `extension` | 文字列 | なし | 計装済みコードを実行するときにワーカーに読み込ませる [ptest の拡張](extension.md#入れ方)のファイル。書かなければ、[`ptest setup`](install.md#ptest-setup) が置いた既定の置き場所のものを使う |
 | `workers` | 整数 | CPU のコア数 | php ワーカーの数 |
 | `timeout` | 整数 | `60` | テスト1件の上限時間(秒)。準備ファイルの読み込み、テストファイルの読み込み、`#[CasesFrom]` の関数にも使う([異常時の動き](test-run.md#異常時の動き)) |
+| `record_wait` | 整数 | `1` | [別のプロセス](processes.md)の記録が書き出されるのを、テストの終わりに待つ時間の上限(秒)。[記録が返ってこないとき](processes.md#記録が返ってこないとき)にある |
 | `pbt_runs` | 整数 | `100` | [PBT のテスト](pbt.md#書き方)1件で試す試行の数。`#[Runs]` を付けたテストでは使わない |
 | `fail_on_warning` | 真偽値 | `true` | [warning と notice でテストを失敗にする](test-writing.md#warning-と-notice)かどうか |
 | `mutate_conditions` | 真偽値 | `true` | `ptest mutate` で[条件の mutant](mutation.md#条件の-mutant)を作るかどうか |

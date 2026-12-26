@@ -7,6 +7,8 @@ mod conditions;
 mod connections;
 mod extension;
 mod fork;
+#[path = "fpm.rs"]
+mod fpm_cases;
 mod isolated;
 mod line_hits;
 mod operators;
@@ -21,6 +23,8 @@ mod timeouts;
 
 #[path = "../support/execution.rs"]
 mod execution;
+#[path = "../support/fpm.rs"]
+mod fpm;
 #[path = "../support/records.rs"]
 mod records;
 #[path = "../support/server.rs"]

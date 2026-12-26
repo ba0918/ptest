@@ -9,7 +9,7 @@ ptest は PHP のテストランナーです。テストは `#[Test]` を付け�
 - テストごとの行と分岐のカバレッジ(`ptest run --coverage`)と、ファイルごとの未通過箇所の内訳(`ptest coverage`)
 - 変更が影響しうるテストだけの実行(`ptest run --affected`)
 - mutation testing(`ptest mutate`)、カバレッジ誘導の fuzzing(`ptest fuzz`)、property-based testing(`Ptest\Draw`)
-- テストが起動する別の PHP プロセス、コンテナ内の PHP、常駐の `php -S` サーバーにまたがるカバレッジと mutation testing
+- テストが起動する別の PHP プロセス、コンテナ内の PHP、常駐の `php -S` と php-fpm のサーバーにまたがるカバレッジと mutation testing
 - 検証の関数と属性はバイナリに内蔵されており、Composer の依存には何も追加しません
 
 ## 動く環境

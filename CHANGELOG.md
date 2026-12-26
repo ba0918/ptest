@@ -2,6 +2,19 @@
 
 User-visible changes to ptest are recorded here by release.
 
+## [Unreleased]
+
+If you use the PHP extension, run `ptest setup` after upgrading. The extension must match the ptest binary, including inside containers.
+
+- Coverage, `--affected`, `ptest mutate` and `ptest fuzz` now follow requests into php-fpm, as they already did for `php -S`. Start it with `php-fpm -d extension=... -d ptest.share=...`; the same settings in `php.ini` or `conf.d` also work, but `ptest.share` in the pool configuration does not. Every kind of pool and `pm.max_requests` are supported. The `ptest-install` skill has the steps.
+- `ptest mutate` stops before running any mutant when a php-fpm pool had only one process running at a request that ran a target mutant, as a hanging mutant could then hide later results. Use `pm = static` with `pm.max_children` of at least 2, or `pm = dynamic` with `pm.start_servers` of at least 2.
+- The new setting `record_wait` in `ptest.toml` (whole seconds, default 1) sets how long ptest waits at the end of a test for the records of other processes. Raise it when a server keeps working for more than a second after it has responded, for example after `fastcgi_finish_request()`; until now such tests stopped the run with `error[process]`. ptest goes on as soon as the records are there.
+- php-fpm writes a line starting with `ptest:` to the PHP log, once per process, when it cannot return records because `ptest.share` is set only in the pool configuration or because the pool user cannot write to the shared directory. The `error[process]` message names the same causes.
+- In `ptest mutate`, the time limit of a test that starts or calls another process is now ten times its measured time plus 0.1 seconds, as for every other test. Before, one more second was added.
+- During `ptest mutate`, a server (`php -S` or php-fpm) makes a mutant active and applies its time limit only for requests that the current run issued. Before, any client that could reach the server could do so with an `X-Ptest` header.
+- When one trial of a property test waited for the records of another process, the following trials and shrinking could run past the time limit of the test. They now stop at the limit; the time spent waiting is still not counted.
+- The coding-agent skills cover php-fpm and `record_wait`. Reinstall them with APM to update.
+
 ## [0.2.1]
 
 If you use the PHP extension, run `ptest setup` after upgrading. The extension must match the ptest binary, including inside containers.

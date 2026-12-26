@@ -12,6 +12,8 @@ mod child;
 mod config;
 #[path = "processes_cases/containers.rs"]
 mod containers;
+#[path = "processes_cases/fpm.rs"]
+mod fpm_cases;
 #[path = "processes_cases/fuzz.rs"]
 mod fuzz;
 #[path = "processes_cases/idle.rs"]
@@ -20,6 +22,8 @@ mod idle;
 mod inflight;
 #[path = "processes_cases/problems.rs"]
 mod problems;
+#[path = "processes_cases/record_wait.rs"]
+mod record_wait;
 #[path = "processes_cases/reload.rs"]
 mod reload;
 #[path = "processes_cases/server.rs"]
@@ -32,6 +36,8 @@ mod warnings;
 #[path = "support/execution.rs"]
 #[expect(dead_code, reason = "fixture はサーバーの起動の検査で使う")]
 mod execution;
+#[path = "support/fpm.rs"]
+mod fpm;
 #[path = "processes_cases/project.rs"]
 mod project;
 #[path = "support/records.rs"]

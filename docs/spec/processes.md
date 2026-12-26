@@ -13,12 +13,12 @@
 |---|---|---|
 | 同じマシンの子プロセス | テストが `proc_open`、`exec` で起動する `php bin/tool.php` | 起動する php のコマンドラインに `\Ptest\php_args()` の値を付ける |
 | 1回だけ動く CLI | テストが起動する `docker compose exec api php -r ...` | コンテナの中の php のコマンドラインに `\Ptest\php_args('api')` の値を付ける |
-| `php -S` の常駐のサーバー | 利用者が先に起動しておく、またはテストや準備ファイルが起動する、Docker の中や同じマシンの `php -S` | サーバーの php に拡張の設定を付けて起動し([サーバーの起動](#サーバーの起動))、テストはリクエストに `\Ptest\process_headers()` の値を付ける |
+| 常駐のサーバー(`php -S`、php-fpm) | 利用者が先に起動しておく、またはテストや準備ファイルが起動する、Docker の中や同じマシンの `php -S` と php-fpm | サーバーの php に拡張の設定を付けて起動し([サーバーの起動](#サーバーの起動))、テストはリクエストに `\Ptest\process_headers()` の値を付ける |
 
 - 別のプロセスに拡張の設定を渡すのは、テストと利用者である。本体は、テストが起動する php に設定を自動では引き継がせない([読み込ませる条件](extension.md#読み込ませる条件))。値を付けなかったプロセスは、今までどおり、計装されないコードを実行し、その行はどのテストにも入らない。
 - 常駐の CLI ワーカー(キューのジョブを処理し続ける `php bin/app worker` など)は対象にしない。CLI のプロセスには、プロセスの始めと終わりのほかに、ジョブの区切りを拡張が知る手段が無い。
 - `php_args()` は、1回だけ動いて終わるプロセスのためのものである。テストや準備ファイルが自分で起動する常駐のサーバーも、ほかのサーバーと同じく `[[containers]]` に書いて[拡張の設定を付けて起動し](#サーバーの起動)、リクエストごとに `process_headers()` の値を付ける。
-- php-fpm、php-cgi などの、`php -S` 以外の Web 用の実行方法は対象にしない([拡張の作らないもの](extension.md#作らないもの))。
+- Web 用の実行方法のうち、対象は `php -S` と php-fpm である。php-cgi、Apache の mod_php などは対象にしない([拡張の作らないもの](extension.md#作らないもの))。php-fpm の前に置く Web サーバー(nginx など)は問わない。
 
 ロジックは、テストから同じプロセスで呼んで確かめる方が速く、[`ptest mutate`](#ptest-mutate) での制約も無い。別のプロセス越しのテストは、そこでしか動かないコード(HTTP のルーティング、サーバーの起動時の処理、`php -r` で動かすスクリプトなど)のための道である。ptest は、どちらで書くかを強制しない。この案内は[使い方のスキル](usage-skill.md#扱う範囲)が書く。
 
@@ -57,10 +57,21 @@ api:
   volumes: [ "./.ptest/share:/ptest" ]
 ```
 
+php-fpm では、同じ2つの設定を `php-fpm` のコマンドラインに付ける。
+
+```yaml
+web:
+  command: php-fpm -d extension=/ptest/ptest.so -d ptest.share=/ptest/web
+  volumes: [ "./.ptest/share:/ptest" ]
+```
+
 - `ptest.share` には、プロジェクトの [`.ptest/share/`](config.md#ptest-が作るファイル) の下の、そのサーバーの名前のディレクトリを、サーバーから見えるパスで渡す。`[[containers]]` の `share` に、その名前を足したものである。
 - コンテナの php 用の拡張は、そのコンテナの中で [`ptest setup --output`](install.md#ptest-setup) を実行してビルドし、`.ptest/share/ptest.so` に置く。
 - サーバーは一度起動すれば、どの計装する実行でも、拡張がリクエストの始めにその実行の計装に[読み直す](extension.md#別のプロセスでの動き)。ソースを変えても、`ptest run --coverage` と `ptest mutate` を交互に実行しても、起動し直さなくてよい。
 - 同じマシンで動かす `php -S` も、`[[containers]]` に書いて同じように起動する(`paths` は書かない)。
+- php-fpm では、2つの設定を php の設定ファイル(conf.d の ini)に書いても動く。その場合は同じコンテナの CLI の php にも効くので、そのコンテナに `php_args()` の値を付けると、拡張を2回読み込む warning が出る。プールの設定(`php_admin_value` など)に書いた `ptest.share` は効かない。拡張が設定を読むのは php-fpm の起動時で、プールの設定が効くのはその後だからである。
+- php-fpm のプールの種類(`static`、`dynamic`、`ondemand`)と `pm.max_requests` には、条件を付けない。`ptest mutate` だけは、[プロセスの数](#ptest-mutate)を確かめる。
+- ptest が php-fpm を起動する形は無い。[ブラウザテスト専用のサーバー](browser.md#通信と計装)は `php -S` のままである。
 - `.ptest/share/<名前>/` は、計装する実行の始めにホストの本体が作る。コンテナの中の利用者がそこに書き込めるようにするのは、利用者と[入れるスキル](install.md#スキル)の役目である。
 
 ### パスの対応
@@ -75,9 +86,10 @@ api:
 - 別のプロセスの拡張は、通った行、進んだ分岐の側、`ptest mutate` では実行した演算子([条件の mutant](mutation.md#条件の-mutant)では条件)と回数を、リクエスト1つ(子プロセスと1回だけの CLI ではプロセス1つ)ごとに、`ptest.share` の下に書き出す。書き出しには、値を付けたテストを示す値が入る。
 - テストを実行したプロセス(php ワーカー、`#[Isolated]` のテストのプロセス、`ptest mutate` の子)は、テスト1件が終わった後に、そのテストを示す書き出しを集めて、そのテストの記録に足す。テストのコードで足す必要は無い。PBT のテストと `ptest fuzz` では、試行ごとに(縮小の候補を試す実行も試行と同じに)集めて、その試行の記録に足す。
 - 足した記録は、php ワーカーの中で通った分と区別しない。[保存](coverage.md#保存)、[集計](coverage-report.md#集計)、[`--affected` の選び方](affected.md#テストの選び方)、[mutant のテスト](mutation.md#mutant-の実行)、[fuzz の探索](fuzz.md#入力の探索と保存)は、どれも足した後の記録を使う。
+- 常駐のサーバーは、応答を返した後に動いた行(php-fpm の `fastcgi_finish_request()` の後の処理など)も、そのリクエストの記録に入れる。書き出すのは、リクエストの処理が全て終わったときである。php の実行時間の上限、fatal error、`exit()` で終わったリクエストも、終わりに書き出す。
 - 値の付いたリクエスト(またはプロセス)は、計装の対象の行を1行も通らなくても、その ID の書き出しを残す。
 - テストを示す値の無いリクエストは、何も書き出さず、mutant を有効にしない。前のリクエストの mutant は残らない。
-- テストが終わって集めた後に書き終えた分(テストが待たずに終わった非同期のリクエストなど)は、どのテストにも入れない。集めた時点で書き出しが無ければ、[記録が返ってこない](#記録が返ってこないとき)ことになる。
+- テストが終わって集めた後に書き終えた分(テストが待たずに終わった非同期のリクエストなど)は、どのテストにも入れない。[待つ時間](#記録が返ってこないとき)を過ぎても書き出しが無ければ、[記録が返ってこない](#記録が返ってこないとき)ことになる。
 - タイムアウトか異常終了で終わったテスト(と試行)は、記録を集めず、ID も確かめない。その ID の記録が後から届いても捨てる。[保存](coverage.md#保存)と同じく、最後まで実行されていないテストだからである。
 - 計装する実行は、始めに `.ptest/share/` の下の前の実行の書き出しを消す。
 - 複数の php ワーカーが同時に同じサーバーにリクエストを送っても、記録はリクエストごとに、値を付けたテストに振り分ける。
@@ -96,16 +108,20 @@ error[process]: Data from PHP in container api does not match the current instru
 
 ## 記録が返ってこないとき
 
-テストを実行したプロセスは、テスト1件(PBT のテストと `ptest fuzz` では試行1つ)が終わって記録を集めるとき、その間に `php_args()` と `process_headers()` が発行した ID のうち、書き出しの無いものがあれば、記録が返ってこなかったとする。拡張を読み込まずに起動したサーバー、`ptest.share` を付けずに起動したサーバー、途中で落ちたサーバー、関数を呼んだのに値を付けずに起動したプロセスのどれも、これで見つかる。
+テストを実行したプロセスは、テスト1件(PBT のテストと `ptest fuzz` では試行1つ)が終わって記録を集めるとき、その間に `php_args()` と `process_headers()` が発行した ID のうち、書き出しの無いものがあれば、下の時間まで待ち、それでも無ければ、記録が返ってこなかったとする。拡張を読み込まずに起動したサーバー、`ptest.share` を付けずに起動したサーバー、途中で落ちたサーバー、関数を呼んだのに値を付けずに起動したプロセスのどれも、これで見つかる。
+
+- 常駐のサーバーは応答を返した後に書き出すので、テストが応答を受け取った時点では、書き出しがまだ無いことがある。書き出しの無い ID があれば、揃うまで、[設定](config.md#設定の項目)の `record_wait`(秒。既定値は 1)を上限に待つ。揃えばすぐに進む。上限を過ぎても無ければ、記録が返ってこなかったとする。
+- `record_wait` は、`php -S` と php-fpm のどちらのサーバーにも、子プロセスと1回だけの CLI にも、同じく効く。`[[containers]]` ごとには分けない。応答を返した後に 1 秒を超えて動く処理があるアプリでは、その時間より長くする。
+- 待ち始めた後は、待つ間にテストの上限時間(設定の `timeout` と、`ptest mutate` の mutant のテスト1件の[上限時間](mutation.md#タイムアウト))を過ぎても、タイムアウトにしない。待った時間は、テストの時間には入る。`ptest mutate` が上限時間の元にする[通過記録を取る実行で測った時間](mutation.md#タイムアウト)にも入る。
 
 - `ptest run`(`--coverage` か `--affected`)と `ptest fuzz` では、[実行の中止](test-run.md#実行の中止)にする。`ptest mutate` では、通過記録を取る実行の中なら[mutation の実行の中止](mutation.md#実行の中止)にし、mutant の実行の中なら下の [ptest mutate](#ptest-mutate) のとおり、mutant なしで確かめてから決める。JSONL の `kind` は `"process"`、終了コードは 2 である。黙って続けると、そのプロセスで通った行が抜けた割合、選び方、探索、判定になるためである。
-- エラーには、どのコンテナ(または同じマシンのプロセス)か、どのテストか、直し方(そのサーバーかプロセスが ptest の拡張と `ptest.share` を付けて動いているかを確かめること。php-fpm など `php -S` 以外で動くサーバーは対象外であること)を書く。文面は定めない。
+- エラーには、どのコンテナ(または同じマシンのプロセス)か、どのテストか、直し方(そのサーバーかプロセスが ptest の拡張と `ptest.share` を付けて動いているかを確かめること。php-fpm では、`ptest.share` をプールの設定にだけ書いていないか、プールの実行ユーザーが共有のディレクトリに書き込めるかを確かめること。応答を返した後も処理が続くアプリでは `record_wait` を延ばすこと)を書く。文面は定めない。
 - 見つけたテストは、結果を出さず、そのテストの前回までの保存したカバレッジは残す。
 - テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で発行した ID は確かめない。
 - 本体には、テストが値を実際に送ったかは分からない。関数を呼んだのに送らなかったテストは、記録が返ってこなかったとして止まる。これを避ける手段は設けない。関数は、送る直前に、1つのリクエストかプロセスにつき1回呼ぶ。
 
 ```text
-error[process]: No data returned by the server on api receiving a request with process_headers(). Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. Call php_args() or process_headers() exactly once immediately before each process or request. Running test: Shop\route_test.
+error[process]: No data returned by the server on api receiving a request with process_headers(). Check that the server or process uses the ptest extension and ptest.share (with php-fpm, pass both with php-fpm -d, not in the pool configuration, and let the pool user write to the share). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request. Running test: Shop\route_test.
 ```
 
 ## ptest mutate
@@ -116,13 +132,15 @@ error[process]: No data returned by the server on api receiving a request with p
 - 別のプロセスが実行した演算子(条件の mutant では条件)と回数は、[通過記録を取る実行](mutation.md#通過記録を取る実行)の演算子の記録と、[子の中で演算子を実行した回数](mutation.md#子の中で演算子を実行しなかったテスト)に足す。
 - 有効な mutant のあるリクエストと、有効な mutant を含む `php_args()` の値で起動したプロセスには、その mutant のテスト1件の[上限時間](mutation.md#タイムアウト)を、php の実行時間の上限(`max_execution_time` と同じ仕組み)として掛ける。秒に切り上げ、1 秒より短くはしない。止まらなくなった mutant のリクエストが、サーバーのプロセスを長く使い続けないようにするためである。
 - この上限は php 自身のもので、Linux では CPU を使った時間で数える。I/O を待つ間や `sleep` の間は数えないので、そこで止まった mutant のリクエストは、この上限では止まらない。
-- 通過記録を取る実行で、ある常駐のサーバーの記録に対象の mutant の演算子が入っていて、そのサーバーの書き出しがプロセスの数(`PHP_CLI_SERVER_WORKERS`)が 2 未満であることを示したら、本体は mutant を1件も実行せずに止め、プロセスを2つ以上にして起動し直すよう案内する。プロセスが1つだと、止まらなくなった mutant 1件がそのプロセスを使い続け、以後の mutant が誤って survived になる。対象の mutant の演算子を1つも実行しなかったサーバーは、mutant がそこで有効にならないので、プロセスの数を確かめない。プロセスの数は書き出しで分かるので、見つけるのは通過記録を取る実行の中である。
+- 通過記録を取る実行で、ある常駐のサーバーの記録に対象の mutant の演算子が入っていて、その書き出しがプロセスの数が 2 未満であることを示したら、本体は mutant を1件も実行せずに止め、プロセスを2つ以上にして起動し直すよう案内する。プロセスの数は、`php -S` では `PHP_CLI_SERVER_WORKERS` の値、php-fpm ではそのリクエストを受けたときにそのプールで起動しているプロセスの数(リクエストを処理中かどうかを問わない)である。プロセスが1つだと、止まらなくなった mutant 1件がそのプロセスを使い続け、以後の mutant が誤って survived になる。対象の mutant の演算子を1つも実行しなかったサーバーは、mutant がそこで有効にならないので、プロセスの数を確かめない。プロセスの数は書き出しで分かるので、見つけるのは通過記録を取る実行の中である。
+- php-fpm では、プロセスの数がリクエストごとに変わる。対象の mutant の演算子を実行したリクエストの書き出しのうち、1つでも 2 未満を示したら止める。プールの上限(`pm.max_children`)は拡張から読めないので、使わない。そのため、上限が 2 以上のプールでも、リクエストを受けたときに1つしか起動していなければ止まる(`pm.start_servers = 1` の `dynamic`、`ondemand`)。案内には、`pm = static` にするか、`dynamic` で `pm.start_servers` を 2 以上にする方法を書く。
 - 通過記録を取る実行の中で[記録が返ってこなかった](#記録が返ってこないとき)ら(mutant は無効なので、サーバーやプロセスの側の問題である)、本体は `ptest mutate` を止める。
 - mutant の実行の中で記録が返ってこなかったら、そのテストを、子の中での異常終了と同じく、[mutant なしで実行](mutation.md#mutant-なしでの実行)する。そこで記録が返り、テストが成功したら、mutant がそのプロセスを止めたとして、その mutant は killed(`killed_kind` は `crash`)である。mutant なしでも記録が返ってこなければ、サーバーかプロセスが止まったままなので、本体は `ptest mutate` を止める。その mutant を killed にも survived にもしない。サーバーが落ちたままだと、以後の mutant が全て誤った判定になるためである。mutant なしで記録は返ったがテストが失敗したときは、[2回目に失敗するテスト](mutation.md#mutant-なしでの実行)の決まりに従う。
 - 止める場合は、[mutation の実行の中止](mutation.md#実行の中止)として扱う。JSONL の `kind` は `"process"`、終了コードは 2 で、集計を出さない。それまでに出した mutant の行は、取り消さない。文面は定めない。
 
 ```text
 error[process]: Single-process server: php -S in container api. Aborted before running mutants because a hanging mutant could block subsequent results. Restart with PHP_CLI_SERVER_WORKERS set to at least 2.
+error[process]: Single-process server: php-fpm in container web. Aborted before running mutants because a hanging mutant could block subsequent results. Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm.
 ```
 
 ## ptest fuzz
@@ -143,6 +161,9 @@ error[process]: Single-process server: php -S in container api. Aborted before r
 - 本体が常駐のサーバーを起動、停止、起動し直すこと
 - 同じプロセスで呼ぶテストの書き方の強制
 - 値を付けずに起動されたプロセスや、値を付けずに送られたリクエストを見つけて知らせること
+- php-cgi と Apache の mod_php への対応
+- ブラウザテスト専用のサーバーを php-fpm にすること
+- 計装の対象のファイルを、リクエストごとにコンパイルし直さない仕組み([別のプロセスのコードから見える違い](extension.md#別のプロセスでの動き))
 
 ## 見送った案
 
@@ -157,6 +178,14 @@ error[process]: Single-process server: php -S in container api. Aborted before r
 | プロセスの数を、全ての常駐のサーバーで確かめる | 対象の mutant が有効にならないサーバーでは、止まらなくなる mutant が起きない。そこでプロセスを増やすよう求めると、関係の無い設定の変更を強いる |
 | 記録が返らない mutant を、確かめずに killed にして続ける | サーバーが落ちたままだと、以後の mutant が全て誤って killed になる |
 | mutant の実行の中で記録が返らなければ、mutant なしで確かめずに、いつも `ptest mutate` を止める | サーバーを落とす mutant(fatal error、`exit()` など)があるたびに、毎回そこで止まり、mutate が最後まで終わらない。mutant なしで記録が返るなら、止まったのは mutant のせいと分かる |
+| php-cgi も対象に足す | 動くかを確かめていない。求められてもいない |
+| 記録を待つ時間を 1 秒に固定したままにする | 応答を返した後に 1 秒を超えて動く処理があるリクエストを送るテストが、計装する実行を毎回止める(試作で、1.1 秒以上の処理で 5 回中 5 回) |
+| 応答を返した時点で記録を区切る | 応答の後に動いた行が全て記録から失われる(試作で確認した) |
+| 記録を待つ時間を `[[containers]]` ごとに決める | 待つのはテストの側で、1件のテストが複数のサーバーに送った分をまとめて待つ |
+| php-fpm では、`static` のプールでだけプロセスの数を確かめる | 上限が 1 の `dynamic` と `ondemand` が通る。試作で、CPU を使わずに 10 秒以上止まる mutant があると、killed のはずの mutant が 31 件中 6〜15 件 survived になった |
+| php-fpm では、プロセスの数を確かめない | 上限が 1 のプールが全て通り、同じ誤った判定が出る |
+| php-fpm のサーバーは `ptest mutate` の対象にしない | php-fpm 越しにしか動かないコードを確かめられなくなる。試作で、数を確かめれば、プロセス 8 つの `php -S` と同じ判定になった |
+| php-fpm を対象に足すときに、計装する実行を速くする対応も入れる | 試作で、同じアプリでの時間は `php -S` の 1.0〜1.2 倍で、php-fpm に固有の遅さはほぼ無かった。対象に足すことと切り離せる |
 | 記録が返ってこないことを、`ptest mutate` でだけ、通過記録を取る実行と比べて見つける | 比べる形では、mutant がリクエストを送らない側に分岐を変えた正しい survived をエラーにし得る。`ptest run` と `ptest fuzz` では比べる基準が無く、拡張の無いサーバーに気づけない |
 
 ## 任せたこと

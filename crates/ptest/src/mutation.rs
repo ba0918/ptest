@@ -182,7 +182,11 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
     .map_err(|p| vec![p])?;
     *reports = Some(prepared.process.reports.clone());
     let placed = share.place(&prepared).map_err(|p| vec![p])?;
-    let processes = Arc::new(share.settings(&placed, plan.extension.load.as_deref()));
+    let processes = Arc::new(share.settings(
+        &placed,
+        plan.extension.load.as_deref(),
+        plan.config.record_wait_secs,
+    ));
     if let Some(commit) = &args.since {
         let changes = ptest_core::since::changes(&root, commit).map_err(|p| vec![p])?;
         chosen.retain(|c| in_changed_function(&plan.coverage, *c, &changes));

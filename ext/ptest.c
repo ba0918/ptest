@@ -38,6 +38,9 @@
 /* php installs xxhash.h with its headers; inlined, so the extension does not depend on ext/hash's symbols. */
 #define XXH_INLINE_ALL
 #include "ext/hash/xxhash/xxhash.h"
+/* SHA-256 of ext/hash, which every php has built in and exports. */
+#include "ext/hash/php_hash.h"
+#include "ext/hash/php_hash_sha.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1994,43 +1997,64 @@ static bool ptest_config_bool(const char *name, bool fallback)
  * length of the record store, and 1 for a map of ptest mutate (0 otherwise). Its identifier is the XXH64 of the
  * whole file, which every record written out carries, so that ptest finds a process that ran another map.
  *
- * The value of the test (ptest.tag for a process, the X-Ptest header for a request of php -S) is the ID ptest's PHP
- * library issued, optionally followed by ",<mutant>,<limit in seconds>". A process or request with an ID writes out
- * its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
+ * In this file "server" means a php that serves requests one after another: php -S, whose processes are started by
+ * PHP_CLI_SERVER_WORKERS, and php-fpm, whose master runs the startup and starts and ends its processes as the pool says.
+ *
+ * The value of the test (ptest.tag for a process, the X-Ptest header for a request to a server) is the ID ptest's PHP
+ * library issued, optionally followed by ",<mutant>,<limit in seconds>", and in the header then by ",<token>". Any HTTP
+ * client can send the header, so a server takes the mutant and the limit only with the token of the run. The files of
+ * ptest.share may themselves be served to any client, when the document root covers the project: ptest writes there not
+ * the token but its SHA-256, in the file "token.sha256", before the map of ptest mutate. A process or request with an ID
+ * writes out its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
  * ptest never reads half of one:
- *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n workers <processes of php -S, or 0>\n
+ *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n sapi <the name of the SAPI>\n
+ *   workers <processes of the server, or 0>\n
  *   operators <the mutants whose operator ran, by commas>\n executed <runs of the active mutant's operator>\n
  *   keys <count>\n and then the keys of the records, 4 bytes each, little-endian.
  */
 #define PTEST_SHARE_MAGIC "ptest-share-map-1"
 #define PTEST_SHARE_HEADER 3
 #define PTEST_ID_MAX 96
+/* A SHA-256 in lowercase hexadecimal digits. */
+#define PTEST_DIGEST_LENGTH 64
 
+/*
+ * ptest.share as it was when php started, NULL when it was not given. Set before any request and only read after that,
+ * by every thread. The setting itself is not read again: the pool of php-fpm can give its processes another value.
+ */
+static char *ptest_share_directory;
 /* Whether this process runs the map of ptest.share. */
 static bool ptest_share_active;
 static XXH64_hash_t ptest_share_identifier;
 static bool ptest_share_mutate;
+/* The digest of the token of the run that wrote the map, empty for a map that is not of ptest mutate and in a cli process. */
+static char ptest_share_digest[PTEST_DIGEST_LENGTH + 1];
 /* The ID of the process or request, empty without one. */
 static char ptest_tag_id[PTEST_ID_MAX + 1];
 static zend_long ptest_tag_mutant;
 static zend_long ptest_tag_limit;
 /* How many records this process wrote out, for their names. */
 static unsigned long ptest_out_count;
-/* The processes of php -S (0 elsewhere). */
+/* The processes of the server: as started for php -S, at the start of the request for php-fpm (0 for a process). */
 static zend_long ptest_server_workers;
-/* Whether this is php -S given ptest.share, which reads the map again at the start of every request. */
+/* Whether this is a server given ptest.share, which reads the map again at the start of every request. */
 static bool ptest_server;
 /* The map as last seen (by stat), so that a request reads it again only when it changed. */
 static struct stat ptest_server_seen;
 static bool ptest_server_seen_any;
 
-/* Reads the value of a test. False, and nothing kept, for anything that is not one. */
-static bool ptest_parse_tag(const char *value, size_t length)
+/*
+ * Reads the value of a test. False, and nothing kept, for anything that is not one. `token` is the text after the
+ * mutant and the limit, NULL when there is none; it is not checked here.
+ */
+static bool ptest_parse_tag(const char *value, size_t length, const char **token, size_t *token_length)
 {
 	size_t id = 0;
 	zend_long numbers[2] = {0, 0};
 	int count = 0;
 
+	*token = NULL;
+	*token_length = 0;
 	ptest_tag_id[0] = '\0';
 	ptest_tag_mutant = 0;
 	ptest_tag_limit = 0;
@@ -2048,7 +2072,9 @@ static bool ptest_parse_tag(const char *value, size_t length)
 	for (size_t i = id; i < length; i++) {
 		if (value[i] == ',') {
 			if (count == 2) {
-				return false;
+				*token = value + i + 1;
+				*token_length = length - i - 1;
+				break;
 			}
 			count++;
 			continue;
@@ -2068,9 +2094,53 @@ static bool ptest_parse_tag(const char *value, size_t length)
 	return true;
 }
 
+/* False when the digest cannot be read. */
+static bool ptest_load_share_digest(const char *share)
+{
+	char path[PATH_MAX];
+	size_t length;
+	char *text;
+	bool loaded;
+
+	if ((size_t) snprintf(path, sizeof(path), "%s/token.sha256", share) >= sizeof(path)) {
+		return false;
+	}
+	text = ptest_read_file(path, &length);
+	loaded = text && length == PTEST_DIGEST_LENGTH;
+	if (loaded) {
+		memcpy(ptest_share_digest, text, length);
+		ptest_share_digest[length] = '\0';
+	}
+	free(text);
+	return loaded;
+}
+
+/* Whether the value of a request was issued by the run that wrote the map. Takes as long whatever the bytes are. */
+static bool ptest_is_share_token(const char *token, size_t length)
+{
+	static const char digits[] = "0123456789abcdef";
+	PHP_SHA256_CTX context;
+	unsigned char digest[PTEST_DIGEST_LENGTH / 2];
+	unsigned char different = 0;
+
+	if (!token || !ptest_share_digest[0]) {
+		return false;
+	}
+	PHP_SHA256Init(&context);
+	PHP_SHA256Update(&context, (const unsigned char *) token, length);
+	PHP_SHA256Final(digest, &context);
+	for (size_t i = 0; i < sizeof(digest); i++) {
+		different |= (unsigned char) (digits[digest[i] >> 4] ^ ptest_share_digest[2 * i]);
+		different |= (unsigned char) (digits[digest[i] & 15] ^ ptest_share_digest[2 * i + 1]);
+	}
+	return different == 0;
+}
+
 /*
  * Reads the map of ptest.share into ptest_map (initialised by the caller) and the length of the record store.
- * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there.
+ * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there. Also
+ * false in a server for a map of ptest mutate without its digest: no request could make a mutant active, and records of
+ * the original code would then pass for those of the mutant.
  */
 static bool ptest_load_share_map(const char *share)
 {
@@ -2083,6 +2153,7 @@ static bool ptest_load_share_map(const char *share)
 	size_t records;
 	bool loaded;
 
+	ptest_share_digest[0] = '\0';
 	if ((size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
 		return false;
 	}
@@ -2104,6 +2175,9 @@ static bool ptest_load_share_map(const char *share)
 		ptest_records = (zend_long) records;
 		ptest_share_mutate = fields[2][0] == '1';
 		ptest_share_identifier = XXH64(text, length, 0);
+		if (ptest_share_mutate && ptest_server) {
+			loaded = ptest_load_share_digest(share);
+		}
 	}
 	free(text);
 	return loaded;
@@ -2154,7 +2228,7 @@ static bool ptest_write_all(int fd, const char *bytes, size_t length)
  */
 static void ptest_write_out(void)
 {
-	const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
+	const char *share = ptest_share_directory;
 	zval *slot = ptest_hits_slot;
 	char line[256];
 	char *buffer = NULL;
@@ -2169,7 +2243,7 @@ static void ptest_write_out(void)
 	int fd;
 	bool ok;
 
-	if (!ptest_tag_id[0] || !share || !*share) {
+	if (!ptest_tag_id[0] || !share) {
 		return;
 	}
 	if (slot) {
@@ -2183,8 +2257,8 @@ static void ptest_write_out(void)
 		}
 	}
 	ok = ptest_append(&buffer, &length, &capacity, "ptest-out-1\n", sizeof("ptest-out-1\n") - 1);
-	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nworkers " ZEND_LONG_FMT "\noperators ",
-		ptest_tag_id, (unsigned long long) ptest_share_identifier, PHP_PTEST_VERSION, ptest_server_workers);
+	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nsapi %s\nworkers " ZEND_LONG_FMT "\noperators ",
+		ptest_tag_id, (unsigned long long) ptest_share_identifier, PHP_PTEST_VERSION, sapi_module.name, ptest_server_workers);
 	ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
 	if (ptest_recording) {
 		zend_ulong mutant;
@@ -2232,7 +2306,7 @@ static void ptest_write_out(void)
 }
 
 
-/* The class of the record store, as php keeps it in the class table, for php -S to hide it while there is no map. */
+/* The class of the record store, as php keeps it in the class table, for a server to hide it while there is no map. */
 #define PTEST_CLASS_KEY "ptest\\internal\\coverage"
 
 /*
@@ -2246,7 +2320,7 @@ static zend_string *ptest_class_hidden_key;
 static zend_module_entry *ptest_class_module;
 
 /*
- * php -S hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
+ * A server hides the class of the record store from the requests while there is no map (docs/spec/extension.md,
  * テストから見える違い) and shows it again when the map comes. The entry is renamed in place, not taken out and put
  * back: when it was taken out and put back at the end of the table, the classes a request declared stayed into the
  * next request of the process, which then failed with "Cannot redeclare class". It is shown again at the end of every
@@ -2277,7 +2351,7 @@ static void ptest_class_visible(bool visible)
 }
 
 /*
- * The two names of ptest_class_visible(), at the startup of php -S. Not interned: the strings must stay valid and in
+ * The two names of ptest_class_visible(), at the startup of a server. Not interned: the strings must stay valid and in
  * place for the life of the process, whatever OPcache does with the interned strings of the startup.
  */
 static void ptest_class_keys(void)
@@ -2321,10 +2395,10 @@ static void ptest_add_originals(HashTable *originals)
 }
 
 /*
- * What OPcache holds, shared by the processes of php -S. OPcache is shared by them, so a process that served no request
+ * What OPcache holds, shared by the processes of a server. OPcache is shared by them, so a process that served no request
  * while a map came and went must still know which files another process compiled with which instrumentation: the map
  * OPcache was last brought in line with (by stat), its identifier, and its originals (paths, each ending in NUL).
- * Allocated before php -S starts its processes, so that they all see the same memory. Pages are taken as written.
+ * Allocated before the server starts its processes, so that they all see the same memory. Pages are taken as written.
  */
 #define PTEST_SERVER_STATE_SIZE ((size_t) 64 << 20)
 
@@ -2391,7 +2465,7 @@ static void ptest_server_load(const char *share, bool exists, const struct stat 
 	memset(ptest_first_skipped, 0, sizeof(ptest_first_skipped));
 	ptest_share_active = exists && ptest_load_share_map(share);
 	if (!ptest_share_active) {
-		/* A map that cannot be read (not one ptest wrote) is read again at the next request. */
+		/* A map that cannot be read (not one ptest wrote, or without its digest) is read again at the next request. */
 		zend_hash_clean(&ptest_map);
 		ptest_server_seen_any = false;
 		ptest_share_identifier = 0;
@@ -2454,7 +2528,7 @@ static void ptest_server_sync(const char *share, bool exists, const struct stat 
 }
 
 /*
- * At the start of a request of php -S: reads the map again when it changed (or appeared or went away). When OPcache was
+ * At the start of a request of a server: reads the map again when it changed (or appeared or went away). When OPcache was
  * not yet brought in line with that change by any process, removes from OPcache every file of the old and the new map,
  * so that no compiled code of another instrumentation stays.
  */
@@ -2535,7 +2609,7 @@ static void ptest_server_refresh(const char *share)
 }
 
 /*
- * At the end of a request of php -S: when another process brought OPcache in line with another map while this request
+ * At the end of a request of a server: when another process brought OPcache in line with another map while this request
  * ran, the files this request compiled with the map it started under are not what OPcache is recorded to hold. Removes
  * from OPcache every file of this request's map and of the recorded one, so that they are compiled again.
  */
@@ -2573,7 +2647,7 @@ static void ptest_server_settle(void)
 }
 
 /*
- * Another process (php -S, and a process run with the cli SAPI) compiles the files of the map outside OPcache while
+ * Another process (a server, and a process run with the cli SAPI) compiles the files of the map outside OPcache while
  * its map is active, so that OPcache, its file cache included, only ever holds original code: a request of another
  * process, whatever map it started under and whenever it ends, and a later process run under another map, never pick
  * up code of another map from OPcache. OPcache puts its compiler around the others once the modules started and
@@ -2641,7 +2715,23 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 	return op_array;
 }
 
-/* The value of the test of a request of php -S, in the X-Ptest header. */
+/*
+ * Keeps the value of the test in the X-Ptest header of a request to a server. Without the token of the run, only the ID:
+ * no client but the tests of the run chooses a mutant or changes the time limit the server was given.
+ */
+static void ptest_server_tag_from(const char *value, size_t length)
+{
+	const char *token;
+	size_t token_length;
+
+	ptest_parse_tag(value, length, &token, &token_length);
+	if (!ptest_is_share_token(token, token_length)) {
+		ptest_tag_mutant = 0;
+		ptest_tag_limit = 0;
+	}
+}
+
+/* The value of the test of a request to a server, read without changing what the application sees. */
 static void ptest_server_tag(void)
 {
 	zval *server;
@@ -2650,6 +2740,16 @@ static void ptest_server_tag(void)
 	ptest_tag_id[0] = '\0';
 	ptest_tag_mutant = 0;
 	ptest_tag_limit = 0;
+	if (sapi_module.getenv) {
+		/* php-fpm: the parameter of the request itself, which is there also when variables_order leaves $_SERVER empty. */
+		const char *parameter = sapi_module.getenv(ZEND_STRL("HTTP_X_PTEST"));
+
+		if (parameter) {
+			ptest_server_tag_from(parameter, strlen(parameter));
+		}
+		return;
+	}
+	/* php -S gives extensions no other way to a header. */
 	zend_is_auto_global_str(ZEND_STRL("_SERVER"));
 	server = &PG(http_globals)[TRACK_VARS_SERVER];
 	if (Z_TYPE_P(server) != IS_ARRAY) {
@@ -2657,7 +2757,7 @@ static void ptest_server_tag(void)
 	}
 	value = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("HTTP_X_PTEST"));
 	if (value && Z_TYPE_P(value) == IS_STRING) {
-		ptest_parse_tag(Z_STRVAL_P(value), Z_STRLEN_P(value));
+		ptest_server_tag_from(Z_STRVAL_P(value), Z_STRLEN_P(value));
 	}
 }
 
@@ -2670,14 +2770,100 @@ static zend_long ptest_read_server_workers(void)
 	return workers > 1 ? workers : 1;
 }
 
-/* The startup of php -S given ptest.share: the class and the hooks are there from the start, the map comes per request. */
+static bool ptest_is_fpm(void)
+{
+	return strcmp(sapi_module.name, "fpm-fcgi") == 0;
+}
+
+/*
+ * The processes of the php-fpm pool running now, busy or not, counted from the "procs" of fpm_get_status(): php-fpm
+ * exports nothing of this to extensions in C, and no function tells pm.max_children. 1 when they cannot be read (the
+ * function is disabled), so that ptest mutate stops rather than trusting a pool that may have one process.
+ */
+static zend_long ptest_fpm_processes(void)
+{
+	zend_function *status = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("fpm_get_status"));
+	zval result;
+	zend_long count = 0;
+
+	if (!status) {
+		return 1;
+	}
+	ZVAL_UNDEF(&result);
+	zend_call_known_function(status, NULL, NULL, &result, 0, NULL, NULL);
+	if (Z_TYPE(result) == IS_ARRAY) {
+		zval *processes = zend_hash_str_find(Z_ARRVAL(result), ZEND_STRL("procs"));
+
+		if (processes && Z_TYPE_P(processes) == IS_ARRAY) {
+			count = zend_hash_num_elements(Z_ARRVAL_P(processes));
+		}
+	}
+	zval_ptr_dtor(&result);
+	return count > 1 ? count : 1;
+}
+
+/*
+ * Why php-fpm cannot write out the records of a request that carries the value of a test, told once per process in
+ * php's log and nowhere in the response. ptest stops by itself when the records do not come back; this names the cause.
+ */
+static void ptest_tell_setup(const char *format, ...) ZEND_ATTRIBUTE_FORMAT(printf, 1, 2);
+static void ptest_tell_setup(const char *format, ...)
+{
+	static bool told;
+	char text[PATH_MAX + 256];
+	va_list arguments;
+
+	if (told) {
+		return;
+	}
+	told = true;
+	va_start(arguments, format);
+	vsnprintf(text, sizeof(text), format, arguments);
+	va_end(arguments);
+	zend_try {
+		php_log_err(text);
+	} zend_catch {
+		/* The log goes to the Web server, which closed the connection: php finds that by itself at the next output. */
+	} zend_end_try();
+}
+
+/* ptest.share came with the settings of the pool, which php-fpm gives to its processes after the startup read it. */
+static void ptest_check_pool_share(void)
+{
+	const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
+
+	if (!share || !*share) {
+		return;
+	}
+	ptest_server_tag();
+	if (ptest_tag_id[0]) {
+		ptest_tell_setup("ptest: ptest.share is set in the php-fpm pool configuration, which is too late: php-fpm must have it "
+			"when it starts. Pass it with php-fpm -d (or in php.ini or conf.d) and restart php-fpm.");
+	}
+	ptest_tag_id[0] = '\0';
+}
+
+/* Looked at before the script runs, so that the log is not the one the script chose and the request is still open. */
+static void ptest_check_writable_share(const char *share)
+{
+	if (faccessat(AT_FDCWD, share, W_OK | X_OK, AT_EACCESS) != 0) {
+		int error = errno;
+
+		ptest_tell_setup("ptest: cannot write to ptest.share (%s): %s. Let the user of the php-fpm pool (uid %ld) write to it.",
+			share, strerror(error), (long) geteuid());
+	}
+}
+
+/* The startup of a server given ptest.share: the class and the hooks are there from the start, the map comes per request. */
 static void ptest_share_startup_server(void)
 {
 	zend_hash_init(&ptest_map, 0, NULL, ptest_entry_free, 1);
 	ptest_map_ready = true;
 	ptest_server = true;
 	ptest_outside_opcache = true;
-	ptest_server_workers = ptest_read_server_workers();
+	if (!ptest_is_fpm()) {
+		ptest_server_workers = ptest_read_server_workers();
+	}
 	ptest_server_share_state();
 	ptest_register_coverage_class();
 	ptest_class_keys();
@@ -2701,13 +2887,17 @@ static void ptest_share_startup_cli(const char *share)
 	}
 	ptest_share_active = true;
 	if (tag && *tag) {
-		ptest_parse_tag(tag, strlen(tag));
+		const char *token;
+		size_t token_length;
+
+		/* No token here: the command line is written by whoever starts the process. */
+		ptest_parse_tag(tag, strlen(tag), &token, &token_length);
 	}
 	ptest_register_coverage_class();
 	if (ptest_share_mutate) {
 		ptest_install_operators();
 	}
-	/* As for php -S: the files of the map are compiled by this compiler, outside OPcache (see ptest_outside_compile_file()). */
+	/* As for a server: the files of the map are compiled by this compiler, outside OPcache (see ptest_outside_compile_file()). */
 	ptest_outside_opcache = true;
 	ptest_next_compile_file = zend_compile_file;
 	ptest_next_stream_open = zend_stream_open_function;
@@ -2728,10 +2918,13 @@ static PHP_MINIT_FUNCTION(ptest)
 	if (!map || !*map) {
 		const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 
-		/* Other SAPIs (php-fpm, php-cgi) are not served: nothing is done, and their startup does not fail. */
-		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
-			ptest_share_startup_cli(share);
-		} else if (share && *share && strcmp(sapi_module.name, "cli-server") == 0) {
+		/* Other SAPIs (php-cgi, Apache) are not served: nothing is done, and their startup does not fail. */
+		if (share && *share) {
+			ptest_share_directory = strdup(share);
+		}
+		if (ptest_share_directory && strcmp(sapi_module.name, "cli") == 0) {
+			ptest_share_startup_cli(ptest_share_directory);
+		} else if (ptest_share_directory && (strcmp(sapi_module.name, "cli-server") == 0 || ptest_is_fpm())) {
 			ptest_share_startup_server();
 		}
 		return SUCCESS;
@@ -2801,6 +2994,8 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
 	}
+	free(ptest_share_directory);
+	ptest_share_directory = NULL;
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }
@@ -2972,6 +3167,9 @@ static PHP_RINIT_FUNCTION(ptest)
 	(void) type;
 	(void) module_number;
 	if (!ptest_coverage_ce) {
+		if (ptest_is_fpm() && !PTEST_ELSEWHERE()) {
+			ptest_check_pool_share();
+		}
 		return SUCCESS;
 	}
 #ifdef ZTS
@@ -2995,13 +3193,23 @@ static PHP_RINIT_FUNCTION(ptest)
 		ptest_active = 0;
 		ptest_executed = 0;
 		ptest_armed = 0;
-		ptest_server_refresh(zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0));
+		ptest_server_refresh(ptest_share_directory);
 		ptest_class_visible(ptest_share_active);
+		ptest_tag_id[0] = '\0';
+		if (ptest_share_active || ptest_is_fpm()) {
+			ptest_server_tag();
+		}
+		if (ptest_tag_id[0] && ptest_is_fpm()) {
+			/* Also without a map: a directory the pool cannot enter hides the map as well. */
+			ptest_check_writable_share(ptest_share_directory);
+		}
 		if (!ptest_share_active) {
 			ptest_tag_id[0] = '\0';
 			return SUCCESS;
 		}
-		ptest_server_tag();
+		if (ptest_tag_id[0] && ptest_is_fpm()) {
+			ptest_server_workers = ptest_fpm_processes();
+		}
 	}
 	path = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);
 	if (path && *path) {
@@ -3042,12 +3250,21 @@ static PHP_RINIT_FUNCTION(ptest)
 		}
 		if (ptest_tag_mutant > 0 && ptest_tag_limit > 0) {
 			/* A mutant that never ends must not keep the process: php's own limit (max_execution_time) stops it.
-			 * A runtime change of the setting lasts until the request ends. */
+			 * A runtime change of the setting lasts until the request ends. Changed as the system does: a value the
+			 * php-fpm pool fixed (php_admin_value) refuses the change of a user. */
 			char seconds[32];
 			zend_string *name = zend_string_init("max_execution_time", sizeof("max_execution_time") - 1, 0);
+			zend_ini_entry *entry;
 
 			snprintf(seconds, sizeof(seconds), ZEND_LONG_FMT, ptest_tag_limit);
-			zend_alter_ini_entry_chars(name, seconds, strlen(seconds), PHP_INI_USER, PHP_INI_STAGE_RUNTIME);
+			zend_alter_ini_entry_chars(name, seconds, strlen(seconds), PHP_INI_SYSTEM, PHP_INI_STAGE_RUNTIME);
+			/* OPcache compiles ini_get() of a setting only the system may change to its value, and keeps that code
+			 * for later requests. Until this request ends (php then puts both the value and the permission back),
+			 * the setting is not such a one, and a user (set_time_limit()) still cannot change it. */
+			entry = zend_hash_find_ptr(EG(ini_directives), name);
+			if (entry && entry->modified && entry->modifiable == ZEND_INI_SYSTEM) {
+				entry->modifiable = ZEND_INI_SYSTEM | ZEND_INI_PERDIR;
+			}
 			zend_string_release(name);
 		}
 	}

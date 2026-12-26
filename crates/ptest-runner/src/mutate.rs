@@ -41,7 +41,8 @@ use crate::library;
 use crate::paths::Paths;
 use crate::pool::{FileJob, PoolConfig, StopReason, Stopped};
 use crate::protocol::{
-    CaseResult, CasesRequest, Command, Failure, FailureKind, ProcessProblem, Reply,
+    CaseResult, CasesRequest, Command, Failure, FailureKind, ProcessProblem, Reply, ServerKind,
+    SingleServer,
 };
 use crate::request::{Mode, Requests};
 use crate::run::{Status, TestOutcome, outcome_of};
@@ -172,10 +173,8 @@ struct Recorded {
     elapsed: Duration,
     /// 実行した mutant の演算子の番号(昇順)。結果が届かなかったか、記録が無ければ `None`。
     operators: Option<Vec<u64>>,
-    /// テストの間に記録が返った、プロセス1つの `php -S` の名前と、そこで実行した mutant の演算子の番号。
-    single: Vec<(String, Vec<u64>)>,
-    /// テストが、別のプロセスに渡す値を作ったか(子の上限時間に、記録を待つ時間を足す)。
-    issued: bool,
+    /// テストの間に記録が返った、プロセス1つのサーバー。
+    single: Vec<SingleServer>,
 }
 
 /// 出力の `tests` に入れるテストの ID の数の上限。
@@ -358,23 +357,23 @@ pub fn run(
     })
 }
 
-/// 通過記録を取る実行で、対象の mutant の演算子をプロセス1つの `php -S` が実行していたら、mutant を始めずに
+/// 通過記録を取る実行で、対象の mutant の演算子をプロセス1つのサーバーが実行していたら、mutant を始めずに
 /// 止める問題。止まらなくなった mutant 1件がそのプロセスを使い続け、以後の mutant が誤って survived になる。
 fn single_servers(recorded: &[Recorded], judgments: &Judgments) -> Result<(), Problem> {
     let pending: HashSet<u64> = judgments.pending.iter().map(|m| m.number).collect();
-    let mut names: Vec<String> = recorded
+    let mut servers: Vec<(ServerKind, String)> = recorded
         .iter()
         .flat_map(|test| &test.single)
-        .filter(|(_, operators)| operators.iter().any(|n| pending.contains(n)))
-        .map(|(name, _)| name.clone())
+        .filter(|server| server.operators.iter().any(|n| pending.contains(n)))
+        .map(|server| (server.kind, server.name.clone()))
         .collect();
-    names.sort();
-    names.dedup();
-    if names.is_empty() {
+    servers.sort();
+    servers.dedup();
+    if servers.is_empty() {
         return Ok(());
     }
     Err(crate::share::process_problem(
-        &ProcessProblem::Single(names),
+        &ProcessProblem::Single(servers),
         "",
     ))
 }
@@ -732,7 +731,7 @@ fn run_mutant(
         let limits: Vec<Duration> = batch
             .iter()
             .map(|&u| {
-                let limit = limit_of(timeout, &recorded[u]);
+                let limit = limit_of(timeout, recorded[u].elapsed);
                 // 最後の実行し直しでは、他の負荷で遅れただけのテストを killed にしないよう、下限を置く
                 if again {
                     limit.max(AGAIN_FLOOR).min(timeout)
@@ -1307,16 +1306,11 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
     problem
 }
 
-/// mutant を有効にしたテスト1件の上限時間。
-fn limit_of(timeout: Duration, test: &Recorded) -> Duration {
-    // 別のプロセスの記録が返ってこないとき、ワーカーは待ってから異常終了の失敗にする。待つ間にタイムアウトに
-    // すると、mutant がそのプロセスを止めたことを、mutant なしで確かめられない
-    let wait = if test.issued {
-        crate::share::RECORD_WAIT
-    } else {
-        Duration::ZERO
-    };
-    timeout.min(test.elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA + wait)
+/// mutant を有効にしたテスト1件の上限時間。`elapsed` は、通過記録を取る実行で測ったそのテストの時間。別のプロセスの
+/// 記録を待つ時間は足さない(待ち始めた後は、上限を過ぎてもタイムアウトにならない。
+/// [`crate::share::WaitingDeadline`])。
+fn limit_of(timeout: Duration, elapsed: Duration) -> Duration {
+    timeout.min(elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA)
 }
 
 fn internal(message: String) -> Problem {
@@ -1393,5 +1387,22 @@ fn fork_problem(number: usize, error: &ForkError) -> Problem {
         ForkError::Worker(error) => internal(format!(
             "PHP worker {number} exited during mutation testing ({error:?})."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_limit_of_a_mutant_test_is_ten_times_its_time_and_a_tenth_of_a_second_within_the_timeout()
+    {
+        let timeout = Duration::from_secs(2);
+
+        assert_eq!(
+            limit_of(timeout, Duration::from_millis(50)),
+            Duration::from_millis(600)
+        );
+        assert_eq!(limit_of(timeout, Duration::from_millis(500)), timeout);
     }
 }

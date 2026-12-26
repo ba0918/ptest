@@ -11,28 +11,40 @@
 //! 長さ、`ptest mutate` の計装なら `1`(でなければ `0`)、その後ろが拡張の `ptest.map` と同じ6つの欄の並びで
 //! ある。対応表の識別子は、このファイル全体の XXH64 である。別のプロセスの拡張は、書き出しにこの識別子を付ける。
 //!
+//! `ptest mutate` では、対応表の隣に、実行の合言葉の SHA-256(16進)のファイル `token.sha256` も置く。常駐のサーバーの
+//! 拡張は、合言葉の付いたリクエストでだけ、mutant を有効にして実行時間の上限を変える(HTTP のヘッダーは、誰でも
+//! 送れるため)。合言葉そのものは、`.ptest/share/` のどのファイルにも書かない(ドキュメントルートがプロジェクトの
+//! ルートを含むサーバーは、`.ptest/share/` のファイルも配るため)。
+//!
 //! 別のプロセスの書き出しは、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
 //! コンテナの中の利用者が書き込めないことがあるため)。
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ptest_core::config::{Container, LOCAL_SHARE};
 use ptest_core::problem::{Problem, ProblemKind, path_text};
 use ptest_core::xxh64;
+use sha2::{Digest, Sha256};
 
 use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
 use crate::library::{PTEST_DIR, reject_link};
-use crate::protocol::ProcessProblem;
+use crate::protocol::{ProcessProblem, RecordWait, ServerKind};
+use crate::worker::new_token;
 
 /// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
 pub const SHARE_DIR: &str = "share";
 
 /// 対応表のファイルの名前(名前のディレクトリの中)。
 pub const MAP_FILE: &str = "map";
+
+/// 実行の合言葉の SHA-256 のファイルの名前(名前のディレクトリの中)。
+const TOKEN_DIGEST_FILE: &str = "token.sha256";
 
 /// 計装済みコードを置くディレクトリの名前(名前のディレクトリの中)。
 const CODE_DIR: &str = "code";
@@ -52,6 +64,8 @@ pub struct Share {
     paths: Vec<Vec<(PathBuf, PathBuf)>>,
     /// 実行の ID。
     run: String,
+    /// 実行の合言葉。
+    token: String,
     /// `names` の先頭から、リンクでないことを確かめて用意したディレクトリの数。片付けるのはこれだけである。
     managed: usize,
 }
@@ -66,18 +80,40 @@ pub struct ProcessSettings {
     pub instrumented: Option<Instrumented>,
 }
 
-/// ワーカーが、テストの終わりに書き出しの無い ID を待つ時間の上限。`php -S` は、応答を送った後に書き出す
-/// ので、クライアントが先に受け取り終え得る。待つのは ID が欠けたときだけ。
-pub const RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// `record_wait` を過ぎてから、ワーカーが最後に読み直して、待ち終えたと知らせるまでに見込む時間。
+const AFTER_RECORD_WAIT: Duration = Duration::from_secs(1);
 
-/// ワーカーが `now` に記録を待ち始めたと知らせたときの、返事を待つ上限(`deadline` はそれまでの上限)。テストは
-/// 終わっているので、待つ間と、その後に読み直して結果を送る間(`RECORD_WAIT` と同じだけ見込む)は、テストの
-/// 上限時間に数えない。
-pub fn after_record_wait(
-    deadline: std::time::Instant,
-    now: std::time::Instant,
-) -> std::time::Instant {
-    deadline.max(now + RECORD_WAIT * 2)
+/// 記録を待つ時間の上限として扱う最大の値。これより長い設定は、時刻に足せるように、この値として扱う。
+const LONGEST_RECORD_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// ワーカーが記録を待つ間だけ延ばす、返事を待つ上限。待つ時間はテストの上限時間に数えない。待ち終えた後の試行と
+/// 縮小の候補は、待つ前に残っていた時間の中で行う。
+#[derive(Debug, Default)]
+pub(crate) struct WaitingDeadline {
+    /// 待ち始める前の上限。待っていなければ `None`。
+    before: Option<Instant>,
+}
+
+impl WaitingDeadline {
+    /// `now` に `message` が届いた後の上限(`deadline` はそれまでの上限、`wait` は設定の `record_wait`)。
+    pub fn after(
+        &mut self,
+        message: RecordWait,
+        deadline: Instant,
+        now: Instant,
+        wait: Duration,
+    ) -> Instant {
+        match message {
+            RecordWait::Started => {
+                self.before = Some(deadline);
+                deadline.max(now + wait + AFTER_RECORD_WAIT)
+            }
+            RecordWait::Ended(waited) => self
+                .before
+                .take()
+                .map_or(deadline, |before| before + waited),
+        }
+    }
 }
 
 /// 計装する実行で、別のプロセスに渡す値と、返ってきた記録を確かめるもの。
@@ -85,6 +121,8 @@ pub fn after_record_wait(
 pub struct Instrumented {
     /// 実行の ID。ID を、実行をまたいで重ならないようにする。
     pub run: String,
+    /// 実行の合言葉。リクエストに付ける値が mutant を含むときに、値に入れる。
+    pub token: String,
     /// ホストの `.ptest/share/`(ワーカーが書き出しを読む)。
     pub host: PathBuf,
     /// 名前ごとの、そのプロセスから見える `.ptest/share` のパス(`_local` はホストのもの)。
@@ -95,6 +133,9 @@ pub struct Instrumented {
     pub identifiers: BTreeMap<String, String>,
     /// 求める拡張のバージョン。
     pub version: String,
+    /// ワーカーが、テストの終わりに書き出しの無い ID を待つ時間の上限(設定の `record_wait`)。常駐のサーバーは、
+    /// 応答を送った後に書き出すので、クライアントが先に受け取り終え得る。待つのは ID が欠けたときだけ。
+    pub record_wait: Duration,
 }
 
 impl ProcessSettings {
@@ -105,6 +146,13 @@ impl ProcessSettings {
             names: containers.iter().map(|c| c.name.clone()).collect(),
             instrumented: None,
         }
+    }
+
+    /// 記録を待つ時間の上限。計装しない実行では、ワーカーは待たない。
+    pub fn record_wait(&self) -> Duration {
+        self.instrumented
+            .as_ref()
+            .map_or(Duration::ZERO, |i| i.record_wait)
     }
 }
 
@@ -168,6 +216,7 @@ impl Share {
             names,
             paths,
             run: run_id(),
+            token: new_token(),
             managed: 0,
         };
         for index in 0..share.names.len() {
@@ -181,7 +230,7 @@ impl Share {
     }
 
     /// 名前ごとのディレクトリに、計装済みコードと、そのプロセスから見えるパスで書いた対応表を置く。計装済み
-    /// コードは、対応表より先に置く。
+    /// コードと合言葉のハッシュは、対応表より先に置く(拡張は、対応表が変わったときに読み直す)。
     pub fn place(&self, prepared: &Prepared) -> Result<Placed, Problem> {
         let dir = share_dir(&self.root);
         let mut placed = Placed::default();
@@ -213,6 +262,11 @@ impl Share {
                 let seen_code = seen.join(name).join(CODE_DIR).join(&file);
                 map.extend(entry.fields(&real, &seen_code));
             }
+            if prepared.mutate {
+                let file = here.join(TOKEN_DIGEST_FILE);
+                write_atomic(&file, sha256_hex(&self.token).as_bytes())
+                    .map_err(|e| unwritable(&file, e))?;
+            }
             let map_file = here.join(MAP_FILE);
             // 別のプロセスが書きかけを読まないように、別の名前で書き終えてから置き換える
             write_atomic(&map_file, &map).map_err(|e| unwritable(&map_file, e))?;
@@ -225,11 +279,13 @@ impl Share {
 }
 
 impl Share {
-    /// 対応表を置いた後の、php ワーカーに渡す設定。`extension` は、本体がワーカーに付ける `-d extension=` の値。
+    /// 対応表を置いた後の、php ワーカーに渡す設定。`extension` は、本体がワーカーに付ける `-d extension=` の値、
+    /// `record_wait_secs` は設定の `record_wait`。
     pub fn settings(
         &self,
         placed: &Placed,
         extension: Option<&std::ffi::OsStr>,
+        record_wait_secs: NonZeroU64,
     ) -> ProcessSettings {
         ProcessSettings {
             browser: None,
@@ -241,6 +297,7 @@ impl Share {
                 .collect(),
             instrumented: Some(Instrumented {
                 run: self.run.clone(),
+                token: self.token.clone(),
                 host: share_dir(&self.root),
                 shares: self.names.clone(),
                 extension: extension.map(std::ffi::OsStr::to_os_string),
@@ -248,6 +305,7 @@ impl Share {
                 version: ptest_core::extension::required_version()
                     .unwrap_or_default()
                     .to_owned(),
+                record_wait: Duration::from_secs(record_wait_secs.get()).min(LONGEST_RECORD_WAIT),
             }),
         }
     }
@@ -261,6 +319,14 @@ fn run_id() -> String {
     xxh64::hex(xxh64::xxh64(
         format!("{}-{nanos}", std::process::id()).as_bytes(),
     ))
+}
+
+/// `text` の SHA-256(64 桁の 16 進数)。
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Drop for Share {
@@ -362,17 +428,30 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
+                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (with php-fpm, pass both with php-fpm -d, not in the pool configuration, and let the pool user write to the share). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
             )
         }
-        ProcessProblem::Single(names) => {
-            let who = names
+        ProcessProblem::Single(servers) => {
+            let who = servers
                 .iter()
-                .map(|name| format!("php -S in container {name}"))
+                .map(|(kind, name)| match kind {
+                    ServerKind::BuiltIn => format!("php -S in container {name}"),
+                    ServerKind::Fpm => format!("php-fpm in container {name}"),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let mut fixes = Vec::new();
+            if servers.iter().any(|(kind, _)| *kind == ServerKind::BuiltIn) {
+                fixes.push("Restart with PHP_CLI_SERVER_WORKERS set to at least 2.");
+            }
+            // 拡張は、fpm_get_status を無効にしたプールの数を読めず、1 として書き出す。
+            // ondemand は、上限が 2 以上でも、リクエストを受けたときに1つしか動いていないことがあるので勧めない
+            if servers.iter().any(|(kind, _)| *kind == ServerKind::Fpm) {
+                fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm. If the pool already runs at least 2 processes, check that disable_functions does not contain fpm_get_status: ptest counts the processes with it and assumes one when it is disabled.");
+            }
             format!(
-                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. Restart with PHP_CLI_SERVER_WORKERS set to at least 2.{during}"
+                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. {}{during}",
+                fixes.join(" ")
             )
         }
     }

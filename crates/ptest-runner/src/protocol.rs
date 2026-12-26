@@ -7,6 +7,7 @@ mod tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use crate::property::{parse_seed, seed_text};
 use crate::wire::Value;
@@ -248,8 +249,8 @@ pub struct CaseResult {
     /// `ptest mutate` の子で、テスト1件の間に、有効な mutant の演算子が実行された回数。
     /// 数えていない結果では `None`。
     pub executed: Option<u64>,
-    /// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したときの、そのこと。渡して
-    /// いなければ `None`。
+    /// `ptest mutate` の通過記録を取る実行で、プロセス1つのサーバーが mutant の演算子を実行したときの、そのこと。
+    /// 無ければ `None`。
     pub processes: Option<Box<SentValues>>,
     /// PBT のテストの結果で、前の返事の後にワーカーが終わりの区切りまで書いたテストの出力の数。最後のものが
     /// この結果の出力になる。PBT のテストでなければ `None`(出力は1つ)。
@@ -474,10 +475,28 @@ pub(crate) fn asks_to_read_stdout(value: &Value) -> bool {
     value.get("type").and_then(Value::as_bytes) == Some(b"read_stdout".as_slice())
 }
 
-/// ワーカーが、終わったテストの別のプロセスの記録を待ち始めたと知らせるメッセージ(`record_wait`)か。返事
-/// ではない。
-pub(crate) fn waits_for_records(value: &Value) -> bool {
-    value.get("type").and_then(Value::as_bytes) == Some(b"record_wait".as_slice())
+/// ワーカーが、終わったテストか試行の、別のプロセスの記録を待つことを知らせるメッセージ。返事ではない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordWait {
+    /// 待ち始めた(`record_wait`)。
+    Started,
+    /// 待ち終えた(`record_waited`)。値は、ワーカーが測った待った時間。
+    Ended(Duration),
+}
+
+impl RecordWait {
+    pub fn from_value(value: &Value) -> Option<RecordWait> {
+        match value.get("type").and_then(Value::as_bytes) {
+            Some(b"record_wait") => Some(RecordWait::Started),
+            Some(b"record_waited") => {
+                let nanos = value.get("ns").and_then(Value::as_int).unwrap_or_default();
+                Some(RecordWait::Ended(Duration::from_nanos(
+                    u64::try_from(nanos).unwrap_or_default(),
+                )))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 別のプロセスの記録の問題。食い違いと返ってこないことが両方あれば、食い違いだけを知らせる。
@@ -492,14 +511,33 @@ pub enum ProcessProblem {
         targets: Vec<String>,
         servers: Vec<String>,
     },
-    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つの `php -S` の名前。
-    Single(Vec<String>),
+    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つのサーバーの種類と
+    /// 名前。
+    Single(Vec<(ServerKind, String)>),
 }
 
-/// `ptest mutate` の通過記録を取る実行で、テストが別のプロセスに値を渡したこと。
+/// `ptest mutate` の通過記録を取る実行で、テストが値を渡した別のプロセスのうち、プロセス1つのサーバーが mutant の
+/// 演算子を実行したこと。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SentValues {
-    /// テストの間に記録が返った、プロセス1つの `php -S` の `[[containers]]` の名前と、そこで実行した mutant の
-    /// 演算子の番号。
-    pub single: Vec<(String, Vec<u64>)>,
+    pub single: Vec<SingleServer>,
+}
+
+/// リクエストを受けたときに、プロセスが1つだけのサーバー。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleServer {
+    pub kind: ServerKind,
+    /// `[[containers]]` の名前。
+    pub name: String,
+    /// そこで実行した mutant の演算子の番号。
+    pub operators: Vec<u64>,
+}
+
+/// 常駐のサーバーの種類。プロセスを増やす方法が違う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServerKind {
+    /// `php -S`(SAPI は `cli-server`)。
+    BuiltIn,
+    /// php-fpm(SAPI は `fpm-fcgi`)。
+    Fpm,
 }

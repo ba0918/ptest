@@ -51,7 +51,25 @@ fn a_record_written_under_another_map_stops_the_run() {
 
 #[test]
 fn a_record_written_by_another_version_of_the_extension_stops_the_run() {
-    stops_and_keeps_the_saved_coverage(&forging(", null, '0.0.1'"));
+    stops_and_tells_to_replace_the_extension(&forging(", null, '0.0.1'"));
+}
+
+#[test]
+fn a_record_without_the_name_of_the_sapi_stops_the_run() {
+    // 今の対応表と今のバージョンのまま、SAPI の名前だけが無い
+    stops_and_tells_to_replace_the_extension(&forging(", sapi: null"));
+}
+
+fn stops_and_tells_to_replace_the_extension(project: &Project) {
+    stops_and_keeps_the_saved_coverage(project);
+
+    // 返ってこなかった記録とは違い、拡張を置き直すよう案内する
+    let run = project.ptest(&["run", "--coverage"]);
+    assert!(
+        run.stdout.contains("ptest setup --output"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]

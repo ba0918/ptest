@@ -168,7 +168,6 @@ fn record_parent(
                 hits,
                 elapsed,
                 operators,
-                issued: result.processes.is_some(),
                 single: result
                     .processes
                     .take()

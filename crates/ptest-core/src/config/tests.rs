@@ -25,6 +25,7 @@ fn defaults_apply_without_a_config_file() {
             extension: None,
             workers: CPUS,
             timeout_secs: NonZeroU64::new(60).unwrap(),
+            record_wait_secs: NonZeroU64::new(1).unwrap(),
             fail_on_warning: true,
             mutate_conditions: true,
             spin: Spin::Auto,
@@ -125,12 +126,13 @@ fn write_config(dir: &tempfile::TempDir, text: &str) {
 #[test]
 fn written_items_override_defaults_and_the_rest_stay_default() {
     let dir = project();
-    write_config(&dir, "php = \"php8.5\"\nworkers = 3\n");
+    write_config(&dir, "php = \"php8.5\"\nworkers = 3\nrecord_wait = 30\n");
 
     let config = load(dir.path(), CPUS).unwrap();
 
     assert_eq!(config.php, "php8.5");
     assert_eq!(config.workers, NonZeroUsize::new(3).unwrap());
+    assert_eq!(config.record_wait_secs, NonZeroU64::new(30).unwrap());
     assert_eq!(config.tests, vec![PathBuf::from("tests")]);
     assert_eq!(config.timeout_secs, NonZeroU64::new(60).unwrap());
 }
@@ -176,7 +178,7 @@ fn unknown_item_is_a_config_error() {
 #[test]
 fn counts_require_positive_integers_and_report_the_offending_key() {
     let dir = project();
-    for key in ["workers", "timeout", "pbt_runs"] {
+    for key in ["workers", "timeout", "record_wait", "pbt_runs"] {
         for value in ["0", "-1", "1.5", "\"many\""] {
             let setting = format!("{key} = {value}");
             write_config(&dir, &setting);
