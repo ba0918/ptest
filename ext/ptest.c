@@ -3240,9 +3240,17 @@ static PHP_RINIT_FUNCTION(ptest)
 			 * php-fpm pool fixed (php_admin_value) refuses the change of a user. */
 			char seconds[32];
 			zend_string *name = zend_string_init("max_execution_time", sizeof("max_execution_time") - 1, 0);
+			zend_ini_entry *entry;
 
 			snprintf(seconds, sizeof(seconds), ZEND_LONG_FMT, ptest_tag_limit);
 			zend_alter_ini_entry_chars(name, seconds, strlen(seconds), PHP_INI_SYSTEM, PHP_INI_STAGE_RUNTIME);
+			/* OPcache compiles ini_get() of a setting only the system may change to its value, and keeps that code
+			 * for later requests. Until this request ends (php then puts both the value and the permission back),
+			 * the setting is not such a one, and a user (set_time_limit()) still cannot change it. */
+			entry = zend_hash_find_ptr(EG(ini_directives), name);
+			if (entry && entry->modified && entry->modifiable == ZEND_INI_SYSTEM) {
+				entry->modifiable = ZEND_INI_SYSTEM | ZEND_INI_PERDIR;
+			}
 			zend_string_release(name);
 		}
 	}

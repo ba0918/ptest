@@ -100,6 +100,44 @@ fn a_value_issued_by_an_earlier_run_does_not_change_the_time_limit_fixed_by_the_
     only_values_of_the_current_run_make_a_mutant_active(&project);
 }
 
+/// `limit.php` は、mutant を有効にしたリクエストで初めて読み込まれ、次のリクエストでは OPcache から実行される。
+#[test]
+fn code_opcache_keeps_from_a_request_with_a_mutant_reads_the_time_limit_fixed_by_the_pool_later() {
+    if !fpm::available() {
+        return;
+    }
+    let project = replaying_project()
+        .file(
+            "public/limit.php",
+            "<?php\nreturn ini_get('max_execution_time');\n",
+        )
+        .file(
+            "public/index.php",
+            "<?php\nrequire __DIR__ . '/../src/plus.php';\n$cached = opcache_is_script_cached(__DIR__ . '/limit.php') ? 'cached' : 'compiled';\necho \\plus(2), ' ', $cached, ' ', require __DIR__ . '/limit.php';\n",
+        )
+        .tests(
+            "replays",
+            "#[Test]\nfunction adds(): void {\n    if (getmypid() !== TEST_PARENT_PID) {\n        file_put_contents(getenv('MARKS') . '/served', \\Client\\call('/', \\Ptest\\process_headers()) . \"\\n\" . \\Client\\call('/', []) . \"\\n\", FILE_APPEND);\n    }\n    assert_eq(3, \\plus(2));\n}\n",
+        );
+    let _fpm = start_fpm(
+        &project,
+        &[
+            "pm = static",
+            "pm.max_children = 2",
+            "php_admin_value[max_execution_time] = 77",
+        ],
+    );
+
+    let run = project.mutate(&["src/plus.php", "--workers", "1"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    // mutant を有効にした子と、その失敗を確かめる mutant なしの子が、2行ずつ書く
+    let served = fs::read_to_string(project.marks().join("served")).expect("子が書いた");
+    let lines: Vec<&str> = served.lines().collect();
+    assert!(lines[0].starts_with("1 compiled "), "{served}");
+    assert_eq!(lines[1..], ["3 cached 77"; 3], "{served}");
+}
+
 fn stops_before_any_mutant(project: &Project, pool: &[&str], settings: &[&str]) -> Run {
     let _fpm = start_fpm_with(project, pool, settings);
 
