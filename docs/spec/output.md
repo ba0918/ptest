@@ -60,6 +60,7 @@
 行の種類は `type` で区別する。
 
 - 失敗したテスト1件につき、`test` の行を1つ出す。
+- [`sources` の中の同名の宣言](test-run.md#sources-の中の同名の宣言)があるときは、テストの実行前に [`notice` の行](#notice-の行)を出す。
 - [成功例との比較](diagnostics.md#比較)を待つ失敗行は、以下の即時出力の例外とする。
 - 成功したテストとスキップしたテストの行は出さない。`--verbose` を付けると、それらも1件1行で出す。
 - 未実行のテストの行は出さない。
@@ -158,12 +159,23 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 | `deprecations` | 整数 | 実行中に出た deprecation の件数 |
 | `warnings` | 整数 | [失敗にしなかった](test-writing.md#warning-と-notice) warning と notice の件数(テストの外で出たもの、`fail_on_warning` が `false` のときのもの) |
 | `duration_ms` | 数値 | 実行全体の時間(ミリ秒) |
-| `workers` | 整数 | 起動した php ワーカーの数(作り直しと `#[Isolated]` のプロセスは数えない) |
+| `workers` | 整数 | 起動した php ワーカーの数(作り直しと `#[Isolated]` のプロセスは数えない。`isolate_files` が `true` のときの数え方は[テストファイルごとのプロセス](test-run.md#テストファイルごとのプロセス)にある) |
 | `collections_skipped` | 真偽値 | テストの後の[循環参照の回収を省いた](test-run.md#循環参照の回収を省く場合)テストがあれば `true`、無ければ `false` |
 | `coverage` | オブジェクト | `--coverage` のときだけ。[カバレッジの内訳](coverage-report.md#summary-の-coverage)にある |
 | `affected` | オブジェクト | `--affected` のときだけ。[影響のあるテストの実行](affected.md#出力)にある |
 
 `--verbose` を付けると、deprecation 1件につき `deprecation` の行(`type`、`message`、`file`、`line`、それが出たテストの `id`)も出す。テストの外(準備ファイル、テストファイルの読み込み、`#[CasesFrom]` の関数)で出た deprecation では `id` を省く。同じ内容の deprecation が複数回出たら、出た回数だけ数える。
+
+### notice の行
+
+| 項目 | 型 | 内容 |
+|---|---|---|
+| `type` | 文字列 | `"notice"` |
+| `kind` | 文字列 | `"duplicate_source_name"`([`sources` の中の同名の宣言](test-run.md#sources-の中の同名の宣言)。重複した名前1つにつき1行)。`ptest mutate` だけが出す値は、mutation の[出力](mutation.md#出力)にある |
+| `message` | 文字列 | 通知の内容 |
+| `locations` | 配列 | 関係する場所。要素は `file` と `line` を持つ。場所が無ければ空 |
+
+`ptest coverage` の `notice` の行は、[カバレッジの内訳](coverage-report.md#ptest-coverage-の行)にある。
 
 ### setup の行
 
@@ -183,7 +195,7 @@ text 形式では、同じ違いを、両方の値を整形した行ごとの差
 | `locations` | 配列 | 関係する場所。要素は `file` と `line` を持つ。場所が無ければ空 |
 
 確認: 3件中1件が検証で失敗する実行を `--format jsonl` で行うと、標準出力は `test` の行1つと `summary` の行1つの2行で、`summary` は `total` 3、`passed` 2、`failed` 1 である。
-反例: 全件が成功した実行で、`--verbose` なしに `test` の行が出てはならない(出るのは `summary` の1行だけ)。
+反例: 全件が成功した実行で、`--verbose` なしに `test` の行が出てはならない(通知が無ければ、出るのは `summary` の1行だけ)。
 
 ## text 形式
 
