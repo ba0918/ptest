@@ -2693,19 +2693,40 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 }
 
 /*
- * The value of the test of a request to a server, in the X-Ptest header. Without the token of the run, only the ID is
- * kept: no client but the tests of the run chooses a mutant or changes the time limit the server was given.
+ * Keeps the value of the test in the X-Ptest header of a request to a server. Without the token of the run, only the ID:
+ * no client but the tests of the run chooses a mutant or changes the time limit the server was given.
  */
+static void ptest_server_tag_from(const char *value, size_t length)
+{
+	const char *token;
+	size_t token_length;
+
+	ptest_parse_tag(value, length, &token, &token_length);
+	if (!ptest_is_share_token(token, token_length)) {
+		ptest_tag_mutant = 0;
+		ptest_tag_limit = 0;
+	}
+}
+
+/* The value of the test of a request to a server, read without changing what the application sees. */
 static void ptest_server_tag(void)
 {
 	zval *server;
 	zval *value;
-	const char *token;
-	size_t token_length;
 
 	ptest_tag_id[0] = '\0';
 	ptest_tag_mutant = 0;
 	ptest_tag_limit = 0;
+	if (sapi_module.getenv) {
+		/* php-fpm: the parameter of the request itself, which is there also when variables_order leaves $_SERVER empty. */
+		const char *parameter = sapi_module.getenv(ZEND_STRL("HTTP_X_PTEST"));
+
+		if (parameter) {
+			ptest_server_tag_from(parameter, strlen(parameter));
+		}
+		return;
+	}
+	/* php -S gives extensions no other way to a header. */
 	zend_is_auto_global_str(ZEND_STRL("_SERVER"));
 	server = &PG(http_globals)[TRACK_VARS_SERVER];
 	if (Z_TYPE_P(server) != IS_ARRAY) {
@@ -2713,11 +2734,7 @@ static void ptest_server_tag(void)
 	}
 	value = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("HTTP_X_PTEST"));
 	if (value && Z_TYPE_P(value) == IS_STRING) {
-		ptest_parse_tag(Z_STRVAL_P(value), Z_STRLEN_P(value), &token, &token_length);
-		if (!ptest_is_share_token(token, token_length)) {
-			ptest_tag_mutant = 0;
-			ptest_tag_limit = 0;
-		}
+		ptest_server_tag_from(Z_STRVAL_P(value), Z_STRLEN_P(value));
 	}
 }
 

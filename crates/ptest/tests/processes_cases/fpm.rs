@@ -101,6 +101,37 @@ fn settings_in_an_ini_file_of_php_work_as_those_on_the_command_line() {
 }
 
 #[test]
+fn a_request_is_recorded_when_variables_order_leaves_the_server_variables_empty() {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(
+        "#[Test]\nfunction left(): void { assert_eq('left0', \\Client\\call('/left', \\Ptest\\process_headers())); }\n",
+    )
+    .file(
+        "public/index.php",
+        "<?php\nrequire __DIR__ . '/../src/routes.php';\necho \\App\\left(), count($_SERVER);\n",
+    );
+    let mut settings = fpm::instrumented(project.root());
+    settings.push("variables_order=GPC".to_owned());
+    let _fpm = Fpm::start(
+        project.root(),
+        &Options {
+            pool: STATIC_2,
+            settings: &settings,
+            ini: None,
+        },
+    );
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+
+    assert_eq!(
+        project.saved_lines("T\\app\\left", "src/routes.php"),
+        [6, 7, 18, 19]
+    );
+}
+
+#[test]
 fn a_request_to_php_fpm_without_the_extension_or_the_share_stops_the_run() {
     if !fpm::available() {
         return;
