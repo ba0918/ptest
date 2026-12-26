@@ -60,6 +60,27 @@ fn verdicts_of_mutants_run_by_php_fpm_are_those_of_php_s() {
     assert_eq!(judge(&project), expected);
 }
 
+#[test]
+fn a_time_limit_fixed_by_the_pool_does_not_replace_the_one_of_a_mutant() {
+    if !fpm::available() {
+        return;
+    }
+    let project = calc_project();
+    let expected = judged_by_php_s(&project);
+
+    // プールの php_admin_value は、アプリの ini_set() では変えられない
+    let _fpm = start_fpm(
+        &project,
+        &[
+            "pm = static",
+            "pm.max_children = 2",
+            "php_admin_value[max_execution_time] = 0",
+        ],
+    );
+
+    assert_eq!(judge(&project), expected);
+}
+
 fn stops_before_any_mutant(project: &Project, pool: &[&str], settings: &[&str]) {
     let _fpm = start_fpm_with(project, pool, settings);
 
