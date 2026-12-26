@@ -28,7 +28,10 @@ impl SourceTree {
     pub fn find(root: &Path, sources: SourceDirs<'_>) -> SourceTree {
         let (files, mut walk_errors) = php_files(root, sources.dirs);
         let exclude = Exclude::new(root, sources.exclude);
-        walk_errors.retain(|error| !exclude.dir(&resolve(&root.join(&error.path))));
+        walk_errors.retain(|error| {
+            let dir = resolve(&root.join(&error.path));
+            !exclude.dir(&dir) && !fs::canonicalize(&dir).is_ok_and(|real| exclude.dir(&real))
+        });
         let (excluded, files): (Vec<SourceFile>, _) =
             files.into_iter().partition(|file| exclude.file(file));
         SourceTree {
