@@ -324,6 +324,26 @@ fn a_share_set_only_in_the_pool_is_told_once_in_the_log_and_in_the_guidance() {
     tells_the_setup_mistake_once(&project, &fpm, Cause::OnlyInThePool);
 }
 
+#[test]
+fn a_share_in_the_pool_has_no_effect_when_php_fpm_started_with_another() {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(TESTS);
+    let other = project.root().join("other");
+    std::fs::create_dir(&other).expect("ディレクトリを作れる");
+    let pool = format!("php_admin_value[ptest.share] = {}", other.display());
+    let _fpm = start_fpm(&project, &["pm = static", "pm.max_children = 2", &pool]);
+
+    project.ptest(&["run", "--coverage"]).assert_passed(3);
+
+    assert!(
+        !project
+            .saved_lines("T\\app\\left", "src/routes.php")
+            .is_empty()
+    );
+}
+
 /// ptest は置き場に書けるが、php-fpm は権限が `mode` のディレクトリから、置き場の対応表へのリンクを読むだけにする。
 fn a_share_with_the_permissions_is_told_once(mode: u32) {
     if !fpm::available() {

@@ -2018,6 +2018,11 @@ static bool ptest_config_bool(const char *name, bool fallback)
 /* A SHA-256 in lowercase hexadecimal digits. */
 #define PTEST_DIGEST_LENGTH 64
 
+/*
+ * ptest.share as it was when php started, NULL when it was not given. Set before any request and only read after that,
+ * by every thread. The setting itself is not read again: the pool of php-fpm can give its processes another value.
+ */
+static char *ptest_share_directory;
 /* Whether this process runs the map of ptest.share. */
 static bool ptest_share_active;
 static XXH64_hash_t ptest_share_identifier;
@@ -2217,7 +2222,7 @@ static bool ptest_write_all(int fd, const char *bytes, size_t length)
  */
 static void ptest_write_out(void)
 {
-	const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
+	const char *share = ptest_share_directory;
 	zval *slot = ptest_hits_slot;
 	char line[256];
 	char *buffer = NULL;
@@ -2232,7 +2237,7 @@ static void ptest_write_out(void)
 	int fd;
 	bool ok;
 
-	if (!ptest_tag_id[0] || !share || !*share) {
+	if (!ptest_tag_id[0] || !share) {
 		return;
 	}
 	if (slot) {
@@ -2908,9 +2913,12 @@ static PHP_MINIT_FUNCTION(ptest)
 		const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
 
 		/* Other SAPIs (php-cgi, Apache) are not served: nothing is done, and their startup does not fail. */
-		if (share && *share && strcmp(sapi_module.name, "cli") == 0) {
-			ptest_share_startup_cli(share);
-		} else if (share && *share && (strcmp(sapi_module.name, "cli-server") == 0 || ptest_is_fpm())) {
+		if (share && *share) {
+			ptest_share_directory = strdup(share);
+		}
+		if (ptest_share_directory && strcmp(sapi_module.name, "cli") == 0) {
+			ptest_share_startup_cli(ptest_share_directory);
+		} else if (ptest_share_directory && (strcmp(sapi_module.name, "cli-server") == 0 || ptest_is_fpm())) {
 			ptest_share_startup_server();
 		}
 		return SUCCESS;
@@ -2980,6 +2988,8 @@ static PHP_MSHUTDOWN_FUNCTION(ptest)
 		zend_hash_destroy(&ptest_map);
 		ptest_map_ready = false;
 	}
+	free(ptest_share_directory);
+	ptest_share_directory = NULL;
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }
@@ -3146,7 +3156,6 @@ static PHP_RINIT_FUNCTION(ptest)
 {
 	zend_string *hits = NULL;
 	const char *path;
-	const char *share;
 	zval value;
 
 	(void) type;
@@ -3178,8 +3187,7 @@ static PHP_RINIT_FUNCTION(ptest)
 		ptest_active = 0;
 		ptest_executed = 0;
 		ptest_armed = 0;
-		share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
-		ptest_server_refresh(share);
+		ptest_server_refresh(ptest_share_directory);
 		ptest_class_visible(ptest_share_active);
 		ptest_tag_id[0] = '\0';
 		if (ptest_share_active || ptest_is_fpm()) {
@@ -3187,7 +3195,7 @@ static PHP_RINIT_FUNCTION(ptest)
 		}
 		if (ptest_tag_id[0] && ptest_is_fpm()) {
 			/* Also without a map: a directory the pool cannot enter hides the map as well. */
-			ptest_check_writable_share(share);
+			ptest_check_writable_share(ptest_share_directory);
 		}
 		if (!ptest_share_active) {
 			ptest_tag_id[0] = '\0';
