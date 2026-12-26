@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::fpm::{self, CLIENT, Fpm, Options, STATIC_2};
 use crate::project::{Project, read_tree};
@@ -215,15 +216,52 @@ fn a_plain_run_changes_neither_the_responses_nor_the_share() {
     assert_eq!(outputs(&shared), Vec::<&String>::new());
 }
 
+/// 設定の誤りの原因。
+#[derive(Clone, Copy)]
+enum Cause {
+    OnlyInThePool,
+    NotWritable,
+}
+
+impl Cause {
+    /// この原因のログの行と案内にだけある語。
+    fn words(self) -> &'static str {
+        match self {
+            Cause::OnlyInThePool => "pool configuration",
+            Cause::NotWritable => "write to",
+        }
+    }
+}
+
+/// プロセス1つの php-fpm が、ここまでに処理したリクエストで php のログに出したもの。プロセスの出力は php-fpm の
+/// マスターが順に写すので、`/log` のリクエストで目印を出させ、それが写されるまで待つ。
+fn log_so_far(project: &Project, fpm: &Fpm) -> String {
+    let mark = format!("mark-{}-end", fpm.stderr().len());
+    response(project, &format!("/log?mark={mark}"), None);
+    let started = Instant::now();
+    loop {
+        let log = fpm.stderr();
+        if log.contains(&mark) {
+            return log;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{log}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// `ptest.share` を使えない php-fpm(プロセス1つ)で、`--coverage` の実行が止まって2つの原因を案内し、php-fpm の
-/// 標準エラー出力(php のログ)に、値の付いたリクエストを受けたときだけ、プロセスごとに1回だけ原因が出る。応答は
-/// 変わらない。
-fn tells_the_setup_mistake_once(project: &Project, fpm: &Fpm) {
+/// 標準エラー出力(php のログ)に、値の付いたリクエストを受けたときだけ、プロセスごとに1回だけ、`cause` の原因が
+/// 出る。応答は変わらない。
+fn tells_the_setup_mistake_once(project: &Project, fpm: &Fpm, cause: Cause) {
     let told = || {
-        fpm.stderr()
-            .lines()
-            .filter(|line| line.contains("ptest.share"))
-            .count()
+        let log = log_so_far(project, fpm);
+        let count = |cause: Cause| log.lines().filter(|l| l.contains(cause.words())).count();
+        let other = match cause {
+            Cause::OnlyInThePool => Cause::NotWritable,
+            Cause::NotWritable => Cause::OnlyInThePool,
+        };
+        assert_eq!(count(other), 0, "{log}");
+        count(cause)
     };
     let untagged = response(project, "/left", None);
     assert!(untagged.ends_with("left"), "{untagged}");
@@ -233,7 +271,8 @@ fn tells_the_setup_mistake_once(project: &Project, fpm: &Fpm) {
 
     run.assert_stopped("process");
     assert!(
-        run.stdout.contains("pool configuration") && run.stdout.contains("write to"),
+        run.stdout.contains(Cause::OnlyInThePool.words())
+            && run.stdout.contains(Cause::NotWritable.words()),
         "{}",
         run.stdout
     );
@@ -245,6 +284,17 @@ fn tells_the_setup_mistake_once(project: &Project, fpm: &Fpm) {
     assert_eq!(told(), 1, "{}", fpm.stderr());
 }
 
+/// [`KEEPS_THE_RESPONSE`] のテストと、`/log` で php のログに目印を出すサーバー。
+fn keeping_the_response() -> Project {
+    project(KEEPS_THE_RESPONSE).file(
+        "public/index.php",
+        &ROUTER.replace(
+            "    default => 'none',\n",
+            "    '/log' => error_log($_GET['mark']),\n    default => 'none',\n",
+        ),
+    )
+}
+
 /// 受け取った応答の全体を `raw` に残すテスト。
 const KEEPS_THE_RESPONSE: &str = "#[Test]\nfunction left(): void {\n    file_put_contents(getcwd() . '/raw', \\Client\\raw('/left', \\Ptest\\process_headers()));\n    assert_true(true);\n}\n";
 
@@ -253,7 +303,7 @@ fn a_share_set_only_in_the_pool_is_told_once_in_the_log_and_in_the_guidance() {
     if !fpm::available() {
         return;
     }
-    let project = project(KEEPS_THE_RESPONSE);
+    let project = keeping_the_response();
     let pool = format!(
         "php_admin_value[ptest.share] = {}",
         project.root().join(".ptest/share/web").display()
@@ -267,7 +317,7 @@ fn a_share_set_only_in_the_pool_is_told_once_in_the_log_and_in_the_guidance() {
         },
     );
 
-    tells_the_setup_mistake_once(&project, &fpm);
+    tells_the_setup_mistake_once(&project, &fpm, Cause::OnlyInThePool);
 }
 
 /// ptest は置き場に書けるが、php-fpm は権限が `mode` のディレクトリから、置き場の対応表へのリンクを読むだけにする。
@@ -275,7 +325,7 @@ fn a_share_with_the_permissions_is_told_once(mode: u32) {
     if !fpm::available() {
         return;
     }
-    let project = project(KEEPS_THE_RESPONSE);
+    let project = keeping_the_response();
     let locked = project.root().join("locked");
     std::fs::create_dir(&locked).expect("ディレクトリを作れる");
     std::os::unix::fs::symlink(
@@ -297,7 +347,7 @@ fn a_share_with_the_permissions_is_told_once(mode: u32) {
         },
     );
 
-    tells_the_setup_mistake_once(&project, &fpm);
+    tells_the_setup_mistake_once(&project, &fpm, Cause::NotWritable);
     // 一時ディレクトリを消せるように戻す
     set_mode(0o755);
 }
