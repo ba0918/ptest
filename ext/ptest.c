@@ -38,6 +38,9 @@
 /* php installs xxhash.h with its headers; inlined, so the extension does not depend on ext/hash's symbols. */
 #define XXH_INLINE_ALL
 #include "ext/hash/xxhash/xxhash.h"
+/* SHA-256 of ext/hash, which every php has built in and exports. */
+#include "ext/hash/php_hash.h"
+#include "ext/hash/php_hash_sha.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1999,9 +2002,10 @@ static bool ptest_config_bool(const char *name, bool fallback)
  *
  * The value of the test (ptest.tag for a process, the X-Ptest header for a request to a server) is the ID ptest's PHP
  * library issued, optionally followed by ",<mutant>,<limit in seconds>", and in the header then by ",<token>". Any HTTP
- * client can send the header, so a server takes the mutant and the limit only with the token of the run, which ptest
- * writes in the file "token" of ptest.share before the map of ptest mutate. A process or request with an ID writes out
- * its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
+ * client can send the header, so a server takes the mutant and the limit only with the token of the run. The files of
+ * ptest.share may themselves be served to any client, when the document root covers the project: ptest writes there not
+ * the token but its SHA-256, in the file "token.sha256", before the map of ptest mutate. A process or request with an ID
+ * writes out its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
  * ptest never reads half of one:
  *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n sapi <the name of the SAPI>\n
  *   workers <processes of the server, or 0>\n
@@ -2011,14 +2015,15 @@ static bool ptest_config_bool(const char *name, bool fallback)
 #define PTEST_SHARE_MAGIC "ptest-share-map-1"
 #define PTEST_SHARE_HEADER 3
 #define PTEST_ID_MAX 96
-#define PTEST_TOKEN_MAX 64
+/* A SHA-256 in lowercase hexadecimal digits. */
+#define PTEST_DIGEST_LENGTH 64
 
 /* Whether this process runs the map of ptest.share. */
 static bool ptest_share_active;
 static XXH64_hash_t ptest_share_identifier;
 static bool ptest_share_mutate;
-/* The token of the run that wrote the map, empty without one: no value then makes a mutant active in a server. */
-static char ptest_share_token[PTEST_TOKEN_MAX + 1];
+/* The digest of the token of the run that wrote the map, empty without one: no value then makes a mutant active in a server. */
+static char ptest_share_digest[PTEST_DIGEST_LENGTH + 1];
 /* The ID of the process or request, empty without one. */
 static char ptest_tag_id[PTEST_ID_MAX + 1];
 static zend_long ptest_tag_mutant;
@@ -2084,19 +2089,19 @@ static bool ptest_parse_tag(const char *value, size_t length, const char **token
 	return true;
 }
 
-static void ptest_load_share_token(const char *share)
+static void ptest_load_share_digest(const char *share)
 {
 	char path[PATH_MAX];
 	size_t length;
 	char *text;
 
-	if ((size_t) snprintf(path, sizeof(path), "%s/token", share) >= sizeof(path)) {
+	if ((size_t) snprintf(path, sizeof(path), "%s/token.sha256", share) >= sizeof(path)) {
 		return;
 	}
 	text = ptest_read_file(path, &length);
-	if (text && length > 0 && length <= PTEST_TOKEN_MAX) {
-		memcpy(ptest_share_token, text, length);
-		ptest_share_token[length] = '\0';
+	if (text && length == PTEST_DIGEST_LENGTH) {
+		memcpy(ptest_share_digest, text, length);
+		ptest_share_digest[length] = '\0';
 	}
 	free(text);
 }
@@ -2104,13 +2109,20 @@ static void ptest_load_share_token(const char *share)
 /* Whether the value of a request was issued by the run that wrote the map. Takes as long whatever the bytes are. */
 static bool ptest_is_share_token(const char *token, size_t length)
 {
+	static const char digits[] = "0123456789abcdef";
+	PHP_SHA256_CTX context;
+	unsigned char digest[PTEST_DIGEST_LENGTH / 2];
 	unsigned char different = 0;
 
-	if (!token || length == 0 || length != strlen(ptest_share_token)) {
+	if (!token || !ptest_share_digest[0]) {
 		return false;
 	}
-	for (size_t i = 0; i < length; i++) {
-		different |= (unsigned char) (token[i] ^ ptest_share_token[i]);
+	PHP_SHA256Init(&context);
+	PHP_SHA256Update(&context, (const unsigned char *) token, length);
+	PHP_SHA256Final(digest, &context);
+	for (size_t i = 0; i < sizeof(digest); i++) {
+		different |= (unsigned char) (digits[digest[i] >> 4] ^ ptest_share_digest[2 * i]);
+		different |= (unsigned char) (digits[digest[i] & 15] ^ ptest_share_digest[2 * i + 1]);
 	}
 	return different == 0;
 }
@@ -2130,7 +2142,7 @@ static bool ptest_load_share_map(const char *share)
 	size_t records;
 	bool loaded;
 
-	ptest_share_token[0] = '\0';
+	ptest_share_digest[0] = '\0';
 	if ((size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
 		return false;
 	}
@@ -2153,7 +2165,7 @@ static bool ptest_load_share_map(const char *share)
 		ptest_share_mutate = fields[2][0] == '1';
 		ptest_share_identifier = XXH64(text, length, 0);
 		if (ptest_share_mutate) {
-			ptest_load_share_token(share);
+			ptest_load_share_digest(share);
 		}
 	}
 	free(text);

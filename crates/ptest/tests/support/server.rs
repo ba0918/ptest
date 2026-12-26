@@ -27,14 +27,23 @@ pub struct Server {
 }
 
 impl Server {
-    /// `root` をカレントディレクトリにして、`router` を振り分けのスクリプトにした `php -S` を起動し、接続を
-    /// 受け付けるまで待つ。
     /// 起動したプロセス(`PHP_CLI_SERVER_WORKERS` のサーバーでは、他のプロセスを fork した最初のプロセス)の ID。
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
 
+    /// `root` をカレントディレクトリにして、`router` を振り分けのスクリプトにした `php -S` を起動し、接続を
+    /// 受け付けるまで待つ。
     pub fn start(root: &Path, router: &str, options: &Options<'_>) -> Server {
+        Server::launch(root, Some(router), options)
+    }
+
+    /// [`Server::start`] と同じで、振り分けのスクリプトを使わず、`root` の下のファイルをそのまま配る。
+    pub fn serving_root(root: &Path, options: &Options<'_>) -> Server {
+        Server::launch(root, None, options)
+    }
+
+    fn launch(root: &Path, router: Option<&str>, options: &Options<'_>) -> Server {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .expect("空いているポートがある")
@@ -57,7 +66,8 @@ impl Server {
             command.args(["-d", setting]);
         }
         command
-            .args(["-S", &format!("127.0.0.1:{port}"), router])
+            .args(["-S", &format!("127.0.0.1:{port}")])
+            .args(router)
             .current_dir(root)
             .env("XDEBUG_MODE", "off")
             .env_remove("PHP_CLI_SERVER_WORKERS")

@@ -11,8 +11,10 @@
 //! 長さ、`ptest mutate` の計装なら `1`(でなければ `0`)、その後ろが拡張の `ptest.map` と同じ6つの欄の並びで
 //! ある。対応表の識別子は、このファイル全体の XXH64 である。別のプロセスの拡張は、書き出しにこの識別子を付ける。
 //!
-//! `ptest mutate` では、対応表の隣に、実行の合言葉のファイル `token` も置く。常駐のサーバーの拡張は、合言葉の付いた
-//! リクエストでだけ、mutant を有効にして実行時間の上限を変える(HTTP のヘッダーは、誰でも送れるため)。
+//! `ptest mutate` では、対応表の隣に、実行の合言葉の SHA-256(16進)のファイル `token.sha256` も置く。常駐のサーバーの
+//! 拡張は、合言葉の付いたリクエストでだけ、mutant を有効にして実行時間の上限を変える(HTTP のヘッダーは、誰でも
+//! 送れるため)。合言葉そのものは、`.ptest/share/` のどのファイルにも書かない(ドキュメントルートがプロジェクトの
+//! ルートを含むサーバーは、`.ptest/share/` のファイルも配るため)。
 //!
 //! 別のプロセスの書き出しは、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
 //! コンテナの中の利用者が書き込めないことがあるため)。
@@ -27,6 +29,7 @@ use std::time::{Duration, Instant};
 use ptest_core::config::{Container, LOCAL_SHARE};
 use ptest_core::problem::{Problem, ProblemKind, path_text};
 use ptest_core::xxh64;
+use sha2::{Digest, Sha256};
 
 use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
@@ -40,8 +43,8 @@ pub const SHARE_DIR: &str = "share";
 /// 対応表のファイルの名前(名前のディレクトリの中)。
 pub const MAP_FILE: &str = "map";
 
-/// 実行の合言葉のファイルの名前(名前のディレクトリの中)。
-const TOKEN_FILE: &str = "token";
+/// 実行の合言葉の SHA-256 のファイルの名前(名前のディレクトリの中)。
+const TOKEN_DIGEST_FILE: &str = "token.sha256";
 
 /// 計装済みコードを置くディレクトリの名前(名前のディレクトリの中)。
 const CODE_DIR: &str = "code";
@@ -227,7 +230,7 @@ impl Share {
     }
 
     /// 名前ごとのディレクトリに、計装済みコードと、そのプロセスから見えるパスで書いた対応表を置く。計装済み
-    /// コードと合言葉は、対応表より先に置く(拡張は、対応表が変わったときに読み直す)。
+    /// コードと合言葉のハッシュは、対応表より先に置く(拡張は、対応表が変わったときに読み直す)。
     pub fn place(&self, prepared: &Prepared) -> Result<Placed, Problem> {
         let dir = share_dir(&self.root);
         let mut placed = Placed::default();
@@ -260,8 +263,9 @@ impl Share {
                 map.extend(entry.fields(&real, &seen_code));
             }
             if prepared.mutate {
-                let token = here.join(TOKEN_FILE);
-                write_atomic(&token, self.token.as_bytes()).map_err(|e| unwritable(&token, e))?;
+                let file = here.join(TOKEN_DIGEST_FILE);
+                write_atomic(&file, sha256_hex(&self.token).as_bytes())
+                    .map_err(|e| unwritable(&file, e))?;
             }
             let map_file = here.join(MAP_FILE);
             // 別のプロセスが書きかけを読まないように、別の名前で書き終えてから置き換える
@@ -315,6 +319,14 @@ fn run_id() -> String {
     xxh64::hex(xxh64::xxh64(
         format!("{}-{nanos}", std::process::id()).as_bytes(),
     ))
+}
+
+/// `text` の SHA-256(64 桁の 16 進数)。
+fn sha256_hex(text: &str) -> String {
+    Sha256::digest(text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Drop for Share {

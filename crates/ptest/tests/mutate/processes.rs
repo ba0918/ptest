@@ -419,6 +419,61 @@ fn a_value_issued_by_an_earlier_run_neither_makes_a_mutant_active_nor_changes_th
     only_values_of_the_current_run_make_a_mutant_active(&project);
 }
 
+/// mutant を有効にした子が、`.ptest/share/` の下のファイルを全てサーバーから HTTP で受け取り、その中身の語を1つ
+/// ずつ、合言葉の代わりに付けて送る。1行目は `process_headers()` の値での応答、2行目はそのまま配られたファイルの
+/// 数、残りは、語を付けた値での応答の種類である。
+const TRIES_SHARED_FILES: &str = r#"#[Test]
+function adds(): void {
+    $given = \Ptest\process_headers();
+    $answer = \Client\call('/public/index.php', $given);
+    $value = explode(',', $given['X-Ptest']);
+    if (count($value) > 1) {
+        $share = dirname(__DIR__) . '/.ptest/share';
+        $served = 0;
+        $words = [];
+        foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($share, \FilesystemIterator::SKIP_DOTS)) as $file) {
+            $body = \Client\call('/.ptest/share' . substr((string) $file, strlen($share)), []);
+            $served += $body !== '' && $body === file_get_contents((string) $file) ? 1 : 0;
+            $words = [...$words, ...preg_split('/[^\x21-\x7e]+/', $body, -1, PREG_SPLIT_NO_EMPTY)];
+        }
+        $answers = [];
+        foreach ($words as $word) {
+            $answers[\Client\call('/public/index.php', ['X-Ptest' => "a-1,{$value[1]},{$value[2]},{$word}"])] = true;
+        }
+        $lines = [$answer, $served, ...array_keys($answers)];
+        file_put_contents(getenv('MARKS') . '/answers', implode("\n", $lines));
+    }
+    assert_eq(3, \plus(2));
+}
+"#;
+
+#[test]
+fn no_file_served_from_the_share_lets_a_client_make_a_mutant_active_or_change_the_time_limit() {
+    let project = replaying_project().tests("replays", TRIES_SHARED_FILES);
+    let server = Server::serving_root(
+        project.root(),
+        &Options {
+            name: "web",
+            workers: Some(2),
+            extension: true,
+            settings: &["max_execution_time=77"],
+        },
+    );
+    fs::write(project.root().join("server-url"), &server.url).expect("書ける");
+
+    let run = project.mutate(&["src/plus.php", "--workers", "1"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let answers = fs::read_to_string(project.marks().join("answers")).expect("子が書いた");
+    let lines: Vec<&str> = answers.lines().collect();
+    assert!(
+        lines[0].starts_with("1:") && lines[0] != "1:77",
+        "{answers}"
+    );
+    assert_ne!(lines[1], "0", "{answers}");
+    assert_eq!(lines[2..], ["3:77"], "{answers}");
+}
+
 /// `dir` の下の全てのファイルの中身を、パスの順につなげたもの。
 fn read_tree(dir: &Path) -> Vec<u8> {
     let mut files = Vec::new();
