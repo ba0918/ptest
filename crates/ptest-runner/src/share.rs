@@ -12,8 +12,8 @@
 //! ある。対応表の識別子は、このファイル全体の XXH64 である。別のプロセスの拡張は、書き出しにこの識別子を付ける。
 //!
 //! `ptest mutate` では、対応表の隣に、実行の合言葉の SHA-256(16進)のファイル `token.sha256` も置く。常駐のサーバーの
-//! 拡張は、合言葉の付いたリクエストでだけ、mutant を有効にして実行時間の上限を変える(HTTP のヘッダーは、誰でも
-//! 送れるため)。合言葉そのものは、`.ptest/share/` のどのファイルにも書かない(ドキュメントルートがプロジェクトの
+//! 拡張は、合言葉の付いたリクエストでだけ、mutant を有効にし、実行時間の上限を変え、記録を書き出す(HTTP の
+//! ヘッダーは、誰でも送れるため)。合言葉そのものは、`.ptest/share/` のどのファイルにも書かない(ドキュメントルートがプロジェクトの
 //! ルートを含むサーバーは、`.ptest/share/` のファイルも配るため)。
 //!
 //! 別のプロセスの書き出しは、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
@@ -121,8 +121,8 @@ impl WaitingDeadline {
 pub struct Instrumented {
     /// 実行の ID。ID を、実行をまたいで重ならないようにする。
     pub run: String,
-    /// 実行の合言葉。リクエストに付ける値が mutant を含むときに、値に入れる。
-    pub token: String,
+    /// `ptest mutate` の実行の合言葉。リクエストに付ける値に入れる。
+    pub token: Option<String>,
     /// ホストの `.ptest/share/`(ワーカーが書き出しを読む)。
     pub host: PathBuf,
     /// 名前ごとの、そのプロセスから見える `.ptest/share` のパス(`_local` はホストのもの)。
@@ -161,6 +161,8 @@ impl ProcessSettings {
 pub struct Placed {
     /// 名前ごとの、対応表の識別子(16 桁の 16 進数)。
     pub identifiers: BTreeMap<String, String>,
+    /// 対応表の隣にハッシュを置いた合言葉。置くのは `ptest mutate` の計装だけである。
+    pub token: Option<String>,
 }
 
 impl Share {
@@ -233,7 +235,10 @@ impl Share {
     /// コードと合言葉のハッシュは、対応表より先に置く(拡張は、対応表が変わったときに読み直す)。
     pub fn place(&self, prepared: &Prepared) -> Result<Placed, Problem> {
         let dir = share_dir(&self.root);
-        let mut placed = Placed::default();
+        let mut placed = Placed {
+            token: prepared.mutate.then(|| self.token.clone()),
+            ..Placed::default()
+        };
         for ((name, seen), paths) in self.names.iter().zip(&self.paths) {
             let here = dir.join(name);
             let code = here.join(CODE_DIR);
@@ -262,9 +267,9 @@ impl Share {
                 let seen_code = seen.join(name).join(CODE_DIR).join(&file);
                 map.extend(entry.fields(&real, &seen_code));
             }
-            if prepared.mutate {
+            if let Some(token) = &placed.token {
                 let file = here.join(TOKEN_DIGEST_FILE);
-                write_atomic(&file, sha256_hex(&self.token).as_bytes())
+                write_atomic(&file, sha256_hex(token).as_bytes())
                     .map_err(|e| unwritable(&file, e))?;
             }
             let map_file = here.join(MAP_FILE);
@@ -297,7 +302,7 @@ impl Share {
                 .collect(),
             instrumented: Some(Instrumented {
                 run: self.run.clone(),
-                token: self.token.clone(),
+                token: placed.token.clone(),
                 host: share_dir(&self.root),
                 shares: self.names.clone(),
                 extension: extension.map(std::ffi::OsStr::to_os_string),

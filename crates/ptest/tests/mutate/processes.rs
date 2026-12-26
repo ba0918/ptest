@@ -302,6 +302,25 @@ fn a_record_written_under_another_map_stops_the_mutate() {
 }
 
 #[test]
+fn a_record_written_by_the_extension_of_0_2_1_stops_the_mutate_and_tells_to_replace_it() {
+    let forging = IN_SERVER.replace(
+        "    return json_decode(",
+        "    forge_record('web', array_values(\\Ptest\\process_headers())[0], null, '0.2.1', null);\n    return json_decode(",
+    );
+    let project = calc_project(&format!("{FORGE}{forging}"));
+    let _server = start_server(&project, Some(2));
+
+    let run = project.mutate(&["src/calc.php", "--workers", "1"]);
+
+    run.assert_error("process");
+    assert!(
+        run.stdout.contains("ptest setup --output"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_request_to_a_server_without_the_extension_stops_the_mutate() {
     let project = calc_project(IN_SERVER);
     let server = Server::start(
@@ -438,7 +457,7 @@ function adds(): void {
         }
         $answers = [];
         foreach ($words as $word) {
-            $answers[\Client\call('/public/index.php', ['X-Ptest' => "a-1,{$value[1]},{$value[2]},{$word}"])] = true;
+            $answers[\Client\call('/public/index.php', ['X-Ptest' => "a-1-{$word},{$value[1]},{$value[2]}"])] = true;
         }
         $lines = [$answer, $served, ...array_keys($answers)];
         file_put_contents(getenv('MARKS') . '/answers', implode("\n", $lines));
@@ -472,6 +491,45 @@ fn no_file_served_from_the_share_lets_a_client_make_a_mutant_active_or_change_th
     );
     assert_ne!(lines[1], "0", "{answers}");
     assert_eq!(lines[2..], ["3:77"], "{answers}");
+}
+
+/// 子の中で、この実行の合言葉の無い値と、違う合言葉の値を付けて送り、残った書き出しの数を `left` に書くテスト。
+const SENDS_VALUES_OF_OTHERS: &str = r#"#[Test]
+function adds(): void {
+    if (getmypid() !== TEST_PARENT_PID) {
+        $wrong = str_repeat('0', 32);
+        foreach (['other-1', 'other-2,1,5', "other-3-{$wrong}", "other-4-{$wrong},1,5", "other-5,0,0,{$wrong}"] as $value) {
+            \Client\call('/', ['X-Ptest' => $value]);
+        }
+        // 同じプロセスがこのリクエストに答えるのは、前のリクエストの書き出しが終わった後である
+        \Client\call('/', \Ptest\process_headers());
+        file_put_contents(getenv('MARKS') . '/left', count(glob(getcwd() . '/.ptest/share/web/other-*')) . "\n", FILE_APPEND);
+    }
+    assert_eq(3, \plus(2));
+}
+"#;
+
+pub fn sending_values_of_others() -> Project {
+    replaying_project().tests("replays", SENDS_VALUES_OF_OTHERS)
+}
+
+/// プロセス1つのサーバーに、[`sending_values_of_others`] のテストが送る。
+pub fn values_without_the_token_of_the_run_leave_no_record(project: &Project) {
+    let run = project.mutate(&["src/plus.php", "--workers", "1"]);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.summary()["killed"], 1, "{}", run.stdout);
+    // mutant を有効にした子と、その失敗を確かめる mutant なしの子が、1行ずつ書く
+    let left = fs::read_to_string(project.marks().join("left")).expect("子が書いた");
+    assert_eq!(left, "0\n0\n");
+}
+
+#[test]
+fn a_request_without_the_token_of_the_run_leaves_no_record() {
+    let project = sending_values_of_others();
+    let _server = start_server(&project, None);
+
+    values_without_the_token_of_the_run_leave_no_record(&project);
 }
 
 /// `dir` の下の全てのファイルの中身を、パスの順につなげたもの。

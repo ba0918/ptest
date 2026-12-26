@@ -45,7 +45,7 @@ namespace Ptest\Internal {
 
         /**
          * 本体の初期化の指示の `processes`: `names`(`[[containers]]` の名前)と、計装する実行では `run`(実行の
-         * ID)、`token`(実行の合言葉)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
+         * ID)、`token`(`ptest mutate` の実行の合言葉。ほかの実行では null)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
          * `extension`、`identifiers`(名前ごとの対応表の識別子)、`version`(求める拡張のバージョン)。
          *
          * 受け取ったまま持つ。中の配列を取り出して作り直すと、計装するかどうかで、テストから見える GC の根の数が
@@ -134,9 +134,8 @@ namespace Ptest\Internal {
             if (!isset(self::$settings['run'])) {
                 return [];
             }
-            $tag = self::tag('');
-            // ヘッダーは誰でも送れるので、サーバーは、この実行の合言葉があるときだけ mutant を有効にする
-            return [self::HEADER => self::$mutant > 0 ? $tag . ',' . self::$settings['token'] : $tag];
+            // ヘッダーは誰でも送れるので、ptest mutate の対応表を読んだサーバーは、この実行の合言葉の無い値を捨てる
+            return [self::HEADER => self::tag('', self::$settings['token'])];
         }
 
         public static function browserRun(): ?string
@@ -153,8 +152,12 @@ namespace Ptest\Internal {
             }
         }
 
-        /** 新しい ID を発行し、別のプロセスに渡す値(ID と、子の中なら有効な mutant と上限時間)にする。 */
-        private static function tag(string $target): string
+        /**
+         * 新しい ID を発行し、別のプロセスに渡す値(ID、`$token` があれば `-` と合言葉、子の中なら有効な mutant と
+         * 上限時間)にする。合言葉は、mutant と上限時間の後ろの欄にはしない。0.2.1 の拡張は、知らない欄のある値の
+         * 記録を書き出さないので、拡張を置き直す案内を出せなくなる。
+         */
+        private static function tag(string $target, ?string $token = null): string
         {
             $pid = getmypid();
             if (self::$instancePid !== $pid) {
@@ -168,7 +171,8 @@ namespace Ptest\Internal {
             } else {
                 self::$outsideIds[$id] = $target;
             }
-            return self::$mutant > 0 ? "{$id}," . self::$mutant . ',' . self::$limit : $id;
+            $value = $token === null ? $id : "{$id}-{$token}";
+            return self::$mutant > 0 ? "{$value}," . self::$mutant . ',' . self::$limit : $value;
         }
 
         /**
@@ -283,8 +287,10 @@ namespace Ptest\Internal {
                 $found = false;
                 foreach ($settings['identifiers'] as $name => $identifier) {
                     foreach ($entries[$name] as $entry) {
-                        // 書き出しの名前は `<ID>.<pid>.<番号>.out`(ID は . を含まない)
-                        if (!str_starts_with($entry, "{$id}.") || !str_ends_with($entry, '.out')) {
+                        // 書き出しの名前は `<ID>.<pid>.<番号>.out`(ID は . を含まない)。合言葉を確かめない古い拡張は、
+                        // 合言葉の付いた値の全体を ID にする
+                        $unchecked = str_starts_with($entry, "{$id}-");
+                        if ((!$unchecked && !str_starts_with($entry, "{$id}.")) || !str_ends_with($entry, '.out')) {
                             continue;
                         }
                         $file = "{$settings['host']}/{$name}/{$entry}";
@@ -295,7 +301,7 @@ namespace Ptest\Internal {
                         }
                         $found = true;
                         // SAPI の名前が無いのは、それを書き出さない古い拡張の記録
-                        if ($record['map'] !== $identifier || $record['version'] !== $settings['version'] || $record['sapi'] === '') {
+                        if ($unchecked || $record['map'] !== $identifier || $record['version'] !== $settings['version'] || $record['sapi'] === '') {
                             $mismatched[] = (string) $name;
                             continue;
                         }
