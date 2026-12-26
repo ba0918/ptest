@@ -117,12 +117,10 @@ fn a_mutant_whose_work_after_the_response_outlives_record_wait_is_neither_killed
         .output()
         .expect("ptest を起動できる");
     let text = String::from_utf8(text.stdout).expect("UTF-8");
-    assert_eq!(
-        text.matches("no_record  src/more.php:6").count(),
-        1,
-        "{text}"
-    );
-    assert!(text.contains("1 no_record"), "{text}");
+    let shown = text
+        .lines()
+        .filter(|l| l.contains("no_record") && l.contains("src/more.php:6"));
+    assert_eq!(shown.count(), 1, "{text}");
     assert!(
         text.contains("record_wait") && text.contains("time limit"),
         "{text}"

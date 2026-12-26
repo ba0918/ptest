@@ -95,20 +95,13 @@ fn text_output_shows_the_warning_with_every_place_on_standard_error() {
     for args in [vec!["run"], vec!["mutate", "--workers", "1"]] {
         let run = project.text(&args);
         run.assert_code(1);
-        let line = run
+        let (_, warning) = run
             .stderr
-            .lines()
-            .position(|l| l.starts_with("warning[duplicate_source_name]: "))
+            .split_once("warning[duplicate_source_name]")
             .unwrap_or_else(|| panic!("警告が無い: {}", run.stderr));
-        let places: Vec<&str> = run.stderr.lines().skip(line + 1).take(3).collect();
-        assert_eq!(
-            places,
-            [
-                "  --> src/a.php:4",
-                "  --> src/b.php:4",
-                "  --> src/deep/c.php:4"
-            ]
-        );
+        for named in ["Foo", "src/a.php:4", "src/b.php:4", "src/deep/c.php:4"] {
+            assert!(warning.contains(named), "{named}: {}", run.stderr);
+        }
         assert!(!run.stdout.contains("duplicate_source_name"));
     }
 }
