@@ -7,6 +7,7 @@ mod tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use crate::property::{parse_seed, seed_text};
 use crate::wire::Value;
@@ -474,10 +475,28 @@ pub(crate) fn asks_to_read_stdout(value: &Value) -> bool {
     value.get("type").and_then(Value::as_bytes) == Some(b"read_stdout".as_slice())
 }
 
-/// ワーカーが、終わったテストの別のプロセスの記録を待ち始めたと知らせるメッセージ(`record_wait`)か。返事
-/// ではない。
-pub(crate) fn waits_for_records(value: &Value) -> bool {
-    value.get("type").and_then(Value::as_bytes) == Some(b"record_wait".as_slice())
+/// ワーカーが、終わったテストか試行の、別のプロセスの記録を待つことを知らせるメッセージ。返事ではない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordWait {
+    /// 待ち始めた(`record_wait`)。
+    Started,
+    /// 待ち終えた(`record_waited`)。値は、ワーカーが測った待った時間。
+    Ended(Duration),
+}
+
+impl RecordWait {
+    pub fn from_value(value: &Value) -> Option<RecordWait> {
+        match value.get("type").and_then(Value::as_bytes) {
+            Some(b"record_wait") => Some(RecordWait::Started),
+            Some(b"record_waited") => {
+                let nanos = value.get("ns").and_then(Value::as_int).unwrap_or_default();
+                Some(RecordWait::Ended(Duration::from_nanos(
+                    u64::try_from(nanos).unwrap_or_default(),
+                )))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 別のプロセスの記録の問題。食い違いと返ってこないことが両方あれば、食い違いだけを知らせる。

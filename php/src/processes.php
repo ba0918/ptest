@@ -202,6 +202,7 @@ namespace Ptest\Internal {
             $found = self::collect($ids);
             if ($found['missing'] !== []) {
                 // 本体は、待つ間をテストの上限時間に数えない
+                $started = hrtime(true);
                 Worker::recordWait();
                 $until = microtime(true) + self::$settings['wait_ms'] / 1000;
                 do {
@@ -210,6 +211,7 @@ namespace Ptest\Internal {
                     $found['missing'] = $again['missing'];
                     $found['mismatched'] = [...$found['mismatched'], ...$again['mismatched']];
                 } while ($found['missing'] !== [] && microtime(true) < $until);
+                Worker::recordWaited(hrtime(true) - $started);
             }
             return self::problem($found);
         }

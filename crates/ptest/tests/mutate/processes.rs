@@ -516,3 +516,23 @@ fn a_mutant_whose_work_after_the_response_is_cut_by_the_time_limit_survives() {
         run.stdout
     );
 }
+
+#[test]
+fn a_trial_of_a_mutant_after_one_that_waited_for_a_record_is_still_cut_at_the_time_limit() {
+    // mutant を有効にした子でだけ、1番目の試行が記録を待ち、2番目の試行が上限時間を超える
+    let project = process_project("timeout = 1\nrecord_wait = 30\n")
+        .file("src/plus.php", "<?php\nfunction plus(int $a): int\n{\n    return $a + 1;\n}\n")
+        .tests(
+            "trials",
+            "require_once __DIR__ . '/../src/plus.php';\nfunction returns_later(int $ms): void {\n    $command = [PHP_BINARY, ...\\Ptest\\php_args(), '-r', 'usleep(' . $ms * 1000 . ');'];\n    exec(implode(' ', array_map('escapeshellarg', $command)) . ' > /dev/null 2>&1 &');\n}\n#[Test]\n#[\\Ptest\\Runs(2)]\nfunction adds(\\Ptest\\Draw $d): void {\n    $d->int();\n    if (\\plus(2) !== 3) {\n        $waited = getenv('MARKS') . '/waited-' . getmypid();\n        if (is_file($waited)) {\n            sleep(3);\n        } else {\n            touch($waited);\n            returns_later(300);\n        }\n    }\n    assert_true(true);\n}\n",
+        );
+
+    let run = project.mutate(&["src/plus.php", "--workers", "1", "--verbose"]);
+
+    assert_eq!(
+        verdicts(&run),
+        [(4, "killed".to_owned(), "timeout".to_owned())],
+        "{}",
+        run.stdout
+    );
+}

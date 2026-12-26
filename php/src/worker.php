@@ -364,6 +364,12 @@ final class Worker
         self::$channel->send(['type' => 'record_wait']);
     }
 
+    /** `recordWait()` の後に、`$nanoseconds` だけ待ち終えたことを本体に知らせる(`record_waited`)。 */
+    public static function recordWaited(int $nanoseconds): void
+    {
+        self::$channel->send(['type' => 'record_waited', 'ns' => $nanoseconds]);
+    }
+
     /** 計装済みのコードを実行できなくなったことを本体に知らせ、何も実行せずに終了の指示を待つ。 */
     private static function coverageAbort(string $message): never
     {

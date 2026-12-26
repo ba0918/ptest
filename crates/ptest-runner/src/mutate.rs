@@ -1308,7 +1308,7 @@ fn stopped_problem(shared: &Shared<'_>, stopped: &Stopped) -> Problem {
 
 /// mutant を有効にしたテスト1件の上限時間。`elapsed` は、通過記録を取る実行で測ったそのテストの時間。別のプロセスの
 /// 記録を待つ時間は足さない(待ち始めた後は、上限を過ぎてもタイムアウトにならない。
-/// [`crate::share::after_record_wait`])。
+/// [`crate::share::WaitingDeadline`])。
 fn limit_of(timeout: Duration, elapsed: Duration) -> Duration {
     timeout.min(elapsed * TIMEOUT_FACTOR + TIMEOUT_EXTRA)
 }

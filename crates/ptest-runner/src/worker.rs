@@ -28,7 +28,8 @@ use std::time::{Duration, Instant};
 
 use crate::coverage::{Found, MarkFilter, Reports, unavailable_in_fatal};
 use crate::library::WORKER;
-use crate::protocol::{Command, ProtocolError, Reply, asks_to_read_stdout, waits_for_records};
+use crate::protocol::{Command, ProtocolError, RecordWait, Reply, asks_to_read_stdout};
+use crate::share::WaitingDeadline;
 use crate::stdout::Splitter;
 use crate::wire::{read_message, write_message};
 
@@ -379,6 +380,7 @@ impl Worker {
         if self.check_deadline && self.past_deadline() {
             return Err(self.time_out());
         }
+        let mut waiting = WaitingDeadline::default();
         let value = loop {
             // 読み込み済みのメッセージがあれば、待たずに読める
             if self.spin && self.reader.buffer().is_empty() {
@@ -404,10 +406,9 @@ impl Worker {
                 Ok(None) | Err(_) => return Err(self.process.exited()),
             };
             self.process.stdout.active();
-            if waits_for_records(&value) {
-                let wait = self.record_wait;
+            if let Some(message) = RecordWait::from_value(&value) {
                 self.deadline = self.deadline.map(|deadline| {
-                    crate::share::after_record_wait(deadline, Instant::now(), wait)
+                    waiting.after(message, deadline, Instant::now(), self.record_wait)
                 });
                 continue;
             }

@@ -1,6 +1,7 @@
 //! 親への fork・回収の指示と、子の接続からの期限付きの読み取り。
 use super::{Listener, Worker, WorkerError, new_token};
-use crate::protocol::{ChildRequest, Command, Reply, asks_to_read_stdout, waits_for_records};
+use crate::protocol::{ChildRequest, Command, RecordWait, Reply, asks_to_read_stdout};
+use crate::share::WaitingDeadline;
 use crate::wire::read_message;
 use std::io::{self, BufReader, Read};
 use std::net::TcpStream;
@@ -115,6 +116,7 @@ impl Worker {
     ) -> ChildTalk {
         let mut reader = BufReader::new(stream);
         let mut results = 0;
+        let mut waiting = WaitingDeadline::default();
         loop {
             let mut timed = Deadlined {
                 reader: &mut reader,
@@ -131,9 +133,8 @@ impl Worker {
                 Err(_) => return ChildTalk::Closed,
             };
             self.process.stdout.active();
-            if waits_for_records(&value) {
-                deadline =
-                    crate::share::after_record_wait(deadline, Instant::now(), self.record_wait);
+            if let Some(message) = RecordWait::from_value(&value) {
+                deadline = waiting.after(message, deadline, Instant::now(), self.record_wait);
                 continue;
             }
             if asks_to_read_stdout(&value) {

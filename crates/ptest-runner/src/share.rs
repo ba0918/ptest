@@ -31,7 +31,7 @@ use ptest_core::xxh64;
 use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
 use crate::library::{PTEST_DIR, reject_link};
-use crate::protocol::{ProcessProblem, ServerKind};
+use crate::protocol::{ProcessProblem, RecordWait, ServerKind};
 use crate::worker::new_token;
 
 /// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
@@ -77,17 +77,40 @@ pub struct ProcessSettings {
     pub instrumented: Option<Instrumented>,
 }
 
-/// ワーカーが記録を待ち終えてから、読み直して結果を送るまでに見込む時間。
+/// `record_wait` を過ぎてから、ワーカーが最後に読み直して、待ち終えたと知らせるまでに見込む時間。
 const AFTER_RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// 記録を待つ時間の上限として扱う最大の値。これより長い設定は、時刻に足せるように、この値として扱う。
 const LONGEST_RECORD_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
 
-/// ワーカーが `now` に記録を待ち始めたと知らせたときの、返事を待つ上限(`deadline` はそれまでの上限、`wait` は
-/// 設定の `record_wait`)。テストは終わっているので、待つ間と、その後に読み直して結果を送る間は、テストの
-/// 上限時間に数えない。
-pub fn after_record_wait(deadline: Instant, now: Instant, wait: Duration) -> Instant {
-    deadline.max(now + wait + AFTER_RECORD_WAIT)
+/// ワーカーが記録を待つ間だけ延ばす、返事を待つ上限。待つ時間はテストの上限時間に数えない。待ち終えた後の試行と
+/// 縮小の候補は、待つ前に残っていた時間の中で行う。
+#[derive(Debug, Default)]
+pub(crate) struct WaitingDeadline {
+    /// 待ち始める前の上限。待っていなければ `None`。
+    before: Option<Instant>,
+}
+
+impl WaitingDeadline {
+    /// `now` に `message` が届いた後の上限(`deadline` はそれまでの上限、`wait` は設定の `record_wait`)。
+    pub fn after(
+        &mut self,
+        message: RecordWait,
+        deadline: Instant,
+        now: Instant,
+        wait: Duration,
+    ) -> Instant {
+        match message {
+            RecordWait::Started => {
+                self.before = Some(deadline);
+                deadline.max(now + wait + AFTER_RECORD_WAIT)
+            }
+            RecordWait::Ended(waited) => self
+                .before
+                .take()
+                .map_or(deadline, |before| before + waited),
+        }
+    }
 }
 
 /// 計装する実行で、別のプロセスに渡す値と、返ってきた記録を確かめるもの。

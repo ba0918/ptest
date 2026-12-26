@@ -151,3 +151,70 @@ fn requests_ending_abnormally_after_the_response_return_their_records_with_php_f
         }
     });
 }
+
+/// 今の試行の番号(1 から)を返す `turn()` と、記録を `$ms` ミリ秒の後に返す子プロセスを、待たずに起動する
+/// `returns_later()`。
+const TRIALS: &str = "function turn(): int {\n    file_put_contents(getcwd() . '/turns', '.', FILE_APPEND);\n    return strlen((string) file_get_contents(getcwd() . '/turns'));\n}\nfunction returns_later(int $ms): void {\n    $command = [PHP_BINARY, ...\\Ptest\\php_args(), '-r', 'usleep(' . $ms * 1000 . ');'];\n    exec(implode(' ', array_map('escapeshellarg', $command)) . ' > /dev/null 2>&1 &');\n}\n";
+
+/// 試行ごとに `turns`(`turn()` の番号の `match` の中身)を実行する、PBT のテスト1件のプロジェクト。
+fn property(config: &str, turns: &str) -> Project {
+    Project::new(config).tests(
+        "app",
+        &format!(
+            "{TRIALS}#[Test]\n#[\\Ptest\\Runs(2)]\nfunction trials(\\Ptest\\Draw $d): void {{\n    $d->int(100, 100000);\n    $passes = match (turn()) {{\n{turns}    }};\n    assert_true($passes);\n}}\n"
+        ),
+    )
+}
+
+/// 結果の出たテスト1件の、失敗の種別。
+fn failure_kinds(run: &crate::project::Run) -> Vec<String> {
+    let test = run
+        .lines
+        .iter()
+        .find(|l| l["type"] == "test")
+        .unwrap_or_else(|| panic!("{}{}", run.stdout, run.stderr));
+    test["failures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| f["kind"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[test]
+fn a_trial_after_one_that_waited_for_a_record_is_still_cut_at_the_time_limit_of_the_test() {
+    let project = property(
+        "timeout = 1\nrecord_wait = 30\n",
+        "        1 => returns_later(300) ?? true,\n        default => sleep(3) === 0,\n",
+    );
+
+    let run = project.ptest(&["run", "--coverage"]);
+
+    assert_eq!(failure_kinds(&run), ["timeout"], "{}", run.stdout);
+}
+
+#[test]
+fn a_candidate_after_one_that_waited_for_a_record_is_still_cut_at_the_time_limit_of_the_test() {
+    // 1番目の試行の失敗を縮小する。2番目は記録を待つ候補、3番目は上限時間を超える候補
+    let project = property(
+        "timeout = 1\nrecord_wait = 30\n",
+        "        1 => false,\n        2 => returns_later(300) ?? true,\n        3 => sleep(3) !== 0 || touch(getcwd() . '/overran') === false,\n        default => false,\n",
+    );
+
+    let run = project.ptest(&["run", "--coverage"]);
+
+    assert_eq!(failure_kinds(&run), ["assertion"], "{}", run.stdout);
+    let turns = std::fs::read_to_string(project.root().join("turns")).expect("テストが書いた");
+    assert_eq!(turns, "...");
+    assert!(!project.root().join("overran").exists());
+}
+
+#[test]
+fn the_time_waited_for_a_record_does_not_shorten_the_time_of_later_trials() {
+    let project = property(
+        "timeout = 1\nrecord_wait = 10\n",
+        "        1 => returns_later(1500) ?? true,\n        default => true,\n",
+    );
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
+}
