@@ -42,7 +42,8 @@ impl SourceTree {
     /// リンクを解決したパス `real` が、除外したファイルだけを指すか(除外したファイルか、`.php` ファイルの全てを
     /// 除外したディレクトリ)。
     pub fn names_only_excluded(&self, real: &Path) -> bool {
-        if self.exclude.dir(real) || self.exclude.real(real) {
+        // ワイルドカードがディレクトリの名前に当たっても、その下のファイルに当たるとは限らない
+        if self.exclude.dir(real) || (!real.is_dir() && self.exclude.real(real)) {
             return true;
         }
         // ファイルのパスは、そのファイル自身とだけ前方一致する

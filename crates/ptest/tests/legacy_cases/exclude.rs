@@ -266,6 +266,31 @@ fn paths_naming_only_excluded_files_are_handled_as_paths_outside_sources() {
 }
 
 #[test]
+fn a_directory_whose_name_matches_a_wildcard_is_accepted_while_files_below_it_are_left_in() {
+    for pattern in ["src/*", "src/?"] {
+        let project = project(&format!("sources_exclude = [\"{pattern}\"]\n"));
+        project.file("src/x/a.php", &adds("below", 1));
+        project.jsonl(&["run", "--coverage"]).assert_code(0);
+        for command in ["mutate", "coverage"] {
+            let run = project.jsonl(&[command, "src/x"]);
+            assert_eq!(
+                run.error_kinds(),
+                set(&[]),
+                "{pattern} {command}: {}",
+                run.stdout
+            );
+        }
+    }
+    let project = project("sources_exclude = [\"src/*\"]\n");
+    project.jsonl(&["run", "--coverage"]).assert_code(0);
+    for command in ["mutate", "coverage"] {
+        let run = project.jsonl(&[command, "src/kept.php"]);
+        run.assert_code(2);
+        assert_eq!(run.error_kinds(), set(&["filter"]));
+    }
+}
+
+#[test]
 fn the_command_showing_uncovered_places_lists_only_sources_with_files_to_instrument() {
     let project =
         Project::new("sources = [\"src\", \"old\", \"empty\"]\nsources_exclude = [\"old/**\"]\n");
