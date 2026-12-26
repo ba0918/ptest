@@ -102,6 +102,30 @@ fn lines_run_by_a_request_given_the_headers_go_to_the_test() {
 }
 
 #[test]
+fn a_request_is_recorded_when_variables_order_leaves_the_server_variables_empty() {
+    // 名前を小文字にして送る HTTP クライアントもある
+    let project = project(&[(
+        "app",
+        "#[Test]\nfunction left(): void { assert_eq('left0', call('/', \\Ptest\\process_headers())); }\n#[Test]\nfunction lower(): void { assert_eq('left0', call('/', array_change_key_case(\\Ptest\\process_headers()))); }\n",
+    )])
+    .file(
+        "public/index.php",
+        "<?php\nrequire __DIR__ . '/../src/routes.php';\necho \\App\\left(), count($_SERVER);\n",
+    );
+    let _server = start_with(&project, Some(2), &["variables_order=GPC"]);
+
+    project.ptest(&["run", "--coverage"]).assert_passed(2);
+
+    for test in ["T\\app\\left", "T\\app\\lower"] {
+        assert_eq!(
+            project.saved_lines(test, "src/routes.php"),
+            [6, 7, 18, 19],
+            "{test}"
+        );
+    }
+}
+
+#[test]
 fn requests_of_tests_running_at_once_go_to_their_own_tests() {
     // php -S は最初のリクエストを処理する前に、同じプロセスで両方の接続を受け付けることがある。
     // 左のハンドラが実行に入ってから右を接続し、右のハンドラが入るまで左を返さない。

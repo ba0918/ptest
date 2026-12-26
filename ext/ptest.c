@@ -2731,6 +2731,35 @@ static void ptest_server_tag_from(const char *value, size_t length)
 	}
 }
 
+/*
+ * For php -S whose variables_order leaves $_SERVER empty: the headers as php's own function returns them. Nothing is
+ * read when disable_functions removed it; a function the application preloaded under its name is not called.
+ */
+static void ptest_server_tag_from_headers(void)
+{
+	zend_function *headers = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("getallheaders"));
+	zval result;
+
+	if (!headers || headers->type != ZEND_INTERNAL_FUNCTION) {
+		return;
+	}
+	ZVAL_UNDEF(&result);
+	zend_call_known_function(headers, NULL, NULL, &result, 0, NULL, NULL);
+	if (Z_TYPE(result) == IS_ARRAY) {
+		zend_string *name;
+		zval *value;
+
+		/* Named as the client sent them, in any case. */
+		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL(result), name, value) {
+			if (name && zend_string_equals_literal_ci(name, "X-Ptest") && Z_TYPE_P(value) == IS_STRING) {
+				ptest_server_tag_from(Z_STRVAL_P(value), Z_STRLEN_P(value));
+				break;
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+	zval_ptr_dtor(&result);
+}
+
 /* The value of the test of a request to a server, read without changing what the application sees. */
 static void ptest_server_tag(void)
 {
@@ -2749,10 +2778,11 @@ static void ptest_server_tag(void)
 		}
 		return;
 	}
-	/* php -S gives extensions no other way to a header. */
+	/* php -S gives extensions no way of their own to a header. */
 	zend_is_auto_global_str(ZEND_STRL("_SERVER"));
 	server = &PG(http_globals)[TRACK_VARS_SERVER];
-	if (Z_TYPE_P(server) != IS_ARRAY) {
+	if (Z_TYPE_P(server) != IS_ARRAY || zend_hash_num_elements(Z_ARRVAL_P(server)) == 0) {
+		ptest_server_tag_from_headers();
 		return;
 	}
 	value = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("HTTP_X_PTEST"));
