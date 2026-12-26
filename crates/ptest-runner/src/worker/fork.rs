@@ -132,7 +132,8 @@ impl Worker {
             };
             self.process.stdout.active();
             if waits_for_records(&value) {
-                deadline = crate::share::after_record_wait(deadline, Instant::now());
+                deadline =
+                    crate::share::after_record_wait(deadline, Instant::now(), self.record_wait);
                 continue;
             }
             if asks_to_read_stdout(&value) {

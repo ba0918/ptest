@@ -398,7 +398,11 @@ pub(crate) fn execute(
             })?;
             if let Some(share) = options.share {
                 let placed = share.place(&prepared)?;
-                processes = share.settings(&placed, options.load_extension);
+                processes = share.settings(
+                    &placed,
+                    options.load_extension,
+                    options.config.record_wait_secs,
+                );
             }
             if fuzz.is_none() {
                 let empty = Version::default();

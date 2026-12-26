@@ -17,7 +17,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ptest_core::config::{Container, LOCAL_SHARE};
 use ptest_core::problem::{Problem, ProblemKind, path_text};
@@ -66,18 +68,17 @@ pub struct ProcessSettings {
     pub instrumented: Option<Instrumented>,
 }
 
-/// ワーカーが、テストの終わりに書き出しの無い ID を待つ時間の上限。`php -S` は、応答を送った後に書き出す
-/// ので、クライアントが先に受け取り終え得る。待つのは ID が欠けたときだけ。
-pub const RECORD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// ワーカーが記録を待ち終えてから、読み直して結果を送るまでに見込む時間。
+const AFTER_RECORD_WAIT: Duration = Duration::from_secs(1);
 
-/// ワーカーが `now` に記録を待ち始めたと知らせたときの、返事を待つ上限(`deadline` はそれまでの上限)。テストは
-/// 終わっているので、待つ間と、その後に読み直して結果を送る間(`RECORD_WAIT` と同じだけ見込む)は、テストの
+/// 記録を待つ時間の上限として扱う最大の値。これより長い設定は、時刻に足せるように、この値として扱う。
+const LONGEST_RECORD_WAIT: Duration = Duration::from_secs(u32::MAX as u64);
+
+/// ワーカーが `now` に記録を待ち始めたと知らせたときの、返事を待つ上限(`deadline` はそれまでの上限、`wait` は
+/// 設定の `record_wait`)。テストは終わっているので、待つ間と、その後に読み直して結果を送る間は、テストの
 /// 上限時間に数えない。
-pub fn after_record_wait(
-    deadline: std::time::Instant,
-    now: std::time::Instant,
-) -> std::time::Instant {
-    deadline.max(now + RECORD_WAIT * 2)
+pub fn after_record_wait(deadline: Instant, now: Instant, wait: Duration) -> Instant {
+    deadline.max(now + wait + AFTER_RECORD_WAIT)
 }
 
 /// 計装する実行で、別のプロセスに渡す値と、返ってきた記録を確かめるもの。
@@ -95,6 +96,9 @@ pub struct Instrumented {
     pub identifiers: BTreeMap<String, String>,
     /// 求める拡張のバージョン。
     pub version: String,
+    /// ワーカーが、テストの終わりに書き出しの無い ID を待つ時間の上限(設定の `record_wait`)。常駐のサーバーは、
+    /// 応答を送った後に書き出すので、クライアントが先に受け取り終え得る。待つのは ID が欠けたときだけ。
+    pub record_wait: Duration,
 }
 
 impl ProcessSettings {
@@ -105,6 +109,13 @@ impl ProcessSettings {
             names: containers.iter().map(|c| c.name.clone()).collect(),
             instrumented: None,
         }
+    }
+
+    /// 記録を待つ時間の上限。計装しない実行では、ワーカーは待たない。
+    pub fn record_wait(&self) -> Duration {
+        self.instrumented
+            .as_ref()
+            .map_or(Duration::ZERO, |i| i.record_wait)
     }
 }
 
@@ -225,11 +236,13 @@ impl Share {
 }
 
 impl Share {
-    /// 対応表を置いた後の、php ワーカーに渡す設定。`extension` は、本体がワーカーに付ける `-d extension=` の値。
+    /// 対応表を置いた後の、php ワーカーに渡す設定。`extension` は、本体がワーカーに付ける `-d extension=` の値、
+    /// `record_wait_secs` は設定の `record_wait`。
     pub fn settings(
         &self,
         placed: &Placed,
         extension: Option<&std::ffi::OsStr>,
+        record_wait_secs: NonZeroU64,
     ) -> ProcessSettings {
         ProcessSettings {
             browser: None,
@@ -248,6 +261,7 @@ impl Share {
                 version: ptest_core::extension::required_version()
                     .unwrap_or_default()
                     .to_owned(),
+                record_wait: Duration::from_secs(record_wait_secs.get()).min(LONGEST_RECORD_WAIT),
             }),
         }
     }
@@ -362,7 +376,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
+                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
             )
         }
         ProcessProblem::Single(names) => {

@@ -20,6 +20,8 @@ mod idle;
 mod inflight;
 #[path = "processes_cases/problems.rs"]
 mod problems;
+#[path = "processes_cases/record_wait.rs"]
+mod record_wait;
 #[path = "processes_cases/reload.rs"]
 mod reload;
 #[path = "processes_cases/server.rs"]

@@ -380,3 +380,83 @@ fn read_tree(dir: &Path) -> Vec<u8> {
         .flat_map(|path| fs::read(path).unwrap_or_default())
         .collect()
 }
+
+/// 検査のテストがサーバーにリクエストを送るための PHP のファイル。
+const CLIENT: &str = include_str!("../fixtures/client.php");
+
+/// 応答を先に返し、その後に `after()` を実行するサーバー。`$more > 5` を反対にする mutant は、応答の後に止まら
+/// なくなる。
+fn answering_first(config: &str, after: &str) -> Project {
+    process_project(config)
+        .file("client.php", CLIENT)
+        .file(
+            "src/late.php",
+            &format!("<?php\nnamespace App;\n\nfunction before(int $a): int\n{{\n    return $a + 1;\n}}\n\nfunction loose(int $a): int\n{{\n    return $a * 2;\n}}\n\nfunction after(int $more): void\n{{\n{after}}}\n"),
+        )
+        .file(
+            "public/index.php",
+            "<?php\nrequire __DIR__ . '/../src/late.php';\n$body = \\App\\before(2) . (\\App\\loose(2) > 0 ? ' positive' : '');\nheader('Content-Length: ' . strlen($body));\necho $body;\nif (function_exists('fastcgi_finish_request')) {\n    fastcgi_finish_request();\n} else {\n    while (ob_get_level() > 0) {\n        ob_end_flush();\n    }\n    flush();\n}\n\\App\\after(1);\n",
+        )
+        .tests(
+            "late",
+            "require_once __DIR__ . '/../client.php';\n#[Test]\nfunction answers(): void { assert_eq('3 positive', \\Client\\call('/', \\Ptest\\process_headers())); }\n",
+        )
+}
+
+/// mutant の、行、状態、`killed_kind`(行の順)。
+fn verdicts(run: &Run) -> Vec<(u64, String, String)> {
+    let mut found: Vec<(u64, String, String)> = run
+        .mutants()
+        .into_iter()
+        .map(|m| {
+            (
+                m["line"].as_u64().unwrap_or_default(),
+                m["status"].as_str().unwrap_or_default().to_owned(),
+                m["killed_kind"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn work_after_the_response_does_not_change_the_verdicts_within_record_wait() {
+    let project = answering_first("record_wait = 3\n", "    sleep(2);\n");
+    let _server = start_server(&project, Some(2));
+
+    let run = project.mutate(&["src/late.php", "--workers", "1", "--verbose"]);
+
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        verdicts(&run),
+        [
+            (6, "killed".to_owned(), "assertion".to_owned()),
+            (11, "survived".to_owned(), String::new()),
+        ],
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_mutant_whose_work_after_the_response_is_cut_by_the_time_limit_survives() {
+    let project = answering_first(
+        "record_wait = 10\n",
+        "    while ($more > 5) {\n        $more = 9;\n    }\n",
+    );
+    let _server = start_server(&project, Some(3));
+
+    let run = project.mutate(&["src/late.php", "--workers", "1", "--verbose"]);
+
+    let cut = verdicts(&run)
+        .into_iter()
+        .filter(|(line, _, _)| *line == 16)
+        .collect::<Vec<_>>();
+    assert!(!cut.is_empty(), "{}", run.stdout);
+    assert!(
+        cut.iter().all(|(_, status, _)| status == "survived"),
+        "{}",
+        run.stdout
+    );
+}

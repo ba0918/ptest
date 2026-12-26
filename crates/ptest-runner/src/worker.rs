@@ -156,6 +156,8 @@ pub struct Worker {
     read_requests: usize,
     /// `WorkerConfig::spin`。
     spin: bool,
+    /// 別のプロセスの記録を、ワーカーが待つ時間の上限。
+    record_wait: Duration,
     /// 返事を待つ上限の時刻。過ぎたらワーカーを止める。
     deadline: Option<Instant>,
     /// 次の返事を待つ前に、上限の時刻を過ぎていないかを確かめるか。返事でないメッセージ(`notice` と
@@ -294,6 +296,7 @@ impl Worker {
             collecting: false,
             read_requests: 0,
             spin: config.spin,
+            record_wait: config.processes.record_wait(),
             deadline: None,
             check_deadline: false,
             counterexample_output: None,
@@ -402,9 +405,10 @@ impl Worker {
             };
             self.process.stdout.active();
             if waits_for_records(&value) {
-                self.deadline = self
-                    .deadline
-                    .map(|deadline| crate::share::after_record_wait(deadline, Instant::now()));
+                let wait = self.record_wait;
+                self.deadline = self.deadline.map(|deadline| {
+                    crate::share::after_record_wait(deadline, Instant::now(), wait)
+                });
                 continue;
             }
             if !asks_to_read_stdout(&value) {
