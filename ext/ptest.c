@@ -1998,7 +1998,9 @@ static bool ptest_config_bool(const char *name, bool fallback)
  * PHP_CLI_SERVER_WORKERS, and php-fpm, whose master runs the startup and starts and ends its processes as the pool says.
  *
  * The value of the test (ptest.tag for a process, the X-Ptest header for a request to a server) is the ID ptest's PHP
- * library issued, optionally followed by ",<mutant>,<limit in seconds>". A process or request with an ID writes out
+ * library issued, optionally followed by ",<mutant>,<limit in seconds>", and in the header then by ",<token>". Any HTTP
+ * client can send the header, so a server takes the mutant and the limit only with the token of the run, which ptest
+ * writes in the file "token" of ptest.share before the map of ptest mutate. A process or request with an ID writes out
  * its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
  * ptest never reads half of one:
  *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n sapi <the name of the SAPI>\n
@@ -2009,11 +2011,14 @@ static bool ptest_config_bool(const char *name, bool fallback)
 #define PTEST_SHARE_MAGIC "ptest-share-map-1"
 #define PTEST_SHARE_HEADER 3
 #define PTEST_ID_MAX 96
+#define PTEST_TOKEN_MAX 64
 
 /* Whether this process runs the map of ptest.share. */
 static bool ptest_share_active;
 static XXH64_hash_t ptest_share_identifier;
 static bool ptest_share_mutate;
+/* The token of the run that wrote the map, empty without one: no value then makes a mutant active in a server. */
+static char ptest_share_token[PTEST_TOKEN_MAX + 1];
 /* The ID of the process or request, empty without one. */
 static char ptest_tag_id[PTEST_ID_MAX + 1];
 static zend_long ptest_tag_mutant;
@@ -2028,13 +2033,18 @@ static bool ptest_server;
 static struct stat ptest_server_seen;
 static bool ptest_server_seen_any;
 
-/* Reads the value of a test. False, and nothing kept, for anything that is not one. */
-static bool ptest_parse_tag(const char *value, size_t length)
+/*
+ * Reads the value of a test. False, and nothing kept, for anything that is not one. `token` is the text after the
+ * mutant and the limit, NULL when there is none; it is not checked here.
+ */
+static bool ptest_parse_tag(const char *value, size_t length, const char **token, size_t *token_length)
 {
 	size_t id = 0;
 	zend_long numbers[2] = {0, 0};
 	int count = 0;
 
+	*token = NULL;
+	*token_length = 0;
 	ptest_tag_id[0] = '\0';
 	ptest_tag_mutant = 0;
 	ptest_tag_limit = 0;
@@ -2052,7 +2062,9 @@ static bool ptest_parse_tag(const char *value, size_t length)
 	for (size_t i = id; i < length; i++) {
 		if (value[i] == ',') {
 			if (count == 2) {
-				return false;
+				*token = value + i + 1;
+				*token_length = length - i - 1;
+				break;
 			}
 			count++;
 			continue;
@@ -2072,6 +2084,37 @@ static bool ptest_parse_tag(const char *value, size_t length)
 	return true;
 }
 
+static void ptest_load_share_token(const char *share)
+{
+	char path[PATH_MAX];
+	size_t length;
+	char *text;
+
+	if ((size_t) snprintf(path, sizeof(path), "%s/token", share) >= sizeof(path)) {
+		return;
+	}
+	text = ptest_read_file(path, &length);
+	if (text && length > 0 && length <= PTEST_TOKEN_MAX) {
+		memcpy(ptest_share_token, text, length);
+		ptest_share_token[length] = '\0';
+	}
+	free(text);
+}
+
+/* Whether the value of a request was issued by the run that wrote the map. Takes as long whatever the bytes are. */
+static bool ptest_is_share_token(const char *token, size_t length)
+{
+	unsigned char different = 0;
+
+	if (!token || length == 0 || length != strlen(ptest_share_token)) {
+		return false;
+	}
+	for (size_t i = 0; i < length; i++) {
+		different |= (unsigned char) (token[i] ^ ptest_share_token[i]);
+	}
+	return different == 0;
+}
+
 /*
  * Reads the map of ptest.share into ptest_map (initialised by the caller) and the length of the record store.
  * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there.
@@ -2087,6 +2130,7 @@ static bool ptest_load_share_map(const char *share)
 	size_t records;
 	bool loaded;
 
+	ptest_share_token[0] = '\0';
 	if ((size_t) snprintf(path, sizeof(path), "%s/map", share) >= sizeof(path)) {
 		return false;
 	}
@@ -2108,6 +2152,9 @@ static bool ptest_load_share_map(const char *share)
 		ptest_records = (zend_long) records;
 		ptest_share_mutate = fields[2][0] == '1';
 		ptest_share_identifier = XXH64(text, length, 0);
+		if (ptest_share_mutate) {
+			ptest_load_share_token(share);
+		}
 	}
 	free(text);
 	return loaded;
@@ -2645,11 +2692,16 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 	return op_array;
 }
 
-/* The value of the test of a request to a server, in the X-Ptest header. */
+/*
+ * The value of the test of a request to a server, in the X-Ptest header. Without the token of the run, only the ID is
+ * kept: no client but the tests of the run chooses a mutant or changes the time limit the server was given.
+ */
 static void ptest_server_tag(void)
 {
 	zval *server;
 	zval *value;
+	const char *token;
+	size_t token_length;
 
 	ptest_tag_id[0] = '\0';
 	ptest_tag_mutant = 0;
@@ -2661,7 +2713,11 @@ static void ptest_server_tag(void)
 	}
 	value = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("HTTP_X_PTEST"));
 	if (value && Z_TYPE_P(value) == IS_STRING) {
-		ptest_parse_tag(Z_STRVAL_P(value), Z_STRLEN_P(value));
+		ptest_parse_tag(Z_STRVAL_P(value), Z_STRLEN_P(value), &token, &token_length);
+		if (!ptest_is_share_token(token, token_length)) {
+			ptest_tag_mutant = 0;
+			ptest_tag_limit = 0;
+		}
 	}
 }
 
@@ -2791,7 +2847,11 @@ static void ptest_share_startup_cli(const char *share)
 	}
 	ptest_share_active = true;
 	if (tag && *tag) {
-		ptest_parse_tag(tag, strlen(tag));
+		const char *token;
+		size_t token_length;
+
+		/* No token here: the command line is written by whoever starts the process. */
+		ptest_parse_tag(tag, strlen(tag), &token, &token_length);
 	}
 	ptest_register_coverage_class();
 	if (ptest_share_mutate) {

@@ -45,7 +45,7 @@ namespace Ptest\Internal {
 
         /**
          * 本体の初期化の指示の `processes`: `names`(`[[containers]]` の名前)と、計装する実行では `run`(実行の
-         * ID)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
+         * ID)、`token`(実行の合言葉)、`host`(ホストの `.ptest/share`)、`shares`(名前ごとの、そのプロセスから見える `.ptest/share`)、
          * `extension`、`identifiers`(名前ごとの対応表の識別子)、`version`(求める拡張のバージョン)。
          *
          * 受け取ったまま持つ。中の配列を取り出して作り直すと、計装するかどうかで、テストから見える GC の根の数が
@@ -131,7 +131,9 @@ namespace Ptest\Internal {
             if (!isset(self::$settings['run'])) {
                 return [];
             }
-            return [self::HEADER => self::tag('')];
+            $tag = self::tag('');
+            // ヘッダーは誰でも送れるので、サーバーは、この実行の合言葉があるときだけ mutant を有効にする
+            return [self::HEADER => self::$mutant > 0 ? $tag . ',' . self::$settings['token'] : $tag];
         }
 
         public static function browserRun(): ?string

@@ -11,6 +11,9 @@
 //! 長さ、`ptest mutate` の計装なら `1`(でなければ `0`)、その後ろが拡張の `ptest.map` と同じ6つの欄の並びで
 //! ある。対応表の識別子は、このファイル全体の XXH64 である。別のプロセスの拡張は、書き出しにこの識別子を付ける。
 //!
+//! `ptest mutate` では、対応表の隣に、実行の合言葉のファイル `token` も置く。常駐のサーバーの拡張は、合言葉の付いた
+//! リクエストでだけ、mutant を有効にして実行時間の上限を変える(HTTP のヘッダーは、誰でも送れるため)。
+//!
 //! 別のプロセスの書き出しは、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
 //! コンテナの中の利用者が書き込めないことがあるため)。
 
@@ -29,12 +32,16 @@ use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
 use crate::library::{PTEST_DIR, reject_link};
 use crate::protocol::{ProcessProblem, ServerKind};
+use crate::worker::new_token;
 
 /// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
 pub const SHARE_DIR: &str = "share";
 
 /// 対応表のファイルの名前(名前のディレクトリの中)。
 pub const MAP_FILE: &str = "map";
+
+/// 実行の合言葉のファイルの名前(名前のディレクトリの中)。
+const TOKEN_FILE: &str = "token";
 
 /// 計装済みコードを置くディレクトリの名前(名前のディレクトリの中)。
 const CODE_DIR: &str = "code";
@@ -54,6 +61,8 @@ pub struct Share {
     paths: Vec<Vec<(PathBuf, PathBuf)>>,
     /// 実行の ID。
     run: String,
+    /// 実行の合言葉。
+    token: String,
     /// `names` の先頭から、リンクでないことを確かめて用意したディレクトリの数。片付けるのはこれだけである。
     managed: usize,
 }
@@ -86,6 +95,8 @@ pub fn after_record_wait(deadline: Instant, now: Instant, wait: Duration) -> Ins
 pub struct Instrumented {
     /// 実行の ID。ID を、実行をまたいで重ならないようにする。
     pub run: String,
+    /// 実行の合言葉。リクエストに付ける値が mutant を含むときに、値に入れる。
+    pub token: String,
     /// ホストの `.ptest/share/`(ワーカーが書き出しを読む)。
     pub host: PathBuf,
     /// 名前ごとの、そのプロセスから見える `.ptest/share` のパス(`_local` はホストのもの)。
@@ -179,6 +190,7 @@ impl Share {
             names,
             paths,
             run: run_id(),
+            token: new_token(),
             managed: 0,
         };
         for index in 0..share.names.len() {
@@ -192,7 +204,7 @@ impl Share {
     }
 
     /// 名前ごとのディレクトリに、計装済みコードと、そのプロセスから見えるパスで書いた対応表を置く。計装済み
-    /// コードは、対応表より先に置く。
+    /// コードと合言葉は、対応表より先に置く(拡張は、対応表が変わったときに読み直す)。
     pub fn place(&self, prepared: &Prepared) -> Result<Placed, Problem> {
         let dir = share_dir(&self.root);
         let mut placed = Placed::default();
@@ -224,6 +236,10 @@ impl Share {
                 let seen_code = seen.join(name).join(CODE_DIR).join(&file);
                 map.extend(entry.fields(&real, &seen_code));
             }
+            if prepared.mutate {
+                let token = here.join(TOKEN_FILE);
+                write_atomic(&token, self.token.as_bytes()).map_err(|e| unwritable(&token, e))?;
+            }
             let map_file = here.join(MAP_FILE);
             // 別のプロセスが書きかけを読まないように、別の名前で書き終えてから置き換える
             write_atomic(&map_file, &map).map_err(|e| unwritable(&map_file, e))?;
@@ -254,6 +270,7 @@ impl Share {
                 .collect(),
             instrumented: Some(Instrumented {
                 run: self.run.clone(),
+                token: self.token.clone(),
                 host: share_dir(&self.root),
                 shares: self.names.clone(),
                 extension: extension.map(std::ffi::OsStr::to_os_string),

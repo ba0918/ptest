@@ -361,6 +361,64 @@ fn a_request_without_the_values_runs_the_original_operator() {
     assert_eq!(served, "1,3\n3,3\n");
 }
 
+/// mutant を有効にした子が、`plus(2)` と実行時間の上限を返すサーバーに、受け取った値と、前の実行で受け取った値
+/// (`before` のファイル)を付けて送る。前の実行の値が無ければ、受け取った値を `issued` に残す。
+pub fn replaying_project() -> Project {
+    process_project("timeout = 20\nbootstrap = \"tests/bootstrap.php\"\n")
+        .file("client.php", CLIENT)
+        .file("src/plus.php", "<?php\nfunction plus(int $a): int\n{\n    return $a + 1;\n}\n")
+        .file(
+            "public/index.php",
+            "<?php\nrequire __DIR__ . '/../src/plus.php';\necho \\plus(2), ':', ini_get_all()['max_execution_time']['local_value'];\n",
+        )
+        .file(
+            "tests/bootstrap.php",
+            "<?php\nrequire __DIR__ . '/../client.php';\nrequire __DIR__ . '/../src/plus.php';\ndefine('TEST_PARENT_PID', getmypid());\n",
+        )
+        .tests(
+            "replays",
+            "#[Test]\nfunction adds(): void {\n    if (getmypid() !== TEST_PARENT_PID) {\n        $given = \\Ptest\\process_headers();\n        $before = @file_get_contents(__DIR__ . '/../before');\n        if ($before === false) {\n            if (!is_file(__DIR__ . '/../issued')) {\n                file_put_contents(__DIR__ . '/../issued', $given['X-Ptest']);\n            }\n            \\Client\\call('/', $given);\n        } else {\n            file_put_contents(getenv('MARKS') . '/served', \\Client\\call('/', $given) . ',' . \\Client\\call('/', ['X-Ptest' => $before]) . \"\\n\", FILE_APPEND);\n        }\n    }\n    assert_eq(3, \\plus(2));\n}\n",
+        )
+}
+
+/// 実行時間の上限を 77 秒にしたサーバーで、今の実行が発行した値だけが、mutant を有効にして上限を変える。
+pub fn only_values_of_the_current_run_make_a_mutant_active(project: &Project) {
+    let args = ["src/plus.php", "--workers", "1"];
+    let run = project.mutate(&args);
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    fs::rename(project.root().join("issued"), project.root().join("before")).expect("子が書いた");
+
+    let run = project.mutate(&args);
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    // mutant を有効にした子と、その失敗を確かめる mutant なしの子が、1行ずつ書く
+    let served = fs::read_to_string(project.marks().join("served")).expect("子が書いた");
+    let lines: Vec<&str> = served.lines().collect();
+    assert_eq!(lines.len(), 2, "{served}");
+    let (given, replayed) = lines[0].split_once(',').expect("応答が2つある");
+    assert!(given.starts_with("1:") && given != "1:77", "{served}");
+    assert_eq!(replayed, "3:77", "{served}");
+    assert_eq!(lines[1], "3:77,3:77");
+}
+
+#[test]
+fn a_value_issued_by_an_earlier_run_neither_makes_a_mutant_active_nor_changes_the_time_limit() {
+    let project = replaying_project();
+    let server = Server::start(
+        project.root(),
+        "public/index.php",
+        &Options {
+            name: "web",
+            workers: Some(2),
+            extension: true,
+            settings: &["max_execution_time=77"],
+        },
+    );
+    fs::write(project.root().join("server-url"), &server.url).expect("書ける");
+
+    only_values_of_the_current_run_make_a_mutant_active(&project);
+}
+
 /// `dir` の下の全てのファイルの中身を、パスの順につなげたもの。
 fn read_tree(dir: &Path) -> Vec<u8> {
     let mut files = Vec::new();

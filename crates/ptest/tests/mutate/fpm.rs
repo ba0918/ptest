@@ -3,7 +3,8 @@
 
 use super::processes::{
     CALC, LOOPING_WHEN_MUTATED, ROUTER, TESTS, answering_first, coverage_of, judge,
-    process_project, start_server, verdicts,
+    only_values_of_the_current_run_make_a_mutant_active, process_project, replaying_project,
+    start_server, verdicts,
 };
 use super::*;
 use crate::fpm::{self, CLIENT, Fpm, Options, STATIC_2};
@@ -79,6 +80,24 @@ fn a_time_limit_fixed_by_the_pool_does_not_replace_the_one_of_a_mutant() {
     );
 
     assert_eq!(judge(&project), expected);
+}
+
+#[test]
+fn a_value_issued_by_an_earlier_run_does_not_change_the_time_limit_fixed_by_the_pool() {
+    if !fpm::available() {
+        return;
+    }
+    let project = replaying_project();
+    let _fpm = start_fpm(
+        &project,
+        &[
+            "pm = static",
+            "pm.max_children = 2",
+            "php_admin_value[max_execution_time] = 77",
+        ],
+    );
+
+    only_values_of_the_current_run_make_a_mutant_active(&project);
 }
 
 fn stops_before_any_mutant(project: &Project, pool: &[&str], settings: &[&str]) {
