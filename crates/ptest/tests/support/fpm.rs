@@ -63,6 +63,20 @@ pub fn available() -> bool {
     false
 }
 
+/// 満杯にする検査だけが使う、小さい tmpfs の場所。環境変数 `PTEST_TEST_SMALL_TMPFS` で渡す(scripts/in-image.sh が
+/// 用意する)。無ければ、飛ばすことを標準エラー出力に書く(`PTEST_TEST_REQUIRE_PHP_FPM` が `1` なら失敗させる)。
+pub fn small_tmpfs() -> Option<PathBuf> {
+    let found = std::env::var_os("PTEST_TEST_SMALL_TMPFS").map(PathBuf::from);
+    if found.is_none() {
+        assert!(
+            std::env::var_os("PTEST_TEST_REQUIRE_PHP_FPM").is_none_or(|v| v != "1"),
+            "PTEST_TEST_REQUIRE_PHP_FPM=1 だが、PTEST_TEST_SMALL_TMPFS が無い"
+        );
+        eprintln!("PTEST_TEST_SMALL_TMPFS が無いので、満杯の tmpfs の検査を飛ばす");
+    }
+    found
+}
+
 /// 拡張を読み込ませ、`ptest.share` にプロジェクトの `.ptest/share/web` を渡す設定。
 pub fn instrumented(root: &Path) -> Vec<String> {
     vec![extension(), share(&root.join(".ptest/share/web"))]

@@ -102,7 +102,7 @@ pub(super) fn exit_text(exited: Option<i64>, signal: Option<i64>) -> String {
 pub(super) fn failure_kind(ran: &ForkRun) -> FailureKind {
     for reply in &ran.replies {
         match reply {
-            Reply::Process(ProcessProblem::Missing { .. }) => return FailureKind::Crash,
+            Reply::Process(ProcessProblem::Missing(_)) => return FailureKind::Crash,
             Reply::Result(result) | Reply::Collected(result) => {
                 if let Some(failure) = result.failures.first() {
                     return failure.kind;
@@ -324,10 +324,7 @@ mod tests {
         let run = ran(
             vec![
                 success(false),
-                Reply::Process(ProcessProblem::Missing {
-                    targets: vec![String::new()],
-                    servers: Vec::new(),
-                }),
+                Reply::Process(ProcessProblem::Missing(Box::default())),
                 failed,
             ],
             ChildEnd::Done,

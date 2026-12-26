@@ -37,6 +37,16 @@ impl Project {
     /// [`Project::new`] の、ルートのディレクトリの名前を `name` にしたもの。
     pub fn named(name: &str, config: &str) -> Self {
         let dir = tempfile::tempdir().expect("一時ディレクトリを作れる");
+        Self::placed(dir, name, config)
+    }
+
+    /// [`Project::new`] を、`above` の下の一時ディレクトリに作ったもの。
+    pub fn under(above: &Path, config: &str) -> Self {
+        let dir = tempfile::tempdir_in(above).expect("一時ディレクトリを作れる");
+        Self::placed(dir, "project", config)
+    }
+
+    fn placed(dir: tempfile::TempDir, name: &str, config: &str) -> Self {
         let root = dir.path().join(name);
         fs::create_dir_all(root.join("tests")).expect("tests を作れる");
         fs::create_dir(root.join("src")).expect("src を作れる");

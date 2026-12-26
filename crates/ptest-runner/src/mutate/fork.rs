@@ -138,7 +138,7 @@ pub(super) fn fork_requests(
 /// 有効にした子では、子がそのテストを異常終了の失敗にしているので、mutant なしで確かめる。
 fn process_in_child(ran: &ForkRun, mutant: u64) -> Option<&ProcessProblem> {
     ran.replies.iter().find_map(|reply| match reply {
-        Reply::Process(ProcessProblem::Missing { .. }) if mutant > 0 => None,
+        Reply::Process(ProcessProblem::Missing(_)) if mutant > 0 => None,
         Reply::Process(problem) => Some(problem),
         _ => None,
     })

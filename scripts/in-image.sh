@@ -40,10 +40,13 @@ docker build --build-arg "RUST_TOOLCHAIN=$toolchain" --file "$root/ci/php$php/Do
 
 # The build output and the downloaded crates go under target/ci/php<version>, apart from the host's own builds and
 # from the other image (the extension and the binaries built for one php do not fit the other).
+# /small-tmpfs is for the tests that fill a file system up.
 docker run --rm \
   --user "$(id -u):$(id -g)" \
   --volume "$root:/work" \
   --workdir /work \
+  --tmpfs /small-tmpfs:size=16m,mode=1777 \
+  --env PTEST_TEST_SMALL_TMPFS=/small-tmpfs \
   --env HOME=/tmp \
   --env "CARGO_HOME=/work/target/ci/php$php/cargo-home" \
   --env "CARGO_TARGET_DIR=/work/target/ci/php$php" \

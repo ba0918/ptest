@@ -253,15 +253,37 @@ namespace Ptest\Internal {
                 return ['type' => 'process_problem', 'problem' => 'mismatch', 'names' => array_values(array_unique($found['mismatched']))];
             }
             if ($found['missing'] !== []) {
+                [$missing, $unwritten] = self::unwritten($found['missing']);
                 // ヘッダーからは送った先が分からないので、process_headers() の分は、受け得たサーバーを全て示す
                 return [
                     'type' => 'process_problem',
                     'problem' => 'missing',
-                    'names' => array_values(array_unique($found['missing'])),
+                    'names' => array_values(array_unique($missing)),
+                    'unwritten' => array_values(array_unique($unwritten)),
                     'servers' => self::$settings['names'],
                 ];
             }
             return null;
+        }
+
+        /**
+         * 返ってこなかった ID を、拡張が書き込みの失敗の目印(`<ID>.<pid>.<番号>.unwritten`)を置いたものと、そうで
+         * ないものに分ける。
+         *
+         * @param array<string, string> $ids ID と、値を渡した先
+         * @return array{array<string, string>, list<string>} 目印の無い ID と渡した先、目印のあったディレクトリの名前
+         */
+        private static function unwritten(array $ids): array
+        {
+            $names = [];
+            foreach (array_keys(self::$settings['identifiers']) as $name) {
+                foreach (@scandir(self::$settings['host'] . "/{$name}", SCANDIR_SORT_NONE) ?: [] as $entry) {
+                    if (str_ends_with($entry, '.unwritten')) {
+                        $names[explode('.', $entry, 2)[0]][] = (string) $name;
+                    }
+                }
+            }
+            return [array_diff_key($ids, $names), array_merge(...array_values(array_intersect_key($names, $ids)))];
         }
 
         /**

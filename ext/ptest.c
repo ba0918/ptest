@@ -2015,6 +2015,8 @@ static bool ptest_config_bool(const char *name, bool fallback)
  *     (both only from php-fpm, when fpm_get_status() tells them)
  *   operators <the mutants whose operator ran, by commas>\n executed <runs of the active mutant's operator>\n
  *   keys <count>\n and then the keys of the records, 4 bytes each, little-endian.
+ * When that fails, it leaves an empty file `<id>.<pid>.<n>.unwritten` in place of the records, for ptest to name the
+ * cause: php's log may go nowhere. A full tmpfs still takes an empty file.
  */
 #define PTEST_SHARE_MAGIC "ptest-share-map-1"
 #define PTEST_SHARE_HEADER 3
@@ -2221,9 +2223,24 @@ static bool ptest_write_all(int fd, const char *bytes, size_t length)
 	return true;
 }
 
+/* Leaves the mark of records that could not be written (see above). Without it, ptest only finds the records missing. */
+static void ptest_mark_unwritten(unsigned long number)
+{
+	char path[PATH_MAX];
+	int fd;
+
+	if ((size_t) snprintf(path, sizeof(path), "%s/%s.%ld.%lu.unwritten", ptest_share_directory, ptest_tag_id, (long) getpid(), number) >= sizeof(path)) {
+		return;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
 /*
  * Writes out the records of the process or request with an ID (see above), even when it ran no line of the map, so that
- * ptest knows the records came back. Failures leave nothing behind: ptest then finds the records missing.
+ * ptest knows the records came back. A failure leaves only the mark of it.
  */
 static void ptest_write_out(void)
 {
@@ -2294,11 +2311,13 @@ static void ptest_write_out(void)
 		|| (size_t) snprintf(temporary, sizeof(temporary), "%s/.%s.%ld.%lu.tmp", share, ptest_tag_id, (long) getpid(), number) >= sizeof(temporary)
 		|| (size_t) snprintf(final, sizeof(final), "%s/%s.%ld.%lu.out", share, ptest_tag_id, (long) getpid(), number) >= sizeof(final)) {
 		free(buffer);
+		ptest_mark_unwritten(number);
 		return;
 	}
 	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
 	if (fd < 0) {
 		free(buffer);
+		ptest_mark_unwritten(number);
 		return;
 	}
 	/* ptest, maybe another user than the one of a container, reads and removes it. */
@@ -2306,6 +2325,7 @@ static void ptest_write_out(void)
 	free(buffer);
 	if (close(fd) != 0 || !ok || rename(temporary, final) != 0) {
 		unlink(temporary);
+		ptest_mark_unwritten(number);
 	}
 }
 

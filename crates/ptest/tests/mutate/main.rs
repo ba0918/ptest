@@ -24,6 +24,7 @@ mod timeouts;
 #[path = "../support/execution.rs"]
 mod execution;
 #[path = "../support/fpm.rs"]
+#[expect(dead_code, reason = "小さい tmpfs は記録の書き込みの検査で使う")]
 mod fpm;
 #[path = "../support/records.rs"]
 mod records;
