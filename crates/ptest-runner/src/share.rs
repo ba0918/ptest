@@ -376,7 +376,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (servers must use php -S, not php-fpm). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
+                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (with php-fpm, pass both with php-fpm -d, not in the pool configuration, and let the pool user write to the share). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
             )
         }
         ProcessProblem::Single(servers) => {

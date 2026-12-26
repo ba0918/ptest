@@ -183,3 +183,100 @@ fn a_plain_run_changes_neither_the_responses_nor_the_share() {
     assert_eq!(project.shared(), shared);
     assert_eq!(outputs(&shared), Vec::<&String>::new());
 }
+
+/// `ptest.share` を使えない php-fpm(プロセス1つ)で、`--coverage` の実行が止まって2つの原因を案内し、php-fpm の
+/// 標準エラー出力(php のログ)に、値の付いたリクエストを受けたときだけ、プロセスごとに1回だけ原因が出る。応答は
+/// 変わらない。
+fn tells_the_setup_mistake_once(project: &Project, fpm: &Fpm) {
+    let told = || {
+        fpm.stderr()
+            .lines()
+            .filter(|line| line.contains("ptest.share"))
+            .count()
+    };
+    let untagged = response(project, "/left", None);
+    assert!(untagged.ends_with("left"), "{untagged}");
+    assert_eq!(told(), 0, "{}", fpm.stderr());
+
+    let run = project.ptest(&["run", "--coverage"]);
+
+    run.assert_stopped("process");
+    assert!(
+        run.stdout.contains("pool configuration") && run.stdout.contains("write to"),
+        "{}",
+        run.stdout
+    );
+    let in_the_run = std::fs::read_to_string(project.root().join("raw")).expect("テストが書いた");
+    assert_eq!(in_the_run, untagged);
+    for _ in 0..2 {
+        assert_eq!(response(project, "/left", Some("value-1")), untagged);
+    }
+    assert_eq!(told(), 1, "{}", fpm.stderr());
+}
+
+/// 受け取った応答の全体を `raw` に残すテスト。
+const KEEPS_THE_RESPONSE: &str = "#[Test]\nfunction left(): void {\n    file_put_contents(getcwd() . '/raw', \\Client\\raw('/left', \\Ptest\\process_headers()));\n    assert_true(true);\n}\n";
+
+#[test]
+fn a_share_set_only_in_the_pool_is_told_once_in_the_log_and_in_the_guidance() {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(KEEPS_THE_RESPONSE);
+    let pool = format!(
+        "php_admin_value[ptest.share] = {}",
+        project.root().join(".ptest/share/web").display()
+    );
+    let fpm = Fpm::start(
+        project.root(),
+        &Options {
+            pool: &["pm = static", "pm.max_children = 1", &pool],
+            settings: &[fpm::extension()],
+            ini: None,
+        },
+    );
+
+    tells_the_setup_mistake_once(&project, &fpm);
+}
+
+/// ptest は置き場に書けるが、php-fpm は権限が `mode` のディレクトリから、置き場の対応表へのリンクを読むだけにする。
+fn a_share_with_the_permissions_is_told_once(mode: u32) {
+    if !fpm::available() {
+        return;
+    }
+    let project = project(KEEPS_THE_RESPONSE);
+    let locked = project.root().join("locked");
+    std::fs::create_dir(&locked).expect("ディレクトリを作れる");
+    std::os::unix::fs::symlink(
+        project.root().join(".ptest/share/web/map"),
+        locked.join("map"),
+    )
+    .expect("リンクを作れる");
+    let set_mode = |mode: u32| {
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .expect("権限を変えられる");
+    };
+    set_mode(mode);
+    let fpm = Fpm::start(
+        project.root(),
+        &Options {
+            pool: &["pm = static", "pm.max_children = 1"],
+            settings: &[fpm::extension(), fpm::share(&locked)],
+            ini: None,
+        },
+    );
+
+    tells_the_setup_mistake_once(&project, &fpm);
+    // 一時ディレクトリを消せるように戻す
+    set_mode(0o755);
+}
+
+#[test]
+fn a_share_the_pool_cannot_write_to_is_told_once_in_the_log_and_in_the_guidance() {
+    a_share_with_the_permissions_is_told_once(0o555);
+}
+
+#[test]
+fn a_share_the_pool_cannot_enter_is_told_once_in_the_log_and_in_the_guidance() {
+    a_share_with_the_permissions_is_told_once(0o000);
+}

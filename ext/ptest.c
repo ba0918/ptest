@@ -2706,6 +2706,58 @@ static zend_long ptest_fpm_processes(void)
 	return count > 1 ? count : 1;
 }
 
+/*
+ * Why php-fpm cannot write out the records of a request that carries the value of a test, told once per process in
+ * php's log and nowhere in the response. ptest stops by itself when the records do not come back; this names the cause.
+ */
+static void ptest_tell_setup(const char *format, ...) ZEND_ATTRIBUTE_FORMAT(printf, 1, 2);
+static void ptest_tell_setup(const char *format, ...)
+{
+	static bool told;
+	char text[PATH_MAX + 256];
+	va_list arguments;
+
+	if (told) {
+		return;
+	}
+	told = true;
+	va_start(arguments, format);
+	vsnprintf(text, sizeof(text), format, arguments);
+	va_end(arguments);
+	zend_try {
+		php_log_err(text);
+	} zend_catch {
+		/* The log goes to the Web server, which closed the connection: php finds that by itself at the next output. */
+	} zend_end_try();
+}
+
+/* ptest.share came with the settings of the pool, which php-fpm gives to its processes after the startup read it. */
+static void ptest_check_pool_share(void)
+{
+	const char *share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
+
+	if (!share || !*share) {
+		return;
+	}
+	ptest_server_tag();
+	if (ptest_tag_id[0]) {
+		ptest_tell_setup("ptest: ptest.share is set in the php-fpm pool configuration, which is too late: php-fpm must have it "
+			"when it starts. Pass it with php-fpm -d (or in php.ini or conf.d) and restart php-fpm.");
+	}
+	ptest_tag_id[0] = '\0';
+}
+
+/* Looked at before the script runs, so that the log is not the one the script chose and the request is still open. */
+static void ptest_check_writable_share(const char *share)
+{
+	if (faccessat(AT_FDCWD, share, W_OK | X_OK, AT_EACCESS) != 0) {
+		int error = errno;
+
+		ptest_tell_setup("ptest: cannot write to ptest.share (%s): %s. Let the user of the php-fpm pool (uid %ld) write to it.",
+			share, strerror(error), (long) geteuid());
+	}
+}
+
 /* The startup of a server given ptest.share: the class and the hooks are there from the start, the map comes per request. */
 static void ptest_share_startup_server(void)
 {
@@ -3005,11 +3057,15 @@ static PHP_RINIT_FUNCTION(ptest)
 {
 	zend_string *hits = NULL;
 	const char *path;
+	const char *share;
 	zval value;
 
 	(void) type;
 	(void) module_number;
 	if (!ptest_coverage_ce) {
+		if (ptest_is_fpm() && !PTEST_ELSEWHERE()) {
+			ptest_check_pool_share();
+		}
 		return SUCCESS;
 	}
 #ifdef ZTS
@@ -3033,13 +3089,21 @@ static PHP_RINIT_FUNCTION(ptest)
 		ptest_active = 0;
 		ptest_executed = 0;
 		ptest_armed = 0;
-		ptest_server_refresh(zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0));
+		share = zend_ini_string("ptest.share", sizeof("ptest.share") - 1, 0);
+		ptest_server_refresh(share);
 		ptest_class_visible(ptest_share_active);
+		ptest_tag_id[0] = '\0';
+		if (ptest_share_active || ptest_is_fpm()) {
+			ptest_server_tag();
+		}
+		if (ptest_tag_id[0] && ptest_is_fpm()) {
+			/* Also without a map: a directory the pool cannot enter hides the map as well. */
+			ptest_check_writable_share(share);
+		}
 		if (!ptest_share_active) {
 			ptest_tag_id[0] = '\0';
 			return SUCCESS;
 		}
-		ptest_server_tag();
 		if (ptest_tag_id[0] && ptest_is_fpm()) {
 			ptest_server_workers = ptest_fpm_processes();
 		}
