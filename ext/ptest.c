@@ -2027,7 +2027,7 @@ static char *ptest_share_directory;
 static bool ptest_share_active;
 static XXH64_hash_t ptest_share_identifier;
 static bool ptest_share_mutate;
-/* The digest of the token of the run that wrote the map, empty without one: no value then makes a mutant active in a server. */
+/* The digest of the token of the run that wrote the map, empty for a map that is not of ptest mutate and in a cli process. */
 static char ptest_share_digest[PTEST_DIGEST_LENGTH + 1];
 /* The ID of the process or request, empty without one. */
 static char ptest_tag_id[PTEST_ID_MAX + 1];
@@ -2094,21 +2094,25 @@ static bool ptest_parse_tag(const char *value, size_t length, const char **token
 	return true;
 }
 
-static void ptest_load_share_digest(const char *share)
+/* False when the digest cannot be read. */
+static bool ptest_load_share_digest(const char *share)
 {
 	char path[PATH_MAX];
 	size_t length;
 	char *text;
+	bool loaded;
 
 	if ((size_t) snprintf(path, sizeof(path), "%s/token.sha256", share) >= sizeof(path)) {
-		return;
+		return false;
 	}
 	text = ptest_read_file(path, &length);
-	if (text && length == PTEST_DIGEST_LENGTH) {
+	loaded = text && length == PTEST_DIGEST_LENGTH;
+	if (loaded) {
 		memcpy(ptest_share_digest, text, length);
 		ptest_share_digest[length] = '\0';
 	}
 	free(text);
+	return loaded;
 }
 
 /* Whether the value of a request was issued by the run that wrote the map. Takes as long whatever the bytes are. */
@@ -2134,7 +2138,9 @@ static bool ptest_is_share_token(const char *token, size_t length)
 
 /*
  * Reads the map of ptest.share into ptest_map (initialised by the caller) and the length of the record store.
- * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there.
+ * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there. Also
+ * false in a server for a map of ptest mutate without its digest: no request could make a mutant active, and records of
+ * the original code would then pass for those of the mutant.
  */
 static bool ptest_load_share_map(const char *share)
 {
@@ -2169,8 +2175,8 @@ static bool ptest_load_share_map(const char *share)
 		ptest_records = (zend_long) records;
 		ptest_share_mutate = fields[2][0] == '1';
 		ptest_share_identifier = XXH64(text, length, 0);
-		if (ptest_share_mutate) {
-			ptest_load_share_digest(share);
+		if (ptest_share_mutate && ptest_server) {
+			loaded = ptest_load_share_digest(share);
 		}
 	}
 	free(text);
@@ -2459,7 +2465,7 @@ static void ptest_server_load(const char *share, bool exists, const struct stat 
 	memset(ptest_first_skipped, 0, sizeof(ptest_first_skipped));
 	ptest_share_active = exists && ptest_load_share_map(share);
 	if (!ptest_share_active) {
-		/* A map that cannot be read (not one ptest wrote) is read again at the next request. */
+		/* A map that cannot be read (not one ptest wrote, or without its digest) is read again at the next request. */
 		zend_hash_clean(&ptest_map);
 		ptest_server_seen_any = false;
 		ptest_share_identifier = 0;
