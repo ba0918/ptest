@@ -2001,12 +2001,14 @@ static bool ptest_config_bool(const char *name, bool fallback)
  * PHP_CLI_SERVER_WORKERS, and php-fpm, whose master runs the startup and starts and ends its processes as the pool says.
  *
  * The value of the test (ptest.tag for a process, the X-Ptest header for a request to a server) is the ID ptest's PHP
- * library issued, optionally followed by ",<mutant>,<limit in seconds>", and in the header then by ",<token>". Any HTTP
- * client can send the header, so a server takes the mutant and the limit only with the token of the run. The files of
- * ptest.share may themselves be served to any client, when the document root covers the project: ptest writes there not
- * the token but its SHA-256, in the file "token.sha256", before the map of ptest mutate. A process or request with an ID
- * writes out its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share, written under another name and renamed, so that
- * ptest never reads half of one:
+ * library issued, optionally followed by ",<mutant>,<limit in seconds>". In the header of a request of ptest mutate, the
+ * ID is followed by "-<token>": any HTTP client can send the header, so under a map of ptest mutate a server takes no
+ * value without the token of the run. The token is joined to the ID, and not a field of its own, for the extension of
+ * 0.2.1 to still write out a record, which tells ptest that the extension must be replaced: it drops a value with a field
+ * it does not know. The files of ptest.share may themselves be served to any client, when the document root covers the
+ * project: ptest writes there not the token but its SHA-256, in the file "token.sha256", before the map of ptest
+ * mutate. A process or request with an ID writes out its records when it ends, as `<id>.<pid>.<n>.out` in ptest.share,
+ * written under another name and renamed, so that ptest never reads half of one:
  *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n sapi <the name of the SAPI>\n
  *   workers <processes of the server, or 0>\n
  *   operators <the mutants whose operator ran, by commas>\n executed <runs of the active mutant's operator>\n
@@ -2043,18 +2045,13 @@ static bool ptest_server;
 static struct stat ptest_server_seen;
 static bool ptest_server_seen_any;
 
-/*
- * Reads the value of a test. False, and nothing kept, for anything that is not one. `token` is the text after the
- * mutant and the limit, NULL when there is none; it is not checked here.
- */
-static bool ptest_parse_tag(const char *value, size_t length, const char **token, size_t *token_length)
+/* Reads the value of a test. Nothing is kept for anything that is not one. A token stays in the ID; it is not checked here. */
+static void ptest_parse_tag(const char *value, size_t length)
 {
 	size_t id = 0;
 	zend_long numbers[2] = {0, 0};
 	int count = 0;
 
-	*token = NULL;
-	*token_length = 0;
 	ptest_tag_id[0] = '\0';
 	ptest_tag_mutant = 0;
 	ptest_tag_limit = 0;
@@ -2062,36 +2059,33 @@ static bool ptest_parse_tag(const char *value, size_t length, const char **token
 		char c = value[id];
 
 		if (id == PTEST_ID_MAX || !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-')) {
-			return false;
+			return;
 		}
 		id++;
 	}
 	if (id == 0) {
-		return false;
+		return;
 	}
 	for (size_t i = id; i < length; i++) {
 		if (value[i] == ',') {
 			if (count == 2) {
-				*token = value + i + 1;
-				*token_length = length - i - 1;
-				break;
+				return;
 			}
 			count++;
 			continue;
 		}
 		if (value[i] < '0' || value[i] > '9' || numbers[count - 1] > (ZEND_LONG_MAX - 9) / 10) {
-			return false;
+			return;
 		}
 		numbers[count - 1] = numbers[count - 1] * 10 + (value[i] - '0');
 	}
 	if (count != 0 && count != 2) {
-		return false;
+		return;
 	}
 	memcpy(ptest_tag_id, value, id);
 	ptest_tag_id[id] = '\0';
 	ptest_tag_mutant = numbers[0];
 	ptest_tag_limit = numbers[1];
-	return true;
 }
 
 /* False when the digest cannot be read. */
@@ -2123,7 +2117,7 @@ static bool ptest_is_share_token(const char *token, size_t length)
 	unsigned char digest[PTEST_DIGEST_LENGTH / 2];
 	unsigned char different = 0;
 
-	if (!token || !ptest_share_digest[0]) {
+	if (!ptest_share_digest[0]) {
 		return false;
 	}
 	PHP_SHA256Init(&context);
@@ -2139,8 +2133,7 @@ static bool ptest_is_share_token(const char *token, size_t length)
 /*
  * Reads the map of ptest.share into ptest_map (initialised by the caller) and the length of the record store.
  * False when there is none or it is not one ptest wrote: the process then runs as if the extension were not there. Also
- * false in a server for a map of ptest mutate without its digest: no request could make a mutant active, and records of
- * the original code would then pass for those of the mutant.
+ * false in a server for a map of ptest mutate without its digest: no value could be checked.
  */
 static bool ptest_load_share_map(const char *share)
 {
@@ -2716,19 +2709,57 @@ static zend_op_array *ptest_outside_compile_file(zend_file_handle *handle, int t
 }
 
 /*
- * Keeps the value of the test in the X-Ptest header of a request to a server. Without the token of the run, only the ID:
- * no client but the tests of the run chooses a mutant or changes the time limit the server was given.
+ * Keeps the value of the test in the X-Ptest header of a request to a server. Under a map of ptest mutate, takes the
+ * token off the ID, and keeps nothing without the token of the run: no client but the tests of the run chooses a mutant,
+ * changes the time limit the server was given or has a record written out.
  */
 static void ptest_server_tag_from(const char *value, size_t length)
 {
-	const char *token;
-	size_t token_length;
+	char *token;
 
-	ptest_parse_tag(value, length, &token, &token_length);
-	if (!ptest_is_share_token(token, token_length)) {
+	ptest_parse_tag(value, length);
+	if (!ptest_share_active || !ptest_share_mutate) {
 		ptest_tag_mutant = 0;
 		ptest_tag_limit = 0;
+		return;
 	}
+	token = strrchr(ptest_tag_id, '-');
+	if (token && ptest_is_share_token(token + 1, strlen(token + 1))) {
+		*token = '\0';
+		return;
+	}
+	ptest_tag_id[0] = '\0';
+	ptest_tag_mutant = 0;
+	ptest_tag_limit = 0;
+}
+
+/*
+ * For php -S whose variables_order leaves $_SERVER empty: the headers as php's own function returns them. Nothing is
+ * read when disable_functions removed it; a function the application preloaded under its name is not called.
+ */
+static void ptest_server_tag_from_headers(void)
+{
+	zend_function *headers = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("getallheaders"));
+	zval result;
+
+	if (!headers || headers->type != ZEND_INTERNAL_FUNCTION) {
+		return;
+	}
+	ZVAL_UNDEF(&result);
+	zend_call_known_function(headers, NULL, NULL, &result, 0, NULL, NULL);
+	if (Z_TYPE(result) == IS_ARRAY) {
+		zend_string *name;
+		zval *value;
+
+		/* Named as the client sent them, in any case. */
+		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL(result), name, value) {
+			if (name && zend_string_equals_literal_ci(name, "X-Ptest") && Z_TYPE_P(value) == IS_STRING) {
+				ptest_server_tag_from(Z_STRVAL_P(value), Z_STRLEN_P(value));
+				break;
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+	zval_ptr_dtor(&result);
 }
 
 /* The value of the test of a request to a server, read without changing what the application sees. */
@@ -2749,10 +2780,11 @@ static void ptest_server_tag(void)
 		}
 		return;
 	}
-	/* php -S gives extensions no other way to a header. */
+	/* php -S gives extensions no way of their own to a header. */
 	zend_is_auto_global_str(ZEND_STRL("_SERVER"));
 	server = &PG(http_globals)[TRACK_VARS_SERVER];
-	if (Z_TYPE_P(server) != IS_ARRAY) {
+	if (Z_TYPE_P(server) != IS_ARRAY || zend_hash_num_elements(Z_ARRVAL_P(server)) == 0) {
+		ptest_server_tag_from_headers();
 		return;
 	}
 	value = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("HTTP_X_PTEST"));
@@ -2887,11 +2919,8 @@ static void ptest_share_startup_cli(const char *share)
 	}
 	ptest_share_active = true;
 	if (tag && *tag) {
-		const char *token;
-		size_t token_length;
-
 		/* No token here: the command line is written by whoever starts the process. */
-		ptest_parse_tag(tag, strlen(tag), &token, &token_length);
+		ptest_parse_tag(tag, strlen(tag));
 	}
 	ptest_register_coverage_class();
 	if (ptest_share_mutate) {

@@ -16,7 +16,10 @@ fn processes_value(settings: &crate::share::ProcessSettings) -> Value {
     if let Some(instrumented) = &settings.instrumented {
         entries.extend([
             ("run", Value::str(&instrumented.run)),
-            ("token", Value::str(&instrumented.token)),
+            (
+                "token",
+                instrumented.token.as_ref().map_or(Value::Null, Value::str),
+            ),
             ("host", path_value(&instrumented.host)),
             (
                 "shares",

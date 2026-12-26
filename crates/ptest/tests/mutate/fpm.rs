@@ -4,7 +4,8 @@
 use super::processes::{
     CALC, LOOPING_WHEN_MUTATED, ROUTER, TESTS, answering_first, coverage_of, judge,
     only_values_of_the_current_run_make_a_mutant_active, process_project, replaying_project,
-    start_server, verdicts,
+    sending_values_of_others, start_server, values_without_the_token_of_the_run_leave_no_record,
+    verdicts,
 };
 use super::*;
 use crate::fpm::{self, CLIENT, Fpm, Options, STATIC_2};
@@ -98,6 +99,17 @@ fn a_value_issued_by_an_earlier_run_does_not_change_the_time_limit_fixed_by_the_
     );
 
     only_values_of_the_current_run_make_a_mutant_active(&project);
+}
+
+#[test]
+fn a_request_to_php_fpm_without_the_token_of_the_run_leaves_no_record() {
+    if !fpm::available() {
+        return;
+    }
+    let project = sending_values_of_others();
+    let _fpm = start_fpm(&project, &["pm = static", "pm.max_children = 1"]);
+
+    values_without_the_token_of_the_run_leave_no_record(&project);
 }
 
 /// `limit.php` は、mutant を有効にしたリクエストで初めて読み込まれ、次のリクエストでは OPcache から実行される。
