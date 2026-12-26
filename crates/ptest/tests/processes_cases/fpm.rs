@@ -433,9 +433,10 @@ fn a_record_php_fpm_cannot_write_for_want_of_space_is_named_as_the_cause() {
             .tests(
                 "app",
                 &format!(
-                    "require_once __DIR__ . '/../client.php';\n#[Test]\nfunction many(): void {{\n    $headers = \\Ptest\\process_headers();\n    if ($headers !== []) {{\n        $file = fopen(getcwd() . '/filler', 'w');\n        while (@fwrite($file, str_repeat('x', 4096)) === 4096) {{\n        }}\n        ftruncate($file, fstat($file)['size'] - {free});\n        fclose($file);\n        clearstatcache();\n        file_put_contents('{}', disk_free_space(getcwd()));\n    }}\n    file_put_contents('{}', \\Client\\raw('/', $headers));\n    assert_true(true);\n}}\n",
+                    "require_once __DIR__ . '/../client.php';\n#[Test]\nfunction many(): void {{\n    $headers = \\Ptest\\process_headers();\n    if ($headers !== []) {{\n        $file = fopen(getcwd() . '/filler', 'w');\n        for ($written = 0; $written < {max} && @fwrite($file, str_repeat('x', 4096)) === 4096; $written += 4096) {{\n        }}\n        ftruncate($file, fstat($file)['size'] - {free});\n        fclose($file);\n        clearstatcache();\n        file_put_contents('{}', disk_free_space(getcwd()));\n    }}\n    file_put_contents('{}', \\Client\\raw('/', $headers));\n    assert_true(true);\n}}\n",
                     left.display(),
-                    raw.display()
+                    raw.display(),
+                    max = fpm::SMALL_TMPFS_MAX
                 ),
             );
         let mut pool = STATIC_2.to_vec();

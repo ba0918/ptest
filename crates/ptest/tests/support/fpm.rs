@@ -63,8 +63,14 @@ pub fn available() -> bool {
     false
 }
 
+/// 満杯にしてよいファイルシステムの容量の上限(バイト)。Docker のコンテナの `/dev/shm`(既定で 64 MiB)より
+/// 小さくする。
+pub const SMALL_TMPFS_MAX: u64 = 32 << 20;
+
 /// 満杯にする検査だけが使う、小さい tmpfs の場所。環境変数 `PTEST_TEST_SMALL_TMPFS` で渡す(scripts/in-image.sh が
 /// 用意する)。無ければ、飛ばすことを標準エラー出力に書く(`PTEST_TEST_REQUIRE_PHP_FPM` が `1` なら失敗させる)。
+/// 誤って渡された普通のディレクトリを満杯にしないように、容量が [`SMALL_TMPFS_MAX`] 以下の tmpfs のマウント
+/// ポイントでなければ、何も書く前に失敗させる。
 pub fn small_tmpfs() -> Option<PathBuf> {
     let found = std::env::var_os("PTEST_TEST_SMALL_TMPFS").map(PathBuf::from);
     if found.is_none() {
@@ -74,7 +80,30 @@ pub fn small_tmpfs() -> Option<PathBuf> {
         );
         eprintln!("PTEST_TEST_SMALL_TMPFS が無いので、満杯の tmpfs の検査を飛ばす");
     }
+    if let Some(dir) = &found {
+        assert_small_tmpfs(dir);
+    }
     found
+}
+
+fn assert_small_tmpfs(dir: &Path) {
+    /// Linux の `TMPFS_MAGIC`
+    const TMPFS: u64 = 0x0102_1994;
+    let device = |path: &Path| {
+        let metadata = fs::metadata(path).expect("PTEST_TEST_SMALL_TMPFS のディレクトリがある");
+        std::os::unix::fs::MetadataExt::dev(&metadata)
+    };
+    let found = rustix::fs::statfs(dir).expect("ファイルシステムを調べられる");
+    // tmpfs の `size=0` は上限なしで、容量は 0 になる
+    let capacity = found.f_blocks as u64 * found.f_bsize as u64;
+    assert!(
+        found.f_type as u64 == TMPFS
+            && device(dir) != device(&dir.join(".."))
+            && (1..=SMALL_TMPFS_MAX).contains(&capacity),
+        "PTEST_TEST_SMALL_TMPFS の {} は、容量が {SMALL_TMPFS_MAX} バイト以下の tmpfs のマウントポイントではない。\
+         満杯にするので、この検査だけが使う小さい tmpfs を渡す",
+        dir.display()
+    );
 }
 
 /// 拡張を読み込ませ、`ptest.share` にプロジェクトの `.ptest/share/web` を渡す設定。
