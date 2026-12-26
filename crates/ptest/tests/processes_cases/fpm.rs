@@ -176,8 +176,12 @@ fn response(project: &Project, path: &str, value: Option<&str>) -> String {
     String::from_utf8(output.stdout).expect("UTF-8")
 }
 
+/// `web` のサーバーの書き出しの、`.ptest/share/` からの相対パス。
 fn outputs(shared: &BTreeMap<String, Vec<u8>>) -> Vec<&String> {
-    shared.keys().filter(|p| p.contains("/web/")).collect()
+    shared
+        .keys()
+        .filter(|p| p.starts_with("web/") && p.ends_with(".out"))
+        .collect()
 }
 
 #[test]
