@@ -86,7 +86,7 @@ error[process]: No data returned by local PHP started with php_args(). Check tha
 
 ### php-fpm の場合
 
-記録が返ってこないときは、次の2つを確かめる。どちらも、php のログに `ptest:` で始まる行が、プロセスごとに1回出る(php-fpm のログの設定によっては出ない)。
+記録が返ってこないときは、次の2つを確かめる。どちらも、php のログに `ptest:` を含む行が、プロセスごとに1回出る(php-fpm のログの設定によっては出ない)。
 
 - `ptest.share` を、プールの設定(`php_admin_value` など)にだけ書いていないか。php-fpm の起動時に要るので、`php-fpm -d` で渡す。
 - プールの実行ユーザー(公式のイメージでは `www-data`)が、`.ptest/share/<名前>/` に書き込めるか。

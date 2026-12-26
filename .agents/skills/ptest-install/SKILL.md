@@ -345,7 +345,7 @@ record_wait = 5
 
 - テストが成功し、サーバーで動くファイルの行が集計に入れば完了である。
 - php-fpm が、`ptest.share` をプールの設定にだけ書いているか、共有のディレクトリに書き込めないときは、php のログ
-  (`docker compose logs web` など。Web サーバーのログに出ることもある)に `ptest:` で始まる行が、プロセスごとに1回出る。
+  (`docker compose logs web` など。Web サーバーのログに出ることもある)に `ptest:` を含む行が、プロセスごとに1回出る。
   `catch_workers_output = no` で `fastcgi.logging = Off` の設定では、どこにも出ない。
 - `error[process]` で止まったら、そのメッセージのとおりに直す。記録が返ってこないときは、サーバーの
   起動の行、マウント、書き込みの権限と、サーバーに渡した拡張(コンテナなら `.ptest/share/ptest.so`、同じ
