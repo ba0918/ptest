@@ -285,7 +285,8 @@ namespace Ptest\Internal {
                             continue;
                         }
                         $found = true;
-                        if ($record['map'] !== $identifier || $record['version'] !== $settings['version']) {
+                        // SAPI の名前が無いのは、それを書き出さない古い拡張の記録
+                        if ($record['map'] !== $identifier || $record['version'] !== $settings['version'] || $record['sapi'] === '') {
                             $mismatched[] = (string) $name;
                             continue;
                         }
@@ -322,7 +323,7 @@ namespace Ptest\Internal {
         }
 
         /**
-         * 書き出し1つ。形が違えば null。
+         * 書き出し1つ。形が違えば null。`sapi` は、書き出さない古い拡張の記録では空。
          *
          * @return array{map: string, version: string, sapi: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
          */
@@ -342,7 +343,7 @@ namespace Ptest\Internal {
                 [$key, $value] = explode(' ', $line, 2) + [1 => ''];
                 $fields[$key] = $value;
             }
-            foreach (['map', 'version', 'sapi', 'workers', 'operators', 'executed', 'keys'] as $key) {
+            foreach (['map', 'version', 'workers', 'operators', 'executed', 'keys'] as $key) {
                 if (!isset($fields[$key])) {
                     return null;
                 }
@@ -360,7 +361,7 @@ namespace Ptest\Internal {
             return [
                 'map' => $fields['map'],
                 'version' => $fields['version'],
-                'sapi' => $fields['sapi'],
+                'sapi' => $fields['sapi'] ?? '',
                 'workers' => (int) $fields['workers'],
                 'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
                 'executed' => (int) $fields['executed'],

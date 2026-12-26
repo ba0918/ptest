@@ -51,7 +51,16 @@ fn a_record_written_under_another_map_stops_the_run() {
 
 #[test]
 fn a_record_written_by_another_version_of_the_extension_stops_the_run() {
-    stops_and_keeps_the_saved_coverage(&forging(", null, '0.0.1'"));
+    let project = forging(", null, '0.0.1'");
+    stops_and_keeps_the_saved_coverage(&project);
+
+    // 返ってこなかった記録とは違い、拡張を置き直すよう案内する
+    let run = project.ptest(&["run", "--coverage"]);
+    assert!(
+        run.stdout.contains("ptest setup --output"),
+        "{}",
+        run.stdout
+    );
 }
 
 #[test]
