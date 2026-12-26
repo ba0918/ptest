@@ -76,6 +76,11 @@ pub fn share(dir: &Path) -> String {
     format!("ptest.share={}", dir.display())
 }
 
+/// 検査を root で実行しているか。
+pub fn is_root() -> bool {
+    fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
+}
+
 impl Fpm {
     /// 起動して、プールの始めのプロセスが揃うまで待ち、`root` の `server-url` に場所を書く。
     pub fn start(root: &Path, options: &Options<'_>) -> Fpm {
@@ -93,7 +98,7 @@ impl Fpm {
         fs::write(&config, text).expect("書ける");
         let mut command = Command::new("php-fpm");
         // 利用者が root なら、それを許す指定が要る
-        if fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0) {
+        if is_root() {
             command.arg("-R");
         }
         command

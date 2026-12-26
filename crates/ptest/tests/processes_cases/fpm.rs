@@ -362,10 +362,19 @@ fn a_share_with_the_permissions_is_told_once(mode: u32) {
             .expect("権限を変えられる");
     };
     set_mode(mode);
+    let mut pool = vec!["pm = static", "pm.max_children = 1"];
+    if fpm::is_root() {
+        // root のプロセスは権限に関係なく書けるので、プールを別の利用者で動かし、プロジェクトのファイルを
+        // 読めるようにする(一時ディレクトリは、作った利用者しか入れない)
+        pool.push("user = nobody");
+        let above = project.root().parent().expect("一時ディレクトリの下にある");
+        std::fs::set_permissions(above, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("権限を変えられる");
+    }
     let fpm = Fpm::start(
         project.root(),
         &Options {
-            pool: &["pm = static", "pm.max_children = 1"],
+            pool: &pool,
             settings: &[fpm::extension(), fpm::share(&locked)],
             ini: None,
         },
