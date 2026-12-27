@@ -313,27 +313,32 @@ fn only_files_that_are_instrumented_now_are_served() {
 
 #[test]
 fn a_file_excluded_through_another_name_after_the_start_is_no_longer_served() {
-    let project = gate()
-        .file("ptest.toml", "sources_exclude = [\"src/legacy.inc\"]\n")
-        .file("src/b.php", "<?php\nfunction b() { return 1; }\n");
-    let dashboard = project.cover().dashboard();
     let (file, detail) = ("/file?path=src/b.php", "/detail?path=src/b.php&line=2");
-    let alias = project.root.join("src/legacy.inc");
-    for order in [[detail, file], [file, detail]] {
-        dashboard.page("/").assert_has("b.php");
-        for target in order {
-            assert_eq!(dashboard.get(target).status, 200, "{target}");
-        }
+    for pattern in ["src/legacy.inc", "src/**/*.inc"] {
+        let project = gate()
+            .file("ptest.toml", format!("sources_exclude = [\"{pattern}\"]\n"))
+            .file("src/b.php", "<?php\nfunction b() { return 1; }\n");
+        project.cover();
+        // 書いた直後のファイルは変わったものとして扱うので、結果を使い回すようになるまで待つ
+        std::thread::sleep(Duration::from_millis(150));
+        let dashboard = project.dashboard();
+        let alias = project.root.join("src/legacy.inc");
+        for order in [[detail, file], [file, detail]] {
+            dashboard.page("/").assert_has("b.php");
+            for target in order {
+                assert_eq!(dashboard.get(target).status, 200, "{pattern} {target}");
+            }
 
-        std::os::unix::fs::symlink("b.php", &alias).expect("リンクを作れる");
+            std::os::unix::fs::symlink("b.php", &alias).expect("リンクを作れる");
 
-        for target in order {
-            assert_eq!(dashboard.get(target).status, 404, "{target}");
+            for target in order {
+                assert_eq!(dashboard.get(target).status, 404, "{pattern} {target}");
+            }
+            dashboard.page("/").assert_lacks("b.php");
+            fs::remove_file(&alias).expect("消せる");
         }
-        dashboard.page("/").assert_lacks("b.php");
-        fs::remove_file(&alias).expect("消せる");
+        assert_eq!(dashboard.get(detail).status, 200, "{pattern}");
     }
-    assert_eq!(dashboard.get(detail).status, 200);
 }
 
 #[test]

@@ -3,10 +3,11 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use ptest_core::affected::watch;
 use ptest_core::config::{CONFIG_FILE, Config};
-use ptest_core::discovery::sources::{SourceDirs, excluded};
 use ptest_core::parallel;
 use ptest_core::xxh64::xxh64;
 use ptest_runner::judged;
@@ -20,6 +21,20 @@ pub struct Watched {
     sources_exclude: Vec<String>,
     bootstrap: Option<PathBuf>,
     php: String,
+    /// 最後に探した、除外するもの。
+    excluded: Mutex<Option<Excluded>>,
+}
+
+/// `sources_exclude` に当たるものを、探し直さずに使い回すためのもの。
+struct Excluded {
+    /// 当たるものの、実体のパス。
+    reals: Seen,
+    walked: Vec<PathBuf>,
+    links: Vec<PathBuf>,
+    /// 探した所の状態。
+    places: Seen,
+    /// 探し始めたときに、探した所の最後の変更から時間が経っていたか。
+    settled: bool,
 }
 
 impl Watched {
@@ -30,7 +45,51 @@ impl Watched {
             sources_exclude: config.sources_exclude.clone(),
             bootstrap: config.bootstrap.clone(),
             php: config.php.clone(),
+            excluded: Mutex::default(),
         }
+    }
+
+    /// `sources_exclude` に今当たるもの。パターンによっては数万のファイルの名前を見るので、探した所が変わって
+    /// いなければ、前に探した結果を使う。
+    fn excluded(&self, root: &Path) -> Seen {
+        if self.sources_exclude.is_empty() {
+            return Seen::default();
+        }
+        let mut last = self.excluded.lock().unwrap_or_else(PoisonError::into_inner);
+        let places = |walked: &[PathBuf], links: &[PathBuf]| {
+            let mut seen = Seen::default();
+            for path in watch::tops(root, &self.sources_exclude).iter().chain(links) {
+                seen.path(path);
+            }
+            for dir in walked {
+                seen.file(dir.as_os_str().as_encoded_bytes(), fs::metadata(dir).ok());
+            }
+            seen
+        };
+        if let Some(last) = &*last
+            && last.settled
+            && last.places.same(&places(&last.walked, &last.links))
+        {
+            return last.reals;
+        }
+        let started = SystemTime::now();
+        let found = watch::find(root, &self.sources, &self.sources_exclude);
+        let walked = found.walked.clone();
+        let links = found.files.iter().filter(|file| file.link);
+        let links: Vec<PathBuf> = links.map(|file| file.path.clone()).collect();
+        let places = places(&walked, &links);
+        let mut reals = Seen::default();
+        for real in found.into_reals() {
+            reals.add(&[real.as_os_str().as_encoded_bytes()]);
+        }
+        *last = Some(Excluded {
+            reals,
+            walked,
+            links,
+            settled: places.older_than(started),
+            places,
+        });
+        reals
     }
 }
 
@@ -38,14 +97,11 @@ impl Watched {
 pub struct Stamp {
     results: Results,
     files: Seen,
-    /// 取ったときに、最後の変更から時間が経っていたか。時刻の刻みは数ミリ秒あるので、直前に変わったファイルは、
-    /// この後に変わっても同じ時刻のことがある。
+    /// 取ったときに、最後の変更から時間が経っていたか。
     settled: bool,
 }
 
 impl Stamp {
-    const SETTLING: Duration = Duration::from_millis(100);
-
     pub fn take(root: &Path, watched: &Watched) -> Stamp {
         let results = Results::take(root, watched);
         let skipped = root.join(ptest_runner::library::PTEST_DIR);
@@ -54,13 +110,11 @@ impl Stamp {
         let mut files = tree(dirs.map(|dir| root.join(dir)).collect(), &skipped, php);
         let stores = vec![ptest_runner::store::dir(root), judged::dir(root)];
         files.merge(&tree(stores, &skipped, |_| true));
-        let newest = files.newest.max(results.0.newest);
+        let now = SystemTime::now();
         Stamp {
+            settled: files.older_than(now) && results.0.older_than(now),
             results,
             files,
-            settled: SystemTime::now()
-                .duration_since(newest)
-                .is_ok_and(|age| age > Stamp::SETTLING),
         }
     }
 
@@ -102,15 +156,7 @@ impl Results {
         for dir in [ptest_runner::store::dir(root), judged::dir(root)] {
             seen.path(&dir);
         }
-        if !watched.sources_exclude.is_empty() {
-            let sources = SourceDirs {
-                dirs: &watched.sources,
-                exclude: &watched.sources_exclude,
-            };
-            for real in excluded(root, sources) {
-                seen.add(&[real.as_os_str().as_encoded_bytes()]);
-            }
-        }
+        seen.merge(&watched.excluded(root));
         Results(seen)
     }
 
@@ -140,6 +186,7 @@ pub fn command(root: &Path, name: &str) -> PathBuf {
 }
 
 /// 見つけたもののまとめ。見つけた順番で変わらない。
+#[derive(Clone, Copy)]
 struct Seen {
     /// 1つずつのハッシュの和。
     sum: u64,
@@ -159,6 +206,14 @@ impl Default for Seen {
 }
 
 impl Seen {
+    /// 最後の変更から `now` までに、時間が経っているか。時刻の刻みは数ミリ秒あるので、直前に変わったファイルは、
+    /// この後に変わっても同じ時刻のことがある。
+    fn older_than(&self, now: SystemTime) -> bool {
+        const SETTLING: Duration = Duration::from_millis(100);
+        now.duration_since(self.newest)
+            .is_ok_and(|age| age > SETTLING)
+    }
+
     fn same(&self, other: &Seen) -> bool {
         (self.sum, self.count) == (other.sum, other.count)
     }

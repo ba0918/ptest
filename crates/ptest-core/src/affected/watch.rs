@@ -1,7 +1,7 @@
 //! 設定の `affected_watch` と `sources_exclude` に書いたパスに当たるファイルを探す。どちらも [`find`] を使うので、
 //! 同じ書き方は、同じファイルに当たる。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,25 @@ pub struct Found {
     pub files: Vec<FoundFile>,
     /// 下の全てのファイルに名前によらず当たるディレクトリの、実体のパス(読めないものを含む)。
     pub dirs: Vec<PathBuf>,
+    /// 探した全てのディレクトリ。[`tops`] と、この中の項目の名前と、見つけたリンクの先が変わらなければ、もう1度
+    /// 探しても同じものが見つかる。
+    pub walked: Vec<PathBuf>,
+}
+
+impl Found {
+    /// 見つけたファイルとディレクトリの、実体のパス。
+    pub fn into_reals(self) -> HashSet<PathBuf> {
+        let files = self.files.into_iter().map(|file| file.real);
+        files.chain(self.dirs).collect()
+    }
+}
+
+/// `patterns` ごとの、探し始める場所。
+pub fn tops(root: &Path, patterns: &[String]) -> Vec<PathBuf> {
+    patterns
+        .iter()
+        .map(|pattern| Pattern::new(root, pattern).top)
+        .collect()
 }
 
 pub struct FoundFile {
@@ -22,6 +41,8 @@ pub struct FoundFile {
     pub real: PathBuf,
     /// リンク切れなどで調べられないものでないか。
     pub exists: bool,
+    /// リンクかもしれないか。偽なら、実体は、見つけたディレクトリの中にある。
+    pub link: bool,
 }
 
 /// `patterns`(設定に書いたまま)に当たるものを探す。ディレクトリへのリンクはたどらない。ただし、`sources` の
@@ -37,6 +58,7 @@ pub fn find(root: &Path, sources: &[PathBuf], patterns: &[String]) -> Found {
     for (top, patterns) in &by_top {
         let mut visit = |item: Item<'_>| match item {
             Item::Dir { path, real } => {
+                found.walked.push(path.to_path_buf());
                 if patterns.iter().any(|p| p.covers(path)) {
                     found
                         .dirs
@@ -47,6 +69,7 @@ pub fn find(root: &Path, sources: &[PathBuf], patterns: &[String]) -> Found {
                 if patterns.iter().any(|p| p.matches(path)) {
                     found.files.push(FoundFile {
                         path: path.to_path_buf(),
+                        link: real.is_none(),
                         real: real.unwrap_or_else(|| real_path(path)),
                         exists,
                     });
