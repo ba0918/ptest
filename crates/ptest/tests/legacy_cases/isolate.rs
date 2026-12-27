@@ -189,6 +189,19 @@ fn assert_numbers(spans: &[Span], workers: usize) {
     }
 }
 
+/// 起動した php ワーカーを、テストを実行しなかったものも含めて数えるようにする。
+fn count_started(project: &Project) {
+    project.edit("ptest.toml", "php-with-ptest", "php-counting-workers");
+}
+
+/// [`count_started`] の後に起動した php ワーカーの数。数え直せるように、記録を消す。
+fn take_started(project: &Project) -> usize {
+    let path = project.logs.path().join("started");
+    let started = fs::read_to_string(&path).expect("ワーカーを起動した");
+    fs::remove_file(path).expect("消せる");
+    started.lines().count()
+}
+
 fn processes(spans: &[Span]) -> usize {
     spans.iter().map(|s| s.0).collect::<BTreeSet<_>>().len()
 }
@@ -212,6 +225,26 @@ fn ptest_run_uses_one_process_for_each_file_and_numbers_up_to_the_workers() {
     let shared = spans(&project);
     assert_eq!(shared.len(), 7);
     assert!(processes(&shared) <= 3, "{shared:?}");
+}
+
+#[test]
+fn without_the_setting_no_more_workers_start_than_the_workers_or_the_files() {
+    for (files, workers) in [(7, 3), (2, 5)] {
+        let project = spans_project(SOURCES, files);
+        count_started(&project);
+        for command in ["run", "mutate"] {
+            let run = project.jsonl(&[command, "--workers", &workers.to_string()]);
+
+            assert_ne!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
+            let started = take_started(&project);
+            assert!(
+                started <= files.min(workers),
+                "{command}: {files} files, {workers} workers, {started} started"
+            );
+            // `ptest mutate` の子は、起動したワーカーから fork される。同時に実行する子は、親1つに1つ
+            assert_numbers(&spans(&project), files.min(workers));
+        }
+    }
 }
 
 #[test]

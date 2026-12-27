@@ -1,0 +1,7 @@
+#!/bin/sh
+# php-with-ptest と同じに php を起動するコマンド。php ワーカーとしての起動(番号 PTEST_WORKER を渡される)なら、起動するたびに、
+# 目印の置き場(環境変数 PTEST_TEST_MARKS)の started に、番号を1行足す
+if [ -n "$PTEST_WORKER" ]; then
+    echo "$PTEST_WORKER" >> "$PTEST_TEST_MARKS/started"
+fi
+exec "${0%/*}/php-with-ptest" "$@"
