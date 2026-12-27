@@ -18,7 +18,7 @@ If you use the PHP extension, run `ptest setup` after upgrading. The extension m
 - `ptest run` and `ptest mutate` warn with `warning[duplicate_source_name]` (a `notice` line in JSONL) when several files in `sources` declare a class, interface, trait, enum or function of the same name. Results and exit codes do not change.
 - The new setting `sources_exclude` in `ptest.toml` leaves files and directories out of `sources`, written like `affected_watch`. They still run, but coverage, `ptest mutate` and `ptest fuzz` ignore them, and `--affected` does not select tests when they change.
 - `ptest mutate` reports a mutant as `no_record` when a test passed but another process returned no records while the mutant was active, and no other test found it. Before, it counted as killed (`crash`), although work after the response may only have been cut off by the time limit. Raising `record_wait` may let ptest judge it. `no_record` does not change the exit code, and the JSONL summary has its count.
-- `ptest coverage` and `ptest mutate` given a directory now also select files that links under it point to. Before, a linked file outside the directory was left out, and the `ptest coverage` command shown after `ptest run --coverage` could lack its argument.
+- `ptest coverage` and `ptest mutate` given a directory now also select files that links under it point to. Before, a linked file outside the directory was left out.
 - When the extension cannot write records, for example because no space is left, `error[process]` now names that as the cause.
 - The coding-agent skills cover php-fpm, `record_wait` and the changes above. Reinstall them with APM to update.
 
