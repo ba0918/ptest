@@ -3,21 +3,20 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime};
 
-use ptest_core::config::{CONFIG_FILE, Config};
+use ptest_core::config::CONFIG_FILE;
 use ptest_core::coverage::Fingerprint;
 use ptest_core::instrument::{InstrumentError, Outline, with_instrumenter};
 use ptest_core::mutation::Mutations;
 use ptest_core::php_version::PhpFacts;
 use ptest_core::problem::{Problem, ProblemKind, path_text};
-use ptest_core::xxh64::xxh64;
 use ptest_core::{ReportPlan, ReportTest};
 use ptest_runner::judged::{self, FunctionKey, JudgedFunction, JudgedMutant, Saved};
 
+use super::stamp::{self, Results, Stamp, Watched};
 use crate::cpu_count;
 use crate::report::{Moved, Records, Wanted, no_coverage, now_shapes, records, uncovered};
 
@@ -253,34 +252,89 @@ pub fn count<'m>(shown: impl Iterator<Item = (usize, &'m JudgedMutant)>) -> Muta
 /// 今の [`Model`] を作るもの。元のファイルが変わるまで、作ったものを使い回す。
 pub struct Models {
     root: PathBuf,
-    cache: Mutex<Cache>,
+    /// 最後に作ったもの。取り出すか入れる間だけロックする。
+    built: Mutex<Option<Arc<Built>>>,
+    /// 確かめている間と作っている間、ロックする。
+    refreshing: Mutex<Refreshing>,
+}
+
+/// 作った内容か、作れない理由。
+struct Built {
+    stamp: Stamp,
+    watched: Watched,
+    content: Result<Arc<Model>, Vec<Problem>>,
 }
 
 #[derive(Default)]
-struct Cache {
-    built: Option<(Stamp, Watched, Arc<Model>)>,
-    /// 実体のパスごとの、`php -l` で確かめた内容と、コンパイルできるか。
-    compiles: HashMap<PathBuf, (Fingerprint, bool)>,
+struct Refreshing {
+    /// 最後に作ったものが今の内容だと、最後に確かめ始めた時刻。
+    checked: Option<Instant>,
+    compiles: Compiles,
+}
+
+/// `php -l` で確かめた結果。
+#[derive(Default)]
+struct Compiles {
+    /// 実体のパスごとの、確かめた内容と、コンパイルできるか。
+    files: HashMap<PathBuf, (Fingerprint, bool)>,
 }
 
 impl Models {
     pub fn new(root: PathBuf) -> Models {
         Models {
             root,
-            cache: Mutex::new(Cache::default()),
+            built: Mutex::default(),
+            refreshing: Mutex::default(),
         }
     }
 
+    /// 今の内容。
     pub fn current(&self) -> Result<Arc<Model>, Vec<Problem>> {
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        // 古いものと新しいものを同時に持たないように、使えないものは作り直す前に手放す
-        if let Some((stamp, watched, model)) = cache.built.take()
-            && stamp.settled
-            && Stamp::take(&self.root, &watched).same(&stamp)
-        {
-            cache.built = Some((stamp, watched, Arc::clone(&model)));
-            return Ok(model);
+        let arrived = Instant::now();
+        let mut refreshing = locked(&self.refreshing);
+        if let Some(built) = self.built() {
+            // 待っている間に、他のリクエストが確かめ始めて終えていれば、その結果は、届いたときより新しい
+            if refreshing.checked.is_some_and(|at| at >= arrived) {
+                return built.content.clone();
+            }
+            let started = Instant::now();
+            if built.stamp.settled() && built.stamp.still(&Stamp::take(&self.root, &built.watched))
+            {
+                refreshing.checked = Some(started);
+                return built.content.clone();
+            }
         }
+        // 古いものと新しいものを同時に持たないように、使えないものは作り直す前に手放す
+        *locked(&self.built) = None;
+        let started = Instant::now();
+        let built = self.build(&mut refreshing.compiles)?;
+        let content = built.content.clone();
+        *locked(&self.built) = Some(Arc::new(built));
+        refreshing.checked = Some(started);
+        content
+    }
+
+    /// 最後に作った内容。設定と保存した結果が変わっていなければ、ソースとテストのファイルが
+    /// 変わったかは確かめない。
+    pub fn last(&self) -> Result<Arc<Model>, Vec<Problem>> {
+        if let Some(built) = self.built()
+            && let Ok(model) = &built.content
+            && built
+                .stamp
+                .results_still(&Results::take(&self.root, &built.watched))
+        {
+            return Ok(Arc::clone(model));
+        }
+        self.current()
+    }
+
+    fn built(&self) -> Option<Arc<Built>> {
+        locked(&self.built).clone()
+    }
+
+    fn build(&self, compiles: &mut Compiles) -> Result<Built, Vec<Problem>> {
+        let config_file = self.root.join(CONFIG_FILE);
+        let config_state = stamp::state_of(&config_file);
         let config = ptest_core::config::load_for(
             &self.root,
             cpu_count(),
@@ -289,25 +343,48 @@ impl Models {
         let watched = Watched::of(&config);
         // 作る前に取る。作っている間の変更は、次に取ったものとの違いになる
         let mut stamp = Stamp::take(&self.root, &watched);
-        let plan = ptest_core::plan_dashboard(&self.root, cpu_count())?;
-        stamp.settled &= Watched::of(&plan.config) == watched;
-        let model = Arc::new(build(&self.root, plan, &mut cache.compiles)?);
-        cache.built = Some((stamp, watched, Arc::clone(&model)));
-        Ok(model)
+        let content = ptest_core::plan_dashboard(&self.root, cpu_count())
+            .and_then(|plan| build(&self.root, plan, compiles))
+            .map(Arc::new);
+        let repeats = match &content {
+            Ok(_) => true,
+            Err(problems) => problems.iter().all(|problem| only_from_files(problem.kind)),
+        };
+        if !repeats || stamp::state_of(&config_file) != config_state {
+            stamp.unsettle();
+        }
+        Ok(Built {
+            stamp,
+            watched,
+            content,
+        })
     }
 }
 
-fn build(
-    root: &Path,
-    plan: ReportPlan,
-    compiles: &mut HashMap<PathBuf, (Fingerprint, bool)>,
-) -> Result<Model, Vec<Problem>> {
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`Stamp`] で見ているファイルが変わらなければ、必ずまた同じになるエラーか。php の起動の失敗などは、他のものを
+/// 直しても無くなる。
+fn only_from_files(kind: ProblemKind) -> bool {
+    matches!(
+        kind,
+        ProblemKind::Syntax
+            | ProblemKind::DuplicateName
+            | ProblemKind::Attribute
+            | ProblemKind::Accepted
+            | ProblemKind::NoCoverage
+    )
+}
+
+fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model, Vec<Problem>> {
     lint(root, &plan, compiles)?;
     let selected: Vec<_> = plan
         .selected
         .iter()
         .map(|&(index, direct)| (&plan.coverage.targets[index], direct))
-        .filter(|(target, _)| compiles.get(&target.real).is_some_and(|(_, ok)| *ok))
+        .filter(|(target, _)| compiles.files.get(&target.real).is_some_and(|(_, ok)| *ok))
         .collect();
     let shapes = now_shapes(&plan, &selected);
     let wanted = Wanted {
@@ -382,22 +459,18 @@ fn build(
 }
 
 /// `compiles` を、今の対象のファイルごとの、php がコンパイルできるかにする。内容の変わったファイルだけを確かめる。
-fn lint(
-    root: &Path,
-    plan: &ReportPlan,
-    compiles: &mut HashMap<PathBuf, (Fingerprint, bool)>,
-) -> Result<(), Vec<Problem>> {
+fn lint(root: &Path, plan: &ReportPlan, compiles: &mut Compiles) -> Result<(), Vec<Problem>> {
     let targets: Vec<_> = plan
         .selected
         .iter()
         .map(|&(index, _)| &plan.coverage.targets[index])
         .collect();
-    let mut known = std::mem::take(compiles);
+    let mut known = std::mem::take(&mut compiles.files);
     let mut unknown = Vec::new();
     for target in targets {
         match known.remove(&target.real) {
             Some(result) if result.0 == target.original => {
-                compiles.insert(target.real.clone(), result);
+                compiles.files.insert(target.real.clone(), result);
             }
             _ => unknown.push(target),
         }
@@ -412,7 +485,9 @@ fn lint(
     .map_err(|p| vec![p])?;
     for (index, target) in unknown.into_iter().enumerate() {
         let ok = failed.binary_search(&index).is_err();
-        compiles.insert(target.real.clone(), (target.original, ok));
+        compiles
+            .files
+            .insert(target.real.clone(), (target.original, ok));
     }
     Ok(())
 }
@@ -425,133 +500,4 @@ fn last_covered(root: &Path) -> Option<SystemTime> {
         .filter(|entry| entry.path().extension().is_some_and(|e| e == "cov"))
         .filter_map(|entry| entry.metadata().ok()?.modified().ok())
         .max()
-}
-
-/// 画面の内容を決めるファイルのうち、設定で決まる場所。
-#[derive(PartialEq, Eq)]
-struct Watched {
-    dirs: Vec<PathBuf>,
-    bootstrap: Option<PathBuf>,
-}
-
-impl Watched {
-    fn of(config: &Config) -> Watched {
-        Watched {
-            dirs: config
-                .tests
-                .iter()
-                .chain(&config.sources)
-                .cloned()
-                .collect(),
-            bootstrap: config.bootstrap.clone(),
-        }
-    }
-}
-
-/// 画面の内容を決める全てのファイルの、場所と大きさと変更の時刻をまとめたもの。
-struct Stamp {
-    sum: u64,
-    count: u64,
-    /// 取ったときに、最後の変更から時間が経っていたか。時刻の刻みは数ミリ秒あるので、直前に変わったファイルは、
-    /// この後に変わっても同じ時刻のことがある。
-    settled: bool,
-}
-
-impl Stamp {
-    const SETTLING: Duration = Duration::from_millis(100);
-
-    fn take(root: &Path, watched: &Watched) -> Stamp {
-        let mut walk = Walk {
-            skipped: root.join(ptest_runner::library::PTEST_DIR),
-            sum: 0,
-            count: 0,
-            newest: SystemTime::UNIX_EPOCH,
-        };
-        for file in [CONFIG_FILE, ptest_core::accepted::FILE] {
-            walk.file(&root.join(file));
-        }
-        if let Some(bootstrap) = &watched.bootstrap {
-            walk.file(&root.join(bootstrap));
-        }
-        for dir in &watched.dirs {
-            walk.dir(&root.join(dir), &|name| name.ends_with(b".php"));
-        }
-        for dir in [ptest_runner::store::dir(root), judged::dir(root)] {
-            walk.dir(&dir, &|_| true);
-        }
-        Stamp {
-            sum: walk.sum,
-            count: walk.count,
-            settled: SystemTime::now()
-                .duration_since(walk.newest)
-                .is_ok_and(|age| age > Stamp::SETTLING),
-        }
-    }
-
-    fn same(&self, other: &Stamp) -> bool {
-        (self.sum, self.count) == (other.sum, other.count)
-    }
-}
-
-struct Walk {
-    /// 中を見ないディレクトリ。
-    skipped: PathBuf,
-    /// ファイルごとのハッシュの和(ディレクトリの中の順番で変わらない)。
-    sum: u64,
-    count: u64,
-    newest: SystemTime,
-}
-
-impl Walk {
-    fn dir(&mut self, dir: &Path, wanted: &dyn Fn(&[u8]) -> bool) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            self.add(dir, &[0]);
-            return;
-        };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                if path != self.skipped {
-                    self.dir(&path, wanted);
-                }
-            } else if wanted(entry.file_name().as_encoded_bytes()) {
-                self.file(&path);
-            }
-        }
-    }
-
-    fn file(&mut self, path: &Path) {
-        // リンクは、リンクの先の変更を見る
-        let Ok(meta) = fs::metadata(path) else {
-            self.add(path, &[1]);
-            return;
-        };
-        let mut state = Vec::with_capacity(48);
-        for value in [meta.len(), meta.ino(), meta.dev()] {
-            state.extend(value.to_le_bytes());
-        }
-        for value in [
-            meta.mtime(),
-            meta.mtime_nsec(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-        ] {
-            state.extend(value.to_le_bytes());
-        }
-        let changed = SystemTime::UNIX_EPOCH
-            + Duration::new(
-                u64::try_from(meta.ctime()).unwrap_or(0),
-                u32::try_from(meta.ctime_nsec()).unwrap_or(0),
-            );
-        self.newest = self.newest.max(changed);
-        self.add(path, &state);
-    }
-
-    fn add(&mut self, path: &Path, state: &[u8]) {
-        let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
-        bytes.push(0);
-        bytes.extend_from_slice(state);
-        self.sum = self.sum.wrapping_add(xxh64(&bytes));
-        self.count += 1;
-    }
 }

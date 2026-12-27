@@ -8,6 +8,7 @@ mod list;
 mod model;
 mod page;
 mod server;
+mod stamp;
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::Arc;

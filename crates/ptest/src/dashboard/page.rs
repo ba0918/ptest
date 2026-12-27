@@ -34,9 +34,10 @@ pub fn with_model(models: &Models, render: impl FnOnce(&Model) -> Page) -> Page 
     }
 }
 
-/// [`with_model`] の、画面の一部だけを返すもの。
+/// [`with_model`] の、前に出した画面の一部だけを返すもの。最後に作った内容を使う。ソースが変わっていれば、
+/// `render` が、読んだ内容との違いで気付く。
 pub fn fragment_with_model(models: &Models, render: impl FnOnce(&Model) -> Page) -> Page {
-    match models.current() {
+    match models.last() {
         Ok(model) => render(&model),
         Err(problems) => Page::Failed(format!("<pre>{}</pre>", escape(&error_text(&problems)))),
     }
