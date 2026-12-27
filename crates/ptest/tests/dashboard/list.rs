@@ -211,6 +211,9 @@ fn the_filter_matches_the_path_from_the_root_under_the_open_directory_in_path_or
         ["Controllers/A.php", "Controllers/B.php"]
     );
     assert_eq!(filtered("/?dir=src/Http&filter=SRC/http/k"), ["Kernel.php"]);
+    // 当たらないファイルを送って、ブラウザーで隠しているのではない
+    let sent = dashboard.page("/?dir=src&filter=controllers").0;
+    assert!(sent.contains("A.php") && !sent.contains("Kernel.php"));
     let none = dashboard.page("/?dir=src&filter=nowhere%3Cb%3E");
     assert!(worst(&none).is_empty());
     none.assert_has("nowhere<b>");
