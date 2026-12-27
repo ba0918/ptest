@@ -23,6 +23,7 @@ ptest のドキュメントの入口。ディレクトリごとの役割と、�
 - [設定](spec/config.md):`ptest.toml`、準備ファイル、ptest が作るファイル
 - [カバレッジ](spec/coverage.md):`--coverage` での計装と保存
 - [カバレッジの内訳](spec/coverage-report.md):行と分岐の割合、穴のあるファイル、`ptest coverage` で通っていない位置を辿る
+- [ダッシュボード](spec/dashboard.md):`ptest dashboard` で、通っていない行と分岐、残っている mutant を、ブラウザーでコードの上に見る
 - [影響のあるテストの実行](spec/affected.md):`ptest run --affected` での、保存したカバレッジを使ったテストの選択
 - [ptest の拡張](spec/extension.md):計装済みのコードを php に読み込ませる拡張
 - [入れ方](spec/install.md):本体の入れ方、`ptest setup`、スキル、PHPStan と IDE

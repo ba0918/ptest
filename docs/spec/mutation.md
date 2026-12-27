@@ -404,6 +404,7 @@ killed にできないと判断した survived の mutant(どの入力でも結�
 形式は [`--format`](output.md) で選ぶ。text と jsonl のどちらにも、同じ内容を出す。text 形式だけが足すもの(実行中の表示、前後のコード)は、下に書く。
 
 - 既定で出すのは、`survived`、`no_record`、`excluded_tests`、`load_only`、`no_tests` の mutant(1件1行)、通過記録を取る実行で失敗したテスト、[2回目に失敗するテスト](#mutant-なしでの実行)、[確認済みの記録](#確認済みの記録)のうち「古い」「要らない」「該当する mutant が無い」もの、[ソケットを調べられないこと](#開いた接続)と [`sources` の中の同名の宣言](test-run.md#sources-の中の同名の宣言)の通知、集計である。
+- 実行の結果は、出力とは別に、[ダッシュボードのために `.ptest/` の下に保存する](dashboard.md#ptest-mutate-の結果の保存)。
 - `--verbose` を付けると、`killed` と `accepted` の mutant の行も出す。通過記録を取る実行で成功したテストの行と、deprecation の行は、`--verbose` でも出さない。
 - テストの行は、分かり次第出す。mutant の行は、その mutant の状態が決まってから出す(タイムアウトになった mutant は、実行し直した後)。行の順番は定めない。
 - text 形式の[実行中の表示](output.md#実行中の表示)と[色](output.md#色)は `ptest run` と同じ決まりに従う。実行中の表示では、終わった mutant の件数と対象の件数、killed と survived の件数を示し、ワーカーの行には実行中の mutant の場所と置き換えを出す。
@@ -448,9 +449,9 @@ JSONL の行:
 - 単独の条件(`&&`、`||`、`and`、`or` でつないでいない `if` などの条件)を `true` や `false` に置き換える mutant
 - 条件を否定(`!$a`)に置き換える mutant
 - `&&`、`||`、`and`、`or` を別の演算子に置き換える mutant
-- 前回の mutant の判定の使い回し
+- 前回の mutant の判定の使い回し。[ダッシュボードのための保存](dashboard.md#ptest-mutate-の結果の保存)は、判定には使わない
 - `ptest mutate` でのテストの絞り込み
-- HTML などのレポート
+- HTML などのレポートのファイル。結果を画面で見るのは、[ダッシュボード](dashboard.md)にある
 - テスト1件ごとに、他のテストの影響を切って実行する形(設定での切り替えを含む)。テストファイルごとに分ける形は、[`isolate_files`](#fork) にある
 - 設定の `preload`(宣言だけのファイルの先読み)と `allow_inherited_connections`。書くと、[知らない項目](config.md#設定ファイル)として実行前のエラーになる
 
