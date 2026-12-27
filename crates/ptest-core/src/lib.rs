@@ -385,6 +385,20 @@ pub fn plan_report(
     cpu_count: NonZeroUsize,
     paths: &[PathBuf],
 ) -> Result<ReportPlan, Vec<Problem>> {
+    report_plan(root, cpu_count, Some(paths))
+}
+
+/// `ptest dashboard` の確認と解析。計装の対象の全てのファイルを出す対象にする他は、[`plan_report`] と同じ。
+pub fn plan_dashboard(root: &Path, cpu_count: NonZeroUsize) -> Result<ReportPlan, Vec<Problem>> {
+    report_plan(root, cpu_count, None)
+}
+
+/// `paths` が `None` なら、計装の対象の全てのファイルを出す。
+fn report_plan(
+    root: &Path,
+    cpu_count: NonZeroUsize,
+    paths: Option<&[PathBuf]>,
+) -> Result<ReportPlan, Vec<Problem>> {
     let config = config::load_for(root, cpu_count, Purpose::Instrument)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
     let discovery = discovery::discover_with_sources(
@@ -412,7 +426,7 @@ pub fn plan_report(
         cpu_count,
         coverage::Instrumentation::Branches,
     );
-    let outside = mutation::check_paths(root, &config, paths);
+    let outside = mutation::check_paths(root, &config, paths.unwrap_or_default());
     let planned = match (checked, planned, outside) {
         (Ok(_), Ok(planned), Ok(())) => planned,
         (checked, planned, outside) => {
@@ -424,7 +438,16 @@ pub fn plan_report(
             return Err(problems);
         }
     };
-    let selected = report_targets(root, &planned, paths)?;
+    let selected = match paths {
+        Some(paths) => report_targets(root, &planned, paths)?,
+        None => planned
+            .targets
+            .iter()
+            .enumerate()
+            .filter(|(_, target)| !target.excluded)
+            .map(|(index, _)| (index, false))
+            .collect(),
+    };
     let tests = discovery
         .files
         .iter()

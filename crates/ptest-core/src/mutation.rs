@@ -205,6 +205,23 @@ pub fn mutations(
         .map_err(InstrumentError::Syntax)
 }
 
+/// `files`(出力に使う形のパスと実体のパス)ごとの、今の mutant と関数の一覧。読めないか解析できないファイルは
+/// `None`。`threads` 個までのスレッドで分け合う。
+pub fn mutations_of(
+    files: &[(&std::path::Path, &std::path::Path)],
+    syntax: SyntaxVersion,
+    conditions: bool,
+    threads: std::num::NonZeroUsize,
+) -> std::io::Result<Vec<Option<Mutations>>> {
+    crate::coverage::on_threads(threads, files.len(), |instrumenter, index| {
+        let (path, real) = files[index];
+        let source = std::fs::read(real).ok()?;
+        instrumenter
+            .mutations(&source, syntax, &path.to_string_lossy(), conditions)
+            .ok()
+    })
+}
+
 /// ID の区切りの文字。演算子と名前のある関数の名前には現れない。名前のある関数の外のものの名前
 /// (`{closure#1}` など)には現れる。
 const SEPARATOR: char = '#';

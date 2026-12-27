@@ -391,6 +391,20 @@ impl Instrumenter {
         analyze_walking(source, syntax, None, branches, false).map(|(analyzed, _)| analyzed)
     }
 
+    /// `source` の、通過記録を置く行、分岐、関数の形。`ptest run --coverage` の計装と同じものを、埋め込まずに返す。
+    pub fn outline(
+        &self,
+        source: &[u8],
+        syntax: SyntaxVersion,
+    ) -> Result<Outline, InstrumentError> {
+        let analyzed = self.analyze(source, syntax, true)?;
+        Ok(Outline {
+            lines: analyzed.recorded,
+            branches: analyzed.branches,
+            shape: analyzed.shape,
+        })
+    }
+
     /// [`instrument_mutating`] と同じ計装を、このスレッドの上で行う。
     pub fn instrument_mutating(
         &self,
@@ -420,6 +434,16 @@ impl Instrumenter {
         let found = walk::analyze(source, syntax, None, false, conditions)?.found;
         Ok(crate::mutation::build(source, path, &found))
     }
+}
+
+/// ソース1つの、カバレッジを出す位置([`Instrumenter::outline`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outline {
+    /// 通過記録を置く行。昇順で重複なし。
+    pub lines: Vec<u32>,
+    /// 分岐。ファイルの中の分岐の番号の順。
+    pub branches: Vec<Branch>,
+    pub shape: crate::affected::shape::Shape,
 }
 
 /// 解析を済ませ、キーを決める前の計装。

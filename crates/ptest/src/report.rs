@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 mod records;
-use records::{EMPTY, now_shapes, records};
+pub(crate) use records::{now_shapes, records};
 
 use ptest_core::ReportPlan;
 use ptest_core::affected::shape::Shape;
@@ -18,7 +18,7 @@ use crate::args::{CoverageArgs, Format};
 use crate::{CommandResult, cpu_count, output, project_root, write_all};
 
 /// 片側だけ通っていない分岐に添える、テストの ID の数の上限。
-const LISTED_TESTS: usize = 10;
+pub(crate) const LISTED_TESTS: usize = 10;
 
 /// ファイル1つの出力。
 pub struct FileReport {
@@ -69,13 +69,13 @@ impl FileReport {
 }
 
 /// 使える記録を、対象のファイルごとに今の位置に移して合わせたもの。
-struct Records {
+pub(crate) struct Records {
     /// 使える記録の件数。
-    used: usize,
+    pub used: usize,
     /// 使える記録の無いテストの件数(`#[Skip]` のテストを除く)。
-    missing: usize,
+    pub missing: usize,
     /// 対象のファイル(`compilable` の順)ごとの、今の位置に移した記録。
-    moved: Vec<Moved>,
+    pub moved: Vec<Moved>,
 }
 
 pub fn run(args: &CoverageArgs) -> CommandResult {
@@ -83,16 +83,16 @@ pub fn run(args: &CoverageArgs) -> CommandResult {
     let plan = ptest_core::plan_report(&root, cpu_count(), &args.paths)?;
     tell_short_tag_files(&root, &plan, &args.paths);
     let selected = compilable(&root, &plan, &args.paths)?;
-    let records = records(&root, &plan, &selected);
+    let wanted = Wanted {
+        side_tests: LISTED_TESTS,
+        line: None,
+    };
+    let shapes = now_shapes(&plan, &selected);
+    let records = records(&root, &plan.php, &plan.tests, &shapes, wanted);
     if records.used == 0 {
-        return Err(vec![Problem::new(
-            ProblemKind::NoCoverage,
-            "No usable saved coverage for the discovered tests. Run ptest run --coverage to collect it."
-                .to_owned(),
-            Vec::new(),
-        )]);
+        return Err(vec![no_coverage()]);
     }
-    let reports = reports(&plan, &selected, &records.moved);
+    let reports = reports(&selected, &shapes, &records.moved);
     let text = match args.format {
         Format::Jsonl => {
             let mut text: String = reports.iter().map(output::report_lines).collect();
@@ -114,9 +114,19 @@ pub fn run(args: &CoverageArgs) -> CommandResult {
     Ok(ExitCode::SUCCESS)
 }
 
+/// 今見つかるテストに、使える保存したカバレッジが1件も無い。
+pub(crate) fn no_coverage() -> Problem {
+    Problem::new(
+        ProblemKind::NoCoverage,
+        "No usable saved coverage for the discovered tests. Run ptest run --coverage to collect it."
+            .to_owned(),
+        Vec::new(),
+    )
+}
+
 /// 渡したパスの下に、短い開始タグ `<?` があるので計装しなかったファイルがあれば、`ptest run` と同じ1行を
 /// 標準エラー出力に出す。
-fn tell_short_tag_files(root: &Path, plan: &ReportPlan, paths: &[PathBuf]) {
+pub(crate) fn tell_short_tag_files(root: &Path, plan: &ReportPlan, paths: &[PathBuf]) {
     let given: Vec<PathBuf> = paths
         .iter()
         .filter_map(|path| std::fs::canonicalize(root.join(path)).ok())
@@ -174,44 +184,55 @@ fn compilable<'p>(
         .collect())
 }
 
-/// 分岐の側1つに進んだテスト。
+/// 行か分岐の側1つを通ったテスト。
 #[derive(Default)]
-struct SideTests {
+pub(crate) struct Passed {
     /// テストの件数。
-    count: usize,
-    /// テストの ID の、バイト列の昇順で先頭から [`LISTED_TESTS`] 件。
-    first: BTreeSet<String>,
+    pub count: usize,
+    /// テストの ID の、バイト列の昇順で先頭から、足すときに渡した上限まで。
+    pub first: BTreeSet<String>,
     /// 最後に足した記録の、何件目か(同じ記録を2度数えないため)。
-    last: Option<usize>,
+    pub last: Option<usize>,
 }
 
-impl SideTests {
-    /// `ordinal` 件目の記録のテスト `id` を足す。
-    fn add(&mut self, ordinal: usize, id: &str) {
+impl Passed {
+    /// `ordinal` 件目の記録のテスト `id` を足す。ID は先頭から `limit` 件だけ持つ。
+    fn add(&mut self, ordinal: usize, id: &str, limit: usize) {
         if self.last == Some(ordinal) {
             return;
         }
         self.last = Some(ordinal);
         self.count += 1;
-        let listed = self.first.len() < LISTED_TESTS
-            || self.first.last().is_some_and(|last| id < last.as_str());
-        if listed && self.first.insert(id.to_owned()) && self.first.len() > LISTED_TESTS {
+        let listed =
+            self.first.len() < limit || self.first.last().is_some_and(|last| id < last.as_str());
+        if listed && self.first.insert(id.to_owned()) && self.first.len() > limit {
             self.first.pop_last();
         }
     }
 }
 
+/// 記録を合わせるときに、テストの ID を残すもの。
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted {
+    /// 側ごとに残す件数の上限。
+    pub side_tests: usize,
+    /// 通ったテストを残す行(今の行)と、その件数の上限。
+    pub line: Option<(u32, usize)>,
+}
+
 /// ファイル1つについて、テストの記録を今の位置に移したもの。
 #[derive(Default)]
-struct Moved {
+pub(crate) struct Moved {
     /// 通った行(今の行)。
-    lines: BTreeSet<u32>,
+    pub lines: BTreeSet<u32>,
     /// 側(今のファイルの中の側の番号)ごとの、通ったテスト。
-    sides: BTreeMap<u32, SideTests>,
+    pub sides: BTreeMap<u32, Passed>,
+    /// [`Wanted::line`] の行を通ったテスト。
+    pub line_tests: Passed,
     /// 記録の後に中身が変わった、名前のある関数(今の形の `functions` の位置)。
-    stale: BTreeSet<usize>,
+    pub stale: BTreeSet<usize>,
     /// 名前のある関数の外の所が、記録の後に変わったか。
-    stale_outside: bool,
+    pub stale_outside: bool,
 }
 
 /// 記録のときと今の、関数1つか名前のある関数の外の所の、通過記録を置ける文の行と分岐。
@@ -340,11 +361,22 @@ impl Relocation {
         }
     }
 
-    /// 記録のときに通った行 `lines` を、`moved` に足す。
-    fn add_lines(&self, moved: &mut Moved, lines: &[u32]) {
+    /// テスト `test`(何件目の記録かと ID)が記録のときに通った行 `lines` を、`moved` に足す。
+    fn add_lines(
+        &self,
+        moved: &mut Moved,
+        (ordinal, id): (usize, &str),
+        lines: &[u32],
+        wanted: Wanted,
+    ) {
         for line in lines {
             if let Some(news) = self.lines.get(line) {
                 moved.lines.extend(news);
+                if let Some((line, limit)) = wanted.line
+                    && news.contains(&line)
+                {
+                    moved.line_tests.add(ordinal, id, limit);
+                }
             }
             for &changed in self.changed_lines.get(line).into_iter().flatten() {
                 moved.mark(changed);
@@ -353,7 +385,13 @@ impl Relocation {
     }
 
     /// テスト `test`(何件目の記録かと ID)が記録のときに進んだ側 `sides` を、`moved` に足す。
-    fn add_sides(&self, moved: &mut Moved, (ordinal, id): (usize, &str), sides: &[u32]) {
+    fn add_sides(
+        &self,
+        moved: &mut Moved,
+        (ordinal, id): (usize, &str),
+        sides: &[u32],
+        wanted: Wanted,
+    ) {
         for side in sides {
             let (branch, which) = (side / 2, side % 2);
             for new in self.branches.get(&branch).into_iter().flatten() {
@@ -361,7 +399,7 @@ impl Relocation {
                     .sides
                     .entry(new * 2 + which)
                     .or_default()
-                    .add(ordinal, id);
+                    .add(ordinal, id, wanted.side_tests);
             }
             for &changed in self.changed_branches.get(&branch).into_iter().flatten() {
                 moved.mark(changed);
@@ -372,13 +410,16 @@ impl Relocation {
 
 /// 対象のファイルごとの出力。パスのバイト列の昇順。ディレクトリの下だけで見つけたファイルは、通っていない所か
 /// 記録の後に変わった関数があるときだけ出す。
-fn reports(plan: &ReportPlan, selected: &[(&Target, bool)], moved: &[Moved]) -> Vec<FileReport> {
-    let shapes = now_shapes(plan);
+fn reports(
+    selected: &[(&Target, bool)],
+    shapes: &[(&Path, &Shape)],
+    moved: &[Moved],
+) -> Vec<FileReport> {
     let mut reports: Vec<FileReport> = selected
         .iter()
+        .zip(shapes)
         .zip(moved)
-        .filter_map(|((target, direct), moved)| {
-            let now = shapes.get(target.path.as_path()).copied().unwrap_or(&EMPTY);
+        .filter_map(|(((target, direct), (_, now)), moved)| {
             let report = file_report(target, now, moved);
             let holed = report.coverage.lines_covered < report.coverage.lines_total
                 || report.coverage.branches_covered < report.coverage.branches_total;
@@ -395,76 +436,114 @@ fn reports(plan: &ReportPlan, selected: &[(&Target, bool)], moved: &[Moved]) -> 
     reports
 }
 
+/// ファイル1つの、通っていない所の位置。記録の後に変わった関数の中の位置は入れない。
+pub(crate) struct Uncovered {
+    /// 通っていない行。昇順。
+    pub lines: Vec<u32>,
+    /// 通っていない分岐の側: 分岐の番号と、`kind` の `sides()` の位置(0 か 1)。
+    pub sides: Vec<(u32, usize)>,
+    /// 記録の後に変わった関数の、今の宣言の先頭の行と名前。
+    pub stale: Vec<(u32, String)>,
+    /// 記録の後に変わった関数の中の、通過記録を置く行。
+    pub hidden: BTreeSet<u32>,
+    /// 通った行の数と分母。
+    pub line_ratio: (u64, u64),
+    /// 通った側の数と分母。
+    pub side_ratio: (u64, u64),
+}
+
+/// 通過記録を置く行 `lines` と分岐の数 `branches` と今の形 `shape` を持つファイルの、通っていない所。`moved` は
+/// 今の位置に移した記録。
+pub(crate) fn uncovered(lines: &[u32], branches: usize, shape: &Shape, moved: &Moved) -> Uncovered {
+    let mut hidden: BTreeSet<u32> = BTreeSet::new();
+    let mut hidden_branches: BTreeSet<u32> = BTreeSet::new();
+    let mut stale = Vec::new();
+    for &index in &moved.stale {
+        let function = &shape.functions[index];
+        hidden.extend(function.statements.iter().map(|line| function.first + line));
+        hidden_branches.extend(&function.branches);
+        stale.push((function.first, function.name.clone()));
+    }
+    if moved.stale_outside {
+        hidden.extend(&shape.outside_statements);
+        hidden_branches.extend(&shape.outside_branches);
+        stale.extend(
+            shape
+                .anonymous
+                .iter()
+                .map(|(name, line)| (*line, name.clone())),
+        );
+    }
+    let covered = &moved.lines;
+    let mut sides = Vec::new();
+    let mut sides_covered = 0;
+    for number in 0..branches as u32 {
+        let reached = [0, 1].map(|side| moved.sides.contains_key(&(number * 2 + side)));
+        sides_covered += reached.iter().filter(|reached| **reached).count() as u64;
+        if !hidden_branches.contains(&number) {
+            sides.extend(
+                (0..2)
+                    .filter(|&side| !reached[side])
+                    .map(|side| (number, side)),
+            );
+        }
+    }
+    Uncovered {
+        lines: lines
+            .iter()
+            .copied()
+            .filter(|line| !covered.contains(line) && !hidden.contains(line))
+            .collect(),
+        sides,
+        stale,
+        line_ratio: (
+            lines.iter().filter(|l| covered.contains(l)).count() as u64,
+            lines.len() as u64,
+        ),
+        side_ratio: (sides_covered, branches as u64 * 2),
+        hidden,
+    }
+}
+
 /// ファイル `target`(今の形 `shape`)の出力。`moved` は今の位置に移した記録。記録の後に変わった関数の中の位置は
 /// 出さず、関数ごとに [`Item::Stale`] を出す。
 fn file_report(target: &Target, shape: &Shape, moved: &Moved) -> FileReport {
-    let mut hidden_lines: BTreeSet<u32> = BTreeSet::new();
-    let mut hidden_branches: BTreeSet<u32> = BTreeSet::new();
-    let mut items = Vec::new();
-    for &index in &moved.stale {
-        let function = &shape.functions[index];
-        hidden_lines.extend(function.statements.iter().map(|line| function.first + line));
-        hidden_branches.extend(&function.branches);
-        items.push(Item::Stale {
-            line: function.first,
-            function: function.name.clone(),
-        });
-    }
-    if moved.stale_outside {
-        hidden_lines.extend(&shape.outside_statements);
-        hidden_branches.extend(&shape.outside_branches);
-        items.extend(shape.anonymous.iter().map(|(name, line)| Item::Stale {
-            line: *line,
-            function: name.clone(),
-        }));
-    }
-    let covered = &moved.lines;
-    items.extend(
-        target
-            .lines
-            .iter()
-            .filter(|line| !covered.contains(line) && !hidden_lines.contains(line))
-            .map(|&line| Item::Line(line)),
-    );
-    let mut sides_covered = 0;
+    let found = uncovered(&target.lines, target.branches.len(), shape, moved);
+    let mut items: Vec<Item> = found
+        .stale
+        .into_iter()
+        .map(|(line, function)| Item::Stale { line, function })
+        .collect();
+    items.extend(found.lines.into_iter().map(Item::Line));
     // 分岐を決めるソースを切り出すための、分岐の位置を求めた時と同じファイルの内容。読めないか、その後に
     // 書き換わっていれば切り出さない(位置が別の内容を指すため)
     let source = std::fs::read(&target.real)
         .ok()
         .filter(|bytes| Fingerprint::of(bytes) == target.original)
         .unwrap_or_default();
-    for (number, branch) in target.branches.iter().enumerate() {
-        let number = number as u32;
-        let side_tests = |side: u32| moved.sides.get(&(number * 2 + side));
-        let tests = [side_tests(0), side_tests(1)];
-        sides_covered += tests.iter().filter(|t| t.is_some()).count() as u64;
-        if hidden_branches.contains(&number) {
-            continue;
-        }
-        for (side, tests_of_side) in tests.iter().enumerate() {
-            if tests_of_side.is_some() {
-                continue;
-            }
-            // 判定に来たテストは、どちらかの側に進んだテストなので、通っていない側の反対の側に進んだテスト
-            // (`String` の順はバイト列の順)
-            let listed =
-                tests[1 - side].map(|came| (came.first.iter().cloned().collect(), came.count));
-            items.push(Item::Side {
-                branch: *branch,
-                side,
-                tests: listed,
-                code: branch_code(&source, branch),
-            });
-        }
+    for (number, side) in found.sides {
+        let branch = target.branches[number as usize];
+        // 判定に来たテストは、どちらかの側に進んだテストなので、通っていない側の反対の側に進んだテスト
+        // (`String` の順はバイト列の順)
+        let tests = moved
+            .sides
+            .get(&(number * 2 + 1 - side as u32))
+            .map(|came| (came.first.iter().cloned().collect(), came.count));
+        items.push(Item::Side {
+            branch,
+            side,
+            tests,
+            code: branch_code(&source, &branch),
+        });
     }
     items.sort_by_key(Item::position);
     FileReport {
         coverage: FileCoverage {
             path: target.path.clone(),
-            lines_total: target.lines.len() as u64,
-            lines_covered: target.lines.iter().filter(|l| covered.contains(l)).count() as u64,
-            branches_total: target.branches.len() as u64 * 2,
-            branches_covered: sides_covered,
+            lines_total: found.line_ratio.1,
+            lines_covered: found.line_ratio.0,
+            branches_total: found.side_ratio.1,
+            branches_covered: found.side_ratio.0,
         },
         items,
     }
