@@ -382,11 +382,13 @@ fn duplicate_problems(discovery: &Discovery) -> Vec<Problem> {
         .collect()
 }
 
-/// `sources` の中どうしの、名前の重複の通知。最初の場所の順。
+/// `sources` の中どうしの、名前の重複の通知。最初の場所の順。全ての宣言が1つのファイルの中にある名前(`if` の両側
+/// など)は、そのファイルだけを読み込んでもぶつからないので、除く。
 pub fn duplicate_source_notices(discovery: &Discovery) -> Vec<Notice> {
     let mut found: Vec<Duplicate> = duplicates(discovery)
         .into_iter()
         .filter(|d| d.in_tests == 0)
+        .filter(|d| d.locations.iter().any(|l| l.file != d.locations[0].file))
         .collect();
     found.sort_by(|a, b| (&a.locations, a.what).cmp(&(&b.locations, b.what)));
     found

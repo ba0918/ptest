@@ -153,6 +153,58 @@ fn interfaces_traits_enums_and_functions_are_warned_about_once_for_each_name() {
     assert_eq!(project.jsonl(&["run"]).of_type("notice").len(), 2);
 }
 
+/// `if` の両側で、同じ名前のクラスを宣言するファイル。
+const BOTH_SIDES: &str = "<?php\nif (PHP_VERSION_ID >= 80000) {\n    class Same { public int $side = 1; }\n} else {\n    class Same { public int $side = 2; }\n}\n";
+
+#[test]
+fn a_name_declared_twice_within_one_file_only_is_not_warned_about() {
+    let project = Project::new("");
+    project.file("src/a.php", BOTH_SIDES).tests(
+        "A",
+        "require_once __DIR__ . '/../src/a.php';",
+        "#[Test] function a(): void { assert_eq(1, (new \\Same())->side); }\n",
+    );
+    for args in [vec!["run"], vec!["mutate", "--workers", "1"]] {
+        let run = project.jsonl(&args);
+        run.assert_code(0);
+        assert_eq!(run.of_type("notice"), Vec::<&Value>::new());
+        let run = project.text(&args);
+        assert!(
+            !run.stderr.contains("duplicate_source_name"),
+            "{}",
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn a_name_declared_in_two_files_is_warned_about_with_both_places_of_one_file() {
+    let project = Project::new("");
+    project
+        .file("src/a.php", BOTH_SIDES)
+        .file("src/b.php", "<?php\nclass Same {}\n")
+        .tests(
+            "A",
+            "",
+            "#[Test] function a(): void { assert_true(true); }\n",
+        );
+    for args in [vec!["run"], vec!["mutate", "--workers", "1"]] {
+        let run = project.jsonl(&args);
+        run.assert_code(0);
+        let notices = run.of_type("notice");
+        assert_eq!(notices.len(), 1, "{}", run.stdout);
+        assert_eq!(notices[0]["kind"], "duplicate_source_name");
+        assert_eq!(
+            notices[0]["locations"],
+            serde_json::json!([
+                {"file": "src/a.php", "line": 3},
+                {"file": "src/a.php", "line": 5},
+                {"file": "src/b.php", "line": 2},
+            ])
+        );
+    }
+}
+
 #[test]
 fn commands_that_do_not_run_several_tests_in_a_process_do_not_warn() {
     let project = Project::new("");
