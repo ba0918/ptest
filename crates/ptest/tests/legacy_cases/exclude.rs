@@ -1,5 +1,7 @@
 //! `sources_exclude` で除外したファイルは、`sources` の外のファイルと同じに扱う。
 
+use std::os::unix::fs::symlink;
+
 use super::*;
 
 const EXCLUDE: &str = "sources_exclude = [\"src/controllers\", \"src/**/legacy_*.php\"]\n";
@@ -287,6 +289,28 @@ fn a_directory_whose_name_matches_a_wildcard_is_accepted_while_files_below_it_ar
         let run = project.jsonl(&[command, "src/kept.php"]);
         run.assert_code(2);
         assert_eq!(run.error_kinds(), set(&["filter"]));
+    }
+}
+
+#[test]
+fn a_directory_holding_only_excluded_links_is_handled_as_a_path_outside_sources() {
+    for (source, target) in [("src", "../kept.php"), ("alias", "nowhere")] {
+        let project = project("");
+        project.file("src/other.php", &adds("other", 1));
+        symlink("src", project.root().join("alias")).expect("リンクを作れる");
+        fs::create_dir(project.root().join("src/old")).expect("ディレクトリを作れる");
+        symlink(target, project.root().join("src/old/legacy.php")).expect("リンクを作れる");
+        project.config(&format!(
+            "sources = [\"{source}\"]\nsources_exclude = [\"src/old/*.php\"]\n"
+        ));
+        project.jsonl(&["run", "--coverage"]).assert_code(0);
+        for command in ["mutate", "coverage"] {
+            let run = project.jsonl(&[command, "src/old"]);
+            run.assert_code(2);
+            assert_eq!(run.error_kinds(), set(&["filter"]), "{command} {source}");
+            let run = project.jsonl(&[command, "src/other.php"]);
+            assert_eq!(run.error_kinds(), set(&[]), "{command}: {}", run.stdout);
+        }
     }
 }
 

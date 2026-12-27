@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::files::{SourceFile, WalkError, php_files, real_path};
+use super::files::{SourceFile, WalkError, entry_path, php_files, real_path};
 use crate::affected::watch;
 
 /// 設定の `sources` と `sources_exclude`(書かれたまま)。
@@ -53,11 +53,19 @@ impl SourceTree {
         }
     }
 
-    /// リンクを解決したパス `real` が、除外したファイルだけを指すか(除外したファイルか、`.php` ファイルの全てを
-    /// 除外したディレクトリ)。
+    /// リンクを解決したパス `real` が、除外したファイルだけを指すか(除外したファイルか、中の `.php` のファイルと
+    /// リンクの全てを除外したディレクトリ)。
     pub fn names_only_excluded(&self, real: &Path) -> bool {
         self.matched.contains(real)
-            || (self.excluded.iter().any(|file| file.real.starts_with(real))
-                && !self.files.iter().any(|file| file.real.starts_with(real)))
+            || (self.excluded.iter().any(|file| is_below(file, real))
+                && !self.files.iter().any(|file| is_below(file, real)))
     }
+}
+
+/// `file` か、それを見つけたパスのどれかが、ディレクトリ `dir`(リンクを解決したパス)の下にあるか。
+fn is_below(file: &SourceFile, dir: &Path) -> bool {
+    file.real.starts_with(dir)
+        || std::iter::once(&file.absolute)
+            .chain(&file.aliases)
+            .any(|path| entry_path(path).starts_with(dir))
 }
