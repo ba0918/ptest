@@ -179,6 +179,13 @@ fn spans(project: &Project) -> Vec<Span> {
         .collect()
 }
 
+/// [`spans`] の内容。次の実行の区間だけを読めるように、記録を消す。
+fn take_spans(project: &Project) -> Vec<Span> {
+    let taken = spans(project);
+    fs::remove_file(project.logs.path().join("spans")).expect("消せる");
+    taken
+}
+
 /// 番号が 1 から `workers` までで、同じ番号のものが時間で重ならないこと。
 fn assert_numbers(spans: &[Span], workers: usize) {
     for (at, a) in spans.iter().enumerate() {
@@ -235,14 +242,24 @@ fn without_the_setting_no_more_workers_start_than_the_workers_or_the_files() {
         for command in ["run", "mutate"] {
             let run = project.jsonl(&[command, "--workers", &workers.to_string()]);
 
-            assert_ne!(run.code, Some(2), "{}{}", run.stdout, run.stderr);
             let started = take_started(&project);
+            let spans = take_spans(&project);
+            if command == "run" {
+                run.assert_code(0);
+            } else {
+                // `f0()` の `$n + 0` の mutant だけが、結果を変えないので survived になる
+                run.assert_code(1);
+                assert_eq!(run.summary()["survived"], 1, "{}", run.stdout);
+                assert_eq!(run.summary()["killed"], files - 1, "{}", run.stdout);
+                // 起動したワーカーのほかに、fork した子もテストを実行した
+                assert!(processes(&spans) > started, "{started} started: {spans:?}");
+            }
             assert!(
                 started <= files.min(workers),
                 "{command}: {files} files, {workers} workers, {started} started"
             );
             // `ptest mutate` の子は、起動したワーカーから fork される。同時に実行する子は、親1つに1つ
-            assert_numbers(&spans(&project), files.min(workers));
+            assert_numbers(&spans, files.min(workers));
         }
     }
 }
