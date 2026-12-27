@@ -8,9 +8,11 @@
   const applyTheme = () => { root.dataset.theme = recall('theme') ?? (dark.matches ? 'dark' : 'light') };
   applyTheme();
   dark.addEventListener('change', applyTheme);
-  const applyMutants = () => {
-    root.dataset.mutants = recall('mutants') === 'off' ? 'off' : 'on';
-    document.querySelector('.toggle')?.setAttribute('aria-checked', root.dataset.mutants === 'on');
+  let mutantsApplied = () => {}; // the file page replaces it
+  const applyMutants = (shown = recall('mutants') === 'off' ? 'off' : 'on') => {
+    root.dataset.mutants = shown;
+    document.querySelector('.toggle')?.setAttribute('aria-checked', shown === 'on');
+    mutantsApplied();
   };
   applyMutants();
   // another tab changed a switch, or the page came back from the back/forward cache
@@ -72,11 +74,9 @@
     if (toggle) {
       const flip = event => {
         event.preventDefault();
-        remember('mutants', root.dataset.mutants === 'on' ? 'off' : 'on');
-        root.dataset.mutants = root.dataset.mutants === 'on' ? 'off' : 'on';
-        toggle.setAttribute('aria-checked', root.dataset.mutants === 'on');
-        if (selected?.matches('.mu')) clear();
-        frame();
+        const shown = root.dataset.mutants === 'on' ? 'off' : 'on';
+        remember('mutants', shown);
+        applyMutants(shown);
       };
       toggle.addEventListener('click', flip);
       toggle.addEventListener('keydown', event => { if (event.key === ' ') flip(event) });
@@ -99,6 +99,10 @@
       view.style.height = 100 * Math.max(0, end - top) / lines.length + '%';
     };
     frame();
+    mutantsApplied = () => {
+      if (root.dataset.mutants === 'off' && selected?.matches('.mu')) clear();
+      frame();
+    };
     addEventListener('scroll', frame, { passive: true });
     addEventListener('resize', frame);
   }

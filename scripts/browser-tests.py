@@ -1554,6 +1554,26 @@ let playwright; try { playwright = require('playwright') } catch { playwright = 
         self.assertEqual(seen["again"], seen["other"])
         self.assertEqual((seen["back"]["mutants"], seen["back"]["checked"]), (1, "true"))
 
+    def test_dashboard_mutant_switch_in_another_tab(self):
+        seen = self.dashboard("""
+    const page = await open();
+    await page.goto(file);
+    await detail(page, () => page.click('.note.mu >> nth=0'));
+    const other = await page.context().newPage();
+    await other.goto(file);
+    await other.click('.toggle');
+    await page.waitForFunction(() => document.documentElement.dataset.mutants === 'off');
+    const mutant = await page.locator('.detail').innerText();
+    await detail(page, () => page.click('#L3 code'));
+    await other.click('.toggle');
+    await page.waitForFunction(() => document.documentElement.dataset.mutants === 'on');
+    await other.click('.toggle');
+    await page.waitForFunction(() => document.documentElement.dataset.mutants === 'off');
+    return { mutant, line: await page.locator('.detail').innerText(), selected: await page.locator('.sel').count() };""")
+        self.assertIn("Select a line or branch", seen["mutant"])
+        self.assertIn("Line 3, covered", seen["line"])
+        self.assertEqual(seen["selected"], 1)
+
     @unittest.skipUnless(socket.has_ipv6,"IPv6 required")
     def test_ipv6_https(self):
         self.browser()
