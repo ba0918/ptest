@@ -312,6 +312,31 @@ fn only_files_that_are_instrumented_now_are_served() {
 }
 
 #[test]
+fn a_file_excluded_through_another_name_after_the_start_is_no_longer_served() {
+    let project = gate()
+        .file("ptest.toml", "sources_exclude = [\"src/legacy.inc\"]\n")
+        .file("src/b.php", "<?php\nfunction b() { return 1; }\n");
+    let dashboard = project.cover().dashboard();
+    let (file, detail) = ("/file?path=src/b.php", "/detail?path=src/b.php&line=2");
+    let alias = project.root.join("src/legacy.inc");
+    for order in [[detail, file], [file, detail]] {
+        dashboard.page("/").assert_has("b.php");
+        for target in order {
+            assert_eq!(dashboard.get(target).status, 200, "{target}");
+        }
+
+        std::os::unix::fs::symlink("b.php", &alias).expect("リンクを作れる");
+
+        for target in order {
+            assert_eq!(dashboard.get(target).status, 404, "{target}");
+        }
+        dashboard.page("/").assert_lacks("b.php");
+        fs::remove_file(&alias).expect("消せる");
+    }
+    assert_eq!(dashboard.get(detail).status, 200);
+}
+
+#[test]
 fn serving_every_kind_of_page_writes_nothing() {
     let project = gate();
     project.cover().mutate(&[]);

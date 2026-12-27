@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use ptest_core::config::{CONFIG_FILE, Config};
+use ptest_core::discovery::sources::{SourceDirs, excluded};
 use ptest_core::parallel;
 use ptest_core::xxh64::xxh64;
 use ptest_runner::judged;
@@ -16,6 +17,7 @@ use crate::cpu_count;
 pub struct Watched {
     tests: Vec<PathBuf>,
     sources: Vec<PathBuf>,
+    sources_exclude: Vec<String>,
     bootstrap: Option<PathBuf>,
 }
 
@@ -24,6 +26,7 @@ impl Watched {
         Watched {
             tests: config.tests.clone(),
             sources: config.sources.clone(),
+            sources_exclude: config.sources_exclude.clone(),
             bootstrap: config.bootstrap.clone(),
         }
     }
@@ -74,7 +77,7 @@ impl Stamp {
         self.settled && self.results.same(&now.results) && self.files.same(&now.files)
     }
 
-    /// `self` の後に取った `now` まで、設定と保存した結果が変わっていないか。
+    /// `self` の後に取った `now` まで、設定、保存した結果、除外するファイルが変わっていないか。
     pub fn results_still(&self, now: &Results) -> bool {
         self.settled && self.results.same(now)
     }
@@ -95,6 +98,15 @@ impl Results {
         // 保存は名前を替えて書くので、中のファイルが変わると、ディレクトリの変更の時刻が変わる
         for dir in [ptest_runner::store::dir(root), judged::dir(root)] {
             seen.path(&dir);
+        }
+        if !watched.sources_exclude.is_empty() {
+            let sources = SourceDirs {
+                dirs: &watched.sources,
+                exclude: &watched.sources_exclude,
+            };
+            for real in excluded(root, sources) {
+                seen.add(&[real.as_os_str().as_encoded_bytes()]);
+            }
         }
         Results(seen)
     }

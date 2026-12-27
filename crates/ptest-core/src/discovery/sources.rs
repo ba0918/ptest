@@ -26,16 +26,21 @@ pub struct SourceTree {
     pub matched: HashSet<PathBuf>,
 }
 
+/// `sources_exclude` に今当たる全てのファイルと、下の全てのファイルに当たるディレクトリの、実体のパス。
+pub fn excluded(root: &Path, sources: SourceDirs<'_>) -> HashSet<PathBuf> {
+    let found = watch::find(root, sources.dirs, sources.exclude);
+    found
+        .files
+        .into_iter()
+        .map(|file| file.real)
+        .chain(found.dirs)
+        .collect()
+}
+
 impl SourceTree {
     pub fn find(root: &Path, sources: SourceDirs<'_>) -> SourceTree {
         let (files, mut walk_errors) = php_files(root, sources.dirs);
-        let found = watch::find(root, sources.dirs, sources.exclude);
-        let matched: HashSet<PathBuf> = found
-            .files
-            .into_iter()
-            .map(|file| file.real)
-            .chain(found.dirs)
-            .collect();
+        let matched = excluded(root, sources);
         if !matched.is_empty() {
             walk_errors.retain(|error| !matched.contains(&real_path(&root.join(&error.path))));
         }

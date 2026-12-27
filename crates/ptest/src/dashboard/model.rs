@@ -314,7 +314,7 @@ impl Models {
         content
     }
 
-    /// 最後に作った内容。設定と保存した結果が変わっていなければ、ソースとテストのファイルが
+    /// 最後に作った内容。設定、保存した結果、除外するファイルが変わっていなければ、ソースとテストのファイルが
     /// 変わったかは確かめない。
     pub fn last(&self) -> Result<Arc<Model>, Vec<Problem>> {
         if let Some(built) = self.built()
