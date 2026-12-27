@@ -483,6 +483,7 @@ mod tests {
             short_tag_files: Vec::new(),
             sources: Vec::new(),
             links: Default::default(),
+            excluded: Default::default(),
         }
     }
 
@@ -602,6 +603,7 @@ mod tests {
                 short_tag_files: Vec::new(),
                 sources: Vec::new(),
                 links: Default::default(),
+                excluded: Default::default(),
             }),
             Ok(1)
         );

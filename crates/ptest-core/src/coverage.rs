@@ -55,6 +55,8 @@ pub struct CoveragePlan {
     /// `sources` の下のリンクが指すファイル(計装しなかったものを含む)の実体のパスごとの、そのリンク
     /// ([`SourceFile::links`])。出力に使う形のパスは、見つけたパスの1つで、リンクが増えると変わる。
     pub links: HashMap<PathBuf, Vec<PathBuf>>,
+    /// `sources_exclude` で除外したファイルとディレクトリの実体のパス。
+    pub excluded: HashSet<PathBuf>,
 }
 
 impl CoveragePlan {
@@ -188,15 +190,15 @@ pub fn plan(
     let mutating = instrumentation == Instrumentation::Mutants;
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
-    let sources = SourceTree::find(root, config.source_dirs());
-    let mut problems: Vec<Problem> = sources
+    let tree = SourceTree::find(root, config.source_dirs());
+    let mut problems: Vec<Problem> = tree
         .walk_errors
         .iter()
         .filter(|error| !excluded.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
     let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
-        sources.files.into_iter().partition(|f| !excluded.file(f));
+        tree.files.into_iter().partition(|f| !excluded.file(f));
     // ルートの `vendor/` の下のファイルは計装しないが、版には入れる(計装しないファイルとして、関数の本体の外の
     // 変更で比べる)。`ptest mutate` は版を作らない
     let vendor: Vec<SourceFile> = if mutating {
@@ -381,6 +383,7 @@ pub fn plan(
             short_tag_files,
             sources,
             links,
+            excluded: tree.matched,
         })
     } else {
         Err(problems)

@@ -23,7 +23,7 @@ pub struct SourceTree {
     excluded: Vec<SourceFile>,
     /// `sources_exclude` に当たる全てのファイル(`.php` でないものを含む)と、下の全てのファイルに当たる
     /// ディレクトリの、実体のパス。
-    matched: HashSet<PathBuf>,
+    pub matched: HashSet<PathBuf>,
 }
 
 impl SourceTree {

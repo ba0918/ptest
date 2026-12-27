@@ -512,6 +512,23 @@ fn a_record_whose_path_is_gone_is_missing_only_without_a_path() {
 }
 
 #[test]
+fn a_record_of_an_excluded_file_is_missing_only_without_a_path() {
+    let project = linked("", &["src/a/first.php", "src/b/again.php"]);
+    project.file("src/a/left.php", &adds("left", 1));
+    accept_all(&project);
+    // リンクの1つを除外すると、そのリンクが指すファイルを除外する
+    project.config("sources_exclude = [\"src/b/again.php\", \"src/unrelated\"]\n");
+
+    assert_eq!(
+        missing(&project, &[]),
+        set(&["src/a/first.php", "src/unrelated/own.php"])
+    );
+    for directory in ["src", "src/a"] {
+        assert_eq!(missing(&project, &[directory]), set(&[]), "{directory}");
+    }
+}
+
+#[test]
 fn the_command_showing_uncovered_places_runs_when_sources_hold_only_a_link() {
     let project = Project::new("");
     project
