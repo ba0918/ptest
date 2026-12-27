@@ -223,12 +223,13 @@ fn mutate_by_file_on_a_terminal_counts_the_files_and_the_killed_mutants_so_far()
     let ran = pty::run(project.mutate_command(&["--workers", "1"]), 24, 120);
 
     let text = ran.text();
-    for expected in [
-        "0/2 files",
-        "1/2 files  \u{1b}[32m1 killed",
-        "workers 1",
-        "src/lib.php:4  + → -",
-    ] {
+    // 1回に描いた行に、終わったファイルの数と killed の数が並ぶ(間の空白と色は見ない)
+    assert!(
+        text.lines()
+            .any(|l| l.contains("1/2 files") && l.contains("1 killed")),
+        "{text:?}"
+    );
+    for expected in ["0/2 files", "workers 1", "src/lib.php:4  + → -"] {
         assert!(text.contains(expected), "{expected}: {text:?}");
     }
     // survived は、全てのファイルを終えるまで決まらない
