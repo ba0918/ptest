@@ -69,6 +69,7 @@ impl Project {
                 spin: false,
                 coverage: None,
                 processes: Default::default(),
+                refuse_after_abort: false,
             },
             bootstrap: None,
             fail_on_warning: true,

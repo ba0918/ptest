@@ -60,6 +60,9 @@ pub struct WorkerConfig {
     pub coverage: Option<CoverageProcess>,
     /// 別のプロセスのための設定(初期化の指示で渡す)。
     pub processes: Arc<crate::share::ProcessSettings>,
+    /// 実行を中止した後に、新しいワーカーのプロセスを起動しないか(起動する前にも `abandon` を確かめる)。`false`
+    /// なら、起動してから、接続を待つ間に確かめる。
+    pub refuse_after_abort: bool,
 }
 
 /// `--coverage` の実行で、ワーカーを起動するときに足すもの。
@@ -216,6 +219,12 @@ impl Worker {
         abandon: &dyn Fn() -> bool,
         may_spawn: &dyn Fn() -> bool,
     ) -> Result<Worker, WorkerError> {
+        if config.refuse_after_abort && abandon() {
+            return Err(WorkerError::Exited {
+                status: None,
+                output: Vec::new(),
+            });
+        }
         let token = new_token();
         let nonce = new_token();
         // php を起動する前に待ち始める。ほかのワーカーを待つスレッドが、先にこの接続を受け付けても渡せるよう

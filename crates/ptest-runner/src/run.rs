@@ -447,6 +447,7 @@ pub(crate) fn execute(
                 spin: false,
                 coverage,
                 processes: Arc::new(processes),
+                refuse_after_abort: false,
             },
             bootstrap: options
                 .config

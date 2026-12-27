@@ -485,6 +485,7 @@ fn start_session<'a>(
             spin: options.config.spin.enabled(threads, cores),
             coverage: Some(options.process.clone()),
             processes: Arc::clone(&options.processes),
+            refuse_after_abort: options.config.isolate_files,
         },
         bootstrap: options
             .config

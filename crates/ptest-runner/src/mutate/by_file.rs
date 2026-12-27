@@ -271,11 +271,11 @@ fn judge_part(
     let mut parent = kept.parent(number, ids);
     for pairs in reached.chunk_by(|a, b| a.0 == b.0) {
         let mutant = &targets.judged[pairs[0].0];
-        if mutant.decided() {
-            continue;
-        }
         if shared.stopping() {
             return None;
+        }
+        if mutant.decided() {
+            continue;
         }
         let units: Vec<usize> = pairs.iter().map(|&(_, unit)| unit).collect();
         run_assigned(shared, &mut parent, mutant, tests, &units, false, events)?;

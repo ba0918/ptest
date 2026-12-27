@@ -1,6 +1,8 @@
 //! `isolate_files = true` の `ptest mutate` を、テストファイルごとに進める: 通過記録を取る実行、そのファイルの
 //! mutant、親の終了の順。
 
+use std::os::unix::fs::PermissionsExt;
+
 use super::*;
 
 const ISOLATE: &str = "isolate_files = true\n";
@@ -616,4 +618,71 @@ fn a_test_that_stops_the_parent_started_again_after_the_baseline_run_is_reported
         ]
     );
     assert_eq!(statuses(&run), expected(&[("other", "killed")]));
+}
+
+/// テストファイル A(読み込みのコード `load` と、テスト `tests`)を進めている間に、別の番号の次の親の準備ファイルを
+/// 失敗させて、実行を止める。返すのは、A を進めた番号の php ワーカーを起動した回数。A は、[`READY`] を実行してから、
+/// 止まるのを待つ。
+fn starts_of_the_number_running_a(load: &str, tests: &str) -> usize {
+    let project = project(
+        "",
+        "if (file_exists(getenv('PTEST_TEST_MARKS') . '/mark')) { throw new \\RuntimeException('stop'); }\n",
+    );
+    project
+        .file(
+            "php.sh",
+            &format!(
+                "#!/bin/sh\necho \"spawn $PTEST_WORKER\" >> \"$PTEST_TEST_MARKS/log\"\nexec '{}' \"$@\"\n",
+                fixture("php-with-ptest").display()
+            ),
+        )
+        .file(
+            "ptest.toml",
+            &format!("php = \"./php.sh\"\nbootstrap = \"bootstrap.php\"\n{ISOLATE}"),
+        )
+        .tests("A", load, tests)
+        .tests(
+            "B",
+            "",
+            "#[Test] function t(): void { while (!file_exists(getenv('PTEST_TEST_MARKS') . '/ready')) { usleep(1000); } touch(getenv('PTEST_TEST_MARKS') . '/mark'); assert_true(true); }\n",
+        )
+        .tests("C", "", "#[Test] function t(): void { assert_true(true); }\n");
+    let php = project.root().join("php.sh");
+    fs::set_permissions(php, fs::Permissions::from_mode(0o755)).expect("実行できるようにする");
+    adds(&project, "unused", 1);
+
+    let run = project.jsonl(&["mutate", "--workers", "2"]);
+
+    run.assert_code(2);
+    assert_eq!(run.error_kinds(), set(&["bootstrap"]), "{}", run.stdout);
+    let number = fs::read_to_string(project.logs.path().join("ready")).expect("A が書いた");
+    let spawned = format!("spawn {number}");
+    log(&project).iter().filter(|l| **l == spawned).count()
+}
+
+/// 自分の番号を書いて、別の番号の親が失敗するまでの時間を置く。
+const READY: &str = "file_put_contents(getenv('PTEST_TEST_MARKS') . '/ready', getenv('PTEST_WORKER')); usleep(1500000);";
+
+#[test]
+fn no_parent_starts_after_the_run_was_stopped_during_a_baseline_run() {
+    let starts = starts_of_the_number_running_a(
+        "",
+        &format!("#[Test] function t(): void {{ {READY} assert_true(true); }}\n"),
+    );
+
+    assert_eq!(starts, 1);
+}
+
+#[test]
+fn no_parent_for_isolated_tests_starts_after_the_run_was_stopped() {
+    // 親は、テストを終えた後の終了処理の間に止められる
+    let starts = starts_of_the_number_running_a(
+        &format!(
+            "register_shutdown_function(function (): void {{ if (!\\in_child()) {{ {READY} }} }});"
+        ),
+        "#[Test] function t(): void { assert_true(true); }\n\
+         #[Test] #[Isolated] function i(): void { assert_true(true); }\n",
+    );
+
+    assert_eq!(starts, 1);
 }
