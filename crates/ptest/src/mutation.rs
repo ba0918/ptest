@@ -79,7 +79,7 @@ fn prepare_selection(
         mutate: true,
     })?;
     let left_out = left_out_targets(plan, &prepared.left_out);
-    let chosen = ptest_core::mutation::select(root, &plan.targets, &left_out, paths, ids)?;
+    let chosen = ptest_core::mutation::select(root, plan, &left_out, paths, ids)?;
     Ok((prepared, chosen))
 }
 
@@ -346,8 +346,11 @@ impl<'a> MutateOutput<'a> {
             }
             let in_scope = scope.is_empty()
                 || ptest_core::mutation::path_of_id(&record.id).is_some_and(|path| {
-                    std::fs::canonicalize(root.join(path))
-                        .is_ok_and(|real| scope.iter().any(|s| real.starts_with(s)))
+                    std::fs::canonicalize(root.join(path)).is_ok_and(|real| {
+                        scope
+                            .iter()
+                            .any(|s| self.plan.is_selected_by(Path::new(path), &real, s))
+                    })
                 });
             if in_scope {
                 self.record(record, "missing");

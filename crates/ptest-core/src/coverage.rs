@@ -52,9 +52,22 @@ pub struct CoveragePlan {
     pub short_tag_files: Vec<PathBuf>,
     /// 読んだ `sources` のファイル(計装しなかったものを含む)の、版に入れる形。パスのバイト列の昇順。
     pub sources: Vec<SourceRecord>,
+    /// `sources` の下のリンクが指すファイル(計装しなかったものを含む。出力に使う形のパス)ごとの、そのリンク
+    /// ([`SourceFile::links`])。
+    pub links: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl CoveragePlan {
+    /// `sources` のファイル(`path` は出力に使う形のパス、`real` は実体のパス)を、リンクを解決したパス `given`
+    /// で選ぶか: `given` がそのファイルか、そのファイルかそれを指すリンクが下にあるディレクトリか。
+    pub fn is_selected_by(&self, path: &Path, real: &Path, given: &Path) -> bool {
+        real.starts_with(given)
+            || self
+                .links
+                .get(path)
+                .is_some_and(|links| links.iter().any(|link| link.starts_with(given)))
+    }
+
     /// `dirs`(`root` からの相対パス)のうち、計装の対象のファイルを1つ以上含むもの。
     pub fn dirs_with_targets(&self, root: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
         dirs.iter()
@@ -62,7 +75,8 @@ impl CoveragePlan {
                 fs::canonicalize(root.join(dir)).is_ok_and(|dir| {
                     self.targets
                         .iter()
-                        .any(|target| !target.excluded && target.is_selected_by(&dir))
+                        .filter(|target| !target.excluded)
+                        .any(|target| self.is_selected_by(&target.path, &target.real, &dir))
                 })
             })
             .cloned()
@@ -121,8 +135,6 @@ pub struct Target {
     pub path: PathBuf,
     /// リンクを解決した実体のパス。php が読み込んだファイルに付ける名前。
     pub real: PathBuf,
-    /// このファイルを指す、`sources` の下のリンク([`SourceFile::links`])。
-    pub links: Vec<PathBuf>,
     /// 計装したときの元のファイルの内容。ptest の拡張は、php が読んだ内容がこれと同じときだけ、計装済み
     /// コードに差し替える。
     pub original: Fingerprint,
@@ -141,14 +153,6 @@ pub struct Target {
     /// `declare(ticks=...)` か `__halt_compiler()` があるので、何も埋め込まなかったファイルか。計装の対象では
     /// ないが、計装済みコードは元と同じなので、差し替えても動きは変わらない。
     pub excluded: bool,
-}
-
-impl Target {
-    /// リンクを解決したパス `path` で選ぶファイルか: `path` がこのファイルか、このファイルかそのリンクが下にある
-    /// ディレクトリか。
-    pub fn is_selected_by(&self, path: &Path) -> bool {
-        self.real.starts_with(path) || self.links.iter().any(|link| link.starts_with(path))
-    }
 }
 
 /// ファイルの内容の長さと XXH64。
@@ -323,7 +327,11 @@ pub fn plan(
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     let mut targets = Vec::new();
     let mut short_tag_files = Vec::new();
-    for (file, outcome) in files.into_iter().zip(outcomes) {
+    let mut links = HashMap::new();
+    for (mut file, outcome) in files.into_iter().zip(outcomes) {
+        if !file.links.is_empty() {
+            links.insert(file.path.clone(), std::mem::take(&mut file.links));
+        }
         match outcome {
             // 解析の結果は、上でキーの範囲を予約して計装の結果にしてある
             Outcome::Skip | Outcome::Analyzed(_) => {}
@@ -336,7 +344,6 @@ pub fn plan(
             }
             Outcome::Instrumented(Ok((result, original, keys, mutations))) => {
                 targets.push(Target {
-                    links: file.links,
                     path: file.path,
                     real: file.real,
                     original,
@@ -373,6 +380,7 @@ pub fn plan(
             took: started.elapsed(),
             short_tag_files,
             sources,
+            links,
         })
     } else {
         Err(problems)

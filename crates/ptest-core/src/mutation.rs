@@ -534,7 +534,7 @@ pub struct Chosen {
 /// を選ぶ。`ids` に、今のソースに無い mutant があれば、絞り込みの誤り。
 pub fn select(
     root: &std::path::Path,
-    targets: &[crate::coverage::Target],
+    plan: &crate::coverage::CoveragePlan,
     left_out: &[usize],
     paths: &[std::path::PathBuf],
     ids: &[String],
@@ -548,14 +548,17 @@ pub fn select(
     let mut requested: std::collections::HashMap<&str, bool> =
         ids.iter().map(|id| (id.as_str(), false)).collect();
     let excluded: std::collections::HashSet<_> = left_out.iter().copied().collect();
-    for (index, target) in targets.iter().enumerate() {
+    for (index, target) in plan.targets.iter().enumerate() {
         if excluded.contains(&index) {
             continue;
         }
         let Some((mutations, first)) = &target.mutations else {
             continue;
         };
-        let in_paths = paths.is_empty() || paths.iter().any(|p| target.is_selected_by(p));
+        let in_paths = paths.is_empty()
+            || paths
+                .iter()
+                .any(|p| plan.is_selected_by(&target.path, &target.real, p));
         for (position, mutant) in mutations.mutants.iter().enumerate() {
             // パスの範囲外でも、存在する ID は絞り込みの誤りにしない。
             if !ids.is_empty() {

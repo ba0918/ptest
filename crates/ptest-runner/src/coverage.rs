@@ -467,7 +467,6 @@ mod tests {
                 .iter()
                 .map(|(path, lines)| Target {
                     path: PathBuf::from(path),
-                    links: Vec::new(),
                     real: PathBuf::from(path),
                     original: Fingerprint::of(b""),
                     code: Vec::new(),
@@ -483,6 +482,7 @@ mod tests {
             took: Default::default(),
             short_tag_files: Vec::new(),
             sources: Vec::new(),
+            links: Default::default(),
         }
     }
 
@@ -601,6 +601,7 @@ mod tests {
                 took: Default::default(),
                 short_tag_files: Vec::new(),
                 sources: Vec::new(),
+                links: Default::default(),
             }),
             Ok(1)
         );

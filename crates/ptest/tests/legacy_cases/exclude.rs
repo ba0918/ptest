@@ -361,6 +361,50 @@ fn a_directory_holding_a_link_selects_the_file_the_link_points_to() {
 }
 
 #[test]
+fn a_directory_holding_a_link_reports_the_missing_records_of_the_file_the_link_points_to() {
+    let project = Project::new("");
+    project
+        .file("other/kept.php", &adds("kept", 1))
+        .file("src/a/real.php", &adds("real", 1))
+        .file("src/b/readme.txt", "")
+        .tests(
+            "A",
+            "",
+            "#[Test] function a(): void { assert_true(true); }\n",
+        );
+    symlink("../other/kept.php", project.root().join("src/linked.php")).expect("リンクを作れる");
+    symlink("../a/real.php", project.root().join("src/b/again.php")).expect("リンクを作れる");
+    let before = project.jsonl(&["mutate"]);
+    for mutant in before.of_type("mutant") {
+        let id = mutant["id"].as_str().expect("文字列");
+        project
+            .text(&["accept", id, "--reason", "not checked"])
+            .assert_code(0);
+    }
+
+    // mutant の無いコードにしたファイルと、PHP のコードの無いファイル
+    for text in ["<?php\nfunction other(): void {}\n", "no code\n"] {
+        project
+            .file("other/kept.php", text)
+            .file("src/a/real.php", text);
+        let missing = |args: &[&str]| -> Vec<Value> {
+            let run = project.jsonl(&[&["mutate"], args].concat());
+            run.of_type("record").into_iter().cloned().collect()
+        };
+        let all = missing(&[]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().all(|r| r["state"] == "missing"), "{all:?}");
+        let of = |file: &str| -> Vec<Value> {
+            let named = |r: &&Value| r["id"].as_str().is_some_and(|id| id.starts_with(file));
+            all.iter().filter(named).cloned().collect()
+        };
+        assert_eq!(missing(&["src"]), all, "{text}");
+        assert_eq!(missing(&["src/a"]), of("src/a/real.php"), "{text}");
+        assert_eq!(missing(&["src/b"]), of("src/a/real.php"), "{text}");
+    }
+}
+
+#[test]
 fn the_command_showing_uncovered_places_runs_when_sources_hold_only_a_link() {
     let project = Project::new("");
     project
