@@ -399,7 +399,7 @@ fn judge(
         report,
     )?;
     let pending: HashSet<u64> = judgments.pending.iter().map(|m| m.number).collect();
-    single_servers(&baseline.recorded, |number| pending.contains(&number))?;
+    single_servers(&baseline.recorded, None, |number| pending.contains(&number))?;
     run_parallel(shared, &mut baseline, &judgments, report)?;
     let Baseline {
         recorded,
@@ -427,8 +427,12 @@ fn judge(
 
 /// 通過記録を取る実行(`recorded`)で、これから実行する mutant(番号で `pending` が true を返すもの)の演算子を
 /// プロセス1つのサーバーが実行していたら、mutant を始めずに止める問題。止まらなくなった mutant 1件がそのプロセスを
-/// 使い続け、以後の mutant が誤って survived になる。
-fn single_servers(recorded: &[Recorded], pending: impl Fn(u64) -> bool) -> Result<(), Problem> {
+/// 使い続け、以後の mutant が誤って survived になる。`file` は、テストファイルごとに進める実行での、そのファイル。
+fn single_servers(
+    recorded: &[Recorded],
+    file: Option<&Path>,
+    pending: impl Fn(u64) -> bool,
+) -> Result<(), Problem> {
     let mut servers: Vec<(ServerKind, String)> = recorded
         .iter()
         .flat_map(|test| &test.single)
@@ -441,7 +445,10 @@ fn single_servers(recorded: &[Recorded], pending: impl Fn(u64) -> bool) -> Resul
         return Ok(());
     }
     Err(crate::share::process_problem(
-        &ProcessProblem::Single(servers),
+        &ProcessProblem::Single {
+            servers,
+            file: file.map(path_text),
+        },
         "",
     ))
 }

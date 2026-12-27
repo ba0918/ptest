@@ -506,9 +506,14 @@ pub enum ProcessProblem {
     Mismatch(Vec<String>),
     /// 返ってこなかった記録。
     Missing(Box<MissingRecords>),
-    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つのサーバーの種類と
-    /// 名前。
-    Single(Vec<(ServerKind, String)>),
+    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つのサーバー。
+    Single {
+        /// サーバーの種類と名前。
+        servers: Vec<(ServerKind, String)>,
+        /// テストファイルごとに進める実行で、mutant を実行せずに止めるテストファイル(出力に使う形のパス)。
+        /// 全ての通過記録を取ってから止めるときは `None`。
+        file: Option<String>,
+    },
 }
 
 /// 返ってこなかった記録。

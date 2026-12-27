@@ -456,7 +456,7 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
             }
             format!("{}{during}", causes.join(" "))
         }
-        ProcessProblem::Single(servers) => {
+        ProcessProblem::Single { servers, file } => {
             let who = servers
                 .iter()
                 .map(|(kind, name)| match kind {
@@ -475,8 +475,14 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
             if servers.iter().any(|(kind, _)| *kind == ServerKind::Fpm) {
                 fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm. If the pool already runs at least 2 processes, check that disable_functions does not contain fpm_get_status: ptest counts the processes with it and assumes one when it is disabled. If pm.max_requests replaces processes, one of two can be missing for a moment: use pm = static and retry.");
             }
+            // テストファイルごとに進める実行では、前のファイルと、このファイルの `#[Isolated]` でない
+            // テストの mutant を既に実行していることがある
+            let mutants = match file {
+                Some(file) => format!("the remaining mutants of test file {file}"),
+                None => "mutants".to_owned(),
+            };
             format!(
-                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. {}{during}",
+                "Single-process server: {who}. Aborted before running {mutants} because a hanging mutant could block subsequent results. {}{during}",
                 fixes.join(" ")
             )
         }

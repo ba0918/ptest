@@ -210,11 +210,15 @@ fn judge_part(
     events: &Sender<Event>,
 ) -> Option<()> {
     let reached = targets.reached_by(tests);
+    let file = tests
+        .first()
+        .map(|t| shared.files[t.unit.file].path.as_path());
     let reaches = |number: u64| {
         let position = targets.positions.get(&number);
         position.is_some_and(|at| reached.binary_search_by_key(at, |pair| pair.0).is_ok())
     };
-    if let Err(problem) = single_servers(tests, reaches).and_then(|()| uninstrumented(shared)) {
+    if let Err(problem) = single_servers(tests, file, reaches).and_then(|()| uninstrumented(shared))
+    {
         shared.abort(problem);
         return None;
     }
