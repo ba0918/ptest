@@ -80,7 +80,7 @@ function rejects_zero_quantity_with_message(): void
 拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `error[extension]` を出して終了コード 2 で終わる。拡張が入っていないときは、次のように、実行した操作の名前と、拡張の要らない操作が出る。
 
 ```text
-error[extension]: ptest mutate requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list and ptest coverage work without the extension.
+error[extension]: ptest mutate requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list, ptest coverage and ptest dashboard work without the extension.
 ```
 
 そのときは、利用者に確認してから、プロジェクトのルートで `ptest setup` を実行する。`ptest setup` は、ptest に埋め込まれた拡張のソースを設定の php でビルドして `.ptest/ext/` の下に置く。C のコンパイラと `php-config` が要り、無ければ足りないものを示して止まる。そのときは、出たメッセージを利用者に伝える。ptest を更新した後に、拡張のバージョンが違うというエラーが出たときも、`ptest setup` を実行し直す。ただし、エラーが `ptest setup` を案内していないとき(php の設定で読み込んだ拡張か、`ptest.toml` の `extension` のファイルが古いとき)は、`ptest setup` では直らないので、エラーの内容を利用者に伝える。`ptest coverage` は保存したカバレッジを読むだけなので、拡張が無くても使える。

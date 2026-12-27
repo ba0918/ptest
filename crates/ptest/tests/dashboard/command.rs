@@ -1,0 +1,293 @@
+//! 起動、終わり方、応える範囲、結果の読み直し。
+
+use super::*;
+use std::net::TcpListener;
+
+#[test]
+fn it_prints_the_url_and_how_to_stop_and_serves_the_list_there() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    assert!(
+        dashboard.stop_line.contains("Ctrl-C"),
+        "{}",
+        dashboard.stop_line
+    );
+
+    let response = dashboard.get("/");
+
+    assert_eq!(response.status, 200);
+    assert!(
+        response.head.contains("Content-Type: text/html"),
+        "{}",
+        response.head
+    );
+    Page(response.body).assert_has("gate.php");
+}
+
+#[test]
+fn it_exits_with_success_on_sigint_and_sigterm() {
+    let project = gate();
+    project.cover();
+    for signal in ["INT", "TERM"] {
+        assert_eq!(project.dashboard().stop(signal), (Some(0), String::new()));
+    }
+}
+
+#[test]
+fn port_selects_the_port_and_a_port_in_use_is_an_error_without_a_fallback() {
+    let project = gate();
+    project.cover();
+    let taken = TcpListener::bind("127.0.0.1:0").expect("待ち受けられる");
+    let port = taken.local_addr().expect("番号がある").port().to_string();
+
+    let run = project.run(&["dashboard", "--port", &port]);
+
+    assert_eq!((run.code, run.stdout.as_str()), (Some(2), ""));
+    assert!(run.stderr.starts_with("error["), "{}", run.stderr);
+    assert!(run.stderr.contains(&port), "{}", run.stderr);
+
+    drop(taken);
+    let dashboard = project.dashboard_with(&["--port", &port]);
+    assert_eq!(dashboard.port.to_string(), port);
+    assert_eq!(dashboard.get("/").status, 200);
+}
+
+#[test]
+fn arguments_it_does_not_have_are_usage_errors() {
+    let project = gate();
+    project.cover();
+    for args in [
+        &["--port", "abc"][..],
+        &["--port", "70000"],
+        &["--port", "0"],
+        &["--port", "-1"],
+        &["--port"],
+        &["--format", "jsonl"],
+        &["--filter", "x"],
+        &["src"],
+    ] {
+        let run = project.run(&[&["dashboard"], args].concat());
+        assert_eq!(run.code, Some(2), "{args:?}");
+        // 形式の指定は、引数の誤りの出し方にだけ効く(他のサブコマンドと同じ)
+        assert!(
+            run.stderr.starts_with("error[usage]") || run.stdout.contains("\"kind\":\"usage\""),
+            "{args:?} {}{}",
+            run.stdout,
+            run.stderr
+        );
+    }
+}
+
+#[test]
+fn errors_before_the_start_are_the_ones_of_ptest_coverage() {
+    let project = gate();
+    let none = project.run(&["dashboard"]);
+    assert_eq!((none.code, none.stdout.as_str()), (Some(2), ""));
+    assert!(
+        none.stderr.starts_with("error[no_coverage]"),
+        "{}",
+        none.stderr
+    );
+
+    project.cover();
+    project.write("src/broken.php", "<?php\nfunction (");
+    let run = project.run(&["dashboard"]);
+    assert_eq!((run.code, run.stdout.as_str()), (Some(2), ""));
+    assert_eq!(run.stderr, project.run(&["coverage", "src"]).stderr);
+}
+
+#[test]
+fn it_needs_no_extension_and_the_missing_extension_message_says_so() {
+    let project = gate();
+    project.cover();
+    project.write("ptest.toml", "php = \"php\"\n");
+
+    let mutate = project.run(&["mutate"]);
+    assert_eq!(mutate.code, Some(2));
+    assert!(
+        mutate
+            .stderr
+            .contains("ptest list, ptest coverage and ptest dashboard work without the extension."),
+        "{}",
+        mutate.stderr
+    );
+
+    assert_eq!(project.dashboard().get("/").status, 200);
+}
+
+#[test]
+fn it_answers_only_requests_whose_host_is_the_address_it_listens_on() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    let port = dashboard.port;
+    for target in ["/", "/file?path=src/gate.php", "/style.css", "/nothing"] {
+        for host in [
+            String::new(),
+            "Host: example.com\r\n".to_owned(),
+            format!("Host: example.com:{port}\r\n"),
+            "Host: 127.0.0.1\r\n".to_owned(),
+            format!("Host: 127.0.0.1:{}\r\n", port ^ 1),
+            format!("Host: 127.0.0.1:{port}\r\nHost: example.com\r\n"),
+        ] {
+            let response = dashboard.request(&format!("GET {target} HTTP/1.1\r\n{host}\r\n"));
+            assert_eq!(
+                (response.status, response.body.as_str()),
+                (403, ""),
+                "{target} {host}"
+            );
+        }
+    }
+    for host in [format!("LOCALHOST:{port}"), format!("127.0.0.1:{port}")] {
+        let response = dashboard.request(&format!("GET / HTTP/1.1\r\nhost: {host}\r\n\r\n"));
+        assert_eq!(response.status, 200, "{host}");
+    }
+}
+
+#[test]
+fn it_listens_only_on_the_loopback_address() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+
+    let listening: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|table| fs::read_to_string(table).ok())
+        .flat_map(|table| {
+            let port = format!(":{:04X}", dashboard.port);
+            table
+                .lines()
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .filter(|cells| cells.len() > 3 && cells[3] == "0A" && cells[1].ends_with(&port))
+                .map(|cells| cells[1].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    assert_eq!(listening, [format!("0100007F:{:04X}", dashboard.port)]);
+}
+
+#[test]
+fn only_files_that_are_instrumented_now_are_served() {
+    let project = gate()
+        .file("ptest.toml", "sources_exclude = [\"src/hidden\"]\n")
+        .file(".env", "SECRET=1\n")
+        .file(
+            "src/hidden/a.php",
+            "<?php\nfunction hidden_secret() { return 1; }\n",
+        )
+        .file("src/notes.txt", "SECRET\n")
+        .file(
+            "src/gone.php",
+            "<?php\nfunction gone_secret() { return 1; }\n",
+        );
+    project.cover();
+    let dashboard = project.dashboard();
+    assert_eq!(dashboard.get("/file?path=src/gone.php").status, 200);
+    fs::remove_file(project.root.join("src/gone.php")).expect("消せる");
+
+    let absolute = project.root.join(".env").display().to_string();
+    for path in [
+        ".env",
+        "src/../.env",
+        "src/../src/gate.php",
+        "./src/gate.php",
+        "/src/gate.php",
+        "src%2F..%2F.env",
+        "src%252Fgate.php",
+        &absolute,
+        "src/hidden/a.php",
+        "src/notes.txt",
+        "src/gone.php",
+        "tests/Gate.php",
+        "src",
+        "",
+    ] {
+        for target in [
+            format!("/file?path={path}"),
+            format!("/detail?path={path}&line=1"),
+        ] {
+            let response = dashboard.get(&target);
+            assert_eq!(response.status, 404, "{target}");
+            assert!(!response.body.contains("SECRET"), "{target}");
+            assert!(!response.body.contains("_secret"), "{target}");
+        }
+    }
+    for target in [
+        "/.env",
+        "/../.env",
+        "/src/gate.php",
+        "/file",
+        "/?dir=src/hidden",
+        "/?dir=..",
+    ] {
+        assert_eq!(dashboard.get(target).status, 404, "{target}");
+    }
+}
+
+#[test]
+fn serving_every_kind_of_page_writes_nothing() {
+    let project = gate();
+    project.cover().mutate(&[]);
+    let before = project.contents();
+
+    let dashboard = project.dashboard();
+    dashboard.page("/");
+    dashboard.file("src/gate.php");
+    dashboard.detail("src/gate.php", "line=3");
+    dashboard.stop("INT");
+
+    assert_eq!(project.contents(), before);
+}
+
+#[test]
+fn a_reload_shows_newly_covered_lines_and_newly_added_files() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    assert!(dashboard.file("src/gate.php").lines("unc").contains(&6));
+
+    project.replace(
+        "tests/Gate.php",
+        "'pos', \\gate(1));",
+        "'pos', \\gate(1)); assert_eq('neg', \\gate(0));",
+    );
+    project.write("src/new.php", "<?php\nfunction added() { return 1; }\n");
+    project.cover();
+
+    assert!(dashboard.file("src/gate.php").lines("cov").contains(&6));
+    dashboard.page("/").assert_has("new.php");
+}
+
+#[test]
+fn an_error_after_the_start_is_shown_until_it_is_fixed() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    let good = dashboard.file("src/gate.php").0;
+
+    project.replace("src/gate.php", "return $a;", "return $a");
+    for target in ["/", "/file?path=src/gate.php"] {
+        let page = Page(dashboard.get(target).body);
+        page.assert_has("error[syntax]");
+        page.assert_has("src/gate.php");
+    }
+    project.replace("src/gate.php", "return $a", "return $a;");
+    assert_eq!(dashboard.file("src/gate.php").0, good);
+
+    let coverage = project.root.join(".ptest/coverage");
+    let aside = project.root.join(".ptest/aside");
+    fs::rename(&coverage, &aside).expect("移せる");
+    Page(dashboard.get("/").body).assert_has("error[no_coverage]");
+    fs::rename(&aside, &coverage).expect("移せる");
+    assert_eq!(dashboard.file("src/gate.php").0, good);
+}
+
+#[test]
+fn an_idle_connection_does_not_block_others() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    let _idle = TcpStream::connect(("127.0.0.1", dashboard.port)).expect("つながる");
+
+    assert_eq!(dashboard.get("/").status, 200);
+}

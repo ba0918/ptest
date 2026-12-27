@@ -1,7 +1,7 @@
 //! コマンドライン引数の読み取り。
 
 use std::ffi::{OsStr, OsString};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::PathBuf;
 
 use ptest_core::problem::bytes_text;
@@ -15,6 +15,7 @@ pub const USAGE: &str = "Usage:
   ptest mutate [path...] [--id <mutant-id>]... [--since <commit>] [--workers <count>] [--seed <seed> | --random-seed] [--format <text|jsonl>] [--verbose]
   ptest accept <mutant-id>... --reason <reason> [--format <text|jsonl>]
   ptest coverage <file-or-directory>... [--format <text|jsonl>]
+  ptest dashboard [--port <number>]
   ptest setup [--output <file>] [--format <text|jsonl>]
   ptest --help";
 
@@ -115,6 +116,13 @@ pub struct CoverageArgs {
     pub format: Format,
 }
 
+/// `ptest dashboard` の引数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardArgs {
+    /// `--port` の値。指定が無ければ空いているものを使う。
+    pub port: Option<u16>,
+}
+
 /// `ptest mutate` の引数。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutateArgs {
@@ -140,6 +148,7 @@ pub enum Command {
     Mutate(MutateArgs),
     Accept(AcceptArgs),
     Coverage(CoverageArgs),
+    Dashboard(DashboardArgs),
     Setup(SetupArgs),
     /// `--help`、`-h`、`help`。使い方を表示する。
     Help,
@@ -328,6 +337,18 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
             paths: options.paths,
             format: options.format,
         }))
+    } else if subcommand == "dashboard" {
+        let options = parse_options(rest, Subcommand::Dashboard)?;
+        if options.help {
+            return Ok(Command::Help);
+        }
+        if let Some(path) = options.paths.first() {
+            return Err(format!(
+                "ptest dashboard does not accept argument {}.",
+                text(path.as_os_str())
+            ));
+        }
+        Ok(Command::Dashboard(DashboardArgs { port: options.port }))
     } else if subcommand == "setup" {
         let options = parse_options(rest, Subcommand::Setup)?;
         if options.help {
@@ -357,6 +378,7 @@ enum Subcommand {
     Mutate,
     Accept,
     Coverage,
+    Dashboard,
     Setup,
 }
 
@@ -379,6 +401,7 @@ struct Options {
     reason: Option<String>,
     since: Option<String>,
     output: Option<PathBuf>,
+    port: Option<u16>,
     seed: Option<u64>,
     random_seed: bool,
     help: bool,
@@ -476,7 +499,10 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             "--filter"
                 if !mutate
                     && !accept
-                    && !matches!(subcommand, Subcommand::Coverage | Subcommand::Setup) =>
+                    && !matches!(
+                        subcommand,
+                        Subcommand::Coverage | Subcommand::Dashboard | Subcommand::Setup
+                    ) =>
             {
                 let value = value()?;
                 let filter = value.to_str().ok_or_else(|| {
@@ -491,7 +517,20 @@ fn parse_options(args: &[OsString], subcommand: Subcommand) -> Result<Options, S
             "--output" if subcommand == Subcommand::Setup => {
                 options.output = Some(PathBuf::from(value()?));
             }
-            "--format" => {
+            "--port" if subcommand == Subcommand::Dashboard => {
+                let value = value()?;
+                let port = value
+                    .to_str()
+                    .and_then(|v| v.parse::<NonZeroU16>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "Invalid --port value {}. Use a number from 1 to 65535.",
+                            text(value)
+                        )
+                    })?;
+                options.port = Some(port.get());
+            }
+            "--format" if subcommand != Subcommand::Dashboard => {
                 let value = value()?;
                 options.format = format_value(value).ok_or_else(|| {
                     format!("Invalid --format value {}. Use text or jsonl.", text(value))
@@ -621,7 +660,7 @@ mod tests {
 
     #[test]
     fn help_after_a_subcommand_asks_for_the_usage() {
-        for subcommand in ["list", "run", "mutate", "accept"] {
+        for subcommand in ["list", "run", "mutate", "accept", "dashboard"] {
             assert_eq!(
                 parse(&args(&[subcommand, "--help"])),
                 Ok(Command::Help),

@@ -82,9 +82,9 @@ def source(path, numbers):
                       *method("hit", covered, hit), *method("miss", lines - covered, missed), "}", ""])
 
 
-def shown_file():
-    """Source and problem mutants of the file in the file-screen samples, read from the sample's HTML."""
-    page = (SAMPLE / "file-mutants-on.html").read_text()
+def shown_file(sample):
+    """Source and problem mutants of the file in a file-screen sample, read from the sample's HTML."""
+    page = (SAMPLE / f"{sample}.html").read_text()
     text = lambda s: html.unescape(re.sub(r"<[^>]+>", "", s))
     lines = [text(m) for m in re.findall(r'<div class="ln [^>]*>.*?<code>(.*?)</code>', page)]
     mutants = []
@@ -92,7 +92,7 @@ def shown_file():
             r'<div class="note mu[^>]*>.*?<b>(\w+)</b></p><code>(.*?)<s>→</s>(.*?)</code>(.*?)</div>', page):
         mutants.append({"original": text(original), "replacement": text(replacement), "status": status,
                         "unexecuted": "no usable" in rest, "tests": 0 if status == "no_tests" else int(re.search(r"(\d+) tests", rest)[1])})
-    assert len(lines) == 56 and len(mutants) == 12
+    assert len(lines) == 56
     return "\n".join(lines) + "\n", mutants
 
 
@@ -100,7 +100,8 @@ def make(root, files, extension, ptest, mutants_tool, stale=False):
     """Writes the project, records its coverage, and stores its mutation results."""
     if root.exists():
         shutil.rmtree(root)
-    shown, shown_mutants = shown_file()
+    shown, shown_mutants = shown_file("file-mutants-on")
+    assert len(shown_mutants) == 12
     (root / "tests").mkdir(parents=True)
     (root / "ptest.toml").write_text(f'sources = ["app"]\nextension = "{extension}"\ntimeout = 3600\n')
     wanted, hits = [], []
@@ -108,8 +109,7 @@ def make(root, files, extension, ptest, mutants_tool, stale=False):
         file = root / path
         file.parent.mkdir(parents=True, exist_ok=True)
         if path == SHOWN:
-            # the same lines with another number inside apply(): the function changes after it was recorded
-            file.write_text(shown.replace("= 59;", "= 58;") if stale else shown)
+            file.write_text(shown)
             wanted.append({"file": path, "mutants": shown_mutants})
             continue
         file.write_text(source(path, numbers))
@@ -150,4 +150,5 @@ function area0_with_{n}(): void
     for file in (root / ".ptest/coverage").iterdir():
         os.utime(file, (int(stamp(COVERED_AT)),) * 2)
     if stale:
-        (root / SHOWN).write_text(shown)
+        # apply() of this sample has another statement: it changes after it was recorded
+        (root / SHOWN).write_text(shown_file("file-stale")[0])

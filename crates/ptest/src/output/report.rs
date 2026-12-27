@@ -63,7 +63,7 @@ pub fn coverage_notice_line(missing: usize) -> String {
     json!({"type": "notice", "missing": missing, "message": notice_message(missing)}).to_string()
 }
 
-fn notice_message(missing: usize) -> String {
+pub fn notice_message(missing: usize) -> String {
     format!(
         "Tests without usable saved coverage: {missing}. Their coverage is excluded. Run ptest run --coverage to refresh it."
     )
@@ -123,7 +123,7 @@ pub fn coverage_notice_text(missing: usize) -> String {
 }
 
 /// text 形式の側の言い方。
-fn side_text(side: &str) -> &'static str {
+pub fn side_text(side: &str) -> &'static str {
     match side {
         "true" => "true",
         "false" => "false",

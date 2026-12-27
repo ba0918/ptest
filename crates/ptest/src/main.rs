@@ -3,6 +3,7 @@ mod affected;
 mod arena;
 mod args;
 mod code;
+mod dashboard;
 mod fuzz;
 mod line_diff;
 mod live;
@@ -68,6 +69,7 @@ fn main() -> ExitCode {
         }
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
+        Ok(Command::Dashboard(args)) => finish(dashboard::run(&args), Format::Text),
         Ok(Command::Setup(args)) => finish(setup::run(&args), args.format),
         Ok(Command::Help) => {
             write_all(
