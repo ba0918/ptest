@@ -741,11 +741,18 @@ impl Driver<'_> {
             }
             return Ok(());
         }
-        let started = Worker::start_on(&listener, &config.worker, self.number, &|| self.stopping());
-        // テストを実行する間は、待つソケットを開いたままにしない
-        drop(listener);
-        let worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
-        let mut live = Some(self.prepare(config, worker, false)?);
+        let mut live = if config.isolate_files {
+            // ファイルを受け取ってから起動する(ファイルが残っていなければ、起動も準備ファイルの読み込みも要らない)
+            drop(listener);
+            None
+        } else {
+            let started =
+                Worker::start_on(&listener, &config.worker, self.number, &|| self.stopping());
+            // テストを実行する間は、待つソケットを開いたままにしない
+            drop(listener);
+            let worker = started.map_err(|error| self.stopped(None, StopReason::Worker(error)))?;
+            Some(self.prepare(config, worker, false)?)
+        };
         let served = self.serve(config, queue, &mut live);
         self.listener = None;
         let served = match served {

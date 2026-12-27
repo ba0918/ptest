@@ -230,6 +230,27 @@ fn a_number_is_reused_only_after_the_process_of_the_previous_file_has_ended() {
 }
 
 #[test]
+fn no_worker_reads_the_bootstrap_without_a_file_to_run() {
+    let project = spans_project("isolate_files = true\n", 2);
+    let bootstrap = fs::read_to_string(project.root().join("bootstrap.php")).expect("読める");
+    // 2番のワーカーの準備が終わる前に、1番のワーカーが2つのファイルを終えられるようにする(終えなければ、
+    // 1秒で進む)
+    project.file(
+        "bootstrap.php",
+        &format!(
+            "{bootstrap}$marks = getenv('PTEST_TEST_MARKS');\nfile_put_contents(\"{{$marks}}/bootstraps\", \"x\\n\", FILE_APPEND | LOCK_EX);\nif (getenv('PTEST_WORKER') === '2') {{\n    for ($i = 0; $i < 100 && count(@file(\"{{$marks}}/spans\") ?: []) < 2; $i++) {{\n        usleep(10000);\n    }}\n}}\n"
+        ),
+    );
+
+    let run = project.jsonl(&["run", "--workers", "2"]);
+
+    run.assert_code(0);
+    let bootstraps =
+        fs::read_to_string(project.logs.path().join("bootstraps")).expect("準備ファイルが書いた");
+    assert_eq!(bootstraps.lines().count(), 2);
+}
+
+#[test]
 fn fail_fast_stops_the_files_left_in_separate_workers_too() {
     let project = spans_project(ISOLATE, 5);
     project.tests("A", "", "#[Test] function a(): void { fail('stop'); }\n");
