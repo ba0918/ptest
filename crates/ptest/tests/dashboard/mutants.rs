@@ -108,6 +108,33 @@ fn a_run_of_everything_keeps_the_results_of_files_the_configuration_left_out_of_
 }
 
 #[test]
+fn turning_condition_mutants_on_asks_to_judge_the_functions_that_have_them() {
+    let project = calc();
+    project.replace(CALC, "return $a - 1;", "return $a && $b ? $a - 1 : 0;");
+    project.cover().mutate(&[]);
+    let dashboard = project.dashboard();
+    let before = shown(&dashboard.file(CALC));
+    assert_eq!(before.len(), 1);
+
+    project.replace("ptest.toml", "= false", "= true");
+    let page = dashboard.file(CALC);
+    assert_eq!(shown(&page), before);
+    let notes = page.notes("st");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].0 == 2 && notes[0].1.contains(MUTATE), "{notes:?}");
+
+    project.mutate(&[CALC]);
+    let page = dashboard.file(CALC);
+    assert!(shown(&page).len() > 1);
+    assert!(page.notes("st").is_empty());
+
+    project.replace("ptest.toml", "= true", "= false");
+    let page = dashboard.file(CALC);
+    assert_eq!(shown(&page), before);
+    assert!(page.notes("st").is_empty());
+}
+
+#[test]
 fn a_function_never_judged_is_told_apart_from_one_without_remaining_mutants() {
     let project = calc();
     project.cover().mutate(&[]);

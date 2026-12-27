@@ -49,6 +49,9 @@ pub struct JudgedFunction<'a> {
     pub key: FunctionKey,
     /// 関数の中身のハッシュ(確認済みの記録と同じもの)。
     pub hash: String,
+    /// 条件の mutant も判定したか(設定の `mutate_conditions`)。中身と ptest の版が同じなら、これだけで、どの
+    /// mutant を判定したかが決まる。
+    pub conditions: bool,
     /// `killed` でない mutant。
     pub mutants: Vec<JudgedMutant<'a>>,
 }
@@ -83,6 +86,8 @@ struct Run<'a> {
 struct Index {
     /// [`Run::saved_at`]。
     saved_at: u64,
+    /// [`JudgedFunction::conditions`] の関数があるか。
+    conditions: bool,
     functions: Vec<FunctionKey>,
 }
 
@@ -100,11 +105,11 @@ pub fn dir(root: &Path) -> PathBuf {
 }
 
 /// 実行1回の結果を保存し、前の実行のファイルのうち、どの関数の結果も要らなくなったものを消す。要らないのは、後の
-/// 実行が判定し直した関数と、`gone` の関数の結果である。
+/// 実行が判定し直した関数と、`gone` の関数の結果である。`gone` には、条件の mutant も判定した実行のものかも渡す。
 pub fn save(
     root: &Path,
     functions: Vec<JudgedFunction<'_>>,
-    gone: impl Fn(&FunctionKey) -> bool,
+    gone: impl Fn(&FunctionKey, bool) -> bool,
 ) -> Result<(), Problem> {
     let dir = dir(root);
     let index_dir = root.join(PTEST_DIR).join(INDEX_DIR);
@@ -124,7 +129,7 @@ fn write(
     dir: &Path,
     index_dir: &Path,
     functions: Vec<JudgedFunction<'_>>,
-    gone: impl Fn(&FunctionKey) -> bool,
+    gone: impl Fn(&FunctionKey, bool) -> bool,
 ) -> io::Result<()> {
     for dir in [dir, index_dir] {
         reject_link(dir)?;
@@ -136,6 +141,7 @@ fn write(
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let saved_at = u64::try_from(since_epoch.as_nanos()).unwrap_or(u64::MAX);
+    let conditions = functions.iter().any(|f| f.conditions);
     // 後から書く XXH64 の場所を先に取り、内容を1回だけ作る
     let mut bytes = hex(0).into_bytes();
     let hash = 0..bytes.len();
@@ -154,6 +160,7 @@ fn write(
     drop(bytes);
     let index = Index {
         saved_at,
+        conditions,
         functions: keys,
     };
     write_atomic(&index_dir.join(&name), &serde_json::to_vec(&index)?)?;
@@ -168,7 +175,7 @@ fn remove_unneeded(
     index_dir: &Path,
     name: &str,
     latest: Index,
-    gone: impl Fn(&FunctionKey) -> bool,
+    gone: impl Fn(&FunctionKey, bool) -> bool,
 ) {
     let mut others: Vec<(PathBuf, Index)> = files(index_dir)
         .filter(|path| path.file_name().is_some_and(|file| file != name))
@@ -185,7 +192,7 @@ fn remove_unneeded(
             || index
                 .functions
                 .iter()
-                .any(|key| !later.contains(key) && !gone(key));
+                .any(|key| !later.contains(key) && !gone(key, index.conditions));
         if needed {
             later.extend(index.functions);
         } else if let Some(file) = path.file_name() {
@@ -274,6 +281,7 @@ mod tests {
                 ordinal: 0,
             },
             hash: hash.to_owned(),
+            conditions: false,
             mutants: Vec::new(),
         }
     }
@@ -294,10 +302,10 @@ mod tests {
         save(
             root.path(),
             vec![judged("a.php", "f", "1"), judged("a.php", "g", "1")],
-            |_| false,
+            |_, _| false,
         )
         .unwrap();
-        save(root.path(), vec![judged("a.php", "g", "2")], |_| false).unwrap();
+        save(root.path(), vec![judged("a.php", "g", "2")], |_, _| false).unwrap();
 
         let saved = load(root.path(), |_| true);
 
@@ -313,7 +321,7 @@ mod tests {
                 .iter()
                 .map(|(name, hash)| judged("a.php", name, hash))
                 .collect();
-            super::save(root.path(), functions, |key| {
+            super::save(root.path(), functions, |key, _| {
                 gone.contains(&key.name.as_str())
             })
             .unwrap();
@@ -342,7 +350,7 @@ mod tests {
     #[test]
     fn results_of_files_that_are_not_wanted_are_neither_kept_nor_dated() {
         let root = tempfile::tempdir().unwrap();
-        save(root.path(), vec![judged("a.php", "f", "1")], |_| false).unwrap();
+        save(root.path(), vec![judged("a.php", "f", "1")], |_, _| false).unwrap();
 
         let saved = load(root.path(), |file| file == "b.php");
 
@@ -353,7 +361,7 @@ mod tests {
     #[test]
     fn a_damaged_file_and_another_version_are_treated_as_absent() {
         let root = tempfile::tempdir().unwrap();
-        save(root.path(), vec![judged("a.php", "f", "1")], |_| false).unwrap();
+        save(root.path(), vec![judged("a.php", "f", "1")], |_, _| false).unwrap();
         let path = files(&dir(root.path())).next().unwrap();
         let good = fs::read(&path).unwrap();
 

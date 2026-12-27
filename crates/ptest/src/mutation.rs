@@ -245,16 +245,19 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
     }
     // 判定した関数の無い、絞り込んだ実行では、保存するものが無い。絞り込みの無い実行は、mutant の無い
     // プロジェクトでも、実行したことを残す
-    let judged = reporter.judged();
+    let judged = reporter.judged(plan.config.mutate_conditions);
     if unfiltered || !judged.is_empty() {
         let whole = if unfiltered {
             wholly_judged(&plan.coverage, &left_out)
         } else {
             HashSet::new()
         };
-        // 全体を判定したファイルの、この実行に無い関数は、もう無いか、mutant を持たない
-        let gone = |key: &FunctionKey| {
-            unfiltered && (whole.contains(&key.file) || !root.join(&key.file).exists())
+        // 全体を判定したファイルの、この実行に無い関数は、もう無いか、mutant を持たない。ただし、この実行が対象に
+        // しなかった条件の mutant だけを持つことがある
+        let gone = |key: &FunctionKey, conditions: bool| {
+            let judged =
+                whole.contains(&key.file) && (plan.config.mutate_conditions || !conditions);
+            unfiltered && (judged || !root.join(&key.file).exists())
         };
         judged::save(&root, judged, gone).map_err(|p| vec![p])?;
     }
@@ -351,7 +354,8 @@ impl<'a> MutateOutput<'a> {
     }
 
     /// 全ての mutant を対象にした関数ごとの結果。一部の mutant だけを対象にした関数は入れない。
-    fn judged(&self) -> Vec<JudgedFunction<'_>> {
+    /// `conditions` は、設定の `mutate_conditions`。
+    fn judged(&self, conditions: bool) -> Vec<JudgedFunction<'_>> {
         let mut judged: BTreeMap<(usize, usize), (usize, Vec<JudgedMutant<'_>>)> = BTreeMap::new();
         for (index, chosen) in self.chosen.iter().enumerate() {
             let (mutant, _) = mutant_of(self.plan, *chosen);
@@ -387,6 +391,7 @@ impl<'a> MutateOutput<'a> {
                         ordinal: ordinals[unit],
                     },
                     hash: function.hash.clone(),
+                    conditions,
                     mutants,
                 });
             }

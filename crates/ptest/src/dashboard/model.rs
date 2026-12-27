@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime};
 use ptest_core::config::CONFIG_FILE;
 use ptest_core::coverage::Fingerprint;
 use ptest_core::instrument::{InstrumentError, Outline, with_instrumenter};
-use ptest_core::mutation::Mutations;
+use ptest_core::mutation::{MutantKind, Mutations};
 use ptest_core::php_version::PhpFacts;
 use ptest_core::problem::{Problem, ProblemKind, path_text};
 use ptest_core::{ReportPlan, ReportTest};
@@ -82,6 +82,8 @@ pub struct Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Judgement {
     Fresh,
+    /// 結果は今も使えるが、判定した後に設定で対象にした条件の mutant の結果が無い。
+    Partial,
     /// 判定した後に、関数の中身が変わった。
     Stale,
     Absent,
@@ -131,11 +133,22 @@ impl Model {
 
     /// `mutations`([`Entry`] のファイル `path` のもの)の、関数ごとの結果の新しさ。
     pub fn judgements(&self, path: &str, mutations: &Mutations) -> Vec<Judgement> {
+        let mut conditions = vec![false; mutations.functions.len()];
+        for mutant in &mutations.mutants {
+            conditions[mutant.unit] |= mutant.kind == MutantKind::Condition;
+        }
         self.judged_functions(path, mutations)
             .into_iter()
             .zip(&mutations.functions)
-            .map(|(judged, function)| match judged {
-                Some(judged) if judged.hash == function.hash => Judgement::Fresh,
+            .zip(conditions)
+            .map(|((judged, function), conditions)| match judged {
+                Some(judged) if judged.hash == function.hash => {
+                    if conditions && !judged.conditions {
+                        Judgement::Partial
+                    } else {
+                        Judgement::Fresh
+                    }
+                }
                 Some(_) => Judgement::Stale,
                 None => Judgement::Absent,
             })

@@ -415,13 +415,14 @@ fn code(entry: &Entry, view: &View<'_>) -> String {
 
 /// 関数の、出せないものの代わりの案内。
 fn guidance(entry: &Entry, row: &Row) -> Option<String> {
-    let judge = matches!(row.judgement, Some(Judgement::Stale | Judgement::Absent));
+    let hides = matches!(row.judgement, Some(Judgement::Stale | Judgement::Absent));
+    let judge = hides || row.judgement == Some(Judgement::Partial);
     let name = escape(short(&row.name));
     let (class, what, hidden) = match (row.stale, row.judgement) {
         (true, _) => (
             "",
             format!("{name} changed since it was recorded."),
-            if judge {
+            if hides {
                 "Its lines, branches and mutants are not shown."
             } else {
                 "Its lines and branches are not shown."
@@ -437,7 +438,12 @@ fn guidance(entry: &Entry, row: &Row) -> Option<String> {
             format!("The mutants of {name} have no recorded results."),
             "",
         ),
-        (false, _) => return None,
+        (false, Some(Judgement::Partial)) => (
+            " if-on",
+            format!("The condition mutants of {name} have no recorded results."),
+            "",
+        ),
+        (false, Some(Judgement::Fresh) | None) => return None,
     };
     let mut commands = Vec::new();
     if row.stale {
@@ -446,10 +452,10 @@ fn guidance(entry: &Entry, row: &Row) -> Option<String> {
     if judge {
         commands.push(format!(
             "To {} mutants, run <kbd>ptest mutate {}</kbd>",
-            if row.judgement == Some(Judgement::Absent) && !row.stale {
-                "judge its"
-            } else {
-                "refresh"
+            match row.judgement {
+                Some(Judgement::Partial) => "judge its condition",
+                Some(Judgement::Absent) if !row.stale => "judge its",
+                _ => "refresh",
             },
             escape(&shell_word(&entry.path))
         ));
@@ -597,7 +603,12 @@ fn outline(view: &View<'_>, judged: bool) -> String {
             escape(&row.name),
             escape(short(&row.name))
         );
-        let fresh = !matches!(row.judgement, Some(Judgement::Stale | Judgement::Absent));
+        let fresh = match row.judgement {
+            Some(Judgement::Stale | Judgement::Absent) => false,
+            // 空の欄は、対応の要る mutant が無いという意味になる
+            Some(Judgement::Partial) => row.mutants > 0,
+            Some(Judgement::Fresh) | None => true,
+        };
         if row.stale {
             let span = if judged && !(fresh && row.judgement.is_some()) {
                 3

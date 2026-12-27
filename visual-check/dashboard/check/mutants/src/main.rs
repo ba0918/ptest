@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .mutations(&source, SyntaxVersion::LATEST, path, true)
                 .expect("a source file that parses");
             let ordinals = found.ordinals();
-            let mut functions: Vec<JudgedFunction> = found
+            let mut functions: Vec<JudgedFunction<'_>> = found
                 .functions
                 .iter()
                 .zip(ordinals)
@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         ordinal,
                     },
                     hash: function.hash.clone(),
+                    conditions: true,
                     mutants: Vec::new(),
                 })
                 .collect();
@@ -71,20 +72,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                     break;
                 };
                 functions[mutant.unit].mutants.push(JudgedMutant {
-                    id: mutant.id.clone(),
-                    status,
+                    id: mutant.id.clone().into(),
+                    status: status.into(),
                     line: mutant.line,
-                    original: mutant.original.clone(),
-                    replacement: mutant.replacement.clone(),
+                    original: mutant.original.clone().into(),
+                    replacement: mutant.replacement.clone().into(),
                     tests: TESTS
                         .iter()
                         .take(tests as usize)
                         .map(|n| format!("Tests\\Http\\Area0\\area0_with_{n}"))
-                        .collect(),
+                        .collect::<Vec<_>>()
+                        .into(),
                     tests_total: tests as usize,
                     also_in_load: false,
                     unexecuted,
-                    tests_not_reaching: Vec::new(),
+                    tests_not_reaching: Vec::new().into(),
                     tests_not_reaching_total: 0,
                 });
             }
@@ -96,7 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         all
     })?;
-    judged::save(root, functions, true).map_err(|problem| problem.message)?;
+    judged::save(root, functions, |_, _| true).map_err(|problem| problem.message)?;
     for entry in std::fs::read_dir(judged::dir(root))? {
         let path = entry?.path();
         let text = std::fs::read_to_string(&path)?;
