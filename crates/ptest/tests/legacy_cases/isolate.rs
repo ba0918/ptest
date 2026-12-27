@@ -248,6 +248,32 @@ fn without_the_setting_no_more_workers_start_than_the_workers_or_the_files() {
 }
 
 #[test]
+fn ptest_fuzz_starts_one_process_for_each_test_with_or_without_the_setting() {
+    for config in [SOURCES, ISOLATE] {
+        let project = Project::new(config);
+        project.file(
+            "legacy/f.php",
+            "<?php\nfunction f(int $n): int\n{\n    return $n;\n}\n",
+        );
+        for name in ["A", "B", "C"] {
+            // どのテストも最初の試行で失敗して終わるので、時間枠を使い切らない
+            project.tests(
+                name,
+                "",
+                "#[Test] function one(\\Ptest\\Draw $d): void { fail('stop'); }\n#[Test] function two(\\Ptest\\Draw $d): void { fail('stop'); }\n",
+            );
+        }
+        count_started(&project);
+
+        let run = project.jsonl(&["fuzz", "--duration", "10m", "--workers", "2"]);
+
+        run.assert_code(1);
+        assert_eq!(run.summary()["failed"], 6, "{}", run.stdout);
+        assert_eq!(take_started(&project), 6, "{config}");
+    }
+}
+
+#[test]
 fn a_number_is_reused_only_after_the_process_of_the_previous_file_has_ended() {
     let project = spans_project(ISOLATE, 4);
     // 準備ファイルが、番号ごとの目印を、プロセスの終わりまで持つ
