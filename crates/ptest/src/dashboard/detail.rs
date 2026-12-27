@@ -2,7 +2,7 @@
 
 use ptest_runner::judged::JudgedMutant;
 
-use super::file::{State, View, branch_text, version};
+use super::file::{State, View, branch_text};
 use super::highlight;
 use super::model::{Entry, Model};
 use super::page::{Page, escape, number};
@@ -24,10 +24,13 @@ pub fn fragment(model: &Model, query: &Query) -> Page {
     let Some(source) = model.source(entry) else {
         return changed();
     };
-    if query.get("version").is_some_and(|v| v != version(&source)) {
+    let view = View::new(model, entry, source);
+    if query
+        .get("version")
+        .is_some_and(|v| v != view.version(entry))
+    {
         return changed();
     }
-    let view = View::new(model, entry, source);
     let shown = if let Some(line) = query.number("line") {
         line_detail(model, entry, &view, line)
     } else if let Some(number) = query.number("branch") {

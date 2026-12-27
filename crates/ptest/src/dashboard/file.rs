@@ -49,11 +49,6 @@ pub struct View<'m> {
     pub mutants: Vec<(usize, &'m JudgedMutant<'static>)>,
 }
 
-/// 内容の版。選んだものの問い合わせが、ページを作ったときと同じ内容を指すか確かめるのに使う。
-pub fn version(source: &Source) -> String {
-    hex(xxh64(&source.bytes))
-}
-
 impl<'m> View<'m> {
     pub fn new(model: &'m Model, entry: &'m Entry, source: Source) -> View<'m> {
         let shape = &source.outline.shape;
@@ -100,6 +95,24 @@ impl<'m> View<'m> {
             units,
             mutants,
         }
+    }
+
+    /// 内容の版。選んだものの問い合わせが、ページを作ったときと同じソースと結果を指すか確かめるのに使う。
+    pub fn version(&self, entry: &Entry) -> String {
+        let mut shown = xxh64(&self.source.bytes).to_le_bytes().to_vec();
+        shown.extend(self.states.iter().map(|&state| state as u8));
+        for &(number, side) in &self.found.sides {
+            let other = entry.moved.sides.get(&(number * 2 + 1 - side as u32));
+            let tests = other.map_or(0, |came| came.count);
+            shown.extend(number.to_le_bytes());
+            shown.push(side as u8);
+            shown.extend(tests.to_le_bytes());
+        }
+        for (_, mutant) in &self.mutants {
+            // 文字列と数だけなので、失敗しない
+            let _ignored = serde_json::to_writer(&mut shown, mutant);
+        }
+        hex(xxh64(&shown))
     }
 
     pub fn state(&self, line: u32) -> Option<State> {
@@ -205,7 +218,7 @@ pub fn page(model: &Model, query: &Query) -> Page {
         "{}<main class=\"file\" data-path=\"{}\" data-version=\"{}\"><div class=\"code\">{}</div>\n{}\n<aside class=\"side\">{}{}{}</aside></main>",
         header(entry, &view, judged),
         escape(&entry.path),
-        version(&view.source),
+        view.version(entry),
         code(entry, &view, &rows),
         strip(&view),
         unselected(judged),

@@ -279,6 +279,40 @@ fn a_selection_made_on_an_outdated_page_asks_for_a_reload() {
 }
 
 #[test]
+fn a_selection_made_before_the_results_changed_asks_for_a_reload() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    let select = |line: u32, version: &str| {
+        dashboard.get(&format!(
+            "/detail?path=src/gate.php&line={line}&version={version}"
+        ))
+    };
+    let version = || {
+        dashboard
+            .file("src/gate.php")
+            .attributes("data-version")
+            .remove(0)
+    };
+    let uncovered = version();
+    Page(select(6, &uncovered).body).assert_has("Line 6, uncovered");
+
+    project.cover();
+    assert_eq!(select(6, &uncovered).status, 200, "同じ結果");
+
+    project.replace("tests/Gate.php", "\\gate(1));", "\\gate(1)); \\gate(0);");
+    project.cover();
+    let response = select(6, &uncovered);
+    assert_eq!(response.status, 404);
+    Page(response.body).assert_has("Reload the page");
+    let covered = version();
+    Page(select(6, &covered).body).assert_has("Line 6, covered");
+
+    project.mutate(&["src/gate.php"]);
+    assert_eq!(select(6, &covered).status, 404);
+    assert_eq!(select(6, &version()).status, 200);
+}
+
+#[test]
 fn functions_and_the_strip_summarise_the_whole_file() {
     let project = gate();
     let page = project.cover().dashboard().file("src/gate.php");
