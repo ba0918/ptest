@@ -19,6 +19,7 @@ pub struct Watched {
     sources: Vec<PathBuf>,
     sources_exclude: Vec<String>,
     bootstrap: Option<PathBuf>,
+    php: String,
 }
 
 impl Watched {
@@ -28,6 +29,7 @@ impl Watched {
             sources: config.sources.clone(),
             sources_exclude: config.sources_exclude.clone(),
             bootstrap: config.bootstrap.clone(),
+            php: config.php.clone(),
         }
     }
 }
@@ -95,6 +97,7 @@ impl Results {
         if let Some(bootstrap) = &watched.bootstrap {
             seen.path(&root.join(bootstrap));
         }
+        seen.path(&command(root, &watched.php));
         // 保存は名前を替えて書くので、中のファイルが変わると、ディレクトリの変更の時刻が変わる
         for dir in [ptest_runner::store::dir(root), judged::dir(root)] {
             seen.path(&dir);
@@ -121,6 +124,19 @@ pub fn state_of(path: &Path) -> u64 {
     let mut seen = Seen::default();
     seen.path(path);
     seen.sum
+}
+
+/// 設定の `php` のコマンド `name` のファイル。見つからなければ `name` のまま。
+pub fn command(root: &Path, name: &str) -> PathBuf {
+    if name.contains('/') {
+        return root.join(name);
+    }
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| root.join(dir).join(name))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 /// 見つけたもののまとめ。見つけた順番で変わらない。

@@ -275,8 +275,18 @@ struct Refreshing {
 /// `php -l` で確かめた結果。
 #[derive(Default)]
 struct Compiles {
+    php: Option<Interpreter>,
     /// 実体のパスごとの、確かめた内容と、コンパイルできるか。
     files: HashMap<PathBuf, (Fingerprint, bool)>,
+}
+
+/// 確かめるのに使った php。
+#[derive(PartialEq, Eq)]
+struct Interpreter {
+    command: String,
+    version: String,
+    /// コマンドのファイルの状態。
+    file: u64,
 }
 
 impl Models {
@@ -458,14 +468,24 @@ fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model
     Ok(model)
 }
 
-/// `compiles` を、今の対象のファイルごとの、php がコンパイルできるかにする。内容の変わったファイルだけを確かめる。
+/// `compiles` を、今の対象のファイルごとの、php がコンパイルできるかにする。php が同じなら、内容の変わった
+/// ファイルだけを確かめる。
 fn lint(root: &Path, plan: &ReportPlan, compiles: &mut Compiles) -> Result<(), Vec<Problem>> {
     let targets: Vec<_> = plan
         .selected
         .iter()
         .map(|&(index, _)| &plan.coverage.targets[index])
         .collect();
+    let php = Interpreter {
+        command: plan.config.php.clone(),
+        version: plan.php.version.clone(),
+        file: stamp::state_of(&stamp::command(root, &plan.config.php)),
+    };
     let mut known = std::mem::take(&mut compiles.files);
+    if compiles.php.as_ref() != Some(&php) {
+        known.clear();
+        compiles.php = Some(php);
+    }
     let mut unknown = Vec::new();
     for target in targets {
         match known.remove(&target.real) {
