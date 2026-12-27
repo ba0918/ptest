@@ -124,12 +124,18 @@ pub(super) fn only_record_missing(ran: &ForkRun) -> bool {
     let missing = ran.replies.iter().any(
         |reply| matches!(reply, Reply::Process(ProcessProblem::Missing(found)) if found.passed),
     );
+    // 記録が返ってこなかったことによる失敗は1件だけ。`passed` の後で結果に足した失敗(テストの外で受け止めた
+    // デストラクタの失敗など)も、そのテストの失敗である
+    let failed_besides = ran
+        .replies
+        .iter()
+        .any(|reply| matches!(reply, Reply::Result(result) if result.failures.len() > 1));
     // テストの後の、省いた回収の失敗や異常終了は、そのテストの失敗である
     let failed_later = ran
         .replies
         .iter()
         .any(|reply| matches!(reply, Reply::Collected(result) if !result.failures.is_empty()));
-    missing && !failed_later && matches!(ran.end, ChildEnd::Done)
+    missing && !failed_besides && !failed_later && matches!(ran.end, ChildEnd::Done)
 }
 
 pub(super) fn duration_text(limit: Duration) -> String {
@@ -371,6 +377,14 @@ mod tests {
         let replies = || vec![missing(), Reply::Result(harness())];
 
         assert!(only_record_missing(&ran(replies(), ChildEnd::Done)));
+        // 前のテストのデストラクタの失敗は、テストの外で受け止めると、記録の知らせの後で結果の先頭に入る
+        let mut sunk = harness();
+        sunk.failures
+            .insert(0, simple_failure(FailureKind::Cleanup, String::new()));
+        assert!(!only_record_missing(&ran(
+            vec![missing(), Reply::Result(sunk)],
+            ChildEnd::Done
+        )));
         assert!(!only_record_missing(&ran(replies(), crashed())));
         let mut collected = replies();
         collected.push(Reply::Collected(harness()));
