@@ -62,7 +62,7 @@ impl CoveragePlan {
                 fs::canonicalize(root.join(dir)).is_ok_and(|dir| {
                     self.targets
                         .iter()
-                        .any(|target| !target.excluded && target.real.starts_with(&dir))
+                        .any(|target| !target.excluded && target.is_selected_by(&dir))
                 })
             })
             .cloned()
@@ -121,6 +121,8 @@ pub struct Target {
     pub path: PathBuf,
     /// リンクを解決した実体のパス。php が読み込んだファイルに付ける名前。
     pub real: PathBuf,
+    /// このファイルを指す、`sources` の下のリンク([`SourceFile::links`])。
+    pub links: Vec<PathBuf>,
     /// 計装したときの元のファイルの内容。ptest の拡張は、php が読んだ内容がこれと同じときだけ、計装済み
     /// コードに差し替える。
     pub original: Fingerprint,
@@ -139,6 +141,14 @@ pub struct Target {
     /// `declare(ticks=...)` か `__halt_compiler()` があるので、何も埋め込まなかったファイルか。計装の対象では
     /// ないが、計装済みコードは元と同じなので、差し替えても動きは変わらない。
     pub excluded: bool,
+}
+
+impl Target {
+    /// リンクを解決したパス `path` で選ぶファイルか: `path` がこのファイルか、このファイルかそのリンクが下にある
+    /// ディレクトリか。
+    pub fn is_selected_by(&self, path: &Path) -> bool {
+        self.real.starts_with(path) || self.links.iter().any(|link| link.starts_with(path))
+    }
 }
 
 /// ファイルの内容の長さと XXH64。
@@ -326,6 +336,7 @@ pub fn plan(
             }
             Outcome::Instrumented(Ok((result, original, keys, mutations))) => {
                 targets.push(Target {
+                    links: file.links(),
                     path: file.path,
                     real: file.real,
                     original,

@@ -467,7 +467,7 @@ fn report_targets(
         };
         if real.is_dir() {
             for (index, target) in plan.targets.iter().enumerate() {
-                if !target.excluded && target.real.starts_with(&real) {
+                if !target.excluded && target.is_selected_by(&real) {
                     selected.entry(index).or_insert(false);
                 }
             }

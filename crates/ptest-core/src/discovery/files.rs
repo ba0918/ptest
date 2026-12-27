@@ -22,6 +22,20 @@ pub struct SourceFile {
     pub aliases: Vec<PathBuf>,
 }
 
+impl SourceFile {
+    /// このファイルを指すリンクのうち、見つけたもの([`entry_path`] の形)。
+    pub fn links(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.absolute)
+            .chain(&self.aliases)
+            // 実体のパスで見つけたものは、リンクを解決するまでもなく、リンクでない(読めない項目の `real` は、
+            // リンクを解決していない)
+            .filter(|path| self.unreadable.is_some() || **path != self.real)
+            .map(|path| entry_path(path))
+            .filter(|entry| *entry != self.real)
+            .collect()
+    }
+}
+
 /// 探す途中で読めなかったディレクトリ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkError {

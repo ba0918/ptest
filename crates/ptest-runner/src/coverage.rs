@@ -467,6 +467,7 @@ mod tests {
                 .iter()
                 .map(|(path, lines)| Target {
                     path: PathBuf::from(path),
+                    links: Vec::new(),
                     real: PathBuf::from(path),
                     original: Fingerprint::of(b""),
                     code: Vec::new(),

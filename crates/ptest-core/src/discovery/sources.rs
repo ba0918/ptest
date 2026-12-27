@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::files::{SourceFile, WalkError, entry_path, php_files, real_path};
+use super::files::{SourceFile, WalkError, php_files, real_path};
 use crate::affected::watch;
 
 /// 設定の `sources` と `sources_exclude`(書かれたまま)。
@@ -64,8 +64,5 @@ impl SourceTree {
 
 /// `file` か、それを見つけたパスのどれかが、ディレクトリ `dir`(リンクを解決したパス)の下にあるか。
 fn is_below(file: &SourceFile, dir: &Path) -> bool {
-    file.real.starts_with(dir)
-        || std::iter::once(&file.absolute)
-            .chain(&file.aliases)
-            .any(|path| entry_path(path).starts_with(dir))
+    file.real.starts_with(dir) || file.links().iter().any(|link| link.starts_with(dir))
 }

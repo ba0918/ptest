@@ -321,6 +321,75 @@ fn a_directory_holding_only_excluded_links_is_handled_as_a_path_outside_sources(
 }
 
 #[test]
+fn a_directory_holding_a_link_selects_the_file_the_link_points_to() {
+    // `src/linked.php` の先は `sources` の外、`src/b/again.php` の先は `sources` の中の別のディレクトリにある
+    let project = Project::new("");
+    let two = |name: &str| {
+        format!(
+            "<?php\nfunction {name}(int $n): int\n{{\n    if ($n > 5) {{\n        return 0;\n    }}\n    return $n + 1;\n}}\n"
+        )
+    };
+    project
+        .file("other/kept.php", &two("kept"))
+        .file("src/a/real.php", &two("real"))
+        .file("src/b/readme.txt", "")
+        .tests(
+            "A",
+            "require_once __DIR__ . '/../src/linked.php';\nrequire_once __DIR__ . '/../src/b/again.php';",
+            "#[Test] function a(): void { assert_eq(2, \\kept(1)); assert_eq(2, \\real(1)); }\n",
+        );
+    symlink("../other/kept.php", project.root().join("src/linked.php")).expect("リンクを作れる");
+    symlink("../a/real.php", project.root().join("src/b/again.php")).expect("リンクを作れる");
+    project.jsonl(&["run", "--coverage"]).assert_code(0);
+
+    for (directory, expected) in [
+        ("src", &["src/a/real.php", "src/linked.php"][..]),
+        ("src/a", &["src/a/real.php"]),
+        ("src/b", &["src/a/real.php"]),
+    ] {
+        let run = project.jsonl(&["coverage", directory]);
+        run.assert_code(0);
+        assert_eq!(files(&run), set(expected), "{directory}: {}", run.stdout);
+        let run = project.jsonl(&["mutate", directory]);
+        assert_eq!(
+            texts(&run.of_type("mutant"), "file"),
+            set(expected),
+            "{directory}: {}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn the_command_showing_uncovered_places_runs_when_sources_hold_only_a_link() {
+    let project = Project::new("");
+    project
+        .file("other/kept.php", &adds("kept", 1))
+        .file("src/readme.txt", "")
+        .tests(
+            "A",
+            "",
+            "#[Test] function a(): void { assert_true(true); }\n",
+        );
+    symlink("../other/kept.php", project.root().join("src/kept.php")).expect("リンクを作れる");
+
+    let run = project.text(&["run", "--coverage"]);
+
+    run.assert_code(0);
+    let arguments: Vec<&str> = run
+        .stdout
+        .lines()
+        .find_map(|l| l.split_once("ptest coverage"))
+        .expect("コマンドの行がある")
+        .1
+        .split_whitespace()
+        .collect();
+    let shown = project.jsonl(&[&["coverage"], &arguments[..]].concat());
+    shown.assert_code(0);
+    assert_eq!(files(&shown), set(&["src/kept.php"]), "{}", run.stdout);
+}
+
+#[test]
 fn the_command_showing_uncovered_places_lists_only_sources_with_files_to_instrument() {
     let project =
         Project::new("sources = [\"src\", \"old\", \"empty\"]\nsources_exclude = [\"old/**\"]\n");
