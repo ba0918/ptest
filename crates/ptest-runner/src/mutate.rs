@@ -134,7 +134,7 @@ pub trait MutateReporter {
     /// `isolated` なら `#[Isolated]` のテスト(子の中での実行は2回目ではない)。
     fn repeated(&mut self, outcome: &TestOutcome, isolated: bool);
     /// 状態が決まった mutant 1件。
-    fn mutant(&mut self, outcome: &MutantOutcome);
+    fn mutant(&mut self, outcome: MutantOutcome);
     /// 実行の通知1件。
     fn notice(&mut self, notice: &Notice);
     /// 親の数が決まった(実行の初めに1回)。
@@ -363,7 +363,7 @@ pub fn run(
             reporter.failed(&outcome);
         }
         Event::Repeated(outcome, isolated) => reporter.repeated(&outcome, isolated),
-        Event::Mutant(outcome) => reporter.mutant(&outcome),
+        Event::Mutant(outcome) => reporter.mutant(outcome),
         Event::Notice(notice) => reporter.notice(&notice),
         Event::Decided(chosen, status) => reporter.decided(chosen, status),
         Event::Files(count) => reporter.files(count),

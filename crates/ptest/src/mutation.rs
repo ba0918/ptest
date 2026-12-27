@@ -293,8 +293,8 @@ struct MutateOutput<'a> {
     sources: code::Sources,
     /// 実行中の表示(text 形式で、標準出力が端末のときだけ)。
     live: Option<Arc<live::Live>>,
-    /// `killed` でない mutant([`Chosen`] の位置の順)。
-    remaining: BTreeMap<usize, JudgedMutant>,
+    /// `killed` でない mutant([`Chosen`] の位置の順)と、`not_reaching` の件数。`not_reaching` は出す分だけを持つ。
+    remaining: BTreeMap<usize, (MutantOutcome, usize)>,
 }
 
 impl<'a> MutateOutput<'a> {
@@ -351,13 +351,14 @@ impl<'a> MutateOutput<'a> {
     }
 
     /// 全ての mutant を対象にした関数ごとの結果。一部の mutant だけを対象にした関数は入れない。
-    fn judged(&mut self) -> Vec<JudgedFunction> {
-        let mut judged: BTreeMap<(usize, usize), (usize, Vec<JudgedMutant>)> = BTreeMap::new();
+    fn judged(&self) -> Vec<JudgedFunction<'_>> {
+        let mut judged: BTreeMap<(usize, usize), (usize, Vec<JudgedMutant<'_>>)> = BTreeMap::new();
         for (index, chosen) in self.chosen.iter().enumerate() {
             let (mutant, _) = mutant_of(self.plan, *chosen);
             let (count, remaining) = judged.entry((chosen.target, mutant.unit)).or_default();
             *count += 1;
-            remaining.extend(self.remaining.remove(&index));
+            let outcome = self.remaining.get(&index);
+            remaining.extend(outcome.map(|outcome| judged_mutant(mutant, outcome)));
         }
         let mut functions = Vec::new();
         let mut current = None;
@@ -391,29 +392,6 @@ impl<'a> MutateOutput<'a> {
             }
         }
         functions
-    }
-
-    fn remember(&mut self, outcome: &MutantOutcome) {
-        let (mutant, _) = mutant_of(self.plan, self.chosen[outcome.chosen]);
-        let judged = JudgedMutant {
-            id: mutant.id.clone(),
-            status: status_text(outcome.status).to_owned(),
-            line: mutant.line,
-            original: mutant.original.clone(),
-            replacement: mutant.replacement.clone(),
-            tests: outcome.tests.clone(),
-            tests_total: outcome.tests_total,
-            also_in_load: outcome.also_in_load,
-            unexecuted: outcome.unexecuted,
-            tests_not_reaching: outcome
-                .not_reaching
-                .iter()
-                .take(mutate::TESTS_SHOWN)
-                .cloned()
-                .collect(),
-            tests_not_reaching_total: outcome.not_reaching.len(),
-        };
-        self.remaining.insert(outcome.chosen, judged);
     }
 
     fn report_missing(
@@ -481,6 +459,26 @@ impl<'a> MutateOutput<'a> {
             }
             Some(_) => Confirmation::Accepted,
         }
+    }
+}
+
+/// 保存する、`mutant` の結果 `outcome`。
+fn judged_mutant<'a>(
+    mutant: &'a ptest_core::mutation::Mutant,
+    (outcome, not_reaching_total): &'a (MutantOutcome, usize),
+) -> JudgedMutant<'a> {
+    JudgedMutant {
+        id: mutant.id.as_str().into(),
+        status: status_text(outcome.status).into(),
+        line: mutant.line,
+        original: mutant.original.as_str().into(),
+        replacement: mutant.replacement.as_str().into(),
+        tests: outcome.tests.as_slice().into(),
+        tests_total: outcome.tests_total,
+        also_in_load: outcome.also_in_load,
+        unexecuted: outcome.unexecuted,
+        tests_not_reaching: outcome.not_reaching.as_slice().into(),
+        tests_not_reaching_total: *not_reaching_total,
     }
 }
 
@@ -560,10 +558,21 @@ impl MutateReporter for MutateOutput<'_> {
         self.print(&text);
     }
 
-    fn mutant(&mut self, outcome: &MutantOutcome) {
+    fn mutant(&mut self, mut outcome: MutantOutcome) {
+        self.report_mutant(&outcome);
         if outcome.status != MutantStatus::Killed {
-            self.remember(outcome);
+            let not_reaching = outcome.not_reaching.len();
+            outcome.not_reaching.truncate(mutate::TESTS_SHOWN);
+            outcome.not_reaching.shrink_to_fit();
+            self.remaining
+                .insert(outcome.chosen, (outcome, not_reaching));
         }
+    }
+}
+
+impl MutateOutput<'_> {
+    /// `outcome` を数えて、要るものを出す。
+    fn report_mutant(&mut self, outcome: &MutantOutcome) {
         let chosen = self.chosen[outcome.chosen];
         match self.confirmation(chosen, outcome.status) {
             Confirmation::Absent => {}
@@ -591,9 +600,7 @@ impl MutateReporter for MutateOutput<'_> {
         }
         self.write_mutant(outcome, status_text(outcome.status));
     }
-}
 
-impl MutateOutput<'_> {
     fn write_mutant(&mut self, outcome: &MutantOutcome, status: &'static str) {
         let (mutant, target) = mutant_of(self.plan, self.chosen[outcome.chosen]);
         let line = output::MutantLine {

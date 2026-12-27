@@ -46,7 +46,7 @@ pub struct View<'m> {
     states: Vec<State>,
     rows: Vec<Row>,
     /// 画面に出す mutant の、位置と結果。
-    pub mutants: Vec<(usize, &'m JudgedMutant)>,
+    pub mutants: Vec<(usize, &'m JudgedMutant<'static>)>,
 }
 
 /// 内容の版。選んだものの問い合わせが、ページを作ったときと同じ内容を指すか確かめるのに使う。
@@ -162,7 +162,7 @@ fn rows(
     entry: &Entry,
     source: &Source,
     found: &Uncovered,
-    mutants: &[(usize, &JudgedMutant)],
+    mutants: &[(usize, &JudgedMutant<'static>)],
 ) -> Vec<Row> {
     let shape = &source.outline.shape;
     let units = &source.mutations.functions;
@@ -505,7 +505,7 @@ fn branch_note(
     )
 }
 
-fn mutant_note(mutant: &JudgedMutant) -> String {
+fn mutant_note(mutant: &JudgedMutant<'static>) -> String {
     let (focus, right) = if mutant.tests_total > 0 {
         (
             "",

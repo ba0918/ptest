@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use ptest_runner::judged::{self, JudgedFunction};
 
 /// 関数の名前ごとの、保存した結果。
-fn saved(project: &Project) -> BTreeMap<String, JudgedFunction> {
+fn saved(project: &Project) -> BTreeMap<String, JudgedFunction<'static>> {
     judged::load(project.root(), |_| true)
         .functions
         .into_values()
@@ -55,7 +55,7 @@ fn a_run_saves_every_judged_function_with_only_the_mutants_that_were_not_killed(
         let shown: Vec<_> = saved["kept"]
             .mutants
             .iter()
-            .map(|m| (m.status.as_str(), m.original.as_str(), m.tests_total))
+            .map(|m| (&*m.status, &*m.original, m.tests_total))
             .collect();
         assert_eq!(
             shown,
@@ -81,7 +81,7 @@ fn functions_outside_the_run_and_functions_judged_only_in_part_keep_their_result
 
     let all = project.mutate(&["src/kept.php", "--since", "HEAD"]);
     all.assert_error("git");
-    let id = before["kept"].mutants[1].id.clone();
+    let id = before["kept"].mutants[1].id.to_string();
     let run = project.mutate(&["--id", &id]);
     assert_eq!(run.summary()["mutants"], 1, "{}{}", run.stdout, run.stderr);
     assert_eq!(saved(&project)["kept"], before["kept"]);
@@ -101,7 +101,7 @@ fn an_accepted_mutant_is_saved_as_survived() {
     let kept: Vec<_> = saved(&project)
         .into_values()
         .flat_map(|f| f.mutants)
-        .map(|m| (m.id, m.status))
+        .map(|m| (m.id.into_owned(), m.status.into_owned()))
         .collect();
     assert!(kept.contains(&(id, "survived".to_owned())), "{kept:?}");
 }

@@ -8,6 +8,7 @@
 //! 範囲を変えた実行で増えたファイルは、どの関数の結果も要らなくなったときに、次に保存した実行が消す([`save`])。
 //! それを結果を読まずに決めるため、どの関数を判定したかだけを、同じ名前で `.ptest/mutants-index/` の下にも置く。
 
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -41,40 +42,40 @@ pub struct FunctionKey {
     pub ordinal: usize,
 }
 
-/// 全ての mutant を判定した関数1つ。
+/// 全ての mutant を判定した関数1つ。保存するときは、mutant の一覧と判定の結果を借りて、写しを作らない。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JudgedFunction {
+pub struct JudgedFunction<'a> {
     #[serde(flatten)]
     pub key: FunctionKey,
     /// 関数の中身のハッシュ(確認済みの記録と同じもの)。
     pub hash: String,
     /// `killed` でない mutant。
-    pub mutants: Vec<JudgedMutant>,
+    pub mutants: Vec<JudgedMutant<'a>>,
 }
 
 /// `killed` でない mutant 1件。項目は、`ptest mutate` の JSONL の `mutant` の行と同じ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct JudgedMutant {
-    pub id: String,
+pub struct JudgedMutant<'a> {
+    pub id: Cow<'a, str>,
     /// `accepted` は `survived` にする。
-    pub status: String,
+    pub status: Cow<'a, str>,
     pub line: u32,
-    pub original: String,
-    pub replacement: String,
-    pub tests: Vec<String>,
+    pub original: Cow<'a, str>,
+    pub replacement: Cow<'a, str>,
+    pub tests: Cow<'a, [String]>,
     pub tests_total: usize,
     pub also_in_load: bool,
     pub unexecuted: bool,
-    pub tests_not_reaching: Vec<String>,
+    pub tests_not_reaching: Cow<'a, [String]>,
     pub tests_not_reaching_total: usize,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Run {
+struct Run<'a> {
     ptest: String,
     /// 保存した日時(UNIX 時間のナノ秒)。
     saved_at: u64,
-    functions: Vec<JudgedFunction>,
+    functions: Vec<JudgedFunction<'a>>,
 }
 
 /// 実行1回が判定した関数。
@@ -90,7 +91,7 @@ struct Index {
 pub struct Saved {
     /// 使える保存を最後に保存した日時。使える保存が無ければ `None`。
     pub saved_at: Option<SystemTime>,
-    pub functions: HashMap<FunctionKey, JudgedFunction>,
+    pub functions: HashMap<FunctionKey, JudgedFunction<'static>>,
 }
 
 /// `root` のプロジェクトの、結果を置くディレクトリ。
@@ -102,7 +103,7 @@ pub fn dir(root: &Path) -> PathBuf {
 /// 実行が判定し直した関数と、`gone` の関数の結果である。
 pub fn save(
     root: &Path,
-    functions: Vec<JudgedFunction>,
+    functions: Vec<JudgedFunction<'_>>,
     gone: impl Fn(&FunctionKey) -> bool,
 ) -> Result<(), Problem> {
     let dir = dir(root);
@@ -122,7 +123,7 @@ pub fn save(
 fn write(
     dir: &Path,
     index_dir: &Path,
-    functions: Vec<JudgedFunction>,
+    functions: Vec<JudgedFunction<'_>>,
     gone: impl Fn(&FunctionKey) -> bool,
 ) -> io::Result<()> {
     for dir in [dir, index_dir] {
@@ -135,15 +136,22 @@ fn write(
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let saved_at = u64::try_from(since_epoch.as_nanos()).unwrap_or(u64::MAX);
-    let body = serde_json::to_vec(&Run {
+    // 後から書く XXH64 の場所を先に取り、内容を1回だけ作る
+    let mut bytes = hex(0).into_bytes();
+    let hash = 0..bytes.len();
+    bytes.push(b'\n');
+    let body = bytes.len();
+    let run = Run {
         ptest: PTEST_VERSION.to_owned(),
         saved_at,
         functions,
-    })?;
-    let mut bytes = hex(xxh64(&body)).into_bytes();
-    bytes.push(b'\n');
-    bytes.extend(body);
+    };
+    serde_json::to_writer(&mut bytes, &run)?;
+    drop(run);
+    let sum = hex(xxh64(&bytes[body..]));
+    bytes[hash].copy_from_slice(sum.as_bytes());
     write_atomic(&dir.join(&name), &bytes)?;
+    drop(bytes);
     let index = Index {
         saved_at,
         functions: keys,
@@ -204,7 +212,7 @@ fn files(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// 違うものと、読めないものは、無いものとして扱う。ファイルは1つずつ読んで合わせ、全てを同時にメモリに置かない。
 pub fn load(root: &Path, wanted: impl Fn(&str) -> bool) -> Saved {
     let mut last = None;
-    let mut functions: HashMap<FunctionKey, (u64, JudgedFunction)> = HashMap::new();
+    let mut functions: HashMap<FunctionKey, (u64, JudgedFunction<'static>)> = HashMap::new();
     for run in files(&dir(root)).filter_map(|path| read(&path)) {
         // mutant の無いプロジェクトの実行は、判定した関数を持たない
         let mut used = run.functions.is_empty();
@@ -242,7 +250,7 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
-fn read(path: &Path) -> Option<Run> {
+fn read(path: &Path) -> Option<Run<'static>> {
     let bytes = read_regular(path)?;
     let split = bytes.iter().position(|&b| b == b'\n')?;
     let (hash, body) = (&bytes[..split], &bytes[split + 1..]);
@@ -251,14 +259,14 @@ fn read(path: &Path) -> Option<Run> {
     }
     serde_json::from_slice(body)
         .ok()
-        .filter(|run: &Run| run.ptest == PTEST_VERSION)
+        .filter(|run: &Run<'_>| run.ptest == PTEST_VERSION)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn judged(file: &str, name: &str, hash: &str) -> JudgedFunction {
+    fn judged(file: &str, name: &str, hash: &str) -> JudgedFunction<'static> {
         JudgedFunction {
             key: FunctionKey {
                 file: file.to_owned(),

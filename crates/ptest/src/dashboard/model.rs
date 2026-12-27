@@ -66,7 +66,7 @@ pub struct Model {
     pub covered_at: Option<SystemTime>,
     /// `ptest mutate` の結果を最後に保存した日時。使える結果が1件も無ければ `None`。
     pub judged_at: Option<SystemTime>,
-    judged: HashMap<FunctionKey, JudgedFunction>,
+    judged: HashMap<FunctionKey, JudgedFunction<'static>>,
     /// 確認済みの記録の、mutant の ID ごとの関数の中身のハッシュ。
     accepted: HashMap<String, String>,
 }
@@ -143,7 +143,11 @@ impl Model {
     }
 
     /// `mutations` の関数ごとの、保存した結果。
-    fn judged_functions(&self, path: &str, mutations: &Mutations) -> Vec<Option<&JudgedFunction>> {
+    fn judged_functions(
+        &self,
+        path: &str,
+        mutations: &Mutations,
+    ) -> Vec<Option<&JudgedFunction<'static>>> {
         mutations
             .functions
             .iter()
@@ -160,14 +164,14 @@ impl Model {
 
     /// `mutations` のうち画面に出す mutant の、位置と保存した結果。保存した後に中身が変わった関数のものと、
     /// 確認済みのものは出さない。
-    pub fn shown(&self, path: &str, mutations: &Mutations) -> Vec<(usize, &JudgedMutant)> {
-        let by_id: Vec<Option<HashMap<&str, &JudgedMutant>>> = self
+    pub fn shown(&self, path: &str, mutations: &Mutations) -> Vec<(usize, &JudgedMutant<'static>)> {
+        let by_id: Vec<Option<HashMap<&str, &JudgedMutant<'static>>>> = self
             .judged_functions(path, mutations)
             .into_iter()
             .zip(&mutations.functions)
             .map(|(judged, function)| {
                 let judged = judged.filter(|j| j.hash == function.hash)?;
-                Some(judged.mutants.iter().map(|m| (m.id.as_str(), m)).collect())
+                Some(judged.mutants.iter().map(|m| (&*m.id, m)).collect())
             })
             .collect();
         mutations
@@ -239,7 +243,7 @@ impl Model {
 }
 
 /// 状態ごとの件数。
-pub fn count<'m>(shown: impl Iterator<Item = (usize, &'m JudgedMutant)>) -> MutantCounts {
+pub fn count<'m>(shown: impl Iterator<Item = (usize, &'m JudgedMutant<'static>)>) -> MutantCounts {
     let mut counts = MutantCounts::default();
     for (_, mutant) in shown {
         if let Some(at) = STATUSES.iter().position(|status| *status == mutant.status) {
