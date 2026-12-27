@@ -437,7 +437,11 @@ fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model
     let Saved {
         saved_at,
         functions: judged,
-    } = judged::load(root);
+    } = judged::load(root, |path| {
+        files
+            .binary_search_by(|f| f.path.as_str().cmp(path))
+            .is_ok()
+    });
     let mut model = Model {
         root: root.to_path_buf(),
         php: plan.php,
@@ -447,17 +451,10 @@ fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model
         short_tag_files: plan.coverage.short_tag_files,
         missing,
         covered_at: last_covered(root),
-        judged_at: None,
+        judged_at: saved_at,
         judged,
         accepted,
     };
-    // mutant の無いプロジェクトの実行は、判定した関数を持たない
-    let used = model.judged.is_empty()
-        || model
-            .judged
-            .keys()
-            .any(|key| model.file(&key.file).is_some());
-    model.judged_at = saved_at.filter(|_| used);
     model.count_mutants().map_err(|error| {
         vec![Problem::new(
             ProblemKind::Internal,

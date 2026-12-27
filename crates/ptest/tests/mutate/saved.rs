@@ -7,7 +7,7 @@ use ptest_runner::judged::{self, JudgedFunction};
 
 /// 関数の名前ごとの、保存した結果。
 fn saved(project: &Project) -> BTreeMap<String, JudgedFunction> {
-    judged::load(project.root())
+    judged::load(project.root(), |_| true)
         .functions
         .into_values()
         .map(|f| (f.key.name.clone(), f))

@@ -95,6 +95,15 @@ fn left_out_targets(plan: &CoveragePlan, left_out: &[PathBuf]) -> Vec<usize> {
         .collect()
 }
 
+/// 絞り込みの無い実行が、全ての mutant を判定したファイル(出力に使う形のパス)。
+fn wholly_judged(plan: &CoveragePlan, left_out: &HashSet<PathBuf>) -> HashSet<String> {
+    plan.targets
+        .iter()
+        .filter(|target| target.mutations.is_some() && !left_out.contains(&target.path))
+        .map(|target| ptest_core::problem::path_text(&target.path))
+        .collect()
+}
+
 /// 選んだ mutant と、それがあるファイル。
 fn mutant_of(
     plan: &CoveragePlan,
@@ -182,10 +191,8 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
         &args.ids,
     )
     .map_err(|p| vec![p])?;
-    let everything = args.paths.is_empty()
-        && args.ids.is_empty()
-        && args.since.is_none()
-        && prepared.left_out.is_empty();
+    let unfiltered = args.paths.is_empty() && args.ids.is_empty() && args.since.is_none();
+    let left_out: HashSet<PathBuf> = prepared.left_out.iter().cloned().collect();
     *reports = Some(prepared.process.reports.clone());
     let placed = share.place(&prepared).map_err(|p| vec![p])?;
     let processes = Arc::new(share.settings(
@@ -239,8 +246,17 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
     // 判定した関数の無い、絞り込んだ実行では、保存するものが無い。絞り込みの無い実行は、mutant の無い
     // プロジェクトでも、実行したことを残す
     let judged = reporter.judged();
-    if everything || !judged.is_empty() {
-        judged::save(&root, judged, everything).map_err(|p| vec![p])?;
+    if unfiltered || !judged.is_empty() {
+        let whole = if unfiltered {
+            wholly_judged(&plan.coverage, &left_out)
+        } else {
+            HashSet::new()
+        };
+        // 全体を判定したファイルの、この実行に無い関数は、もう無いか、mutant を持たない
+        let gone = |key: &FunctionKey| {
+            unfiltered && (whole.contains(&key.file) || !root.join(&key.file).exists())
+        };
+        judged::save(&root, judged, gone).map_err(|p| vec![p])?;
     }
     reporter.report_missing(&root, args, &records);
     if chosen.is_empty()

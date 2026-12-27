@@ -83,6 +83,31 @@ fn a_run_of_one_file_keeps_the_other_and_a_new_test_removes_its_mutant() {
 }
 
 #[test]
+fn a_run_of_everything_keeps_the_results_of_files_the_configuration_left_out_of_it() {
+    let config = "mutate_conditions = false\n";
+    let project = calc().file(
+        "src/two.php",
+        "<?php\nfunction two($a) {\n    return $a + 5;\n}\n",
+    );
+    project.cover().mutate(&[]);
+    let dashboard = project.dashboard();
+    let before = shown(&dashboard.file("src/two.php"));
+    assert_eq!(before.len(), 1);
+
+    project.write(
+        "ptest.toml",
+        format!("{config}sources_exclude = [\"src/two.php\"]\n"),
+    );
+    project.mutate(&[]);
+    assert_eq!(dashboard.get("/file?path=src/two.php").status, 404);
+    project.write("ptest.toml", config);
+
+    let page = dashboard.file("src/two.php");
+    assert_eq!(shown(&page), before);
+    assert!(page.notes("st").is_empty());
+}
+
+#[test]
 fn a_function_never_judged_is_told_apart_from_one_without_remaining_mutants() {
     let project = calc();
     project.cover().mutate(&[]);

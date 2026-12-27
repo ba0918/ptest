@@ -5,8 +5,11 @@
 //! `ptest mutate` が前の結果を読むことになり、壊れた保存が実行の結果に影響する。
 //!
 //! ファイルの名前は、判定した関数の並びの XXH64 である。同じ範囲の実行を繰り返しても、ファイルは増えない。
+//! 範囲を変えた実行で増えたファイルは、どの関数の結果も要らなくなったときに、次に保存した実行が消す([`save`])。
+//! それを結果を読まずに決めるため、どの関数を判定したかだけを、同じ名前で `.ptest/mutants-index/` の下にも置く。
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,6 +25,9 @@ use crate::library::{PTEST_DIR, reject_link};
 
 /// `.ptest/` の下の、結果を置くディレクトリ。
 const DIR: &str = "mutants";
+
+/// `.ptest/` の下の、判定した関数の一覧を置くディレクトリ。
+const INDEX_DIR: &str = "mutants-index";
 
 const EXTENSION: &str = "json";
 
@@ -71,10 +77,18 @@ struct Run {
     functions: Vec<JudgedFunction>,
 }
 
+/// 実行1回が判定した関数。
+#[derive(Serialize, Deserialize)]
+struct Index {
+    /// [`Run::saved_at`]。
+    saved_at: u64,
+    functions: Vec<FunctionKey>,
+}
+
 /// 保存した全ての結果を合わせたもの。
 #[derive(Debug, Default)]
 pub struct Saved {
-    /// 最後に保存した日時。使える保存が無ければ `None`。
+    /// 使える保存を最後に保存した日時。使える保存が無ければ `None`。
     pub saved_at: Option<SystemTime>,
     pub functions: HashMap<FunctionKey, JudgedFunction>,
 }
@@ -84,11 +98,16 @@ pub fn dir(root: &Path) -> PathBuf {
     root.join(PTEST_DIR).join(DIR)
 }
 
-/// 実行1回の結果を保存する。`everything` は、今の全ての mutant を対象にした実行か。その実行は前の結果を全て
-/// 置き換えるので、前のファイルを消す。
-pub fn save(root: &Path, functions: Vec<JudgedFunction>, everything: bool) -> Result<(), Problem> {
+/// 実行1回の結果を保存し、前の実行のファイルのうち、どの関数の結果も要らなくなったものを消す。要らないのは、後の
+/// 実行が判定し直した関数と、`gone` の関数の結果である。
+pub fn save(
+    root: &Path,
+    functions: Vec<JudgedFunction>,
+    gone: impl Fn(&FunctionKey) -> bool,
+) -> Result<(), Problem> {
     let dir = dir(root);
-    write(&dir, functions, everything).map_err(|error| {
+    let index_dir = root.join(PTEST_DIR).join(INDEX_DIR);
+    write(&dir, &index_dir, functions, gone).map_err(|error| {
         Problem::new(
             ProblemKind::Internal,
             format!(
@@ -100,32 +119,76 @@ pub fn save(root: &Path, functions: Vec<JudgedFunction>, everything: bool) -> Re
     })
 }
 
-fn write(dir: &Path, functions: Vec<JudgedFunction>, everything: bool) -> io::Result<()> {
-    reject_link(dir)?;
-    fs::create_dir_all(dir)?;
-    let keys: Vec<&FunctionKey> = functions.iter().map(|f| &f.key).collect();
+fn write(
+    dir: &Path,
+    index_dir: &Path,
+    functions: Vec<JudgedFunction>,
+    gone: impl Fn(&FunctionKey) -> bool,
+) -> io::Result<()> {
+    for dir in [dir, index_dir] {
+        reject_link(dir)?;
+        fs::create_dir_all(dir)?;
+    }
+    let keys: Vec<FunctionKey> = functions.iter().map(|f| f.key.clone()).collect();
     let name = format!("{}.{EXTENSION}", hex(xxh64(&serde_json::to_vec(&keys)?)));
     let since_epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
+    let saved_at = u64::try_from(since_epoch.as_nanos()).unwrap_or(u64::MAX);
     let body = serde_json::to_vec(&Run {
         ptest: PTEST_VERSION.to_owned(),
-        saved_at: u64::try_from(since_epoch.as_nanos()).unwrap_or(u64::MAX),
+        saved_at,
         functions,
     })?;
     let mut bytes = hex(xxh64(&body)).into_bytes();
     bytes.push(b'\n');
     bytes.extend(body);
     write_atomic(&dir.join(&name), &bytes)?;
-    if everything {
-        for path in files(dir) {
-            if path.file_name().is_none_or(|file| file != name.as_str()) {
-                // 消せなくても、読むときに今の結果が優先される
-                let _ignored = fs::remove_file(path);
+    let index = Index {
+        saved_at,
+        functions: keys,
+    };
+    write_atomic(&index_dir.join(&name), &serde_json::to_vec(&index)?)?;
+    remove_unneeded(dir, index_dir, &name, index, gone);
+    Ok(())
+}
+
+/// `latest`(ファイルの名前は `name`)より前の実行のファイルのうち、どの関数の結果も要らなくなったものを消す。
+/// 消せなくても、読むときに後の結果が優先されるので、失敗にしない。
+fn remove_unneeded(
+    dir: &Path,
+    index_dir: &Path,
+    name: &str,
+    latest: Index,
+    gone: impl Fn(&FunctionKey) -> bool,
+) {
+    let mut others: Vec<(PathBuf, Index)> = files(index_dir)
+        .filter(|path| path.file_name().is_some_and(|file| file != name))
+        .filter_map(|path| {
+            let index = serde_json::from_slice(&read_regular(&path)?).ok()?;
+            Some((path, index))
+        })
+        .collect();
+    others.sort_by_key(|(_, index)| std::cmp::Reverse(index.saved_at));
+    let mut later: HashSet<FunctionKey> = latest.functions.into_iter().collect();
+    for (path, index) in others {
+        // 同時に終わった別の実行のファイルは、古くなっていない
+        let needed = index.saved_at > latest.saved_at
+            || index
+                .functions
+                .iter()
+                .any(|key| !later.contains(key) && !gone(key));
+        if needed {
+            later.extend(index.functions);
+        } else if let Some(file) = path.file_name() {
+            let results = dir.join(file);
+            let _ignored = fs::remove_file(&results);
+            // 結果が残ったら、次の実行が消せるように、一覧も残す
+            if !results.exists() {
+                let _ignored = fs::remove_file(&path);
             }
         }
     }
-    Ok(())
 }
 
 fn files(dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -137,30 +200,50 @@ fn files(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .filter(|path| path.extension().is_some_and(|e| e == EXTENSION))
 }
 
-/// `root` のプロジェクトに保存してある結果。ptest の版が違うものと、読めないものは、無いものとして扱う。
-pub fn load(root: &Path) -> Saved {
-    let mut runs: Vec<Run> = files(&dir(root)).filter_map(|path| read(&path)).collect();
-    runs.sort_by_key(|run| run.saved_at);
-    let mut saved = Saved {
-        saved_at: runs
-            .last()
-            .map(|run| SystemTime::UNIX_EPOCH + Duration::from_nanos(run.saved_at)),
-        functions: HashMap::new(),
-    };
-    for run in runs {
+/// `root` のプロジェクトに保存してある結果のうち、`wanted` のファイル(出力に使う形のパス)のもの。ptest の版が
+/// 違うものと、読めないものは、無いものとして扱う。ファイルは1つずつ読んで合わせ、全てを同時にメモリに置かない。
+pub fn load(root: &Path, wanted: impl Fn(&str) -> bool) -> Saved {
+    let mut last = None;
+    let mut functions: HashMap<FunctionKey, (u64, JudgedFunction)> = HashMap::new();
+    for run in files(&dir(root)).filter_map(|path| read(&path)) {
+        // mutant の無いプロジェクトの実行は、判定した関数を持たない
+        let mut used = run.functions.is_empty();
         for function in run.functions {
-            saved.functions.insert(function.key.clone(), function);
+            if !wanted(&function.key.file) {
+                continue;
+            }
+            used = true;
+            match functions.entry(function.key.clone()) {
+                Entry::Occupied(mut kept) if kept.get().0 < run.saved_at => {
+                    kept.insert((run.saved_at, function));
+                }
+                Entry::Occupied(_) => {}
+                Entry::Vacant(place) => {
+                    place.insert((run.saved_at, function));
+                }
+            }
+        }
+        if used {
+            last = last.max(Some(run.saved_at));
         }
     }
-    saved
+    Saved {
+        saved_at: last.map(|at| SystemTime::UNIX_EPOCH + Duration::from_nanos(at)),
+        functions: functions
+            .into_iter()
+            .map(|(key, (_, function))| (key, function))
+            .collect(),
+    }
+}
+
+/// `path` の内容。FIFO などは、開くと止まることがあるので読まない。
+fn read_regular(path: &Path) -> Option<Vec<u8>> {
+    fs::metadata(path).ok()?.is_file().then_some(())?;
+    fs::read(path).ok()
 }
 
 fn read(path: &Path) -> Option<Run> {
-    // FIFO などは、開くと止まることがある
-    if !fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_regular(path)?;
     let split = bytes.iter().position(|&b| b == b'\n')?;
     let (hash, body) = (&bytes[..split], &bytes[split + 1..]);
     if hash != hex(xxh64(body)).as_bytes() {
@@ -203,34 +286,66 @@ mod tests {
         save(
             root.path(),
             vec![judged("a.php", "f", "1"), judged("a.php", "g", "1")],
-            false,
+            |_| false,
         )
         .unwrap();
-        save(root.path(), vec![judged("a.php", "g", "2")], false).unwrap();
+        save(root.path(), vec![judged("a.php", "g", "2")], |_| false).unwrap();
 
-        let saved = load(root.path());
+        let saved = load(root.path(), |_| true);
 
         assert_eq!(hashes(&saved), [("f", "1"), ("g", "2")]);
         assert!(saved.saved_at.is_some());
     }
 
     #[test]
-    fn repeating_a_scope_and_running_everything_leave_one_file() {
+    fn a_file_is_removed_once_none_of_its_results_is_needed() {
         let root = tempfile::tempdir().unwrap();
-        for hash in ["1", "2"] {
-            save(root.path(), vec![judged("a.php", "f", hash)], false).unwrap();
-        }
-        assert_eq!(files(&dir(root.path())).count(), 1);
-        save(root.path(), vec![judged("b.php", "g", "3")], true).unwrap();
+        let save = |functions: &[(&str, &str)], gone: &[&str]| {
+            let functions = functions
+                .iter()
+                .map(|(name, hash)| judged("a.php", name, hash))
+                .collect();
+            super::save(root.path(), functions, |key| {
+                gone.contains(&key.name.as_str())
+            })
+            .unwrap();
+            let count = files(&dir(root.path())).count();
+            let index = root.path().join(PTEST_DIR).join(INDEX_DIR);
+            assert_eq!(files(&index).count(), count);
+            count
+        };
+        assert_eq!(save(&[("f", "1"), ("g", "1"), ("h", "1")], &[]), 1);
+        assert_eq!(save(&[("f", "2")], &[]), 2);
+        assert_eq!(save(&[("f", "3")], &[]), 2, "同じ範囲");
+        assert_eq!(save(&[("g", "4")], &[]), 3, "h は最初の実行にしか無い");
+        assert_eq!(
+            hashes(&load(root.path(), |_| true)),
+            [("f", "3"), ("g", "4"), ("h", "1")]
+        );
 
-        assert_eq!(files(&dir(root.path())).count(), 1);
-        assert_eq!(hashes(&load(root.path())), [("g", "3")]);
+        assert_eq!(save(&[("g", "5")], &["h"]), 2);
+        assert_eq!(save(&[("f", "6"), ("g", "6")], &[]), 1);
+        assert_eq!(
+            hashes(&load(root.path(), |_| true)),
+            [("f", "6"), ("g", "6")]
+        );
+    }
+
+    #[test]
+    fn results_of_files_that_are_not_wanted_are_neither_kept_nor_dated() {
+        let root = tempfile::tempdir().unwrap();
+        save(root.path(), vec![judged("a.php", "f", "1")], |_| false).unwrap();
+
+        let saved = load(root.path(), |file| file == "b.php");
+
+        assert!(saved.functions.is_empty());
+        assert_eq!(saved.saved_at, None);
     }
 
     #[test]
     fn a_damaged_file_and_another_version_are_treated_as_absent() {
         let root = tempfile::tempdir().unwrap();
-        save(root.path(), vec![judged("a.php", "f", "1")], true).unwrap();
+        save(root.path(), vec![judged("a.php", "f", "1")], |_| false).unwrap();
         let path = files(&dir(root.path())).next().unwrap();
         let good = fs::read(&path).unwrap();
 
@@ -246,7 +361,7 @@ mod tests {
         let old = format!("{}\n{old}", hex(xxh64(old.as_bytes())));
         for bad in [flipped, good[..good.len() / 2].to_vec(), old.into_bytes()] {
             fs::write(&path, bad).unwrap();
-            let saved = load(root.path());
+            let saved = load(root.path(), |_| true);
             assert!(saved.functions.is_empty());
             assert_eq!(saved.saved_at, None);
         }
