@@ -6,6 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::fpm::{self, CLIENT, Fpm, Options, STATIC_2};
+use crate::problems::NOT_WRITTEN;
 use crate::project::{Project, read_tree};
 use crate::server_cases::{CONTAINER, ROUTER, ROUTES, start};
 
@@ -393,4 +394,66 @@ fn a_share_the_pool_cannot_write_to_is_told_once_in_the_log_and_in_the_guidance(
 #[test]
 fn a_share_the_pool_cannot_enter_is_told_once_in_the_log_and_in_the_guidance() {
     a_share_with_the_permissions_is_told_once(0o000);
+}
+
+/// 記録を待つ間に、値を付けたリクエストの記録の書き込みが、空きの無いファイルシステムで失敗する。1つの tmpfs を
+/// 満杯にするので、条件ごとのテストに分けずに、順に確かめる。
+#[test]
+fn a_record_php_fpm_cannot_write_for_want_of_space_is_named_as_the_cause() {
+    if !fpm::available() {
+        return;
+    }
+    let Some(small) = fpm::small_tmpfs() else {
+        return;
+    };
+    let kept = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let many: String = (0..3000).map(|n| format!("    $a = {n};\n")).collect();
+    for (free, finish, log) in [
+        // 1バイトも書けない
+        (0, "", "catch_workers_output = yes"),
+        // 記録の始めの1ページだけを書ける。応答を返した後なので、php のログもどこにも出ない
+        (
+            4096,
+            "fastcgi_finish_request();\n",
+            "catch_workers_output = no",
+        ),
+    ] {
+        let raw = kept.path().join("raw");
+        let left = kept.path().join("left");
+        let project = Project::under(&small, CONTAINER)
+            .file("client.php", CLIENT)
+            .file(
+                "src/many.php",
+                &format!("<?php\nnamespace App;\n\nfunction many(): string\n{{\n{many}    return 'many';\n}}\n"),
+            )
+            .file(
+                "public/index.php",
+                &format!("<?php\nrequire __DIR__ . '/../src/many.php';\necho \\App\\many();\n{finish}"),
+            )
+            .tests(
+                "app",
+                &format!(
+                    "require_once __DIR__ . '/../client.php';\n#[Test]\nfunction many(): void {{\n    $headers = \\Ptest\\process_headers();\n    if ($headers !== []) {{\n        $file = fopen(getcwd() . '/filler', 'w');\n        for ($written = 0; $written < {max} && @fwrite($file, str_repeat('x', 4096)) === 4096; $written += 4096) {{\n        }}\n        ftruncate($file, fstat($file)['size'] - {free});\n        fclose($file);\n        clearstatcache();\n        file_put_contents('{}', disk_free_space(getcwd()));\n    }}\n    file_put_contents('{}', \\Client\\raw('/', $headers));\n    assert_true(true);\n}}\n",
+                    left.display(),
+                    raw.display(),
+                    max = fpm::SMALL_TMPFS_MAX
+                ),
+            );
+        let mut pool = STATIC_2.to_vec();
+        pool.push(log);
+        let fpm = start_fpm(&project, &pool);
+        project.ptest(&["run"]).assert_passed(1);
+        let expected = std::fs::read(&raw).expect("テストが書いた");
+
+        let run = project.ptest(&["run", "--coverage"]);
+
+        run.assert_stopped("process");
+        assert!(run.stdout.contains(NOT_WRITTEN), "{log}: {}", run.stdout);
+        assert_eq!(std::fs::read(&raw).expect("テストが書いた"), expected);
+        assert_eq!(
+            std::fs::read_to_string(&left).expect("テストが書いた"),
+            free.to_string()
+        );
+        drop(fpm);
+    }
 }

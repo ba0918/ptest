@@ -447,6 +447,7 @@ pub(crate) fn execute(
                 spin: false,
                 coverage,
                 processes: Arc::new(processes),
+                refuse_after_abort: false,
             },
             bootstrap: options
                 .config
@@ -455,6 +456,7 @@ pub(crate) fn execute(
                 .map(|b| absolute(options.root, b)),
             fail_on_warning: options.config.fail_on_warning,
             workers: options.workers,
+            isolate_files: options.config.isolate_files,
             spin: options.config.spin,
             timeout: Duration::from_secs(options.config.timeout_secs.get()),
             fail_fast: options.fail_fast,
@@ -486,6 +488,8 @@ pub(crate) fn execute(
             if phase == 1 {
                 state.cases_from.clear();
                 pool_config.workers = browser_workers;
+                // ブラウザテストのサーバーとブラウザは、ワーカーに結び付いている
+                pool_config.isolate_files = false;
                 if let Err(error) = session.configure(
                     &mut pool_config,
                     options,

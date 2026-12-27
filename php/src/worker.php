@@ -338,8 +338,9 @@ final class Worker
 
     /**
      * テスト(か試行)の終わりに見つけた、別のプロセスの記録の問題 `$problem` を扱う。mutant を有効にした子で
-     * 記録が返ってこなかったなら、mutant がプロセスを止めたのかもしれないので、本体に知らせたうえで、
-     * そのテストを異常終了の失敗にして続ける(本体が mutant なしで確かめる)。それ以外は `processAbort()`。
+     * 記録が返ってこなかったなら、mutant がプロセスを止めたのかもしれないので、そのほかに失敗が無かったか
+     * (`passed`)を付けて本体に知らせたうえで、そのテストを失敗にして終わる(本体が mutant なしで確かめる)。
+     * PBT では、その試行で終わる。それ以外は `processAbort()`。
      *
      * @param array<string, mixed>|null $problem
      * @param array<string, mixed> $outcome
@@ -347,8 +348,8 @@ final class Worker
     public static function processEnd(?array $problem, array &$outcome): void
     {
         if ($problem !== null && self::$forked && $problem['problem'] === 'missing' && Processes::$mutant > 0) {
-            self::$channel->send($problem);
-            // 本体は、先に送った知らせから、このテストを異常終了の失敗にする(`crash` は本体だけが作る種別)
+            self::$channel->send($problem + ['passed' => $outcome['failures'] === []]);
+            // 本体は、先に送った知らせから、このテストの失敗を判定に使うか決める(`crash` は本体だけが作る種別)
             $outcome['failures'][] = [
                 'kind' => 'harness',
                 'message' => 'No data returned by another process (the mutant may have stopped it)',

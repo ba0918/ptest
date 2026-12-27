@@ -5,6 +5,9 @@ use crate::records::FORGE;
 use crate::server::{Options, Server};
 use crate::server_cases::{CALL, CONTAINER, ROUTER, ROUTES, project, start};
 
+/// 書き込みに失敗したことを原因として示すエラーにだけある語。
+pub const NOT_WRITTEN: &str = "could not write its data";
+
 const SOURCE: &str =
     "<?php\nnamespace App;\n\nfunction add(int $a, int $b): int\n{\n    return $a + $b;\n}\n";
 
@@ -263,4 +266,54 @@ fn a_mismatched_record_from_a_cases_from_function_that_throws_stops_the_run() {
         "{}",
         run.stdout
     );
+}
+
+/// `leave` の PHP が、値を渡しただけで何も起動していないリクエストの後に動くプロジェクト。
+fn leaving_marks(leave: &str) -> Project {
+    Project::new(CONTAINER).tests(
+        "leaves",
+        &format!("#[Test]\nfunction leaves(): void {{\n    $id = array_values(\\Ptest\\process_headers())[0];\n    $share = getcwd() . '/.ptest/share';\n{leave}    assert_true(true);\n}}\n"),
+    )
+}
+
+#[test]
+fn a_missing_record_is_blamed_on_a_failed_write_only_by_the_mark_of_its_own_id() {
+    for (leave, blamed) in [
+        ("    touch(\"{$share}/web/{$id}.1.1.unwritten\");\n", true),
+        ("", false),
+        // 前の実行や別のリクエストの目印。番号の始めが同じ ID もある
+        (
+            "    touch(\"{$share}/web/0123456789abcdef-1-0123456789ab-1.1.1.unwritten\");\n    touch(\"{$share}/web/{$id}0.1.1.unwritten\");\n",
+            false,
+        ),
+    ] {
+        let run = leaving_marks(leave).ptest(&["run", "--coverage"]);
+
+        run.assert_stopped("process");
+        assert_eq!(
+            run.stdout.contains(NOT_WRITTEN),
+            blamed,
+            "{leave}: {}",
+            run.stdout
+        );
+        assert_ne!(
+            run.stdout.contains("uses the ptest extension"),
+            blamed,
+            "{leave}: {}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn marks_of_the_run_before_are_removed_at_the_start_and_a_record_that_came_back_needs_none() {
+    let project = Project::new(CONTAINER).tests(
+        "marked",
+        &format!("{FORGE}\n#[Test]\nfunction marked(): void {{\n    $id = array_values(\\Ptest\\process_headers())[0];\n    $share = getcwd() . '/.ptest/share/web';\n    assert_eq([], glob(\"{{$share}}/*.unwritten\"));\n    forge_record('web', $id);\n    touch(\"{{$share}}/{{$id}}.1.2.unwritten\");\n}}\n"),
+    );
+    let share = project.root().join(".ptest/share/web");
+    std::fs::create_dir_all(&share).expect("ディレクトリを作れる");
+    std::fs::write(share.join("old.1.1.unwritten"), "").expect("書ける");
+
+    project.ptest(&["run", "--coverage"]).assert_passed(1);
 }

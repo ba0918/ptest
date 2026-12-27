@@ -1,8 +1,8 @@
 //! ワーカーの返事の型と必須項目を検査し、本体で扱う型に変換する。
 use super::{
     CaseResult, Counterexample, Difference, Differences, Drawn, Failure, FailureKind, Frame,
-    Notice, NoticeKind, Place, Previous, ProcessProblem, ProtocolError, Reply, SentValues,
-    ServerKind, SingleServer, parse_seed,
+    MissingRecords, Notice, NoticeKind, Place, Previous, ProcessProblem, ProtocolError, Reply,
+    SentValues, ServerKind, SingleServer, parse_seed,
 };
 use crate::wire::{self, Value};
 
@@ -466,19 +466,26 @@ impl Reply {
                 message: bytes(value, "message")?,
             }),
             b"process_problem" => {
-                let names = texts(value, "names")?
-                    .into_iter()
-                    .map(|name| String::from_utf8_lossy(&name).into_owned())
-                    .collect();
+                let list = |key| -> Result<Vec<String>, ProtocolError> {
+                    Ok(texts(value, key)?
+                        .into_iter()
+                        .map(|name| String::from_utf8_lossy(&name).into_owned())
+                        .collect())
+                };
+                let names = list("names")?;
                 match bytes(value, "problem")?.as_slice() {
                     b"mismatch" => Ok(Reply::Process(ProcessProblem::Mismatch(names))),
-                    b"missing" => Ok(Reply::Process(ProcessProblem::Missing {
-                        targets: names,
-                        servers: texts(value, "servers")?
-                            .into_iter()
-                            .map(|name| String::from_utf8_lossy(&name).into_owned())
-                            .collect(),
-                    })),
+                    b"missing" => Ok(Reply::Process(ProcessProblem::Missing(Box::new(
+                        MissingRecords {
+                            targets: names,
+                            unwritten: list("unwritten")?,
+                            servers: list("servers")?,
+                            passed: value
+                                .get("passed")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        },
+                    )))),
                     _ => Err(invalid("problem")),
                 }
             }

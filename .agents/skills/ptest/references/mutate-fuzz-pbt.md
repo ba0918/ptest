@@ -31,13 +31,14 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
    tests (1): Tests\slug_basic
    ID src/Slug.php#Shop\Slug::of#>>>=#3f9548962616762d#1
 
- mutants: 3  1 killed  2 survived  0 accepted  0 excluded_tests  0 load_only  0 no_tests
+ mutants: 3  1 killed  2 survived  0 no_record  0 accepted  0 excluded_tests  0 load_only  0 no_tests
 ```
 
 | 状態 | 意味 | すること |
 |---|---|---|
 | `killed` | どれかのテストが失敗した(検出できた) | 何もしない。`--verbose` のときだけ出る |
 | `survived` | その行を通るテストがあるのに、どれも失敗しなかった | 置き換え後のコードでは結果が変わる入力を考え、その結果を検証するテストを足す。例: `>` を `<=` にした mutant は、`$max` より長い文字列で結果が変わる。条件の mutant は、下の「条件の mutant が survived のとき」を見る |
+| `no_record` | テストは成功したが、リクエストを送ったサーバー(か起動したプロセス)の記録が、mutant が有効なときだけ返らなかった。見つけたかどうかを判定できていない | 下の「`no_record` のとき」を見る |
 | `no_tests` | その行を通るテストが無い | 先にその行を通るテストを足す(`references/coverage.md`) |
 | `excluded_tests` | その行を通るテストが、全て失敗している | 失敗しているテストを先に直す |
 | `load_only` | 準備ファイルかテストファイルの読み込み中にだけ実行される | テストを足しても killed にならない |
@@ -64,12 +65,20 @@ ptest accept <mutant の ID>... --reason <理由> [--format <text|jsonl>]
   この例では、`paid()` が真で `inStock()` が偽の組である。原因は2つあるので、両方を確認する。
   - その組の入力のテストが無い。その組のテストを足す。
   - その組の入力のテストはある(`tests (N): ...` に出ている)が、結果の検証が弱い(戻り値を確かめていない、など)。そのテストに、結果が変わる値の検証を足す。
+- `no_record` のとき: 応答を返した後の処理(`fastcgi_finish_request()` の後など)を mutant が止まらなくして、mutant の上限時間で打ち切られるまでの間に、記録を待つ時間が過ぎたことが多い。次のどちらかを行う。
+  - `ptest.toml` の `record_wait`(秒)を延ばす。上限時間(下のテストの時間の 10 倍と 0.1 秒を、秒に切り上げた値)より長くすると、打ち切られた後の記録が間に合い、判定できることがある。
+  - 応答だけでなく、応答の後の処理の結果(DB の行、書き出したファイルなど)も検証するテストを足す。応答の後の処理を、同じプロセスで呼ぶテストでもよい。そのテストが失敗すれば killed になる。
+
+  `no_record` は終了コードを変えず、`ptest accept` で記録しても `accepted` にならない。mutant が無くても記録が返らないときは、`no_record` ではなく `error[process]` で止まる。
 - `no usable test results`(JSONL では `"unexecuted":true`)と出た survived は、判定に使えるテストの結果が1件も無いまま survived にしたものである。原因は2つある。
   - その演算子(条件の mutant では条件)を評価したテストが無い(行は通るが、`&&` の短絡などで式まで届いていない)。その式が評価される入力のテストを足す。
   - 演算子を評価したテストが、全て「2回目に失敗するテスト」だった。入力を足しても変わらないので、そのテストを直す(下の「2回目に失敗するテスト」の項目)。
 - `tests that did not execute the operator in the child`(JSONL では `tests_not_reaching`)に出たテストは、2回目の実行ではキャッシュなどのために演算子まで届かなかったテストである。
 - `failed on repeat` のテスト(2回目に失敗するテスト。JSONL では `"status":"fails_when_repeated"`)が出たら、そのテストは mutant が無くても、同じプロセスでの2回目の実行で失敗した。前の実行が残した状態(static 変数など)に頼っていないかを確認して直す。mutate は、テストが互いに独立していて、2回実行しても成功することを前提にしている。
 - `ptest.toml` の `[browser]` の専用ディレクトリ(既定は `tests/Browser`)のテストは実行しない。`browser tests not run: N`(JSONL では `summary` の `browser_tests_not_run`)と出る。ブラウザテストだけが通るコードの mutant は `no_tests` になる。同じプロセスで呼ぶテストを足すと判定できる。
+- `ptest.toml` に `isolate_files = true` と書いたプロジェクトでは、テストファイルごとに、mutant を有効にしない最初の実行と、そのファイルのテストで判定する mutant の実行を続けて行い、php のプロセスを終わらせてから、次のテストファイルに進む。そのため、テストが `ptest run` では成功し、`ptest mutate` でだけ失敗して、終了コードが 1 になることがある。
+  - 原因の1つは、前のテストファイルの mutant が、プロセスが終わっても残るもの(DB の行、ファイル、止まらなくなったサーバーのプロセスなど)を変えたままにしたことである。出力には、mutant が原因かどうかは出ない。ワーカーの数や進み方で、失敗するテストが変わることもある。
+  - 準備ファイルで DB やファイルを作り直すか、テストが使うデータを `#[BeforeEach]` かテストの中で空にしてから入れる。準備ファイルは、テストファイルごとに、前のプロセスが終わった後で読み込まれるので、`PTEST_WORKER` の番号ごとの DB を作り直してよい。
 - 終了コードは、survived(確認済みを除く)があるか、mutant を有効にしない最初の実行で失敗したテストがあると 1、無ければ 0、実行前のエラーは 2 である。
 
 ### どの入力でも結果が変わらない mutant

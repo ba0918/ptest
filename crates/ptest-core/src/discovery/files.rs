@@ -20,6 +20,8 @@ pub struct SourceFile {
     pub utf8_path: bool,
     /// 実体が同じなので1回だけ扱うために省いた、ほかのパス(`absolute` と同じ形)。
     pub aliases: Vec<PathBuf>,
+    /// このファイルを指す、見つけたリンク(`aliases` のリンクを含む)。[`entry_path`] の形。
+    pub links: Vec<PathBuf>,
 }
 
 /// 探す途中で読めなかったディレクトリ。
@@ -68,7 +70,11 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
             &file.absolute
         };
         match seen.entry((file.utf8_path, key.clone())) {
-            Entry::Occupied(first) => kept[*first.get()].aliases.push(file.absolute),
+            Entry::Occupied(first) => {
+                let first = &mut kept[*first.get()];
+                first.aliases.push(file.absolute);
+                first.links.extend(file.links);
+            }
             Entry::Vacant(slot) => {
                 slot.insert(kept.len());
                 kept.push(file);
@@ -108,31 +114,34 @@ fn walk(
             }
         };
         let path = entry.path();
+        // 項目そのもののパス。リンクでない項目では、実体のパス(ファイルごとにリンクを解決し直すと、
+        // 深いディレクトリの多いプロジェクトで時間がかかった)
+        let real = real_dir.map(|real| real.join(entry.file_name()));
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(error) => {
-                found.push(unreadable(root, path, error.to_string()));
+                found.push(unreadable(root, path, real, error.to_string()));
                 continue;
             }
         };
-        // リンクでない項目の実体は、ディレクトリの実体の下の同じ名前(ファイルごとにリンクを解決し直すと、
-        // 深いディレクトリの多いプロジェクトで時間がかかった)
-        let real = real_dir.map(|real| real.join(entry.file_name()));
         if file_type.is_dir() {
             walk(root, &path, real.as_deref(), found, errors);
-        } else if file_type.is_file()
-            && let Some(real) = real
-            && path.extension().is_some_and(|e| e == "php")
-        {
-            found.push(SourceFile {
-                path: display_path(root, &path),
-                real,
-                absolute: path,
-                unreadable: None,
-                utf8_path: true,
-                aliases: Vec::new(),
-            });
         } else if path.extension().is_some_and(|e| e == "php") {
+            let link = match real {
+                Some(real) if file_type.is_file() => {
+                    found.push(SourceFile {
+                        path: display_path(root, &path),
+                        real,
+                        absolute: path,
+                        unreadable: None,
+                        utf8_path: true,
+                        aliases: Vec::new(),
+                        links: Vec::new(),
+                    });
+                    continue;
+                }
+                link => link,
+            };
             // リンクをたどった先で判定する。通常のファイルでないものは、読むと止まりうるので開かない
             match fs::metadata(&path) {
                 Ok(metadata) if metadata.is_file() => found.push(SourceFile {
@@ -142,16 +151,21 @@ fn walk(
                     unreadable: None,
                     utf8_path: true,
                     aliases: Vec::new(),
+                    links: link.into_iter().collect(),
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => found.push(unreadable(root, path, "not a regular file".to_owned())),
-                Err(error) => found.push(unreadable(root, path, error.to_string())),
+                Ok(_) => {
+                    let reason = "not a regular file".to_owned();
+                    found.push(unreadable(root, path, link, reason));
+                }
+                Err(error) => found.push(unreadable(root, path, link, error.to_string())),
             }
         }
     }
 }
 
-fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
+/// `link` は、項目そのもののパス([`entry_path`] の形)。
+fn unreadable(root: &Path, path: PathBuf, link: Option<PathBuf>, reason: String) -> SourceFile {
     SourceFile {
         path: display_path(root, &path),
         real: path.clone(),
@@ -159,6 +173,20 @@ fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
         unreadable: Some(reason),
         utf8_path: true,
         aliases: Vec::new(),
+        links: link.into_iter().collect(),
+    }
+}
+
+/// `path` が指す実体のパス。リンク切れや循環するリンクで解決できなければ [`entry_path`]。
+pub fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| entry_path(path))
+}
+
+/// `path` の項目そのもの(リンクなら、リンクの先でなくリンク)のパス。途中のディレクトリのリンクだけを解決する。
+pub fn entry_path(path: &Path) -> PathBuf {
+    match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -298,7 +326,7 @@ mod tests {
     }
 
     #[test]
-    fn real_path_of_every_file_is_the_one_the_system_resolves() {
+    fn real_path_and_links_of_every_file_are_the_ones_the_system_resolves() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "code/a.php", "");
         write(dir.path(), "code/deep/er/b.php", "");
@@ -321,6 +349,14 @@ mod tests {
                 fs::canonicalize(&file.absolute).unwrap(),
                 "{file:?}"
             );
+            // ディレクトリがリンクの先にあるだけのファイルは、リンクに数えない
+            let linked = dir.path().join("code/deep/linked.php");
+            let links = if file.absolute.ends_with("deep/linked.php") {
+                vec![entry_path(&linked)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(file.links, links, "{file:?}");
         }
     }
 

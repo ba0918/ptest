@@ -504,16 +504,31 @@ impl RecordWait {
 pub enum ProcessProblem {
     /// 今回の計装と違う計装で書かれた記録の、`[[containers]]` の名前(同じマシンなら `_local`)。
     Mismatch(Vec<String>),
-    /// 記録が返ってこなかった値を渡した先(`targets`)。`php_args()` の名前(引数なしなら `_local`)か、
-    /// `process_headers()` なら空文字列。`servers` は `[[containers]]` の全ての名前で、`process_headers()` の
-    /// リクエストを受け得たサーバーとして示す(ヘッダーからは、どのサーバーに送ったか分からない)。
-    Missing {
-        targets: Vec<String>,
-        servers: Vec<String>,
+    /// 返ってこなかった記録。
+    Missing(Box<MissingRecords>),
+    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つのサーバー。
+    Single {
+        /// サーバーの種類と名前。
+        servers: Vec<(ServerKind, String)>,
+        /// テストファイルごとに進める実行で、mutant を実行せずに止めるテストファイル(出力に使う形のパス)。
+        /// 全ての通過記録を取ってから止めるときは `None`。
+        file: Option<String>,
     },
-    /// `ptest mutate` の通過記録を取る実行で、対象の mutant の演算子を実行した、プロセス1つのサーバーの種類と
-    /// 名前。
-    Single(Vec<(ServerKind, String)>),
+}
+
+/// 返ってこなかった記録。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissingRecords {
+    /// 拡張の目印が無く、原因の分からない値を渡した先。`php_args()` の名前(引数なしなら `_local`)か、
+    /// `process_headers()` なら空文字列。
+    pub targets: Vec<String>,
+    /// 拡張が、書き込みに失敗した目印を置いた、`.ptest/share/` の下の名前。
+    pub unwritten: Vec<String>,
+    /// `[[containers]]` の全ての名前。`process_headers()` のリクエストを受け得たサーバーとして示す(ヘッダーからは、
+    /// どのサーバーに送ったか分からない)。
+    pub servers: Vec<String>,
+    /// mutant を有効にした子のテストに、記録が返ってこなかったことのほかには、失敗が無かったか。
+    pub passed: bool,
 }
 
 /// `ptest mutate` の通過記録を取る実行で、テストが値を渡した別のプロセスのうち、プロセス1つのサーバーが mutant の

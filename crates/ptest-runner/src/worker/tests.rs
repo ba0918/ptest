@@ -138,6 +138,7 @@ fn worker_whose_stderr_thread_the_system_refuses_is_ended_and_the_error_says_so(
         spin: false,
         coverage: None,
         processes: Default::default(),
+        refuse_after_abort: false,
     };
     let listener = Listener::new().expect("待てる");
 

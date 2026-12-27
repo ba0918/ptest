@@ -12,7 +12,8 @@ use crate::affected::version::SourceRecord;
 use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::collect::{SyntaxCause, TestInfo};
-use crate::discovery::files::{SourceFile, php_files, resolve};
+use crate::discovery::files::{SourceFile, resolve};
+use crate::discovery::sources::SourceTree;
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
     Analyzed, FileKeys, InstrumentError, Instrumented, Instrumenter, KeySpace, line_count,
@@ -51,6 +52,38 @@ pub struct CoveragePlan {
     pub short_tag_files: Vec<PathBuf>,
     /// 読んだ `sources` のファイル(計装しなかったものを含む)の、版に入れる形。パスのバイト列の昇順。
     pub sources: Vec<SourceRecord>,
+    /// `sources` の下のリンクが指すファイル(計装しなかったものを含む)の実体のパスごとの、そのリンク
+    /// ([`SourceFile::links`])。出力に使う形のパスは、見つけたパスの1つで、リンクが増えると変わる。
+    pub links: HashMap<PathBuf, Vec<PathBuf>>,
+    /// `sources_exclude` で除外したファイルとディレクトリの実体のパス。
+    pub excluded: HashSet<PathBuf>,
+}
+
+impl CoveragePlan {
+    /// `sources` のファイル(`real` は実体のパス)を、リンクを解決したパス `given` で選ぶか: `given` がその
+    /// ファイルか、そのファイルかそれを指すリンクのどれかが下にあるディレクトリか。
+    pub fn is_selected_by(&self, real: &Path, given: &Path) -> bool {
+        real.starts_with(given)
+            || self
+                .links
+                .get(real)
+                .is_some_and(|links| links.iter().any(|link| link.starts_with(given)))
+    }
+
+    /// `dirs`(`root` からの相対パス)のうち、計装の対象のファイルを1つ以上含むもの。
+    pub fn dirs_with_targets(&self, root: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
+        dirs.iter()
+            .filter(|dir| {
+                fs::canonicalize(root.join(dir)).is_ok_and(|dir| {
+                    self.targets
+                        .iter()
+                        .filter(|target| !target.excluded)
+                        .any(|target| self.is_selected_by(&target.real, &dir))
+                })
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 /// テストファイルにあるテスト関数1つ。
@@ -140,7 +173,7 @@ impl Fingerprint {
     }
 }
 
-/// `config.sources` 以下の `.php` ファイルのうち、テストファイル(`discovery` で見つけたもの)、準備ファイル、
+/// `config.sources` 以下の `.php` ファイルのうち、`sources_exclude` に当たるもの、テストファイル(`discovery` で見つけたもの)、準備ファイル、
 /// ルートの `vendor/` と `.ptest/` 以下を除いたものを、`syntax` の構文で計装する。開始タグが1つも無い
 /// ファイルは除く。解析できないファイルと読めないディレクトリは、構文エラーとして返す。
 ///
@@ -157,14 +190,15 @@ pub fn plan(
     let mutating = instrumentation == Instrumentation::Mutants;
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
-    let (files, walk_errors) = php_files(root, &config.sources);
-    let mut problems: Vec<Problem> = walk_errors
+    let tree = SourceTree::find(root, config.source_dirs());
+    let mut problems: Vec<Problem> = tree
+        .walk_errors
         .iter()
         .filter(|error| !excluded.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
     let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
-        files.into_iter().partition(|f| !excluded.file(f));
+        tree.files.into_iter().partition(|f| !excluded.file(f));
     // ルートの `vendor/` の下のファイルは計装しないが、版には入れる(計装しないファイルとして、関数の本体の外の
     // 変更で比べる)。`ptest mutate` は版を作らない
     let vendor: Vec<SourceFile> = if mutating {
@@ -295,7 +329,11 @@ pub fn plan(
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     let mut targets = Vec::new();
     let mut short_tag_files = Vec::new();
-    for (file, outcome) in files.into_iter().zip(outcomes) {
+    let mut links = HashMap::new();
+    for (mut file, outcome) in files.into_iter().zip(outcomes) {
+        if !file.links.is_empty() {
+            links.insert(file.real.clone(), std::mem::take(&mut file.links));
+        }
         match outcome {
             // 解析の結果は、上でキーの範囲を予約して計装の結果にしてある
             Outcome::Skip | Outcome::Analyzed(_) => {}
@@ -344,6 +382,8 @@ pub fn plan(
             took: started.elapsed(),
             short_tag_files,
             sources,
+            links,
+            excluded: tree.matched,
         })
     } else {
         Err(problems)

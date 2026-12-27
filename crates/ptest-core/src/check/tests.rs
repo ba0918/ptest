@@ -1,4 +1,5 @@
 use super::*;
+use crate::discovery::sources::SourceDirs;
 use crate::discovery::{discover, discover_with_sources};
 use crate::php_version::SyntaxVersion;
 use crate::problem::{Location, ProblemKind};
@@ -58,7 +59,10 @@ impl Project {
         let discovery = discover_with_sources(
             self.root(),
             &dirs,
-            &sources,
+            SourceDirs {
+                dirs: &sources,
+                exclude: &[],
+            },
             SyntaxVersion::Php85,
             std::num::NonZeroUsize::MIN,
         )

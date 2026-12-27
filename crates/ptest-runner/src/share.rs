@@ -16,7 +16,7 @@
 //! ヘッダーは、誰でも送れるため)。合言葉そのものは、`.ptest/share/` のどのファイルにも書かない(ドキュメントルートがプロジェクトの
 //! ルートを含むサーバーは、`.ptest/share/` のファイルも配るため)。
 //!
-//! 別のプロセスの書き出しは、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
+//! 別のプロセスの書き出しと、それに失敗したことを示す目印は、名前のディレクトリの直下に置かれる(ディレクトリの中に作るディレクトリは、
 //! コンテナの中の利用者が書き込めないことがあるため)。
 
 use std::collections::BTreeMap;
@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use crate::atomic_file::write_atomic;
 use crate::coverage::Prepared;
 use crate::library::{PTEST_DIR, reject_link};
-use crate::protocol::{ProcessProblem, RecordWait, ServerKind};
+use crate::protocol::{MissingRecords, ProcessProblem, RecordWait, ServerKind};
 use crate::worker::new_token;
 
 /// `.ptest/` の下の、別のプロセスと分け合うディレクトリ。
@@ -414,7 +414,24 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 fixes.join(", ")
             )
         }
-        ProcessProblem::Missing { targets, servers } => {
+        ProcessProblem::Missing(missing) => {
+            let MissingRecords {
+                targets,
+                unwritten,
+                servers,
+                passed: _,
+            } = &**missing;
+            let mut causes = Vec::new();
+            if !unwritten.is_empty() {
+                let places = unwritten
+                    .iter()
+                    .map(|name| format!("{PTEST_DIR}/{SHARE_DIR}/{name}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                causes.push(format!(
+                    "The ptest extension could not write its data to {places} (for example, no space left on the device). Make sure the directory can take new files and retry."
+                ));
+            }
             let who = targets
                 .iter()
                 .map(|target| match target.as_str() {
@@ -432,11 +449,14 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
-                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (with php-fpm, pass both with php-fpm -d, not in the pool configuration, and let the pool user write to the share). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request.{during}"
-            )
+            if !targets.is_empty() {
+                causes.push(format!(
+                "No data returned by {who}. Check that the server or process uses the ptest extension and ptest.share (with php-fpm, pass both with php-fpm -d, not in the pool configuration, and let the pool user write to the share). Restart it and retry. If the application keeps working after it responds, raise record_wait in ptest.toml. Call php_args() or process_headers() exactly once immediately before each process or request."
+                ));
+            }
+            format!("{}{during}", causes.join(" "))
         }
-        ProcessProblem::Single(servers) => {
+        ProcessProblem::Single { servers, file } => {
             let who = servers
                 .iter()
                 .map(|(kind, name)| match kind {
@@ -450,12 +470,19 @@ pub fn process_reason(problem: &ProcessProblem, during: &str) -> String {
                 fixes.push("Restart with PHP_CLI_SERVER_WORKERS set to at least 2.");
             }
             // 拡張は、fpm_get_status を無効にしたプールの数を読めず、1 として書き出す。
+            // 入れ替わりの瞬間の案内は、static なら、同時に2つを処理したことがあれば止まらないため
             // ondemand は、上限が 2 以上でも、リクエストを受けたときに1つしか動いていないことがあるので勧めない
             if servers.iter().any(|(kind, _)| *kind == ServerKind::Fpm) {
-                fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm. If the pool already runs at least 2 processes, check that disable_functions does not contain fpm_get_status: ptest counts the processes with it and assumes one when it is disabled.");
+                fixes.push("Use pm = static with pm.max_children of at least 2, or pm = dynamic with pm.start_servers of at least 2, and restart php-fpm. If the pool already runs at least 2 processes, check that disable_functions does not contain fpm_get_status: ptest counts the processes with it and assumes one when it is disabled. If pm.max_requests replaces processes, one of two can be missing for a moment: use pm = static and retry.");
             }
+            // テストファイルごとに進める実行では、前のファイルと、このファイルの `#[Isolated]` でない
+            // テストの mutant を既に実行していることがある
+            let mutants = match file {
+                Some(file) => format!("the remaining mutants of test file {file}"),
+                None => "mutants".to_owned(),
+            };
             format!(
-                "Single-process server: {who}. Aborted before running mutants because a hanging mutant could block subsequent results. {}{during}",
+                "Single-process server: {who}. Aborted before running {mutants} because a hanging mutant could block subsequent results. {}{during}",
                 fixes.join(" ")
             )
         }

@@ -1,4 +1,198 @@
-//! 見張るファイル: 設定の `affected_watch` の書き方の照合。
+//! 設定の `affected_watch` と `sources_exclude` に書いたパスに当たるファイルを探す。どちらも [`find`] を使うので、
+//! 同じ書き方は、同じファイルに当たる。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::discovery::files::{real_path, resolve};
+
+/// 書いたパスに当たるもの。
+#[derive(Default)]
+pub struct Found {
+    pub files: Vec<FoundFile>,
+    /// 下の全てのファイルに名前によらず当たるディレクトリの、実体のパス(読めないものを含む)。
+    pub dirs: Vec<PathBuf>,
+}
+
+pub struct FoundFile {
+    /// 見つけたパス(途中のリンクも、このファイルがリンクでも、解決しない)。
+    pub path: PathBuf,
+    /// [`real_path`]。
+    pub real: PathBuf,
+    /// リンク切れなどで調べられないものでないか。
+    pub exists: bool,
+}
+
+/// `patterns`(設定に書いたまま)に当たるものを探す。ディレクトリへのリンクはたどらない。ただし、`sources` の
+/// ディレクトリへ通るリンクだけは、その `sources` から先を探す(`sources` のファイルには、出力に使うパスでも
+/// 当たるようにする。ほかのリンクもたどると、リンクの循環やプロジェクトの外に入る)。
+pub fn find(root: &Path, sources: &[PathBuf], patterns: &[String]) -> Found {
+    let mut by_top: BTreeMap<PathBuf, Vec<Pattern>> = BTreeMap::new();
+    for pattern in patterns {
+        let pattern = Pattern::new(root, pattern);
+        by_top.entry(pattern.top.clone()).or_default().push(pattern);
+    }
+    let mut found = Found::default();
+    for (top, patterns) in &by_top {
+        let mut visit = |item: Item<'_>| match item {
+            Item::Dir { path, real } => {
+                if patterns.iter().any(|p| p.covers(path)) {
+                    found
+                        .dirs
+                        .push(real.map_or_else(|| real_path(path), Path::to_path_buf));
+                }
+            }
+            Item::File { path, real, exists } => {
+                if patterns.iter().any(|p| p.matches(path)) {
+                    found.files.push(FoundFile {
+                        path: path.to_path_buf(),
+                        real: real.unwrap_or_else(|| real_path(path)),
+                        exists,
+                    });
+                }
+            }
+        };
+        match fs::metadata(top) {
+            Ok(metadata) if !metadata.is_dir() => visit(Item::File {
+                path: top,
+                real: None,
+                exists: true,
+            }),
+            Err(_) if top.is_symlink() => visit(Item::File {
+                path: top,
+                real: None,
+                exists: false,
+            }),
+            _ => {
+                walk(top, fs::canonicalize(top).ok().as_deref(), &mut visit);
+                for dir in sources {
+                    let dir = resolve(&root.join(dir));
+                    if through_link(top, &dir) {
+                        walk(&dir, fs::canonicalize(&dir).ok().as_deref(), &mut visit);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `top` の下の `dir` までの途中(`dir` 自身を含む)に、リンクがあるか。
+fn through_link(top: &Path, dir: &Path) -> bool {
+    dir.ancestors()
+        .take_while(|path| path.starts_with(top) && *path != top)
+        .any(Path::is_symlink)
+}
+
+/// [`walk`] が見つけたもの。`real` は、リンクを解決し直さずに分かる実体のパス(分からなければ `None`)。
+pub enum Item<'a> {
+    Dir {
+        path: &'a Path,
+        real: Option<&'a Path>,
+    },
+    File {
+        path: &'a Path,
+        real: Option<PathBuf>,
+        /// リンク切れなどで調べられないものでないか。
+        exists: bool,
+    },
+}
+
+/// `dir` 自身と、その下の全てのディレクトリとファイルを `visit` に渡す。ディレクトリへのリンクはたどらず、
+/// ファイルへのリンクは渡す。`real_dir` は `dir` のリンクを解決した実体のパス(分からなければ `None`)。
+pub fn walk(dir: &Path, real_dir: Option<&Path>, visit: &mut impl FnMut(Item<'_>)) {
+    visit(Item::Dir {
+        path: dir,
+        real: real_dir,
+    });
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = &entry.path();
+        let real = || real_dir.map(|real| real.join(entry.file_name()));
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => walk(path, real().as_deref(), visit),
+            Ok(kind) if !kind.is_symlink() => visit(Item::File {
+                path,
+                real: real(),
+                exists: true,
+            }),
+            _ => match fs::metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {}
+                target => visit(Item::File {
+                    path,
+                    real: None,
+                    exists: target.is_ok(),
+                }),
+            },
+        }
+    }
+}
+
+/// 設定に書いたパス1つ。ワイルドカードを含まない先頭の部分を、ルートにつないで、`..` を OS と同じ規則で解決した
+/// もの(リンクをたどってから親へ移る)。
+struct Pattern {
+    /// 先頭の部分が指すファイルかディレクトリ。
+    top: PathBuf,
+    /// ワイルドカードを含む残りの部分。ワイルドカードが無ければ `None`。
+    rest: Option<Vec<String>>,
+}
+
+impl Pattern {
+    fn new(root: &Path, pattern: &str) -> Pattern {
+        let (fixed, rest) = split(pattern);
+        Pattern {
+            top: resolve(
+                &fixed
+                    .iter()
+                    .fold(root.to_path_buf(), |path, part| path.join(part)),
+            ),
+            rest: has_wildcard(pattern)
+                .then(|| rest.iter().map(|part| (*part).to_owned()).collect()),
+        }
+    }
+
+    /// `file`([`resolve`] した絶対パス)に当たるか。
+    fn matches(&self, file: &Path) -> bool {
+        self.below(file).is_some_and(|below| match &self.rest {
+            None => true,
+            // 先頭の部分が指すファイルそのものは、その下のファイルではない(`a.php/**` は `a.php` に当たらない)
+            Some(rest) => !below.is_empty() && below_matches(&strs(rest), &strs(&below)),
+        })
+    }
+
+    /// `dir`([`resolve`] した絶対パス)の下の全てのファイルに、名前によらず当たるか。
+    fn covers(&self, dir: &Path) -> bool {
+        match &self.rest {
+            None => dir.starts_with(&self.top),
+            // 最後の `**` は0個以上の部分に当たるので、ディレクトリに当たれば、その下の全てに当たる
+            Some(rest) => {
+                rest.last().is_some_and(|part| part == "**")
+                    && self
+                        .below(dir)
+                        .is_some_and(|below| below_matches(&strs(rest), &strs(&below)))
+            }
+        }
+    }
+
+    /// 先頭の部分が指すディレクトリからの、`file` の相対パスの部分。UTF-8 として不正なバイトは U+FFFD に
+    /// 置き換える(`*` と `?` には当たる)。
+    fn below(&self, file: &Path) -> Option<Vec<String>> {
+        let relative = file.strip_prefix(&self.top).ok()?;
+        Some(
+            relative
+                .components()
+                .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                .collect(),
+        )
+    }
+}
+
+fn strs(parts: &[String]) -> Vec<&str> {
+    parts.iter().map(String::as_str).collect()
+}
 
 /// `affected_watch` に書いたパス `pattern` が、プロジェクトのルートからの相対パス `path`(`/` 区切り)の
 /// ファイルに当たるか。リンクと `..` を解決しない、字句の上での照合。
@@ -16,13 +210,13 @@ pub fn matches(pattern: &str, path: &str) -> bool {
 }
 
 /// `pattern` にワイルドカードがあるか。
-pub fn has_wildcard(pattern: &str) -> bool {
+fn has_wildcard(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
 /// `/` で区切った部分(空の部分と `.` を除く)を、ワイルドカードを含まない先頭の部分と、残りに分ける。
 /// 先頭の部分は、ルートにつないで、`..` を OS と同じ規則で解決するためのもの(字句の上で打ち消さない)。
-pub fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
+fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
     let parts: Vec<&str> = pattern
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
@@ -35,7 +229,7 @@ pub fn split(pattern: &str) -> (Vec<&str>, Vec<&str>) {
 }
 
 /// [`split`] の残りの部分 `rest` が、先頭の部分が指すディレクトリからの相対パスの部分 `below` に当たるか。
-pub fn below_matches(rest: &[&str], below: &[&str]) -> bool {
+fn below_matches(rest: &[&str], below: &[&str]) -> bool {
     parts_match(rest, below)
 }
 

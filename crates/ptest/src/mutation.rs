@@ -2,11 +2,11 @@
 use crate::args::{AcceptArgs, Format, MutateArgs};
 use crate::{
     CommandResult, EXIT_TEST_FAILED, StderrSink, code, cpu_count, live, output, project_root,
-    style, tell_short_tag_files, write_all,
+    style, tell_duplicate_sources, tell_short_tag_files, write_all,
 };
 use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
-use ptest_core::problem::{Problem, ProblemKind};
+use ptest_core::problem::{Notice, Problem, ProblemKind};
 use ptest_runner::coverage::{Prepared, Reports, Setup, prepare};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
@@ -79,7 +79,7 @@ fn prepare_selection(
         mutate: true,
     })?;
     let left_out = left_out_targets(plan, &prepared.left_out);
-    let chosen = ptest_core::mutation::select(root, &plan.targets, &left_out, paths, ids)?;
+    let chosen = ptest_core::mutation::select(root, plan, &left_out, paths, ids)?;
     Ok((prepared, chosen))
 }
 
@@ -170,6 +170,7 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
     let root = project_root().map_err(|p| vec![p])?;
     let plan = ptest_core::plan_mutate(&root, cpu_count(), &args.paths)?;
     tell_short_tag_files(&plan.coverage.short_tag_files);
+    tell_duplicate_sources(args.format, &plan.duplicate_sources);
     let share = Share::acquire(&root, &plan.config.containers).map_err(|p| vec![p])?;
     let (prepared, mut chosen) = prepare_selection(
         &root,
@@ -345,8 +346,10 @@ impl<'a> MutateOutput<'a> {
             }
             let in_scope = scope.is_empty()
                 || ptest_core::mutation::path_of_id(&record.id).is_some_and(|path| {
-                    std::fs::canonicalize(root.join(path))
-                        .is_ok_and(|real| scope.iter().any(|s| real.starts_with(s)))
+                    std::fs::canonicalize(root.join(path)).is_ok_and(|real| {
+                        !self.plan.excluded.contains(&real)
+                            && scope.iter().any(|s| self.plan.is_selected_by(&real, s))
+                    })
                 });
             if in_scope {
                 self.record(record, "missing");
@@ -374,6 +377,8 @@ impl<'a> MutateOutput<'a> {
         let (mutant, _) = mutant_of(self.plan, chosen);
         match self.records.get(mutant.id.as_str()) {
             None => Confirmation::Absent,
+            // 判定できていないので、記録が要るかどうかも分からない
+            Some(_) if status == MutantStatus::NoRecord => Confirmation::Absent,
             Some(record) if status != MutantStatus::Survived => Confirmation::Unneeded(record),
             Some(record) if record.function_hash != function_hash(self.plan, chosen) => {
                 Confirmation::Stale(record)
@@ -399,7 +404,7 @@ impl MutateReporter for MutateOutput<'_> {
         self.print(&text);
     }
 
-    fn notice(&mut self, notice: &mutate::Notice) {
+    fn notice(&mut self, notice: &Notice) {
         let text = match self.format {
             Format::Jsonl => output::notice_line(notice) + "\n",
             Format::Text => output::notice_text(self.paint, notice),
@@ -410,6 +415,18 @@ impl MutateReporter for MutateOutput<'_> {
     fn workers(&mut self, count: usize) {
         if let Some(live) = &self.live {
             live.set_workers(count);
+        }
+    }
+
+    fn files(&mut self, count: usize) {
+        if let Some(live) = &self.live {
+            live.count_files(count);
+        }
+    }
+
+    fn file_done(&mut self) {
+        if let Some(live) = &self.live {
+            live.file_done();
         }
     }
 
@@ -457,6 +474,10 @@ impl MutateReporter for MutateOutput<'_> {
             MutantStatus::Survived => {
                 self.summary.survived += 1;
                 "survived"
+            }
+            MutantStatus::NoRecord => {
+                self.summary.no_record += 1;
+                "no_record"
             }
             MutantStatus::ExcludedTests => {
                 self.summary.excluded_tests += 1;

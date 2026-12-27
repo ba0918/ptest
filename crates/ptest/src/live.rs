@@ -44,10 +44,12 @@ pub struct Frame<'a> {
     pub tick: usize,
     pub done: usize,
     pub total: usize,
+    /// `done` と `total` が数えるものの名前(テストや mutant そのものなら空)。
+    pub unit: &'a str,
     /// 良い結果の件数とその名前(成功、killed)。
     pub good: (usize, &'a str),
-    /// 悪い結果の件数とその名前(失敗、survived)。
-    pub bad: (usize, &'a str),
+    /// 悪い結果の件数とその名前(失敗、survived)。まだ決まらないので出さないなら `None`。
+    pub bad: Option<(usize, &'a str)>,
     pub elapsed: Duration,
     pub workers: usize,
     /// ワーカーの番号の順に、実行中のものの経過時間と中身。
@@ -66,8 +68,11 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
     tail.push_str(&format!("  workers {}", frame.workers));
     let spinner = SPINNER[frame.tick % SPINNER.len()].to_string();
     let good = format!("{} {}", frame.good.0, frame.good.1);
-    let bad = format!("{} {}", frame.bad.0, frame.bad.1);
-    let rest = format!(" {}/{}  {good}  {bad}  {tail}", frame.done, frame.total);
+    let bad = frame.bad.map(|(count, name)| format!("{count} {name}"));
+    // 色は文字だけに付け、後ろの空白には付けない
+    let after = |bad: Option<String>| bad.map_or_else(String::new, |bad| format!("{bad}  "));
+    let done = format!("{}/{}{}", frame.done, frame.total, frame.unit);
+    let rest = format!(" {done}  {good}  {}{tail}", after(bad.clone()));
     // 端末の幅に収まるよう、バーを縮める。短すぎるバーは出さない
     // バーの後ろの空白と、最後の列(書くと折り返す端末がある)の分を空ける
     let room = cols.saturating_sub(style::width(&format!(" {spinner} Running {rest}")) + 2);
@@ -85,12 +90,10 @@ pub fn frame_lines(paint: Paint, frame: &Frame<'_>, (rows, cols): (usize, usize)
         )
     };
     let header = format!(
-        " {} Running {bar}{}/{}  {}  {}  {}",
+        " {} Running {bar}{done}  {}  {}{}",
         paint.cyan(&spinner),
-        frame.done,
-        frame.total,
         paint.green(&good),
-        paint.red(&bad),
+        after(bad.map(|bad| paint.red(&bad))),
         paint.gray(&tail)
     );
     let header = style::clip(&header, cols.saturating_sub(1));
@@ -139,6 +142,8 @@ fn visible(text: &str) -> String {
 struct Counts {
     done: usize,
     total: usize,
+    /// `done` と `total` は、結果でなくテストファイルを数えるか([`Live::count_files`])。
+    files: bool,
     good: (usize, &'static str),
     bad: (usize, &'static str),
     workers: usize,
@@ -241,8 +246,9 @@ impl Shared {
             tick: screen.tick,
             done: counts.done,
             total: counts.total,
+            unit: if counts.files { " files" } else { "" },
             good: counts.good,
-            bad: counts.bad,
+            bad: (!counts.files || counts.bad.0 > 0).then_some(counts.bad),
             elapsed: now.duration_since(self.started),
             workers: counts.workers,
             running: running.iter().map(|(t, w)| (*t, w.as_str())).collect(),
@@ -294,6 +300,7 @@ impl Live {
             counts: Mutex::new(Counts {
                 done: 0,
                 total: 0,
+                files: false,
                 good: (0, good),
                 bad: (0, bad),
                 workers: 0,
@@ -333,6 +340,20 @@ impl Live {
         lock(&self.shared.counts).total = total;
     }
 
+    /// 終わった件数と対象の件数を、結果でなく、`total` 個のテストファイルで数える(`ptest mutate` を
+    /// テストファイルごとに進めるとき)。悪い結果は、1件決まるまで出さない(survived は、全てのテストファイルを
+    /// 終えるまで決まらない)。
+    pub fn count_files(&self, total: usize) {
+        let mut counts = lock(&self.shared.counts);
+        counts.files = true;
+        counts.total = total;
+    }
+
+    /// テストファイル1つを終えた([`Live::count_files`] のとき)。
+    pub fn file_done(&self) {
+        lock(&self.shared.counts).done += 1;
+    }
+
     pub fn set_workers(&self, workers: usize) {
         lock(&self.shared.counts).workers = workers;
     }
@@ -340,7 +361,7 @@ impl Live {
     /// 1件終わった。`good` か `bad` なら、その件数も足す。
     pub fn finished(&self, good: bool, bad: bool) {
         let mut counts = lock(&self.shared.counts);
-        counts.done += 1;
+        counts.done += usize::from(!counts.files);
         counts.good.0 += usize::from(good);
         counts.bad.0 += usize::from(bad);
     }
@@ -443,8 +464,9 @@ mod tests {
             tick: 0,
             done: 10,
             total: 40,
+            unit: "",
             good: (9, "passed"),
-            bad: (1, "failed"),
+            bad: Some((1, "failed")),
             elapsed: Duration::from_millis(2_000),
             workers: running.len(),
             running,
@@ -461,6 +483,20 @@ mod tests {
                 "━".repeat(7),
                 "━".repeat(23)
             )]
+        );
+    }
+
+    #[test]
+    fn the_header_counting_files_names_them_and_leaves_out_the_undecided_count() {
+        let by_file = Frame {
+            unit: " files",
+            bad: None,
+            ..frame(vec![])
+        };
+        let lines = frame_lines(Paint { color: false }, &by_file, (24, 62));
+        assert_eq!(
+            lines,
+            [" ◐ Running 10/40 files  9 passed  2.0s  ETA 6s  workers 0"]
         );
     }
 

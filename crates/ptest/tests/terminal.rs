@@ -215,6 +215,37 @@ fn mutate_on_a_terminal_shows_the_counts_and_each_workers_mutant_and_then_the_co
 }
 
 #[test]
+fn mutate_by_file_on_a_terminal_counts_the_files_and_the_killed_mutants_so_far() {
+    let project = mutated_project(400);
+    let config = fs::read_to_string(project.dir.path().join("ptest.toml")).expect("読める");
+    let project = project.file("ptest.toml", &format!("{config}isolate_files = true\n"));
+
+    let ran = pty::run(project.mutate_command(&["--workers", "1"]), 24, 120);
+
+    let text = ran.text();
+    // 1回に描いた行に、終わったファイルの数と killed の数が並ぶ(間の空白と色は見ない)
+    assert!(
+        text.lines()
+            .any(|l| l.contains("1/2 files") && l.contains("1 killed")),
+        "{text:?}"
+    );
+    for expected in ["0/2 files", "workers 1", "src/lib.php:4  + → -"] {
+        assert!(text.contains(expected), "{expected}: {text:?}");
+    }
+    // survived は、全てのファイルを終えるまで決まらない
+    assert!(!text.contains("0 survived"), "{text:?}");
+    let screen = ran.screen();
+    assert!(!screen.iter().any(|l| l.contains("Running")), "{screen:#?}");
+    assert!(
+        screen
+            .iter()
+            .any(|l| l.contains("✗ survived") && l.contains("src/lib.php:8")),
+        "{screen:#?}"
+    );
+    assert_eq!(ran.status.code(), Some(1));
+}
+
+#[test]
 fn verbose_killed_mutants_are_shown_without_the_code_around_them() {
     let project = mutated_project(0);
 

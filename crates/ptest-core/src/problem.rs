@@ -63,6 +63,15 @@ pub struct Location {
     pub line: u32,
 }
 
+/// 実行を止めない通知1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    /// JSONL の `kind` の値。
+    pub kind: &'static str,
+    pub message: String,
+    pub locations: Vec<Location>,
+}
+
 /// 実行前のエラー1件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {

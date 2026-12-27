@@ -71,8 +71,9 @@ compose(...$args);
 | エラーの内容 | 直し方 |
 |---|---|
 | `No data returned by ...`(記録が返ってこなかった) | 関数を呼んだのに値を送っていない箇所が無いかを確かめる(呼ぶのは送る直前に1回)。値を送っているなら、そのサーバーかプロセスが ptest の拡張と `ptest.share` を付けて動いているかを確かめ、起動し直す。php-fpm なら、下の「php-fpm の場合」も確かめる。`php -S` で、php の設定の `variables_order` に `S` が無ければ、`disable_functions` に `getallheaders` が入っていないかも確かめる(ptest はこの関数でヘッダーを読む)。サーバーが応答を返した後も処理を続けるなら、`ptest.toml` の `record_wait` を延ばす(下の「応答の後に続く処理」) |
+| `The ptest extension could not write its data to ...`(記録の書き込みに失敗した) | そこに示された `.ptest/share/` の下のディレクトリのファイルシステムに、空きがあるかを確かめる(`df -h` と `df -i`)。コンテナなら、マウントした側の空きである。空けてから実行し直す |
 | `Data from ... does not match the current instrumentation`(記録が今回の計装と違う) | そのサーバーかプロセスの php に、今の ptest の拡張と `ptest.share` を付けて起動し直す。ptest を更新した後なら、拡張を置き直してから起動し直す。コンテナの php なら、そのコンテナの中で `ptest setup --output .ptest/share/ptest.so` を実行する。同じマシンの php なら、プロジェクトのルートで `ptest setup` を実行する(ptest-install) |
-| `Single-process server: ...`(サーバーがプロセス1つで動いている。`ptest mutate` だけ) | `php -S` なら、`PHP_CLI_SERVER_WORKERS` を 2 以上にして起動し直す。php-fpm なら、`pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にして起動し直す(リクエストを受けたときに起動しているプロセスを数えるので、`pm.max_children` だけを増やしても直らないことがある)。既に 2 つ以上起動しているのに止まるなら、php の設定の `disable_functions` に `fpm_get_status` が入っていないかを確かめ、入っていれば外して起動し直す(ptest はこの関数でプロセスを数え、無効だと 1 つとして扱う) |
+| `Single-process server: ...`(サーバーがプロセス1つで動いている。`ptest mutate` だけ) | `php -S` なら、`PHP_CLI_SERVER_WORKERS` を 2 以上にして起動し直す。php-fpm なら、`pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にして起動し直す(リクエストを受けたときに起動しているプロセスを数えるので、`pm.max_children` だけを増やしても直らないことがある)。`pm.max_requests` を使うプールは、プロセスが入れ替わる瞬間に 1 つと数えられることがある。`pm = static` なら、そのプールが同時に 2 つ以上のリクエストを処理したことがあれば止まらない。`pm = dynamic` では止まることがあるので、`pm = static` にするか、テスト用の設定で `pm.max_requests` を外す。既に 2 つ以上起動しているのに止まるなら、php の設定の `disable_functions` に `fpm_get_status` が入っていないかを確かめ、入っていれば外して起動し直す(ptest はこの関数でプロセスを数え、無効だと 1 つとして扱う) |
 
 テストを直すのはエージェントの作業だが、サーバーの起動し直しと拡張の置き直しは、利用者の環境を変えるので、利用者に伝えて確認してから行う。
 
@@ -98,5 +99,6 @@ error[process]: No data returned by local PHP started with php_args(). Check tha
 ## `ptest mutate` と `ptest fuzz`
 
 - `ptest mutate` は、値を付けたプロセスとリクエストでも mutant を有効にして判定する。値の無いリクエストでは、mutant は有効にならない。
-- mutant を有効にしたリクエストには、php の実行時間の上限(`max_execution_time` と同じ仕組み)が掛かる。Linux では CPU を使った時間で数えるので、`sleep` や I/O の待ちで止まった mutant のリクエストは、この上限では止まらない。
+- mutant を有効にしたリクエストには、php の実行時間の上限(`max_execution_time` と同じ仕組み)が掛かる。この上限は、スレッド非対応の php(NTS)では CPU を使った時間で、スレッド対応の php(ZTS)では実際に過ぎた時間で数える(Linux の場合。`php -v` に `NTS` か `ZTS` と出る)。NTS では、`sleep` や I/O の待ちで止まった mutant のリクエストは、この上限では止まらない。
+- mutant が有効なときだけ記録が返らず、テストが成功した mutant は `no_record` になる(`references/mutate-fuzz-pbt.md`)。テストも失敗していれば killed である。
 - `ptest fuzz` と PBT のテストは、試行ごとに、別のプロセスで通った行をその試行の記録に入れる。サーバー越しの試行は、同じプロセスで呼ぶ試行より遅い。探索に使う関数は、できるだけ同じプロセスで呼ぶ。

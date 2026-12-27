@@ -167,6 +167,13 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PROJECT":/app -w /app <イメー
 
 テストが実行され、終わりにカバレッジの集計が出れば完了である。
 
+`warning[duplicate_source_name]` が出たら、`sources` の中の2つ以上のファイルが、同じ名前のクラスか関数を宣言している。
+テストファイルの組み合わせによって結果が変わり得るので、利用者に伝え、`ptest.toml` をどう変えるかを決める。
+
+- 使っていない宣言のファイルなら、`sources_exclude`(`sources` の中で、カバレッジや `ptest mutate` の対象から外すパス)に書く。
+- どちらも使うなら、`isolate_files = true`(テストファイルごとに新しい php のプロセスで実行する)と書く。テストファイルごとに
+  php の起動と準備ファイルの読み込みをするので、実行は遅くなる。
+
 ## ブラウザテストを使う場合
 
 通常の PHP テストと `ptest list` だけなら不要。ブラウザテストも使う場合は、次の手順を利用者に案内する。
@@ -270,7 +277,8 @@ api:
   起動するコンテナにも、同じマウントが要る(拡張は `php_args('<名前>')` が付ける)。
 - `ptest mutate` を使うなら、`PHP_CLI_SERVER_WORKERS` を 2 以上にする。1つだと、mutate の対象の
   mutant のある演算子をそのサーバーが実行したとき(テストのリクエストが、そのコードを通ったとき)に、
-  `ptest mutate` は mutant を実行せずに止まる。
+  `ptest mutate` は mutant を実行せずに止まる。`isolate_files = true` のときはテストファイルごとに確かめるので、
+  それまでに進めた分の mutant は実行した後で止まる。
 - `php -S` でも php-fpm でも、サーバーは一度起動し直せば、その後は `ptest run --coverage` と `ptest mutate` を交互に実行しても、
   ソースを変えても、起動し直さなくてよい。
 
@@ -291,9 +299,12 @@ web:
   php-fpm の起動時で、プールの設定が効くのはその後だからである。
 - `ptest mutate` を使うなら、リクエストを受けたときに、プールのプロセスが 2 つ以上起動しているようにする。
   `pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にする。1つだけだと、
-  `php -S` のときと同じく、`ptest mutate` は mutant を実行せずに止まる。`pm = ondemand` は、`pm.max_children` が 2 以上でも
+  `php -S` のときと同じく、`ptest mutate` は止まる(`isolate_files = true` のときの扱いも同じ)。`pm = ondemand` は、`pm.max_children` が 2 以上でも
   1つしか起動していないことがあるので使わない。`ptest mutate` は起動しているプロセスを php の `fpm_get_status()` で
   数えるので、`disable_functions` に入れない。
+- `pm.max_requests` を使うプールで `ptest mutate` を使うなら、`pm = static` にする。プロセスが入れ替わる瞬間には、プロセスが
+  1つと数えられることがある。`static` では、同時に 2 つ以上のリクエストを処理したことがあるプールなら止まらないが、
+  `dynamic` では止まることがある。
 - `ptest run --coverage` と `--affected` では、プールの種類にも `pm.max_requests` にも条件は無い。
 
 ### Web サーバーに `.ptest/` を配らせない
@@ -347,6 +358,8 @@ record_wait = 5
 - php-fpm が、`ptest.share` をプールの設定にだけ書いているか、共有のディレクトリに書き込めないときは、php のログ
   (`docker compose logs web` など。Web サーバーのログに出ることもある)に `ptest:` を含む行が、プロセスごとに1回出る。
   `catch_workers_output = no` で `fastcgi.logging = Off` の設定では、どこにも出ない。
+- `error[process]` が `The ptest extension could not write its data to ...` なら、`.ptest/share/` のファイルシステムに空きが
+  無いなどで、拡張が記録を書き込めなかった。空きを作ってから実行し直す。
 - `error[process]` で止まったら、そのメッセージのとおりに直す。記録が返ってこないときは、サーバーの
   起動の行、マウント、書き込みの権限と、サーバーに渡した拡張(コンテナなら `.ptest/share/ptest.so`、同じ
   マシンのサーバーなら手順 2 で置いた `.ptest/ext/.../ptest.so`)が今の本体で置いたものかを見直す(古い

@@ -117,5 +117,28 @@ App\Database::seed(Tests\Support\Database::$connection);
 ## テストの間で残る状態
 
 - 1つのテストファイルのテストは、同じ php ワーカーで、書いた順に実行する。static 変数、静的プロパティ、グローバル変数は、次のテストに残る。他のテストが残した状態に頼るテストは書かない。
+- テストファイルどうしも、同じ php ワーカーで実行することがある(1つのワーカーが、複数のテストファイルを順に実行する)。テストファイルごとに新しいワーカーで実行するには、下の `isolate_files` を使う。
 - 新しいプロセスで実行したいテスト関数には、`#[Isolated]` を付ける。プロセスはテスト関数ごとに1つで、データを変えて繰り返すテストの組は、全て同じプロセスで実行する(PBT のテストの試行も同じ)。
 - テストの標準出力(`echo` など)は、失敗したテストでだけ結果に添える。
+
+## 同じ名前のクラスを宣言するファイルがあるプロジェクト
+
+`sources` の中の2つ以上のファイルが、同じ名前のクラス(インターフェース、トレイト、enum、関数も同じ)を宣言していると、`ptest run` と `ptest mutate` は、実行の前に次の警告を出す(JSONL では `kind` が `"duplicate_source_name"` の `notice` の行)。警告だけで、終了コードは変わらない。
+
+```text
+warning[duplicate_source_name]: class, interface, trait or enum name Foo is declared in 2 places in sources. Test files that run in the same php worker can load only one of them, so results can depend on the order of the test files. Set isolate_files = true to run each test file in its own worker, or leave out the unused declarations with sources_exclude.
+  --> src/Foo.php:2
+  --> src/old/Foo.php:2
+```
+
+php は、同じ名前のクラスを1つのプロセスに1つしか読み込めない。別々の宣言を読み込むテストファイルが同じワーカーで動くと、後のファイルが `Cannot redeclare class` で失敗するか、先に読み込まれた方のクラスを使う。どのファイルが同じワーカーになるかは実行ごとに変わるので、結果も変わり得る。直し方は次のどちらかである。
+
+- 使っていない宣言(古い写し、生成したファイルなど)がある: `ptest.toml` の `sources_exclude` に書いて外す(`references/coverage.md`)。
+- どちらの宣言も使っていて、テストしたい: `ptest.toml` に `isolate_files = true` と書く。テストファイルごとに新しいワーカーで実行するので、テストファイルごとに別の宣言を読み込める。1つのテストファイルの中で、両方の宣言を使い分けることはできない。別々のテストファイルに分ける。
+
+`isolate_files = true` にすると、次のことも変わる。
+
+- テストファイルごとにワーカーを起動して準備ファイルを読み込むので、遅くなる。必要なプロジェクトだけで使う。
+- `workers` は、同時に実行するテストファイルの数の上限になる。`PTEST_WORKER` は 1 から `workers` までで、同時に実行しているテストどうしで重ならない。前のファイルのワーカーが終わった後に、次のファイルのワーカーが同じ番号を使う。
+- ブラウザテストの専用ディレクトリのファイルと `ptest fuzz` には効かない。
+- `ptest mutate` での注意は `references/mutate-fuzz-pbt.md` にある。

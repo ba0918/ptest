@@ -357,6 +357,60 @@ fn directory_in_the_sources_that_cannot_be_read_is_a_syntax_error() {
 }
 
 #[test]
+fn directory_excluded_by_its_real_path_is_not_read_through_a_linked_source_directory() {
+    let dir = project();
+    write(dir.path(), "src/a.php", FUNCTION);
+    write(dir.path(), "src/locked/b.php", FUNCTION);
+    std::os::unix::fs::symlink("src", dir.path().join("alias")).unwrap();
+    let locked = dir.path().join("src/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = Readable(locked.clone());
+    // root はパーミッションに関係なく読めるので、この検査は成り立たない
+    if fs::read_dir(&locked).is_ok() {
+        return;
+    }
+
+    for pattern in ["src/locked", "src/lock*/**", "alias/locked"] {
+        config(
+            dir.path(),
+            &format!("sources = [\"alias\"]\nsources_exclude = [\"{pattern}\"]\n"),
+        );
+
+        assert_eq!(target_paths(dir.path()), ["alias/a.php"], "{pattern}");
+    }
+}
+
+#[test]
+fn unreadable_entry_excluded_by_its_real_path_is_left_out_of_a_linked_source_directory() {
+    let dir = project();
+    write(dir.path(), "src/a.php", FUNCTION);
+    let link = |target: &str, path: &str| {
+        std::os::unix::fs::symlink(target, dir.path().join(path)).unwrap();
+    };
+    link("src", "alias");
+    link("nowhere", "src/bad.php");
+    link("bad_loop.php", "src/bad_loop.php");
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.path().join("src/bad_fifo.php"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    for patterns in [
+        r#""src/b*.php""#,
+        r#""src/bad.php", "src/bad_loop.php", "src/bad_fifo.php""#,
+        r#""alias/bad.php", "alias/bad_loop.php", "alias/bad_fifo.php""#,
+    ] {
+        config(
+            dir.path(),
+            &format!("sources = [\"alias\"]\nsources_exclude = [{patterns}]\n"),
+        );
+
+        assert_eq!(target_paths(dir.path()), ["alias/a.php"], "{patterns}");
+    }
+}
+
+#[test]
 fn syntax_errors_of_the_sources_are_reported_with_the_other_errors_of_the_tests() {
     let dir = project();
     write(dir.path(), "src/broken.php", "<?php\n$a = ;\n");

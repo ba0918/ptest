@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use toml::de::{DeTable, DeValue};
 
+use crate::discovery::sources::SourceDirs;
 use crate::problem::{Location, Problem, ProblemKind};
 
 /// 設定ファイルの名前。プロジェクトのルートに置く。
@@ -24,6 +25,10 @@ pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out
 
 ## Directories of the code to instrument for coverage, mutation testing, and fuzzing.
 # sources = ["src"]
+
+## Files and directories in sources (wildcards allowed) that are never instrumented.
+## The tests can still run them.
+# sources_exclude = []
 
 ## Command that starts the php workers.
 # php = "php"
@@ -53,6 +58,10 @@ pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out
 ## Whether `ptest mutate` makes mutants that replace the value of each condition.
 # mutate_conditions = true
 
+## Whether to start a new php worker for each test file. Set it to true when sources declare
+## the same class or function in more than one file and the test files load different ones.
+# isolate_files = false
+
 ## Files and directories (wildcards allowed) whose change makes
 ## `ptest run --affected` run every test.
 # affected_watch = []
@@ -81,6 +90,8 @@ pub struct Config {
     pub tests: Vec<PathBuf>,
     /// カバレッジで計装の対象にするディレクトリ。
     pub sources: Vec<PathBuf>,
+    /// `sources` の中で、計装の対象から外すファイルとディレクトリ(書かれたまま。書式は `affected_watch` と同じ)。
+    pub sources_exclude: Vec<String>,
     /// php ワーカーの起動に使うコマンド。
     pub php: String,
     /// 準備ファイル。`None` は準備ファイルなし。
@@ -94,6 +105,8 @@ pub struct Config {
     pub fail_on_warning: bool,
     /// `ptest mutate` で条件の mutant を作るか。
     pub mutate_conditions: bool,
+    /// テストファイルごとに php ワーカーを分けるか。
+    pub isolate_files: bool,
     pub spin: Spin,
     /// PBT のテスト1件で試す試行の数(`#[Runs]` の無いテスト)。
     pub pbt_runs: NonZeroU64,
@@ -236,6 +249,7 @@ enum Key {
     Browser,
     Tests,
     Sources,
+    SourcesExclude,
     Php,
     Bootstrap,
     Extension,
@@ -244,6 +258,7 @@ enum Key {
     RecordWait,
     FailOnWarning,
     MutateConditions,
+    IsolateFiles,
     Spin,
     PbtRuns,
     AffectedWatch,
@@ -251,9 +266,10 @@ enum Key {
 }
 
 impl Key {
-    const ALL: [Key; 15] = [
+    const ALL: [Key; 17] = [
         Key::Tests,
         Key::Sources,
+        Key::SourcesExclude,
         Key::Php,
         Key::Bootstrap,
         Key::Extension,
@@ -262,6 +278,7 @@ impl Key {
         Key::RecordWait,
         Key::FailOnWarning,
         Key::MutateConditions,
+        Key::IsolateFiles,
         Key::Spin,
         Key::PbtRuns,
         Key::AffectedWatch,
@@ -273,6 +290,7 @@ impl Key {
         match self {
             Key::Tests => "tests",
             Key::Sources => "sources",
+            Key::SourcesExclude => "sources_exclude",
             Key::Php => "php",
             Key::Bootstrap => "bootstrap",
             Key::Extension => "extension",
@@ -281,6 +299,7 @@ impl Key {
             Key::RecordWait => "record_wait",
             Key::FailOnWarning => "fail_on_warning",
             Key::MutateConditions => "mutate_conditions",
+            Key::IsolateFiles => "isolate_files",
             Key::Spin => "spin",
             Key::PbtRuns => "pbt_runs",
             Key::AffectedWatch => "affected_watch",
@@ -295,10 +314,19 @@ impl Key {
 }
 
 impl Config {
+    /// 計装の対象を探す所。
+    pub fn source_dirs(&self) -> SourceDirs<'_> {
+        SourceDirs {
+            dirs: &self.sources,
+            exclude: &self.sources_exclude,
+        }
+    }
+
     fn defaults(cpu_count: NonZeroUsize) -> Self {
         Config {
             tests: vec![PathBuf::from("tests")],
             sources: vec![PathBuf::from("src")],
+            sources_exclude: Vec::new(),
             php: "php".to_owned(),
             bootstrap: None,
             extension: None,
@@ -307,6 +335,7 @@ impl Config {
             record_wait_secs: NonZeroU64::new(1).expect("1 is nonzero"),
             fail_on_warning: true,
             mutate_conditions: true,
+            isolate_files: false,
             spin: Spin::Auto,
             pbt_runs: NonZeroU64::new(100).expect("100 is nonzero"),
             affected_watch: Vec::new(),
@@ -606,6 +635,7 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         Key::Browser => config.browser = Some(browser(value)?),
         Key::Tests => config.tests = string_array(value).ok_or("an array of strings")?,
         Key::Sources => config.sources = string_array(value).ok_or("an array of strings")?,
+        Key::SourcesExclude => config.sources_exclude = path_patterns(value)?,
         Key::Php => config.php = string(value).ok_or("a string")?.to_owned(),
         Key::Bootstrap => {
             config.bootstrap = Some(PathBuf::from(string(value).ok_or("a string")?));
@@ -636,13 +666,11 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
             DeValue::Boolean(b) => config.mutate_conditions = *b,
             _ => return Err("a boolean (true or false)"),
         },
-        Key::AffectedWatch => {
-            config.affected_watch = string_array(value)
-                .ok_or("an array of strings")?
-                .into_iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect();
-        }
+        Key::IsolateFiles => match value {
+            DeValue::Boolean(b) => config.isolate_files = *b,
+            _ => return Err("a boolean (true or false)"),
+        },
+        Key::AffectedWatch => config.affected_watch = path_patterns(value)?,
         // 誤りごとに場所が違うので、`read_containers` が読む
         Key::Containers => {}
         Key::Spin => {
@@ -652,6 +680,15 @@ fn apply_value(config: &mut Config, key: Key, value: &DeValue<'_>) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// ファイルとディレクトリのパスの配列(ワイルドカードを含みうるので、書かれたままの文字列で持つ)。
+fn path_patterns(value: &DeValue<'_>) -> Result<Vec<String>, &'static str> {
+    Ok(string_array(value)
+        .ok_or("an array of strings")?
+        .into_iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect())
 }
 
 /// `[[containers]]` を読む。誤りは全て、その項目の行の場所で返す。

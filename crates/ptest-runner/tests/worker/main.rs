@@ -107,6 +107,7 @@ impl Project {
             spin: self.spin,
             coverage: None,
             processes: Default::default(),
+            refuse_after_abort: false,
         }
     }
 

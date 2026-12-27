@@ -81,7 +81,7 @@ namespace Ptest\Internal {
         private static array $outsideIds = [];
 
         /**
-         * テストの間に記録が返った、プロセス1つのサーバーの、SAPI の名前(`cli-server` か `fpm-fcgi`)ごとの
+         * テストの間に記録が返った、プロセス1つのサーバー(`isSingle()`)の、SAPI の名前(`cli-server` か `fpm-fcgi`)ごとの
          * `[[containers]]` の名前と、そこで実行した mutant の演算子の番号。
          *
          * @var array<string, array<string, list<int>>>
@@ -253,15 +253,37 @@ namespace Ptest\Internal {
                 return ['type' => 'process_problem', 'problem' => 'mismatch', 'names' => array_values(array_unique($found['mismatched']))];
             }
             if ($found['missing'] !== []) {
+                [$missing, $unwritten] = self::unwritten($found['missing']);
                 // ヘッダーからは送った先が分からないので、process_headers() の分は、受け得たサーバーを全て示す
                 return [
                     'type' => 'process_problem',
                     'problem' => 'missing',
-                    'names' => array_values(array_unique($found['missing'])),
+                    'names' => array_values(array_unique($missing)),
+                    'unwritten' => array_values(array_unique($unwritten)),
                     'servers' => self::$settings['names'],
                 ];
             }
             return null;
+        }
+
+        /**
+         * 返ってこなかった ID を、拡張が書き込みの失敗の目印(`<ID>.<pid>.<番号>.unwritten`)を置いたものと、そうで
+         * ないものに分ける。
+         *
+         * @param array<string, string> $ids ID と、値を渡した先
+         * @return array{array<string, string>, list<string>} 目印の無い ID と渡した先、目印のあったディレクトリの名前
+         */
+        private static function unwritten(array $ids): array
+        {
+            $names = [];
+            foreach (array_keys(self::$settings['identifiers']) as $name) {
+                foreach (@scandir(self::$settings['host'] . "/{$name}", SCANDIR_SORT_NONE) ?: [] as $entry) {
+                    if (str_ends_with($entry, '.unwritten')) {
+                        $names[explode('.', $entry, 2)[0]][] = (string) $name;
+                    }
+                }
+            }
+            return [array_diff_key($ids, $names), array_merge(...array_values(array_intersect_key($names, $ids)))];
         }
 
         /**
@@ -309,8 +331,8 @@ namespace Ptest\Internal {
                             self::browserReport($record['browser'], $record['path']);
                         }
                         self::absorb($record);
-                        // プロセス1つのサーバー(CLI のプロセスは 0)で mutant の演算子を実行したら、本体が止めるか決める
-                        if ($record['workers'] === 1 && $record['operators'] !== []) {
+                        // プロセス1つのサーバーで mutant の演算子を実行したら、本体が止めるか決める
+                        if ($record['operators'] !== [] && self::isSingle($record)) {
                             self::$single[$record['sapi']][(string) $name] = [...self::$single[$record['sapi']][(string) $name] ?? [], ...$record['operators']];
                         }
                     }
@@ -320,6 +342,18 @@ namespace Ptest\Internal {
                 }
             }
             return ['missing' => $missing, 'mismatched' => $mismatched];
+        }
+
+        /**
+         * プロセス1つのサーバーの記録か(CLI のプロセスは 0)。php-fpm の `static` のプールは、`pm.max_requests` で
+         * プロセスが入れ替わる瞬間に 1 と読めることがあるので、同時に2つ以上が処理中だったことがあれば、そうみなさない。
+         * プールの種類か処理中の数を読めなかった記録には、その行が無い。
+         *
+         * @param array{workers: int, pool: string, active: int} $record
+         */
+        private static function isSingle(array $record): bool
+        {
+            return $record['workers'] === 1 && !($record['pool'] === 'static' && $record['active'] >= 2);
         }
 
         private static function browserReport(?string $reason, string $path): void
@@ -339,8 +373,9 @@ namespace Ptest\Internal {
 
         /**
          * 書き出し1つ。形が違えば null。`sapi` は、書き出さない古い拡張の記録では空。
+         * `pool` と `active` は、それを読めた php-fpm の記録だけにある(無ければ空と 0)。
          *
-         * @return array{map: string, version: string, sapi: string, workers: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
+         * @return array{map: string, version: string, sapi: string, workers: int, pool: string, active: int, operators: list<int>, executed: int, keys: string, browser: ?string, path: string}|null
          */
         private static function read(string $file): ?array
         {
@@ -378,6 +413,8 @@ namespace Ptest\Internal {
                 'version' => $fields['version'],
                 'sapi' => $fields['sapi'] ?? '',
                 'workers' => (int) $fields['workers'],
+                'pool' => $fields['pool'] ?? '',
+                'active' => (int) ($fields['active'] ?? 0),
                 'operators' => $fields['operators'] === '' ? [] : array_map('intval', explode(',', $fields['operators'])),
                 'executed' => (int) $fields['executed'],
                 'keys' => $keys,

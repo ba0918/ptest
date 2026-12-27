@@ -2011,8 +2011,12 @@ static bool ptest_config_bool(const char *name, bool fallback)
  * written under another name and renamed, so that ptest never reads half of one:
  *   ptest-out-1\n id <id>\n map <identifier>\n version <PHP_PTEST_VERSION>\n sapi <the name of the SAPI>\n
  *   workers <processes of the server, or 0>\n
+ *   pool <static, dynamic or ondemand>\n active <the most processes of the pool ever busy at once>\n
+ *     (both only from php-fpm, when fpm_get_status() tells them)
  *   operators <the mutants whose operator ran, by commas>\n executed <runs of the active mutant's operator>\n
  *   keys <count>\n and then the keys of the records, 4 bytes each, little-endian.
+ * When that fails, it leaves an empty file `<id>.<pid>.<n>.unwritten` in place of the records, for ptest to name the
+ * cause: php's log may go nowhere. A full tmpfs still takes an empty file.
  */
 #define PTEST_SHARE_MAGIC "ptest-share-map-1"
 #define PTEST_SHARE_HEADER 3
@@ -2039,6 +2043,10 @@ static zend_long ptest_tag_limit;
 static unsigned long ptest_out_count;
 /* The processes of the server: as started for php -S, at the start of the request for php-fpm (0 for a process). */
 static zend_long ptest_server_workers;
+/* Of the php-fpm pool at the start of the request: its type ("pm"), empty when it cannot be read, and the most
+ * processes ever busy at once, -1 when it cannot be read. */
+static char ptest_pool_type[16];
+static zend_long ptest_pool_active = -1;
 /* Whether this is a server given ptest.share, which reads the map again at the start of every request. */
 static bool ptest_server;
 /* The map as last seen (by stat), so that a request reads it again only when it changed. */
@@ -2215,9 +2223,24 @@ static bool ptest_write_all(int fd, const char *bytes, size_t length)
 	return true;
 }
 
+/* Leaves the mark of records that could not be written (see above). Without it, ptest only finds the records missing. */
+static void ptest_mark_unwritten(unsigned long number)
+{
+	char path[PATH_MAX];
+	int fd;
+
+	if ((size_t) snprintf(path, sizeof(path), "%s/%s.%ld.%lu.unwritten", ptest_share_directory, ptest_tag_id, (long) getpid(), number) >= sizeof(path)) {
+		return;
+	}
+	fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+
 /*
  * Writes out the records of the process or request with an ID (see above), even when it ran no line of the map, so that
- * ptest knows the records came back. Failures leave nothing behind: ptest then finds the records missing.
+ * ptest knows the records came back. A failure leaves only the mark of it.
  */
 static void ptest_write_out(void)
 {
@@ -2250,9 +2273,14 @@ static void ptest_write_out(void)
 		}
 	}
 	ok = ptest_append(&buffer, &length, &capacity, "ptest-out-1\n", sizeof("ptest-out-1\n") - 1);
-	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nsapi %s\nworkers " ZEND_LONG_FMT "\noperators ",
+	snprintf(line, sizeof(line), "id %s\nmap %016llx\nversion %s\nsapi %s\nworkers " ZEND_LONG_FMT "\n",
 		ptest_tag_id, (unsigned long long) ptest_share_identifier, PHP_PTEST_VERSION, sapi_module.name, ptest_server_workers);
 	ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
+	if (ptest_pool_type[0] && ptest_pool_active >= 0) {
+		snprintf(line, sizeof(line), "pool %s\nactive " ZEND_LONG_FMT "\n", ptest_pool_type, ptest_pool_active);
+		ok = ok && ptest_append(&buffer, &length, &capacity, line, strlen(line));
+	}
+	ok = ok && ptest_append(&buffer, &length, &capacity, "operators ", sizeof("operators ") - 1);
 	if (ptest_recording) {
 		zend_ulong mutant;
 		bool first = true;
@@ -2283,11 +2311,13 @@ static void ptest_write_out(void)
 		|| (size_t) snprintf(temporary, sizeof(temporary), "%s/.%s.%ld.%lu.tmp", share, ptest_tag_id, (long) getpid(), number) >= sizeof(temporary)
 		|| (size_t) snprintf(final, sizeof(final), "%s/%s.%ld.%lu.out", share, ptest_tag_id, (long) getpid(), number) >= sizeof(final)) {
 		free(buffer);
+		ptest_mark_unwritten(number);
 		return;
 	}
 	fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
 	if (fd < 0) {
 		free(buffer);
+		ptest_mark_unwritten(number);
 		return;
 	}
 	/* ptest, maybe another user than the one of a container, reads and removes it. */
@@ -2295,6 +2325,7 @@ static void ptest_write_out(void)
 	free(buffer);
 	if (close(fd) != 0 || !ok || rename(temporary, final) != 0) {
 		unlink(temporary);
+		ptest_mark_unwritten(number);
 	}
 }
 
@@ -2808,30 +2839,43 @@ static bool ptest_is_fpm(void)
 }
 
 /*
- * The processes of the php-fpm pool running now, busy or not, counted from the "procs" of fpm_get_status(): php-fpm
- * exports nothing of this to extensions in C, and no function tells pm.max_children. 1 when they cannot be read (the
- * function is disabled), so that ptest mutate stops rather than trusting a pool that may have one process.
+ * Reads the php-fpm pool from fpm_get_status(): php-fpm exports nothing of this to extensions in C, and no function
+ * tells pm.max_children. The processes are the ones running now, busy or not, counted from "procs"; 1 when they cannot
+ * be read (the function is disabled), so that ptest mutate stops rather than trusting a pool that may have one process.
  */
-static zend_long ptest_fpm_processes(void)
+static void ptest_read_pool(void)
 {
 	zend_function *status = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("fpm_get_status"));
 	zval result;
 	zend_long count = 0;
 
+	ptest_server_workers = 1;
+	ptest_pool_type[0] = '\0';
+	ptest_pool_active = -1;
 	if (!status) {
-		return 1;
+		return;
 	}
 	ZVAL_UNDEF(&result);
 	zend_call_known_function(status, NULL, NULL, &result, 0, NULL, NULL);
 	if (Z_TYPE(result) == IS_ARRAY) {
 		zval *processes = zend_hash_str_find(Z_ARRVAL(result), ZEND_STRL("procs"));
+		zval *type = zend_hash_str_find(Z_ARRVAL(result), ZEND_STRL("process-manager"));
+		zval *active = zend_hash_str_find(Z_ARRVAL(result), ZEND_STRL("max-active-processes"));
 
 		if (processes && Z_TYPE_P(processes) == IS_ARRAY) {
 			count = zend_hash_num_elements(Z_ARRVAL_P(processes));
 		}
+		if (type && Z_TYPE_P(type) == IS_STRING && Z_STRLEN_P(type) < sizeof(ptest_pool_type)) {
+			memcpy(ptest_pool_type, Z_STRVAL_P(type), Z_STRLEN_P(type) + 1);
+		}
+		if (active && Z_TYPE_P(active) == IS_LONG) {
+			ptest_pool_active = Z_LVAL_P(active);
+		}
 	}
 	zval_ptr_dtor(&result);
-	return count > 1 ? count : 1;
+	if (count > 1) {
+		ptest_server_workers = count;
+	}
 }
 
 /*
@@ -3237,7 +3281,7 @@ static PHP_RINIT_FUNCTION(ptest)
 			return SUCCESS;
 		}
 		if (ptest_tag_id[0] && ptest_is_fpm()) {
-			ptest_server_workers = ptest_fpm_processes();
+			ptest_read_pool();
 		}
 	}
 	path = zend_ini_string("ptest.hits_file", sizeof("ptest.hits_file") - 1, 0);

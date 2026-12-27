@@ -2,7 +2,7 @@ use super::jsonl::{LocationLine, location_line};
 use super::{Mark, code_line, value_lines};
 use crate::code::{Sources, shown_line};
 use crate::style::{self, Paint};
-use ptest_core::problem::path_text;
+use ptest_core::problem::{Notice, path_text};
 use serde::Serialize;
 use std::path::Path;
 
@@ -13,6 +13,7 @@ pub struct MutateSummary {
     pub mutants: usize,
     pub killed: usize,
     pub survived: usize,
+    pub no_record: usize,
     pub accepted: usize,
     pub excluded_tests: usize,
     pub load_only: usize,
@@ -57,11 +58,18 @@ pub fn mutate_summary_text(paint: Paint, summary: &MutateSummary) -> String {
     } else {
         String::new()
     };
+    let no_record = if summary.no_record > 0 {
+        let line = "no_record: the tests passed, but another process returned no data within record_wait, so ptest cannot tell whether the mutant was found. Work after the response may have been cut off by the time limit of the mutant. Raising record_wait in ptest.toml may let ptest judge it.";
+        format!(" {}\n", paint.yellow(line))
+    } else {
+        String::new()
+    };
     format!(
-        "\n {}  {}  {}  {}  {}\n {}\n{browser}",
+        "\n {}  {}  {}  {}  {}  {}\n {}\n{no_record}{browser}",
         paint.bold(&format!("mutants: {}", summary.mutants)),
         paint.green(&format!("{} killed", summary.killed)),
         paint.red_bold(&format!("{} survived", summary.survived)),
+        paint.yellow(&format!("{} no_record", summary.no_record)),
         paint.gray(&format!(
             "{} accepted  {} excluded_tests  {} load_only",
             summary.accepted, summary.excluded_tests, summary.load_only
@@ -308,7 +316,7 @@ pub fn record_text(paint: Paint, id: &str, reason: &str, state: &str) -> String 
 }
 
 /// `ptest mutate` の通知1件の text の行(末尾に改行を含む)。
-pub fn notice_text(paint: Paint, notice: &ptest_runner::mutate::Notice) -> String {
+pub fn notice_text(paint: Paint, notice: &Notice) -> String {
     let mut text = format!(" {} {}\n", paint.yellow("!"), notice.message);
     for location in &notice.locations {
         text.push_str(&format!(
@@ -348,8 +356,8 @@ struct NoticeLine<'a> {
     locations: Vec<LocationLine>,
 }
 
-/// `ptest mutate` の通知1件の JSONL の行(改行なし)。
-pub fn notice_line(notice: &ptest_runner::mutate::Notice) -> String {
+/// 通知1件の JSONL の行(改行なし)。
+pub fn notice_line(notice: &Notice) -> String {
     let line = NoticeLine {
         line_type: "notice",
         kind: notice.kind,
