@@ -399,7 +399,14 @@ fn judge(
         report,
     )?;
     let pending: HashSet<u64> = judgments.pending.iter().map(|m| m.number).collect();
-    single_servers(&baseline.recorded, None, |number| pending.contains(&number))?;
+    let servers = baseline
+        .recorded
+        .iter()
+        .flat_map(|test| &test.single)
+        .filter(|server| server.operators.iter().any(|n| pending.contains(n)))
+        .map(|server| (server.kind, server.name.clone()))
+        .collect();
+    single_servers(servers, None)?;
     run_parallel(shared, &mut baseline, &judgments, report)?;
     let Baseline {
         recorded,
@@ -425,20 +432,13 @@ fn judge(
     Ok((baseline.recorded, judgments))
 }
 
-/// 通過記録を取る実行(`recorded`)で、これから実行する mutant(番号で `pending` が true を返すもの)の演算子を
-/// プロセス1つのサーバーが実行していたら、mutant を始めずに止める問題。止まらなくなった mutant 1件がそのプロセスを
-/// 使い続け、以後の mutant が誤って survived になる。`file` は、テストファイルごとに進める実行での、そのファイル。
+/// 通過記録を取る実行(失敗したテストを含む)で、テストで判定する mutant の演算子を実行した、プロセス1つのサーバー
+/// `servers` があれば、mutant を始めずに止める問題。止まらなくなった mutant 1件がそのプロセスを使い続け、以後の
+/// mutant が誤って survived になる。`file` は、テストファイルごとに進める実行での、そのファイル。
 fn single_servers(
-    recorded: &[Recorded],
+    mut servers: Vec<(ServerKind, String)>,
     file: Option<&Path>,
-    pending: impl Fn(u64) -> bool,
 ) -> Result<(), Problem> {
-    let mut servers: Vec<(ServerKind, String)> = recorded
-        .iter()
-        .flat_map(|test| &test.single)
-        .filter(|server| server.operators.iter().any(|&n| pending(n)))
-        .map(|server| (server.kind, server.name.clone()))
-        .collect();
     servers.sort();
     servers.dedup();
     if servers.is_empty() {

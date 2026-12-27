@@ -235,6 +235,89 @@ fn a_single_process_server_of_a_later_isolated_file_stops_before_the_mutants_of_
     );
 }
 
+/// サーバーに届いてから失敗するテスト `fails` と、`picks` だけを自分のプロセスで実行するテスト。
+fn failing_through_the_server(name: &str) -> String {
+    format!(
+        "require_once __DIR__ . '/../src/calc.php';\n{IN_SERVER}#[Test]\nfunction fails(): void {{ assert_eq(0, call_app('{name}', [3])); }}\n#[Test]\nfunction picks(): void {{ assert_eq(5, \\App\\pick(true, 4)); }}\n"
+    )
+}
+
+#[test]
+fn a_single_process_server_reached_only_by_a_failing_test_stops_when_another_test_judges_the_mutant()
+ {
+    let counts = format!(
+        "{IN_PROCESS}#[Test]\nfunction counts(): void {{ assert_eq(3, call_app('count_up', [3])); }}\n"
+    );
+    let marked = |file: &str, tests: &str| {
+        format!(
+            "{tests}#[BeforeEach]\nfunction mark(): void {{ if (getmypid() !== PARENT) {{ touch(getenv('MARKS') . '/{file}-child'); }} }}\n"
+        )
+    };
+    let failing = failing_through_the_server("count_up");
+    for (config, first, second, started) in [
+        ("", &counts, &failing, &[][..]),
+        ("isolate_files = true\n", &counts, &failing, &["a-child"]),
+        // サーバーの記録の方が先でも、mutant を判定するテストが見つかった時点で止まる
+        ("", &failing, &counts, &[]),
+        ("isolate_files = true\n", &failing, &counts, &["a-child"]),
+    ] {
+        let project = process_project(&format!(
+            "timeout = 20\nbootstrap = \"tests/bootstrap.php\"\n{config}"
+        ))
+        .file(
+            "tests/bootstrap.php",
+            "<?php\ndefine('PARENT', getmypid());\n",
+        )
+        .file("src/calc.php", CALC)
+        .file("public/index.php", ROUTER)
+        .tests("a", &marked("a", first))
+        .tests("b", &marked("b", second));
+        let _server = start_server(&project, None);
+
+        let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+        run.assert_error("process");
+        assert_eq!(run.of_type("summary"), Vec::<&Value>::new());
+        assert_eq!(marks_named(&project, "a-"), started, "{}", run.stdout);
+        assert_eq!(
+            marks_named(&project, "b-"),
+            Vec::<String>::new(),
+            "{}",
+            run.stdout
+        );
+    }
+}
+
+#[test]
+fn a_single_process_server_running_only_mutants_no_passing_test_reaches_does_not_stop() {
+    for config in ["", "isolate_files = true\n"] {
+        let project = process_project(&format!("timeout = 20\n{config}"))
+            .file("src/calc.php", CALC)
+            .file("public/index.php", ROUTER)
+            .tests("a", &failing_through_the_server("count_up"));
+        let _server = start_server(&project, None);
+
+        let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+        assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+        assert_eq!(run.mutant_of("App\\pick")["status"], "killed");
+        assert_eq!(
+            run.mutant_of("App\\unused")["status"],
+            "no_tests",
+            "{}",
+            run.stdout
+        );
+        assert!(
+            run.mutants()
+                .iter()
+                .filter(|m| m["function"] == "App\\count_up")
+                .all(|m| m["status"] == "excluded_tests"),
+            "{}",
+            run.stdout
+        );
+    }
+}
+
 #[test]
 fn lines_a_process_started_while_loading_ran_are_recorded_even_when_an_isolated_only_file_fails_to_load()
  {

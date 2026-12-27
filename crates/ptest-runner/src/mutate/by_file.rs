@@ -11,10 +11,12 @@ use super::{
     in_parents, restart_warm, retry_timeouts, run_assigned, single_servers, started_or_abort,
     uninstrumented,
 };
+use crate::protocol::ServerKind;
 use ptest_core::problem::Problem;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Mutex, PoisonError};
 
 /// 終えたテストファイル1つの記録。
 struct Ended {
@@ -29,6 +31,17 @@ struct Targets {
     judged: Vec<Judged>,
     /// mutant の番号から、`judged` の位置。
     positions: HashMap<u64, usize>,
+    /// `judged` の位置ごとの、これまでの通過記録で、テストで判定することと、演算子を実行したプロセス1つのサーバー。
+    /// 判定するテストとサーバーに届くテストは、別のテストファイルにあることがある。
+    seen: Mutex<Seen>,
+}
+
+#[derive(Default)]
+struct Seen {
+    /// 成功したテストが演算子を実行した mutant。
+    judging: HashSet<usize>,
+    /// プロセス1つのサーバーが演算子を実行した mutant と、そのサーバー。
+    servers: HashMap<usize, BTreeSet<(ServerKind, String)>>,
 }
 
 impl Targets {
@@ -43,7 +56,44 @@ impl Targets {
                 judged.push(Judged::new(index, chosen.number, key, 1));
             }
         }
-        Self { judged, positions }
+        Self {
+            judged,
+            positions,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// テストファイル1つの記録 `tests` と、その [`Targets::reached_by`] を足して、テストで判定する mutant の演算子を
+    /// 実行したプロセス1つのサーバーを返す。どちらか一方でもこの記録で分かったものだけを調べるので、かかる時間は、
+    /// 前のテストファイルの数では増えない。
+    fn single_servers(
+        &self,
+        tests: &[Recorded],
+        reached: &[(usize, usize)],
+    ) -> Vec<(ServerKind, String)> {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut touched: Vec<usize> = reached.iter().map(|&(at, _)| at).collect();
+        // `reached` は mutant の順に並んでいる
+        touched.dedup();
+        seen.judging.extend(&touched);
+        for server in tests.iter().flat_map(|test| &test.single) {
+            for at in server
+                .operators
+                .iter()
+                .filter_map(|n| self.positions.get(n))
+            {
+                let servers = seen.servers.entry(*at).or_default();
+                servers.insert((server.kind, server.name.clone()));
+                touched.push(*at);
+            }
+        }
+        touched
+            .iter()
+            .filter(|at| seen.judging.contains(at))
+            .filter_map(|at| seen.servers.get(at))
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// `tests` を mutant のテストに持つ mutant と、そのテストの組: (`judged` の位置, `tests` の位置)。mutant の順、
@@ -213,12 +263,8 @@ fn judge_part(
     let file = tests
         .first()
         .map(|t| shared.files[t.unit.file].path.as_path());
-    let reaches = |number: u64| {
-        let position = targets.positions.get(&number);
-        position.is_some_and(|at| reached.binary_search_by_key(at, |pair| pair.0).is_ok())
-    };
-    if let Err(problem) = single_servers(tests, file, reaches).and_then(|()| uninstrumented(shared))
-    {
+    let servers = targets.single_servers(tests, &reached);
+    if let Err(problem) = single_servers(servers, file).and_then(|()| uninstrumented(shared)) {
         shared.abort(problem);
         return None;
     }
