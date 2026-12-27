@@ -20,9 +20,6 @@ pub struct SourceFile {
     pub utf8_path: bool,
     /// 実体が同じなので1回だけ扱うために省いた、ほかのパス(`absolute` と同じ形)。
     pub aliases: Vec<PathBuf>,
-    /// ファイルへのリンクか、`unreadable` に理由のある項目のとき、その項目の、途中のディレクトリのリンクだけを
-    /// 解決したパス(`aliases` に省いたものの分も含む)。
-    pub links: Vec<PathBuf>,
 }
 
 /// 探す途中で読めなかったディレクトリ。
@@ -71,11 +68,7 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
             &file.absolute
         };
         match seen.entry((file.utf8_path, key.clone())) {
-            Entry::Occupied(first) => {
-                let first = &mut kept[*first.get()];
-                first.aliases.push(file.absolute);
-                first.links.extend(file.links);
-            }
+            Entry::Occupied(first) => kept[*first.get()].aliases.push(file.absolute),
             Entry::Vacant(slot) => {
                 slot.insert(kept.len());
                 kept.push(file);
@@ -115,21 +108,21 @@ fn walk(
             }
         };
         let path = entry.path();
-        // リンクでない項目の実体は、ディレクトリの実体の下の同じ名前(ファイルごとにリンクを解決し直すと、
-        // 深いディレクトリの多いプロジェクトで時間がかかった)
-        let real = real_dir.map(|real| real.join(entry.file_name()));
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(error) => {
-                found.push(unreadable(root, path, real, error.to_string()));
+                found.push(unreadable(root, path, error.to_string()));
                 continue;
             }
         };
+        // リンクでない項目の実体は、ディレクトリの実体の下の同じ名前(ファイルごとにリンクを解決し直すと、
+        // 深いディレクトリの多いプロジェクトで時間がかかった)
+        let real = real_dir.map(|real| real.join(entry.file_name()));
         if file_type.is_dir() {
             walk(root, &path, real.as_deref(), found, errors);
         } else if file_type.is_file()
+            && let Some(real) = real
             && path.extension().is_some_and(|e| e == "php")
-            && let Some(real) = real.clone()
         {
             found.push(SourceFile {
                 path: display_path(root, &path),
@@ -138,7 +131,6 @@ fn walk(
                 unreadable: None,
                 utf8_path: true,
                 aliases: Vec::new(),
-                links: Vec::new(),
             });
         } else if path.extension().is_some_and(|e| e == "php") {
             // リンクをたどった先で判定する。通常のファイルでないものは、読むと止まりうるので開かない
@@ -150,23 +142,16 @@ fn walk(
                     unreadable: None,
                     utf8_path: true,
                     aliases: Vec::new(),
-                    links: real.into_iter().collect(),
                 }),
                 Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => found.push(unreadable(
-                    root,
-                    path,
-                    real,
-                    "not a regular file".to_owned(),
-                )),
-                Err(error) => found.push(unreadable(root, path, real, error.to_string())),
+                Ok(_) => found.push(unreadable(root, path, "not a regular file".to_owned())),
+                Err(error) => found.push(unreadable(root, path, error.to_string())),
             }
         }
     }
 }
 
-/// `real` は、`path` の途中のディレクトリのリンクだけを解決したパス(分からなければ `None`)。
-fn unreadable(root: &Path, path: PathBuf, real: Option<PathBuf>, reason: String) -> SourceFile {
+fn unreadable(root: &Path, path: PathBuf, reason: String) -> SourceFile {
     SourceFile {
         path: display_path(root, &path),
         real: path.clone(),
@@ -174,7 +159,19 @@ fn unreadable(root: &Path, path: PathBuf, real: Option<PathBuf>, reason: String)
         unreadable: Some(reason),
         utf8_path: true,
         aliases: Vec::new(),
-        links: real.into_iter().collect(),
+    }
+}
+
+/// `path` が指す実体のパス。リンク切れや循環するリンクで解決できなければ [`entry_path`]。
+pub fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| entry_path(path))
+}
+
+/// `path` の項目そのもの(リンクなら、リンクの先でなくリンク)のパス。途中のディレクトリのリンクだけを解決する。
+pub fn entry_path(path: &Path) -> PathBuf {
+    match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
     }
 }
 

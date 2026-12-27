@@ -9,10 +9,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::shape::{FunctionShape, Shape};
-use super::watch;
+use super::watch::{self, Item};
 use crate::config::{CONFIG_FILE, Config};
 use crate::discovery::collect::Facts;
-use crate::discovery::files::{display_path, resolve};
+use crate::discovery::files::display_path;
 use crate::discovery::{Discovery, FileContent};
 use crate::php_version::SyntaxVersion;
 use crate::xxh64::xxh64;
@@ -314,33 +314,24 @@ fn watched(
         files.push(root.join(bootstrap));
     }
     for dir in &config.tests {
-        all_files(&root.join(dir), &mut files);
+        watch::walk(&root.join(dir), None, &mut |item| {
+            if let Item::File {
+                path, exists: true, ..
+            } = item
+            {
+                files.push(path.to_path_buf());
+            }
+        });
     }
     // テストファイルは、別名(リンク)や `..` を含むパスで見つけても除く
     files.retain(|file| !fs::canonicalize(file).is_ok_and(|real| test_files.contains(&real)));
-    let sources: Vec<PathBuf> = config
-        .sources
-        .iter()
-        .map(|dir| resolve(&root.join(dir)))
-        .collect();
-    for pattern in &config.affected_watch {
-        let pattern = watch::Pattern::new(root, pattern);
-        if pattern.top.is_file() {
-            files.extend(pattern.matches(&pattern.top).then(|| pattern.top.clone()));
-            continue;
-        }
-        let mut below = Vec::new();
-        all_files(&pattern.top, &mut below);
-        // `sources_exclude` は、`sources` を探したときのパスとも照合する。同じファイルに当たるように、上でたどらない
-        // リンクのうち、`sources` が通るものだけは、その `sources` から先を探す(ほかのリンクもたどると、当たる
-        // ファイルが `sources_exclude` と違ってくるうえに、リンクの循環やプロジェクトの外にも入る)
-        for dir in &sources {
-            if through_link(&pattern.top, dir) {
-                all_files(dir, &mut below);
-            }
-        }
-        files.extend(below.into_iter().filter(|file| pattern.matches(file)));
-    }
+    files.extend(
+        watch::find(root, &config.sources, &config.affected_watch)
+            .files
+            .into_iter()
+            .filter(|file| file.exists)
+            .map(|file| file.path),
+    );
     files
         .into_iter()
         .filter(|file| !file.starts_with(&excluded))
@@ -351,13 +342,6 @@ fn watched(
         .collect()
 }
 
-/// `top` の下の `dir` までの途中(`dir` 自身を含む)に、リンクがあるか。
-fn through_link(top: &Path, dir: &Path) -> bool {
-    dir.ancestors()
-        .take_while(|path| path.starts_with(top) && *path != top)
-        .any(Path::is_symlink)
-}
-
 /// 通常のファイル(リンクの先を含む)なら、その内容。FIFO などの特殊なファイルは開かない(開くと止まる
 /// ことがある)。
 fn read_regular(path: &Path) -> Option<Vec<u8>> {
@@ -365,29 +349,6 @@ fn read_regular(path: &Path) -> Option<Vec<u8>> {
         .ok()
         .filter(fs::Metadata::is_file)
         .and_then(|_| fs::read(path).ok())
-}
-
-/// `dir` の下の全てのファイル(下のディレクトリを含む)。ディレクトリへのリンクはたどらず、ファイルへのリンクは
-/// 含める。
-fn all_files(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            all_files(&path, found);
-        } else if kind.is_symlink() {
-            if fs::metadata(&path).is_ok_and(|m| !m.is_dir()) {
-                found.push(path);
-            }
-        } else {
-            found.push(path);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -598,6 +559,118 @@ mod tests {
                     watched.iter().any(|path| real(path) == file.real),
                     "sources = {source}, {exclude:?}: {file:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn both_settings_match_the_same_files_whatever_links_lead_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in ["src/a.php", "src/b.php", "src/x/c.php", "other/d.php"] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "<?php\n").unwrap();
+        }
+        for empty in ["tests", "lib", "deep/er"] {
+            fs::create_dir_all(root.join(empty)).unwrap();
+        }
+        for (target, link) in [
+            // ディレクトリへのリンク(リンクへのリンクと、自分の上を指すものを含む)
+            ("src", "alias"),
+            ("alias", "again"),
+            ("../src", "lib/in"),
+            ("deep/er", "down"),
+            ("..", "src/loop"),
+            // ファイルへのリンク(リンクへのリンク、`.php` でない名前、`sources` の外を含む)
+            ("a.php", "src/link.php"),
+            ("link.php", "src/chain.php"),
+            ("b.php", "src/legacy.inc"),
+            ("../src/a.php", "other/link.php"),
+            ("../b.php", "src/x/up.php"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join(link)).unwrap();
+        }
+        // 除外したファイルと、見張るファイルのうち `sources` にあるもの(どちらもリンクを解決したパス)
+        let both = |source: &str, pattern: &str| -> [Vec<String>; 2] {
+            fs::write(
+                root.join(CONFIG_FILE),
+                format!(
+                    "sources = ['{source}']\nsources_exclude = ['{pattern}']\naffected_watch = ['{pattern}']\n"
+                ),
+            )
+            .unwrap();
+            let config = crate::config::load(root, std::num::NonZeroUsize::MIN).unwrap();
+            let base = fs::canonicalize(root).unwrap();
+            let real = |path: &Path| {
+                let real = fs::canonicalize(root.join(path)).unwrap();
+                real.strip_prefix(&base)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let reals = |dirs| -> std::collections::BTreeSet<String> {
+                let files = SourceTree::find(root, dirs).files;
+                files.iter().map(|file| real(&file.absolute)).collect()
+            };
+            let all = reals(crate::discovery::sources::SourceDirs {
+                exclude: &[],
+                ..config.source_dirs()
+            });
+            let left = reals(config.source_dirs());
+            let watched: std::collections::BTreeSet<String> =
+                watched(root, &config, &HashSet::new())
+                    .keys()
+                    .map(|path| real(path))
+                    .collect();
+            [
+                all.difference(&left).cloned().collect(),
+                all.intersection(&watched).cloned().collect(),
+            ]
+        };
+
+        for (source, pattern, expected) in [
+            ("src", "src/legacy.inc", &["src/b.php"][..]),
+            ("src", "src/legacy*", &["src/b.php"]),
+            ("alias", "src/legacy*", &["src/b.php"]),
+            ("src", "other", &["src/a.php"]),
+            ("src", "other/*.php", &["src/a.php"]),
+            ("src", "other/link.php", &["src/a.php"]),
+            ("src", "**/link.php", &["src/a.php"]),
+            ("src", "src/ch*.php", &["src/a.php"]),
+            ("src", "src/x", &["src/b.php", "src/x/c.php"]),
+            ("again", "ag*/b.php", &["src/b.php"]),
+            ("again", "al*/b.php", &[]),
+            ("lib/in", "lib/*/x/c.php", &["src/x/c.php"]),
+            ("src", "down/../../src/a.php", &["src/a.php"]),
+            ("down/../../alias", "al*/b.php", &["src/b.php"]),
+        ] {
+            let [excluded, watched] = both(source, pattern);
+            assert_eq!(excluded, expected, "sources = {source}, {pattern}");
+            assert_eq!(watched, expected, "sources = {source}, {pattern}");
+        }
+        for source in ["src", "alias", "again", "lib/in", "down/../../src", "src/x"] {
+            for pattern in [
+                "src/link*.php",
+                "alias/link*.php",
+                "al*/a.php",
+                "*/a.php",
+                "**/b.php",
+                "**/up.php",
+                "**/*.inc",
+                "lib",
+                "lib/**",
+                "again/x",
+                "alias/x/*",
+                "alias/../src/x/**",
+                "down/../../ot*/*.php",
+                "src/loop/src/a.php",
+                "src/loop/s*/a.php",
+                "src/?",
+            ] {
+                let [excluded, watched] = both(source, pattern);
+                assert_eq!(excluded, watched, "sources = {source}, {pattern}");
             }
         }
     }
