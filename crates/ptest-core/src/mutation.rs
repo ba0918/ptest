@@ -205,20 +205,23 @@ pub fn mutations(
         .map_err(InstrumentError::Syntax)
 }
 
-/// `files`(出力に使う形のパスと実体のパス)ごとの、今の mutant と関数の一覧。読めないか解析できないファイルは
-/// `None`。`threads` 個までのスレッドで分け合う。
-pub fn mutations_of(
+/// `files`(出力に使う形のパスと実体のパス)ごとに、今の mutant と関数の一覧を `work` に渡した結果。読めないか解析
+/// できないファイルは `None`。`threads` 個までのスレッドで分け合う。一覧は大きいので、全てのファイルの分を同時に
+/// メモリに置かないように、スレッドの中で `work` に渡して手放す。
+pub fn over_mutations<R: Send>(
     files: &[(&std::path::Path, &std::path::Path)],
     syntax: SyntaxVersion,
     conditions: bool,
     threads: std::num::NonZeroUsize,
-) -> std::io::Result<Vec<Option<Mutations>>> {
+    work: impl Fn(usize, &Mutations) -> R + Sync,
+) -> std::io::Result<Vec<Option<R>>> {
     crate::coverage::on_threads(threads, files.len(), |instrumenter, index| {
         let (path, real) = files[index];
         let source = std::fs::read(real).ok()?;
         instrumenter
             .mutations(&source, syntax, &path.to_string_lossy(), conditions)
             .ok()
+            .map(|found| work(index, &found))
     })
 }
 

@@ -222,16 +222,18 @@ impl Model {
                 )
             })
             .collect();
-        let found = ptest_core::mutation::mutations_of(
+        let found = ptest_core::mutation::over_mutations(
             &files,
             self.php.syntax,
             self.conditions,
             cpu_count(),
+            |at, mutations| {
+                let path = &self.files[indexes[at]].path;
+                count(self.shown(path, mutations).into_iter())
+            },
         )?;
-        for (index, mutations) in indexes.into_iter().zip(found) {
-            let Some(mutations) = mutations else { continue };
-            self.files[index].mutants =
-                count(self.shown(&self.files[index].path, &mutations).into_iter());
+        for (index, counts) in indexes.into_iter().zip(found) {
+            self.files[index].mutants = counts.unwrap_or_default();
         }
         Ok(())
     }
