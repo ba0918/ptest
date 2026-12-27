@@ -44,7 +44,7 @@ pub struct View<'m> {
     pub source: Source,
     found: Uncovered,
     states: Vec<State>,
-    rows: Vec<Row>,
+    units: Units,
     /// 画面に出す mutant の、位置と結果。
     pub mutants: Vec<(usize, &'m JudgedMutant<'static>)>,
 }
@@ -64,7 +64,7 @@ impl<'m> View<'m> {
             &entry.moved,
         );
         let mutants = model.shown(&entry.path, &source.mutations);
-        let rows = rows(model, entry, &source, &found, &mutants);
+        let units = Units::of(&source);
         let count = source.bytes.split(|&b| b == b'\n').count()
             - usize::from(source.bytes.last().is_none_or(|&b| b == b'\n'));
         let mut states = vec![State::NotExecutable; count];
@@ -79,10 +79,16 @@ impl<'m> View<'m> {
         for &line in &found.lines {
             set(line, State::Uncovered);
         }
-        for line in rows
-            .iter()
-            .filter(|row| row.stale)
-            .flat_map(|row| row.lines.clone())
+        let stale = entry.moved.stale.iter().map(|&index| {
+            let function = &shape.functions[index];
+            function.first..=function.last
+        });
+        let outside = (0..shape.anonymous.len())
+            .filter(|_| entry.moved.stale_outside)
+            .map(|index| units.anonymous_lines(&source, index));
+        for line in stale
+            .chain(outside)
+            .flatten()
             .chain(found.hidden.iter().copied())
         {
             set(line, State::Stale);
@@ -91,7 +97,7 @@ impl<'m> View<'m> {
             source,
             found,
             states,
-            rows,
+            units,
             mutants,
         }
     }
@@ -121,6 +127,58 @@ impl<'m> View<'m> {
     }
 }
 
+/// 形の側の関数ごとの、mutant の一覧の側の関数(`functions` の位置)。
+struct Units {
+    /// 名前のある関数。
+    named: Vec<Option<usize>>,
+    /// 名前のある関数の外の無名の関数。
+    anonymous: Vec<Option<usize>>,
+}
+
+impl Units {
+    fn of(source: &Source) -> Units {
+        let shape = &source.outline.shape;
+        // 同じ行に同じ名前の宣言があっても、書いた順に対応を取る
+        type ByPlace<'s> = HashMap<(u32, &'s str), VecDeque<usize>>;
+        fn take<'s>(from: &mut ByPlace<'s>, line: u32, name: &'s str) -> Option<usize> {
+            from.get_mut(&(line, name))?.pop_front()
+        }
+        let mut by_place = ByPlace::new();
+        for (index, unit) in source.mutations.functions.iter().enumerate() {
+            by_place
+                .entry((unit.start_line, &unit.name))
+                .or_default()
+                .push_back(index);
+        }
+        Units {
+            named: shape
+                .functions
+                .iter()
+                // 同じ名前の2つ目からは、形の側の名前に `#2` が付いている
+                .map(|f| {
+                    take(
+                        &mut by_place,
+                        f.first,
+                        f.name.split('#').next().unwrap_or_default(),
+                    )
+                })
+                .collect(),
+            anonymous: shape
+                .anonymous
+                .iter()
+                .map(|(name, line)| take(&mut by_place, *line, name))
+                .collect(),
+        }
+    }
+
+    /// 無名の関数 `index` の行。
+    fn anonymous_lines(&self, source: &Source, index: usize) -> RangeInclusive<u32> {
+        let line = source.outline.shape.anonymous[index].1;
+        let unit = self.anonymous[index];
+        line..=unit.map_or(line, |unit| source.mutations.functions[unit].end_line)
+    }
+}
+
 /// 分岐の種類と、通っていない側の文言。
 pub fn branch_text(branch: &Branch, sides: &[usize]) -> (String, String) {
     let sides: Vec<&str> = sides
@@ -141,157 +199,106 @@ pub fn page(model: &Model, query: &Query) -> Page {
         return missing();
     };
     let view = View::new(model, entry, source);
+    let rows = rows(model, entry, &view);
     let judged = model.judged_at.is_some();
     let body = format!(
         "{}<main class=\"file\" data-path=\"{}\" data-version=\"{}\"><div class=\"code\">{}</div>\n{}\n<aside class=\"side\">{}{}{}</aside></main>",
         header(entry, &view, judged),
         escape(&entry.path),
         version(&view.source),
-        code(entry, &view),
+        code(entry, &view, &rows),
         strip(&view),
         unselected(judged),
-        outline(&view, judged),
+        outline(&rows, judged),
         legend(judged)
     );
     Page::Found(shell(&entry.path, Some(model), &body))
 }
 
 /// 関数ごとの行と、関数の外に数えるものがあれば、その行。ソースに書いた順。
-fn rows(
-    model: &Model,
-    entry: &Entry,
-    source: &Source,
-    found: &Uncovered,
-    mutants: &[(usize, &JudgedMutant<'static>)],
-) -> Vec<Row> {
+fn rows(model: &Model, entry: &Entry, view: &View<'_>) -> Vec<Row> {
+    let (source, found) = (&view.source, &view.found);
     let shape = &source.outline.shape;
     let units = &source.mutations.functions;
     let mut with_mutants = vec![false; units.len()];
     for mutant in &source.mutations.mutants {
         with_mutants[mutant.unit] = true;
     }
-    let judgements = model.judgements(&entry.path, &source.mutations);
-    // 同じ行に同じ名前の宣言があっても、書いた順に対応を取る
-    let mut by_place: HashMap<(u32, &str), VecDeque<usize>> = HashMap::new();
-    for (index, unit) in units.iter().enumerate() {
-        by_place
-            .entry((unit.start_line, &unit.name))
-            .or_default()
-            .push_back(index);
+    let mut mutants = vec![0; units.len()];
+    for (index, _) in &view.mutants {
+        mutants[source.mutations.mutants[*index].unit] += 1;
     }
-    let mut taken = vec![false; units.len()];
-    let mut row = |name: &str, lines: RangeInclusive<u32>, unit: Option<usize>, stale| {
-        if let Some(unit) = unit {
-            taken[unit] = true;
-        }
-        Row {
-            name: name.to_owned(),
-            lines,
-            stale,
-            judgement: unit
-                .filter(|&unit| with_mutants[unit] && model.judged_at.is_some())
-                .map(|unit| judgements[unit]),
-            uncovered_lines: 0,
-            uncovered_sides: 0,
-            mutants: mutants
-                .iter()
-                .filter(|(index, _)| Some(source.mutations.mutants[*index].unit) == unit)
-                .count() as u64,
-        }
+    let judgements = model.judgements(&entry.path, &source.mutations);
+    let row = |name: &str, lines, unit: Option<usize>, stale| Row {
+        name: name.to_owned(),
+        lines,
+        stale,
+        judgement: unit
+            .filter(|&unit| with_mutants[unit] && model.judged_at.is_some())
+            .map(|unit| judgements[unit]),
+        uncovered_lines: 0,
+        uncovered_sides: 0,
+        mutants: unit.map_or(0, |unit| mutants[unit]),
     };
-    let line_set: BTreeSet<u32> = found.lines.iter().copied().collect();
+    let uncovered: BTreeSet<u32> = found.lines.iter().copied().collect();
+    // 分岐の番号ごとの、通っていない側の数
+    let mut sides = vec![0; source.outline.branches.len()];
+    for &(number, _) in &found.sides {
+        sides[number as usize] += 1;
+    }
     let mut rows = Vec::new();
     for (index, function) in shape.functions.iter().enumerate() {
-        // 同じ名前の2つ目からは、形の側の名前に `#2` が付いている
-        let name = function.name.split('#').next().unwrap_or_default();
-        let unit = by_place
-            .get_mut(&(function.first, name))
-            .and_then(VecDeque::pop_front);
         let mut row = row(
             &function.name,
             function.first..=function.last,
-            unit,
+            view.units.named[index],
             entry.moved.stale.contains(&index),
         );
-        let statements: BTreeSet<u32> = function
-            .statements
-            .iter()
-            .map(|line| function.first + line)
-            .collect();
-        row.uncovered_lines = statements.intersection(&line_set).count() as u64;
-        let branches: BTreeSet<u32> = function.branches.iter().copied().collect();
-        row.uncovered_sides = found
-            .sides
-            .iter()
-            .filter(|(number, _)| branches.contains(number))
+        row.uncovered_lines = distinct(&function.statements)
+            .filter(|line| uncovered.contains(&(function.first + line)))
             .count() as u64;
+        row.uncovered_sides = distinct(&function.branches)
+            .map(|number| sides[number as usize])
+            .sum();
         rows.push(row);
     }
     let named = rows.len();
-    for (name, line) in &shape.anonymous {
-        let unit = by_place
-            .get_mut(&(*line, name.as_str()))
-            .and_then(VecDeque::pop_front);
-        let last = unit.map_or(*line, |unit| units[unit].end_line);
-        rows.push(row(name, *line..=last, unit, entry.moved.stale_outside));
+    for (index, (name, _)) in shape.anonymous.iter().enumerate() {
+        rows.push(row(
+            name,
+            view.units.anonymous_lines(source, index),
+            view.units.anonymous[index],
+            entry.moved.stale_outside,
+        ));
     }
     // 名前のある関数の外の行と分岐は、それを含む一番内側の無名の関数に数え、無ければ関数の外に数える
-    let mut outside = Row {
-        name: "outside functions".to_owned(),
-        lines: 1..=1,
-        stale: false,
-        judgement: None,
-        uncovered_lines: 0,
-        uncovered_sides: 0,
-        mutants: 0,
-    };
+    let mut outside = row("outside functions", 1..=1, None, false);
     let anonymous = &mut rows[named..];
-    let place = |line: u32| {
-        anonymous
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.lines.contains(&line))
-            .min_by_key(|(_, row)| row.lines.end() - row.lines.start())
-            .map(|(index, _)| index)
-    };
-    let mut lines: Vec<(u32, Option<usize>)> = Vec::new();
-    for line in shape.outside_statements.iter().collect::<BTreeSet<_>>() {
-        if line_set.contains(line) {
-            lines.push((*line, place(*line)));
-        }
-    }
-    let outside_branches: BTreeSet<u32> = shape.outside_branches.iter().copied().collect();
-    let sides: Vec<Option<usize>> = found
-        .sides
-        .iter()
-        .filter(|(number, _)| outside_branches.contains(number))
-        .map(|(number, _)| place(source.outline.branches[*number as usize].line))
-        .collect();
-    for (line, at) in lines {
+    let innermost = innermost(anonymous, view.states.len());
+    let place = |line: u32| innermost.get(line as usize).copied().flatten();
+    for line in distinct(&shape.outside_statements).filter(|line| uncovered.contains(line)) {
+        let at = place(line);
         let row = at.map_or(&mut outside, |at| &mut anonymous[at]);
         if row.uncovered_lines == 0 && at.is_none() {
             row.lines = line..=line;
         }
         row.uncovered_lines += 1;
     }
-    for at in sides {
+    for number in distinct(&shape.outside_branches) {
+        let at = place(source.outline.branches[number as usize].line);
         at.map_or(&mut outside, |at| &mut anonymous[at])
-            .uncovered_sides += 1;
+            .uncovered_sides += sides[number as usize];
+    }
+    let mut taken = vec![false; units.len()];
+    for unit in view.units.named.iter().chain(&view.units.anonymous) {
+        if let Some(unit) = *unit {
+            taken[unit] = true;
+        }
     }
     for (index, unit) in units.iter().enumerate() {
         if !taken[index] && with_mutants[index] {
-            rows.push(Row {
-                name: unit.name.clone(),
-                lines: unit.start_line..=unit.end_line,
-                stale: false,
-                judgement: model.judged_at.map(|_| judgements[index]),
-                uncovered_lines: 0,
-                uncovered_sides: 0,
-                mutants: mutants
-                    .iter()
-                    .filter(|(at, _)| source.mutations.mutants[*at].unit == index)
-                    .count() as u64,
-            });
+            let lines = unit.start_line..=unit.end_line;
+            rows.push(row(&unit.name, lines, Some(index), false));
         }
     }
     if outside.uncovered_lines + outside.uncovered_sides > 0 {
@@ -299,6 +306,29 @@ fn rows(
     }
     rows.sort_by_key(|row| *row.lines.start());
     rows
+}
+
+/// 昇順の、重なりを除いた `values`。
+fn distinct(values: &[u32]) -> impl Iterator<Item = u32> {
+    values.iter().copied().collect::<BTreeSet<_>>().into_iter()
+}
+
+/// `last` 行目までの行ごとの、それを含む一番短い `rows` の位置。同じ長さなら先のもの。
+fn innermost(rows: &[Row], last: usize) -> Vec<Option<usize>> {
+    let mut longest_first: Vec<usize> = (0..rows.len()).rev().collect();
+    longest_first.sort_by_key(|&at| {
+        let lines = &rows[at].lines;
+        std::cmp::Reverse(lines.end() - lines.start())
+    });
+    let mut found = vec![None; last + 1];
+    for at in longest_first {
+        for line in rows[at].lines.clone() {
+            if let Some(place) = found.get_mut(line as usize) {
+                *place = Some(at);
+            }
+        }
+    }
+    found
 }
 
 /// 名前空間とクラスを除いた名前。
@@ -352,10 +382,10 @@ fn header(entry: &Entry, view: &View<'_>, judged: bool) -> String {
 }
 
 /// ソースの全ての行と、行に付ける注記。
-fn code(entry: &Entry, view: &View<'_>) -> String {
+fn code(entry: &Entry, view: &View<'_>, rows: &[Row]) -> String {
     let coloured = highlight::lines(&view.source.bytes);
     let mut notes: BTreeMap<u32, String> = BTreeMap::new();
-    for row in &view.rows {
+    for row in rows {
         if let Some(text) = guidance(entry, row) {
             notes.entry(*row.lines.start()).or_default().push_str(&text);
         }
@@ -585,7 +615,7 @@ fn unselected(judged: bool) -> String {
     )
 }
 
-fn outline(view: &View<'_>, judged: bool) -> String {
+fn outline(rows: &[Row], judged: bool) -> String {
     let cell = |count: u64| {
         let shown = if count == 0 {
             String::new()
@@ -594,10 +624,10 @@ fn outline(view: &View<'_>, judged: bool) -> String {
         };
         format!("<td class=\"r\">{shown}</td>")
     };
-    let mut rows = String::new();
-    for row in &view.rows {
+    let mut cells = String::new();
+    for row in rows {
         let _ = write!(
-            rows,
+            cells,
             "<tr><td><a href=\"#L{}\" title=\"{}\">{}</a></td>",
             row.lines.start(),
             escape(&row.name),
@@ -616,25 +646,25 @@ fn outline(view: &View<'_>, judged: bool) -> String {
                 2
             };
             let _ = write!(
-                rows,
+                cells,
                 "<td colspan=\"{span}\" class=\"stt\"><i class=\"g stl\"></i>changed, not shown</td>"
             );
             if span == 2 && judged {
-                rows.push_str(&cell(row.mutants).replacen("\"r\"", "\"r if-on\"", 1));
+                cells.push_str(&cell(row.mutants).replacen("\"r\"", "\"r if-on\"", 1));
             }
         } else {
-            rows.push_str(&cell(row.uncovered_lines));
-            rows.push_str(&cell(row.uncovered_sides));
+            cells.push_str(&cell(row.uncovered_lines));
+            cells.push_str(&cell(row.uncovered_sides));
             if judged && fresh {
-                rows.push_str(&cell(row.mutants).replacen("\"r\"", "\"r if-on\"", 1));
+                cells.push_str(&cell(row.mutants).replacen("\"r\"", "\"r if-on\"", 1));
             } else if judged {
-                rows.push_str("<td class=\"r mute if-on\" title=\"No current results\">–</td>");
+                cells.push_str("<td class=\"r mute if-on\" title=\"No current results\">–</td>");
             }
         }
-        rows.push_str("</tr>");
+        cells.push_str("</tr>");
     }
     format!(
-        "<section><h2>Functions in this file</h2><table class=\"outline\"><thead><tr><th>Function</th><th class=\"r\">Uncovered<br>lines</th><th class=\"r\">Uncovered<br>sides</th>{}</tr></thead><tbody>{rows}</tbody></table></section>\n",
+        "<section><h2>Functions in this file</h2><table class=\"outline\"><thead><tr><th>Function</th><th class=\"r\">Uncovered<br>lines</th><th class=\"r\">Uncovered<br>sides</th>{}</tr></thead><tbody>{cells}</tbody></table></section>\n",
         if judged {
             "<th class=\"r if-on\">Mutants</th>"
         } else {
