@@ -191,6 +191,17 @@ struct Response {
 }
 
 impl Dashboard {
+    /// まだ URL を出していない `child`。
+    fn of(mut child: Child) -> Self {
+        let rest = BufReader::new(child.stdout.take().expect("標準出力がある"));
+        Dashboard {
+            child,
+            port: 0,
+            stop_line: String::new(),
+            rest,
+        }
+    }
+
     fn get(&self, target: &str) -> Response {
         self.request(&format!(
             "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",

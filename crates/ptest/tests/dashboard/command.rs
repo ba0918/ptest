@@ -34,6 +34,41 @@ fn it_exits_with_success_on_sigint_and_sigterm() {
 }
 
 #[test]
+fn a_signal_before_the_url_is_printed_also_exits_with_success() {
+    let project = gate();
+    project.cover();
+    // 起動の途中で待たせておく php
+    project.write("slow-php", "#!/bin/sh\n: > \"$0.started\"\nexec sleep 5\n");
+    let php = project.root.join("slow-php");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&php, mode).expect("実行できるようにする");
+    project.write("ptest.toml", format!("php = \"{}\"\n", php.display()));
+    let started = project.root.join("slow-php.started");
+    for signal in ["INT", "TERM"] {
+        let child = project
+            .command(&["dashboard"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("ptest を起動できる");
+        let dashboard = Dashboard::of(child);
+        let waiting = Instant::now();
+        while !started.exists() {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(20),
+                "php を起動しない"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(dashboard.stop(signal), (Some(0), String::new()), "{signal}");
+
+        fs::remove_file(&started).expect("消せる");
+    }
+}
+
+#[test]
 fn port_selects_the_port_and_a_port_in_use_is_an_error_without_a_fallback() {
     let project = gate();
     project.cover();

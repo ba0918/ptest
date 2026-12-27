@@ -32,7 +32,7 @@ Cross-Origin-Resource-Policy: same-origin\r\n\
 Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n\
 Connection: close\r\n";
 
-pub fn serve(listener: &TcpListener, port: u16, models: &Arc<Models>) {
+pub fn serve(listener: &TcpListener, port: u16, models: &Arc<Models>) -> ! {
     let (freed, free) = mpsc::channel();
     for _ in 0..CONNECTIONS {
         // 受け取る側は、この関数の終わりまである

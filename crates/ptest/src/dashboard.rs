@@ -10,7 +10,6 @@ mod page;
 mod server;
 
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::ExitCode;
 use std::sync::Arc;
 
 use ptest_core::problem::{Problem, ProblemKind};
@@ -20,39 +19,36 @@ use crate::{CommandResult, project_root, write_all};
 use model::Models;
 
 pub fn run(args: &DashboardArgs) -> CommandResult {
+    // 最初の内容を作っている間に止めても、同じ終わり方にする
+    exit_on_signals().map_err(|error| vec![signal_problem(&error)])?;
     let root = project_root().map_err(|p| vec![p])?;
     let models = Models::new(root);
     let first = models.current()?;
     crate::tell_short_tag_files(&first.short_tag_files);
     drop(first);
-    let stopped = stop_signals().map_err(|error| vec![signal_problem(&error)])?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port.unwrap_or(0)))
         .and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
     let (port, listener) = listener.map_err(|error| vec![port_problem(args.port, &error)])?;
-    let models = Arc::new(models);
-    std::thread::spawn(move || server::serve(&listener, port, &models));
     write_all(
         &mut std::io::stdout().lock(),
         &format!("Dashboard: http://127.0.0.1:{port}/\nPress Ctrl-C to stop.\n"),
     );
-    wait(stopped);
-    Ok(ExitCode::SUCCESS)
+    server::serve(&listener, port, &Arc::new(models))
 }
 
-/// SIGINT か SIGTERM が届くと1バイト読めるもの。
-fn stop_signals() -> std::io::Result<std::os::unix::net::UnixStream> {
+/// SIGINT か SIGTERM が届いたら、何をしていても、終了コード 0 で終わる。
+fn exit_on_signals() -> std::io::Result<()> {
     use signal_hook::consts::{SIGINT, SIGTERM};
-    let (read, write) = std::os::unix::net::UnixStream::pair()?;
+    let (mut read, write) = std::os::unix::net::UnixStream::pair()?;
     for signal in [SIGINT, SIGTERM] {
         signal_hook::low_level::pipe::register(signal, write.try_clone()?)?;
     }
-    Ok(read)
-}
-
-fn wait(mut stopped: std::os::unix::net::UnixStream) {
-    use std::io::Read;
-    // 読み終えられない失敗でも、待ち続けられないので終わる
-    let _ignored = stopped.read_exact(&mut [0]);
+    std::thread::Builder::new().spawn(move || {
+        // 読み終えられない失敗でも、待ち続けられないので終わる
+        let _ignored = std::io::Read::read_exact(&mut read, &mut [0]);
+        std::process::exit(0);
+    })?;
+    Ok(())
 }
 
 fn signal_problem(error: &std::io::Error) -> Problem {
