@@ -277,7 +277,8 @@ api:
   起動するコンテナにも、同じマウントが要る(拡張は `php_args('<名前>')` が付ける)。
 - `ptest mutate` を使うなら、`PHP_CLI_SERVER_WORKERS` を 2 以上にする。1つだと、mutate の対象の
   mutant のある演算子をそのサーバーが実行したとき(テストのリクエストが、そのコードを通ったとき)に、
-  `ptest mutate` は mutant を実行せずに止まる。
+  `ptest mutate` は mutant を実行せずに止まる。`isolate_files = true` のときはテストファイルごとに確かめるので、
+  それまでに進めた分の mutant は実行した後で止まる。
 - `php -S` でも php-fpm でも、サーバーは一度起動し直せば、その後は `ptest run --coverage` と `ptest mutate` を交互に実行しても、
   ソースを変えても、起動し直さなくてよい。
 
@@ -298,7 +299,7 @@ web:
   php-fpm の起動時で、プールの設定が効くのはその後だからである。
 - `ptest mutate` を使うなら、リクエストを受けたときに、プールのプロセスが 2 つ以上起動しているようにする。
   `pm = static` で `pm.max_children` を 2 以上にするか、`pm = dynamic` で `pm.start_servers` を 2 以上にする。1つだけだと、
-  `php -S` のときと同じく、`ptest mutate` は mutant を実行せずに止まる。`pm = ondemand` は、`pm.max_children` が 2 以上でも
+  `php -S` のときと同じく、`ptest mutate` は止まる(`isolate_files = true` のときの扱いも同じ)。`pm = ondemand` は、`pm.max_children` が 2 以上でも
   1つしか起動していないことがあるので使わない。`ptest mutate` は起動しているプロセスを php の `fpm_get_status()` で
   数えるので、`disable_functions` に入れない。
 - `pm.max_requests` を使うプールで `ptest mutate` を使うなら、`pm = static` にする。プロセスが入れ替わる瞬間には、プロセスが
