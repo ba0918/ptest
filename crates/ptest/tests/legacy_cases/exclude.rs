@@ -76,16 +76,22 @@ fn excluded_files_run_but_are_left_out_of_coverage() {
     );
     assert!(saved_contains(&project, "src/controllers/page.php"));
 
+    let stored = project.jsonl(&["coverage", "src"]);
+    stored.assert_code(0);
+    assert_eq!(files(&stored), files(&before));
+
+    // 保存したカバレッジを取り直さずに除外する
     project.config(EXCLUDE);
     let report = project.jsonl(&["coverage", "src"]);
     report.assert_code(0);
-    assert!(!report.stdout.contains("page.php"), "{}", report.stdout);
-    assert!(
-        !report.stdout.contains("legacy_old.php"),
-        "{}",
-        report.stdout
-    );
-    assert!(report.stdout.contains("src/kept.php"), "{}", report.stdout);
+    // 割合の行も位置の行も、除外しなかったファイルのものだけが、同じ値で残る
+    let left: Vec<Value> = stored
+        .lines
+        .iter()
+        .filter(|l| l["path"] == "src/kept.php")
+        .cloned()
+        .collect();
+    assert_eq!(report.lines, left);
 
     let after = project.jsonl(&["run", "--coverage"]);
     after.assert_code(0);
