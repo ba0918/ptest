@@ -12,6 +12,9 @@ use super::{detail, file, list};
 /// リクエストのヘッダーの大きさの上限。
 const HEAD_LIMIT: usize = 32 * 1024;
 
+/// 上限を超えたヘッダーの残りを、読んで捨てる大きさの上限。
+const DISCARD_LIMIT: u64 = 1024 * 1024;
+
 /// 接続1つの読み書きを待つ上限。ブラウザーは、使わない接続を先に開くことがある。
 const IDLE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -47,6 +50,7 @@ fn answer(mut stream: TcpStream, port: u16, models: &Models) -> std::io::Result<
     stream.set_nodelay(true)?;
     let head = read_head(&mut stream)?;
     let (response, with_body) = respond(&head, port, models);
+    let unread = matches!(head, Head::TooLong(_));
     let mut bytes = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{COMMON_HEADERS}\r\n",
         response.status,
@@ -58,20 +62,45 @@ fn answer(mut stream: TcpStream, port: u16, models: &Models) -> std::io::Result<
         bytes.extend_from_slice(response.body.as_bytes());
     }
     stream.write_all(&bytes)?;
-    stream.shutdown(std::net::Shutdown::Write)
+    stream.shutdown(std::net::Shutdown::Write)?;
+    if unread {
+        // 読み残したまま閉じると、届いていない応答が相手の側で捨てられることがある
+        std::io::copy(&mut stream.take(DISCARD_LIMIT), &mut std::io::sink())?;
+    }
+    Ok(())
 }
 
-/// 空行までのリクエストの行とヘッダー。上限を超えたら、そこまで。
-fn read_head(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+/// 読んだ、リクエストの行とヘッダー。
+enum Head {
+    /// 空行までの全部。
+    Complete(Vec<u8>),
+    /// 空行の前に相手が送り終えた。
+    Incomplete(Vec<u8>),
+    /// [`HEAD_LIMIT`] までに空行が無い。
+    TooLong(Vec<u8>),
+}
+
+fn read_head(stream: &mut impl Read) -> std::io::Result<Head> {
+    const END: &[u8] = b"\r\n\r\n";
     let mut head = Vec::new();
     let mut chunk = [0; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < HEAD_LIMIT {
-        match stream.read(&mut chunk)? {
-            0 => break,
+    loop {
+        let seen = head.len();
+        let room = chunk.len().min(HEAD_LIMIT - seen);
+        if room == 0 {
+            return Ok(Head::TooLong(head));
+        }
+        match stream.read(&mut chunk[..room])? {
+            0 => return Ok(Head::Incomplete(head)),
             count => head.extend_from_slice(&chunk[..count]),
         }
+        // 空行は、前に読んだ分とまたがることがある
+        let from = seen.saturating_sub(END.len() - 1);
+        if let Some(at) = head[from..].windows(END.len()).position(|w| w == END) {
+            head.truncate(from + at + END.len());
+            return Ok(Head::Complete(head));
+        }
     }
-    Ok(head)
 }
 
 struct Response {
@@ -106,11 +135,20 @@ impl From<Page> for Response {
 }
 
 /// `head` への応答と、本文を送るか。
-fn respond(head: &[u8], port: u16, models: &Models) -> (Response, bool) {
+fn respond(head: &Head, port: u16, models: &Models) -> (Response, bool) {
+    let (Head::Complete(read) | Head::Incomplete(read) | Head::TooLong(read)) = head;
     // 他のサイトのページが、自分の名前を 127.0.0.1 に向けてソースを読むのを防ぐ。何を求めたかより先に確かめる
-    if !names_this_server(head, port) {
+    if !names_this_server(read, port) {
         return (Response::empty("403 Forbidden"), true);
     }
+    // 途中までのヘッダーでは、この後に別の `Host` が続いたかもしれない
+    let head = match head {
+        Head::Complete(head) => head,
+        Head::Incomplete(_) => return (Response::empty("400 Bad Request"), true),
+        Head::TooLong(_) => {
+            return (Response::empty("431 Request Header Fields Too Large"), true);
+        }
+    };
     let line = head.split(|&b| b == b'\r').next().unwrap_or_default();
     let line = String::from_utf8_lossy(line);
     let mut words = line.split(' ');

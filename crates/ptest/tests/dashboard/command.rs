@@ -143,6 +143,55 @@ fn it_answers_only_requests_whose_host_is_the_address_it_listens_on() {
     }
 }
 
+/// `head` を送り、`ends` ならそこで送るのを終えたときの応答。
+fn answer_to(dashboard: &Dashboard, head: &str, ends: bool) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", dashboard.port)).expect("つながる");
+    stream.write_all(head.as_bytes()).expect("書ける");
+    if ends {
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("送るのを終えられる");
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("応答を読める");
+    answer
+}
+
+#[test]
+fn a_request_without_a_complete_header_block_of_a_limited_size_gets_no_page() {
+    let project = gate();
+    let dashboard = project.cover().dashboard();
+    let start = format!(
+        "GET /file?path=src/gate.php HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+        dashboard.port
+    );
+    let long = format!("X-Long: {}\r\n", "a".repeat(40 * 1024));
+
+    for (head, ends, status) in [
+        (start.clone(), true, "400"),
+        (format!("{start}Accept: text"), true, "400"),
+        (format!("{start}{long}"), false, "431"),
+        (format!("{start}{long}\r\n"), false, "431"),
+        (
+            format!("{start}{long}Host: example.com\r\n\r\n"),
+            false,
+            "431",
+        ),
+        (
+            "GET /file?path=src/gate.php HTTP/1.1\r\n".to_owned(),
+            true,
+            "403",
+        ),
+    ] {
+        let answer = answer_to(&dashboard, &head, ends);
+        assert!(
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{head:.120}\n{answer:.200}"
+        );
+        assert!(answer.ends_with("\r\n\r\n"), "{answer:.200}");
+    }
+}
+
 #[test]
 fn it_listens_only_on_the_loopback_address() {
     let project = gate();
