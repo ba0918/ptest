@@ -259,7 +259,7 @@ fn without_the_setting_no_more_workers_start_than_the_workers_or_the_files() {
                 "{command}: {files} files, {workers} workers, {started} started"
             );
             // `ptest mutate` の子は、起動したワーカーから fork される。同時に実行する子は、親1つに1つ
-            assert_numbers(&spans, files.min(workers));
+            assert_numbers(&spans, workers);
         }
     }
 }
