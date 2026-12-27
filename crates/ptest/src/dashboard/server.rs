@@ -2,8 +2,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use super::model::Models;
 use super::page::{self, Page};
@@ -15,8 +15,12 @@ const HEAD_LIMIT: usize = 32 * 1024;
 /// 上限を超えたヘッダーの残りを、読んで捨てる大きさの上限。
 const DISCARD_LIMIT: u64 = 1024 * 1024;
 
-/// 接続1つの読み書きを待つ上限。ブラウザーは、使わない接続を先に開くことがある。
-const IDLE_LIMIT: Duration = Duration::from_secs(10);
+/// ヘッダーを読み終えるまでと、応答を送り終えるまでの、それぞれの時間の上限。
+const TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// 同時に相手をする接続の数の上限。ブラウザーは、使わない接続を先にいくつか開くことがあるので、それより十分に
+/// 多くする。超えた接続は、OS が待たせておく。
+const CONNECTIONS: usize = 64;
 
 const HTML: &str = "text/html; charset=utf-8";
 
@@ -29,26 +33,86 @@ Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'
 Connection: close\r\n";
 
 pub fn serve(listener: &TcpListener, port: u16, models: &Arc<Models>) {
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
-            // 開けるファイルの数の上限などは、他の接続が終わると直る
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
+    let (freed, free) = mpsc::channel();
+    for _ in 0..CONNECTIONS {
+        // 受け取る側は、この関数の終わりまである
+        let _ignored = freed.send(());
+    }
+    loop {
+        // 送る側の `freed` がここにあるので、失敗しない
+        let _ignored = free.recv();
+        let place = Place(freed.clone());
+        let (stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
+            Err(_) => {
+                // 開けるファイルの数の上限などは、他の接続が終わると直る
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         };
         let models = Arc::clone(models);
         // スレッドを作れなければ、その接続を閉じて次を待つ
         let _ignored = std::thread::Builder::new().spawn(move || {
+            let _place = place;
             // 読み書きの失敗は、相手が閉じたか待たせすぎたもので、応える相手がいない
-            let _ignored = answer(stream, port, &models);
+            let _ignored = answer(&stream, port, &models);
         });
     }
 }
 
-fn answer(mut stream: TcpStream, port: u16, models: &Models) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(IDLE_LIMIT))?;
-    stream.set_write_timeout(Some(IDLE_LIMIT))?;
+/// [`CONNECTIONS`] のうちの1つ。手放すと、次の接続が使う。
+struct Place(mpsc::Sender<()>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ignored = self.0.send(());
+    }
+}
+
+/// `until` までに終わらない読み書きを失敗にする接続。1回ごとの上限だけでは、少しずつ送る相手に終わりが無い。
+struct Timed<'s> {
+    stream: &'s TcpStream,
+    until: Instant,
+}
+
+impl Timed<'_> {
+    fn new(stream: &TcpStream) -> Timed<'_> {
+        Timed {
+            stream,
+            until: Instant::now() + TIME_LIMIT,
+        }
+    }
+
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(Some(left))
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn answer(stream: &TcpStream, port: u16, models: &Models) -> std::io::Result<()> {
     stream.set_nodelay(true)?;
-    let head = read_head(&mut stream)?;
+    let head = read_head(&mut Timed::new(stream))?;
     let (response, with_body) = respond(&head, port, models);
     let unread = matches!(head, Head::TooLong(_));
     let mut bytes = format!(
@@ -61,11 +125,12 @@ fn answer(mut stream: TcpStream, port: u16, models: &Models) -> std::io::Result<
     if with_body {
         bytes.extend_from_slice(response.body.as_bytes());
     }
-    stream.write_all(&bytes)?;
+    let mut timed = Timed::new(stream);
+    timed.write_all(&bytes)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     if unread {
         // 読み残したまま閉じると、届いていない応答が相手の側で捨てられることがある
-        std::io::copy(&mut stream.take(DISCARD_LIMIT), &mut std::io::sink())?;
+        std::io::copy(&mut timed.take(DISCARD_LIMIT), &mut std::io::sink())?;
     }
     Ok(())
 }
@@ -255,6 +320,21 @@ fn decode(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_that_keeps_arriving_is_given_up_at_the_time_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        sender.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+
+        let read = read_head(&mut Timed {
+            stream: &stream,
+            until: Instant::now(),
+        });
+
+        assert_eq!(read.err().unwrap().kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn only_one_host_naming_the_listening_address_and_port_is_accepted() {
