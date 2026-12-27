@@ -134,6 +134,8 @@ pub struct Mutant {
     pub replacement_operator: String,
     /// その演算子を含む、通過記録のある一番内側の文の開始行。
     pub line: u32,
+    /// 元のコード(二項演算子の式か条件)が始まる行。文の途中の行にもなる。
+    pub code_line: u32,
     /// その演算子を含む関数かメソッドの名前。
     pub function: String,
     /// その演算子を含む関数かメソッドの宣言([`Mutations::functions`] の番号)。同じ名前の宣言が
@@ -173,6 +175,21 @@ pub struct Function {
 pub struct Mutations {
     pub mutants: Vec<Mutant>,
     pub functions: Vec<Function>,
+}
+
+impl Mutations {
+    /// 関数ごとの、同じ名前の宣言の中での順番(0 から)。
+    pub fn ordinals(&self) -> Vec<usize> {
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        self.functions
+            .iter()
+            .map(|function| {
+                let count = seen.entry(&function.name).or_insert(0);
+                *count += 1;
+                *count - 1
+            })
+            .collect()
+    }
 }
 
 /// `source`(プロジェクトのルートからの相対パス `path` のファイル)の mutant と関数の一覧。`conditions` なら、
@@ -406,6 +423,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                             operator: written.to_owned(),
                             replacement_operator: replacement.to_owned(),
                             line: site.line,
+                            code_line: lines(site.span.0),
                             function: function.clone(),
                             unit: site.unit,
                             original: shorten_condition(&squeeze(written)),
@@ -446,6 +464,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                     operator: operator.clone(),
                     replacement_operator: replacement.to_owned(),
                     line: site.line,
+                    code_line: lines(site.expr.0),
                     function: function.clone(),
                     unit: site.unit,
                     original: shorten(&left, &operator, &right),
