@@ -52,19 +52,19 @@ pub struct CoveragePlan {
     pub short_tag_files: Vec<PathBuf>,
     /// 読んだ `sources` のファイル(計装しなかったものを含む)の、版に入れる形。パスのバイト列の昇順。
     pub sources: Vec<SourceRecord>,
-    /// `sources` の下のリンクが指すファイル(計装しなかったものを含む。出力に使う形のパス)ごとの、そのリンク
-    /// ([`SourceFile::links`])。
+    /// `sources` の下のリンクが指すファイル(計装しなかったものを含む)の実体のパスごとの、そのリンク
+    /// ([`SourceFile::links`])。出力に使う形のパスは、見つけたパスの1つで、リンクが増えると変わる。
     pub links: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
 impl CoveragePlan {
-    /// `sources` のファイル(`path` は出力に使う形のパス、`real` は実体のパス)を、リンクを解決したパス `given`
-    /// で選ぶか: `given` がそのファイルか、そのファイルかそれを指すリンクが下にあるディレクトリか。
-    pub fn is_selected_by(&self, path: &Path, real: &Path, given: &Path) -> bool {
+    /// `sources` のファイル(`real` は実体のパス)を、リンクを解決したパス `given` で選ぶか: `given` がその
+    /// ファイルか、そのファイルかそれを指すリンクのどれかが下にあるディレクトリか。
+    pub fn is_selected_by(&self, real: &Path, given: &Path) -> bool {
         real.starts_with(given)
             || self
                 .links
-                .get(path)
+                .get(real)
                 .is_some_and(|links| links.iter().any(|link| link.starts_with(given)))
     }
 
@@ -76,7 +76,7 @@ impl CoveragePlan {
                     self.targets
                         .iter()
                         .filter(|target| !target.excluded)
-                        .any(|target| self.is_selected_by(&target.path, &target.real, &dir))
+                        .any(|target| self.is_selected_by(&target.real, &dir))
                 })
             })
             .cloned()
@@ -330,7 +330,7 @@ pub fn plan(
     let mut links = HashMap::new();
     for (mut file, outcome) in files.into_iter().zip(outcomes) {
         if !file.links.is_empty() {
-            links.insert(file.path.clone(), std::mem::take(&mut file.links));
+            links.insert(file.real.clone(), std::mem::take(&mut file.links));
         }
         match outcome {
             // 解析の結果は、上でキーの範囲を予約して計装の結果にしてある

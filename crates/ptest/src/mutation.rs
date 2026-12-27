@@ -346,11 +346,8 @@ impl<'a> MutateOutput<'a> {
             }
             let in_scope = scope.is_empty()
                 || ptest_core::mutation::path_of_id(&record.id).is_some_and(|path| {
-                    std::fs::canonicalize(root.join(path)).is_ok_and(|real| {
-                        scope
-                            .iter()
-                            .any(|s| self.plan.is_selected_by(Path::new(path), &real, s))
-                    })
+                    std::fs::canonicalize(root.join(path))
+                        .is_ok_and(|real| scope.iter().any(|s| self.plan.is_selected_by(&real, s)))
                 });
             if in_scope {
                 self.record(record, "missing");

@@ -555,10 +555,8 @@ pub fn select(
         let Some((mutations, first)) = &target.mutations else {
             continue;
         };
-        let in_paths = paths.is_empty()
-            || paths
-                .iter()
-                .any(|p| plan.is_selected_by(&target.path, &target.real, p));
+        let in_paths =
+            paths.is_empty() || paths.iter().any(|p| plan.is_selected_by(&target.real, p));
         for (position, mutant) in mutations.mutants.iter().enumerate() {
             // パスの範囲外でも、存在する ID は絞り込みの誤りにしない。
             if !ids.is_empty() {

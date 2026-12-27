@@ -404,6 +404,113 @@ fn a_directory_holding_a_link_reports_the_missing_records_of_the_file_the_link_p
     }
 }
 
+/// 全ての mutant を確認済みにする。
+fn accept_all(project: &Project) {
+    let run = project.jsonl(&["mutate"]);
+    let mutants = run.of_type("mutant");
+    assert!(!mutants.is_empty(), "{}", run.stdout);
+    for mutant in mutants {
+        let id = mutant["id"].as_str().expect("文字列");
+        project
+            .text(&["accept", id, "--reason", "not checked"])
+            .assert_code(0);
+    }
+}
+
+/// `ptest mutate` に `args` を付けた実行が `missing` と出力した記録の、ID のファイルのパス。
+fn missing(project: &Project, args: &[&str]) -> BTreeSet<String> {
+    let run = project.jsonl(&[&["mutate"], args].concat());
+    run.of_type("record")
+        .into_iter()
+        .filter(|record| record["state"] == "missing")
+        .map(|record| {
+            let id = record["id"].as_str().expect("文字列");
+            id.split('#').next().expect("パスがある").to_owned()
+        })
+        .collect()
+}
+
+/// `other/kept.php` を指すリンク `links` だけが `src` の下にあり、`src/unrelated/own.php` もあるプロジェクト。
+fn linked(config: &str, links: &[&str]) -> Project {
+    let project = Project::new(config);
+    project
+        .file("other/kept.php", &adds("kept", 1))
+        .file("src/a/readme.txt", "")
+        .file("src/b/readme.txt", "")
+        .file("src/unrelated/own.php", &adds("own", 1))
+        .tests(
+            "A",
+            "",
+            "#[Test] function a(): void { assert_true(true); }\n",
+        );
+    for path in links {
+        link(&project, path);
+    }
+    project
+}
+
+fn link(project: &Project, path: &str) {
+    symlink(
+        project.root().join("other/kept.php"),
+        project.root().join(path),
+    )
+    .expect("リンクを作れる");
+}
+
+#[test]
+fn a_record_made_through_a_link_is_missing_after_another_link_gives_the_file_its_path() {
+    let project = linked("", &["src/z.php"]);
+    accept_all(&project);
+    link(&project, "src/a.php");
+
+    let expected = set(&["src/z.php"]);
+    assert_eq!(missing(&project, &[]), expected);
+    assert_eq!(missing(&project, &["src"]), expected);
+    assert_eq!(missing(&project, &["src/unrelated"]), set(&[]));
+}
+
+#[test]
+fn a_record_is_missing_for_every_directory_holding_a_link_to_its_file() {
+    let project = linked("", &["src/b/again.php"]);
+    accept_all(&project);
+    link(&project, "src/a/first.php");
+
+    let expected = set(&["src/b/again.php"]);
+    for directory in ["src", "src/a", "src/b"] {
+        assert_eq!(missing(&project, &[directory]), expected, "{directory}");
+    }
+    assert_eq!(missing(&project, &["src/unrelated"]), set(&[]));
+}
+
+#[test]
+fn a_record_made_through_a_link_is_missing_after_the_file_itself_enters_sources() {
+    let project = linked("", &["src/b/again.php"]);
+    accept_all(&project);
+    project.config("sources = [\"other\", \"src\"]\n");
+
+    let expected = set(&["src/b/again.php"]);
+    for directory in ["other", "src", "src/b"] {
+        assert_eq!(missing(&project, &[directory]), expected, "{directory}");
+    }
+    assert_eq!(missing(&project, &["src/a"]), set(&[]));
+}
+
+#[test]
+fn a_record_whose_path_is_gone_is_missing_only_without_a_path() {
+    let project = linked("", &["src/a/first.php", "src/b/again.php"]);
+    accept_all(&project);
+    fs::remove_file(project.root().join("src/a/first.php")).expect("消せる");
+    fs::remove_file(project.root().join("src/unrelated/own.php")).expect("消せる");
+
+    assert_eq!(
+        missing(&project, &[]),
+        set(&["src/a/first.php", "src/unrelated/own.php"])
+    );
+    for directory in ["src", "src/a", "src/b"] {
+        assert_eq!(missing(&project, &[directory]), set(&[]), "{directory}");
+    }
+}
+
 #[test]
 fn the_command_showing_uncovered_places_runs_when_sources_hold_only_a_link() {
     let project = Project::new("");
