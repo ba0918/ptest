@@ -64,5 +64,5 @@ impl SourceTree {
 
 /// `file` か、それを見つけたパスのどれかが、ディレクトリ `dir`(リンクを解決したパス)の下にあるか。
 fn is_below(file: &SourceFile, dir: &Path) -> bool {
-    file.real.starts_with(dir) || file.links().iter().any(|link| link.starts_with(dir))
+    file.real.starts_with(dir) || file.links.iter().any(|link| link.starts_with(dir))
 }

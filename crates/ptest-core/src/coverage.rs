@@ -336,7 +336,7 @@ pub fn plan(
             }
             Outcome::Instrumented(Ok((result, original, keys, mutations))) => {
                 targets.push(Target {
-                    links: file.links(),
+                    links: file.links,
                     path: file.path,
                     real: file.real,
                     original,
