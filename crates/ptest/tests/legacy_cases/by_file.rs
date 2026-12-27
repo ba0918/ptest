@@ -320,6 +320,47 @@ fn a_parent_that_cannot_load_its_file_ends_through_its_shutdown_functions_too() 
     }
 }
 
+#[test]
+fn a_file_that_fails_to_load_only_when_its_parent_starts_again_is_still_judged_by_its_isolated_tests()
+ {
+    // Mixed は、通過記録を取る実行の2つの親では読み込め、最後の実行し直しのために起動し直した親でだけ、
+    // 読み込めない
+    let project = project(ISOLATE, "");
+    project
+        .file(
+            "src/slow.php",
+            "<?php\nfunction slow(int $a, int $b): int\n{\n    $n = $a - $b;\n    usleep($n);\n    return $n;\n}\n",
+        )
+        .tests(
+            "Mixed",
+            &format!(
+                "{}\\say('load');\nif (count(file(getenv('PTEST_TEST_MARKS') . '/log')) === 3) {{ throw new \\RuntimeException('once'); }}",
+                load(&["slow"])
+            ),
+            "#[Test] function waits(): void { \\slow(3000000, 2999000); assert_true(true); }\n\
+             #[Test] #[Isolated] function checks(): void { assert_eq(1, \\slow(3, 2)); }\n",
+        );
+
+    let run = project.jsonl(&["mutate", "--workers", "1"]);
+
+    run.assert_code(0);
+    let repeated: Vec<(&Value, &Value)> = run
+        .of_type("test")
+        .iter()
+        .map(|t| (&t["id"], &t["status"]))
+        .collect();
+    assert_eq!(
+        repeated,
+        [(&"T\\Mixed\\waits".into(), &"fails_when_repeated".into())],
+        "{}",
+        run.stdout
+    );
+    let mutant = run.of_type("mutant")[0];
+    assert_eq!(mutant["status"], "killed", "{mutant}");
+    assert_eq!(mutant["killed_by"], "T\\Mixed\\checks", "{mutant}");
+    assert_eq!(log(&project), ["load"; 4]);
+}
+
 /// ロックを取る準備ファイルと、止まらなくなる mutant と、遅くなるだけの mutant のあるプロジェクトを、`workers` で
 /// 判定する。止まらなくなる mutant のテストには、属性 `attribute` を付ける。
 fn assert_timeouts_are_judged_after_all_files(workers: &str, attribute: &str) {

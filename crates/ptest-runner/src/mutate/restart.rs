@@ -1,6 +1,6 @@
 //! テストを実行した親の再起動と、再起動を妨げるテストの除外。
 use super::{
-    CasesLabels, Event, Loaded, Recorded, Shared, Unit, connected_now, count_before, failed_result,
+    CasesLabels, Event, Loaded, Recorded, Shared, connected_now, count_before, failed_result,
     file_job, internal, recorded_unit, report_repeated, stopped_problem,
 };
 use crate::pool::{self, FileJob, JobTest, ParentHooks, Replacement, StopReason};
@@ -65,7 +65,7 @@ impl Restart {
 
 /// 番号 `number` の親を起動し直す: 配られたテストファイルを最初から順に読み込み、そのテストを、`restart` が
 /// 除くもの以外、mutant を全て無効にして1回実行する(この実行の記録と結果は使わない)。途中でワーカーを取り替え
-/// たら、その原因のテスト(読み込みの失敗では、そのファイルの全てのテスト)のうち、通過記録を取る実行で成功した
+/// たら、その原因のテスト(読み込みの失敗では、そのファイルの全てのテスト。`isolate_files` のときは `#[Isolated]` のテストを除く)のうち、通過記録を取る実行で成功した
 /// ものを、2回目に失敗するテストとして `events` に送り、除いて、もう一度起動し直す。原因のテストが無い取り替えでは、除かずにもう一度起動し直し、
 /// 次の起動し直しでも起きたら、実行を中止する。`ids` は、テストの ID から [`Recorded`] の位置。続けられなければ、
 /// 実行を中止して `None`。
@@ -147,17 +147,19 @@ pub(super) fn restart_warm(
                     } else {
                         // 組の一覧が届く前か、関数の呼び直しの途中で親を止めた `#[CasesFrom]` のテストは、通過
                         // 記録を取る実行で記録した、そのテスト関数の全ての組を、2回目に失敗するテストにする
-                        report_each(shared, recorded, number, result, events, |unit| {
-                            unit.file == *file && unit.test == *test
+                        report_each(shared, recorded, number, result, events, |recorded| {
+                            recorded.unit.file == *file && recorded.unit.test == *test
                         });
                     }
                 }
-                // 読み込めなかったファイルの全てのテスト(`#[Isolated]` のテストを含む)
+                // 読み込めなかったファイルの全てのテスト(`#[Isolated]` のテストを含む)。`isolate_files` のときは、
+                // `#[Isolated]` のテストの親を別に起動して、そこで読み込めるかを見るので、含めない
                 Replacement::Load { file, failure } => {
                     tested = true;
                     let result = failed_result(failure.clone(), Vec::new(), Duration::ZERO);
-                    report_each(shared, recorded, number, &result, events, |unit| {
-                        unit.file == *file
+                    let separate = shared.options.config.isolate_files;
+                    report_each(shared, recorded, number, &result, events, |test| {
+                        test.unit.file == *file && !(separate && test.isolated)
                     });
                 }
                 Replacement::Unknown => {}
@@ -184,10 +186,10 @@ fn report_each(
     number: usize,
     result: &CaseResult,
     events: &Sender<Event>,
-    matches: impl Fn(&Unit) -> bool,
+    matches: impl Fn(&Recorded) -> bool,
 ) {
     for test in recorded {
-        if matches(&test.unit) {
+        if matches(test) {
             report_repeated(shared, test, number, result, events);
         }
     }
