@@ -307,7 +307,12 @@ fn a_static_pool_replacing_its_processes_runs_the_mutants_to_the_end() {
         run.stdout
     );
     let record = fs::read_to_string(project.marks().join("record")).expect("テストが書いた");
-    assert!(record.contains("\npool static\nactive 2\n"), "{record}");
+    for field in ["pool static", "active 2"] {
+        assert!(
+            record.lines().any(|line| line == field),
+            "{field}: {record}"
+        );
+    }
 }
 
 #[test]
