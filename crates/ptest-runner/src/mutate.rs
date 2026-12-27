@@ -16,7 +16,7 @@ mod child_result;
 mod fork;
 mod judgment;
 mod restart;
-use baseline::record_baseline;
+use baseline::{failed_load_hits, record_baseline};
 use child_result::{
     UnitEnd, duration_text, failure_kind, first_result, only_record_missing, read_batch,
 };
@@ -1060,12 +1060,21 @@ fn start_loaded(
                 return None;
             }
             Ok(Reply::LoadFailed { failure, fatal, .. }) => {
+                let failure = load_failure(&shared.paths, failure, fatal);
+                if config.isolate_files && !fatal {
+                    // 次の親が同じ番号を使う前に、テストを実行する親と同じく、記録を取ってから、PHP の終了処理を
+                    // 通して終わらせる
+                    let hits = failed_load_hits(shared, &mut worker)?;
+                    worker.read_outside();
+                    worker.retire();
+                    return Some(Err(Unloadable { failure, hits }));
+                }
                 // fatal error のワーカーは、終わるまで(shutdown 関数の間も)通過記録を書く
                 if !fatal {
                     worker.kill();
                 }
                 return Some(Err(Unloadable {
-                    failure: load_failure(&shared.paths, failure, fatal),
+                    failure,
                     hits: shared.recover_hits(&mut worker)?,
                 }));
             }
@@ -1116,7 +1125,7 @@ fn start_loaded(
 /// [`start_loaded`] の親が読み込めなかったテストファイルの、読み込みの失敗。
 struct Unloadable {
     failure: Failure,
-    /// その親で、準備ファイルとテストファイルの読み込みの間に通った行(拡張が置き場にしたファイルに残ったもの)。
+    /// その親で、準備ファイルとテストファイルの読み込みの間に通った行。
     hits: Vec<u32>,
 }
 

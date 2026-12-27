@@ -236,6 +236,30 @@ fn a_single_process_server_of_a_later_isolated_file_stops_before_the_mutants_of_
 }
 
 #[test]
+fn lines_a_process_started_while_loading_ran_are_recorded_even_when_an_isolated_only_file_fails_to_load()
+ {
+    let project = process_project("timeout = 20\nisolate_files = true\n")
+        .file("src/calc.php", CALC)
+        .file("bin/call.php", BIN)
+        .tests(
+            "only",
+            &format!(
+                "{IN_CHILD}call_app('unused', [5]);\nthrow new \\RuntimeException('broken');\n#[Test]\n#[Isolated]\nfunction one(): void {{ }}\n"
+            ),
+        );
+
+    let run = project.mutate(&["src/calc.php", "--workers", "1"]);
+
+    assert_eq!(run.code, Some(1), "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        run.mutant_of("App\\unused")["status"],
+        "load_only",
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_single_process_server_running_no_target_mutant_does_not_stop() {
     let project = calc_project(IN_SERVER)
         .file("src/spare.php", "<?php\nfunction spare(int $a): int\n{\n    return $a + 1;\n}\n")

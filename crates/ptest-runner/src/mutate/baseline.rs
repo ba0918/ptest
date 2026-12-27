@@ -416,6 +416,25 @@ fn take_load_hits(shared: &Shared<'_>, worker: &mut Worker) -> Result<Vec<u32>, 
     }
 }
 
+/// テストファイルを例外で読み込めなかった親が、その読み込みまでの間に通った行(その間に起動した別のプロセスの分を
+/// 含む)。取れなければ、実行を中止して `None`。
+pub(super) fn failed_load_hits(shared: &Shared<'_>, worker: &mut Worker) -> Option<Vec<u32>> {
+    // 送信中に消した行はファイルからも復元できないので、返事を失ったら判定を中止する。
+    worker.set_deadline(Instant::now().checked_add(shared.timeout()));
+    let answer = exchange(worker, &Command::LoadHits);
+    worker.set_deadline(None);
+    shared.abort(match answer {
+        Ok(Reply::LoadHits { hits, .. }) => return Some(hits),
+        Ok(Reply::CoverageUnavailable { message }) => unavailable_problem(&shared.paths, &message),
+        Ok(Reply::Process(problem)) => crate::share::process_problem(&problem, ""),
+        Ok(reply) => internal(format!(
+            "Unexpected reply for load-time coverage ({reply:?})."
+        )),
+        Err(error) => worker_problem(worker.number(), &error),
+    });
+    None
+}
+
 /// 通過記録を取る実行で、`#[Isolated]` のテスト関数(ファイル `file` のテスト `test`。指示は `request`)を、
 /// テストを実行していない親 `worker` から fork した子で実行する。結果には、実行した mutant の演算子を入れる。
 /// 子が止まるか、テストの境界が作り直しを求めて終わったら、まだ結果の無い組を新しい子で続ける(`ptest run` の
@@ -698,22 +717,9 @@ impl ParentHooks for Recorder<'_, '_> {
     }
 
     fn load_failed(&self, _file: usize, worker: &mut Worker) {
-        // 送信中に消した行はファイルからも復元できないので、返事を失ったら判定を中止する。
-        worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
-        match exchange(worker, &Command::LoadHits) {
-            Ok(Reply::LoadHits { hits, .. }) => self.load_hits.borrow_mut().extend(hits),
-            Ok(Reply::CoverageUnavailable { message }) => self
-                .shared
-                .abort(unavailable_problem(&self.shared.paths, &message)),
-            Ok(Reply::Process(problem)) => self
-                .shared
-                .abort(crate::share::process_problem(&problem, "")),
-            Ok(reply) => self.shared.abort(internal(format!(
-                "Unexpected reply for load-time coverage ({reply:?})."
-            ))),
-            Err(error) => self.shared.abort(worker_problem(worker.number(), &error)),
+        if let Some(hits) = failed_load_hits(self.shared, worker) {
+            self.load_hits.borrow_mut().extend(hits);
         }
-        worker.set_deadline(None);
     }
 
     fn load_ended(&self, _file: usize, worker: &mut Worker) {

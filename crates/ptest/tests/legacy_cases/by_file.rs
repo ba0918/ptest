@@ -287,6 +287,39 @@ fn a_parent_ends_through_its_shutdown_functions_before_the_next_one_starts() {
     }
 }
 
+#[test]
+fn a_parent_that_cannot_load_its_file_ends_through_its_shutdown_functions_too() {
+    let project = project(
+        ISOLATE,
+        "say('start ' . getmypid());\nregister_shutdown_function(function (): void { say('end ' . getmypid()); });\n",
+    );
+    adds(&project, "of_c", 1);
+    let broken = "throw new \\RuntimeException('broken');";
+    project
+        .tests(
+            "A",
+            broken,
+            "#[Test] function t(): void { }\n#[Test] #[Isolated] function i(): void { }\n",
+        )
+        .tests("B", broken, "#[Test] #[Isolated] function i(): void { }\n")
+        .tests(
+            "C",
+            &load(&["of_c"]),
+            "#[Test] function t(): void { assert_eq(4, \\of_c(3)); }\n",
+        );
+
+    let run = project.jsonl(&["mutate", "--workers", "1"]);
+
+    run.assert_code(1);
+    let log = log(&project);
+    // A の2つの部分、B、C の親
+    assert_eq!(log.len(), 2 * 4, "{log:?}");
+    for ended in log.chunks(2) {
+        let pid = ended[0].strip_prefix("start ").expect("始まりが先");
+        assert_eq!(ended[1], format!("end {pid}"), "{log:?}");
+    }
+}
+
 /// ロックを取る準備ファイルと、止まらなくなる mutant と、遅くなるだけの mutant のあるプロジェクトを、`workers` で
 /// 判定する。止まらなくなる mutant のテストには、属性 `attribute` を付ける。
 fn assert_timeouts_are_judged_after_all_files(workers: &str, attribute: &str) {
