@@ -128,6 +128,48 @@ fn a_mutant_whose_work_after_the_response_outlives_record_wait_is_neither_killed
 }
 
 #[test]
+fn a_missing_record_is_judged_the_same_across_isolated_files() {
+    if !fpm::available() {
+        return;
+    }
+    let config = "isolate_files = true\n";
+    let project = project("'ok'", DIES, ANSWERS);
+    let written = fs::read_to_string(project.root().join("ptest.toml")).expect("読める");
+    let project = project
+        .file("ptest.toml", &format!("{config}{written}"))
+        .tests(
+            "before",
+            "require_once __DIR__ . '/../src/more.php';\n#[Test]\nfunction weak(): void { \\App\\more(1); assert_true(true); }\n",
+        )
+        .tests(
+            "later",
+            "require_once __DIR__ . '/../src/more.php';\n#[Test]\nfunction weak(): void { \\App\\more(1); assert_true(true); }\n",
+        );
+    let _fpm = start(&project);
+
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(verdict(&run), no_record(), "{}{}", run.stdout, run.stderr);
+
+    // 後のファイルのテストが失敗すれば、killed になる
+    let project = project.tests(
+        "later",
+        "require_once __DIR__ . '/../src/more.php';\n#[Test]\nfunction checks(): void { assert_false(\\App\\more(1)); }\n",
+    );
+    let run = project.mutate(&["--workers", "1", "--verbose"]);
+    assert_eq!(
+        verdict(&run),
+        (
+            "killed".to_owned(),
+            "T\\later\\checks".into(),
+            "assertion".into()
+        ),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
 fn a_later_failing_test_kills_a_mutant_whose_record_did_not_return_for_a_passing_test() {
     if !fpm::available() {
         return;

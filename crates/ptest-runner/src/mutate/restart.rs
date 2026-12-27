@@ -29,6 +29,11 @@ impl Restart {
         }
     }
 
+    /// 読み込むファイルが残っていないか。
+    pub(super) fn is_empty(&self) -> bool {
+        self.files.iter().all(|file| self.unloaded.contains(file))
+    }
+
     /// 今回初めて除いたファイルかテストがあれば true。
     pub(super) fn exclude(
         &mut self,
@@ -121,8 +126,8 @@ pub(super) fn restart_warm(
             let connected = connected_now(shared, hooks.before.get(), &mut worker)?;
             return Some(Loaded { worker, connected });
         }
-        if let Some(mut worker) = worker {
-            worker.kill();
+        if let Some(worker) = worker {
+            shared.replace(worker);
         }
         // 起動し直しで読み込めなかったファイルは、そのテストを全て2回目に失敗するテストにするので、もう読み込まない
         let excluded_more = restart.exclude(shared, &causes, |_| true);
@@ -138,7 +143,7 @@ pub(super) fn restart_warm(
                     tested = true;
                     let unit = recorded_unit(shared, *file, *test, *case, &labels.borrow());
                     if let Some(&index) = ids.get(&unit.id) {
-                        report_repeated(shared, &recorded[index], index, number, result, events);
+                        report_repeated(shared, &recorded[index], number, result, events);
                     } else {
                         // 組の一覧が届く前か、関数の呼び直しの途中で親を止めた `#[CasesFrom]` のテストは、通過
                         // 記録を取る実行で記録した、そのテスト関数の全ての組を、2回目に失敗するテストにする
@@ -181,9 +186,9 @@ fn report_each(
     events: &Sender<Event>,
     matches: impl Fn(&Unit) -> bool,
 ) {
-    for (index, test) in recorded.iter().enumerate() {
+    for test in recorded {
         if matches(&test.unit) {
-            report_repeated(shared, test, index, number, result, events);
+            report_repeated(shared, test, number, result, events);
         }
     }
 }

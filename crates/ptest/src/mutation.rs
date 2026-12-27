@@ -416,6 +416,18 @@ impl MutateReporter for MutateOutput<'_> {
         }
     }
 
+    fn files(&mut self, count: usize) {
+        if let Some(live) = &self.live {
+            live.count_files(count);
+        }
+    }
+
+    fn file_done(&mut self) {
+        if let Some(live) = &self.live {
+            live.file_done();
+        }
+    }
+
     fn decided(&mut self, chosen: usize, status: MutantStatus) {
         if let Some(live) = &self.live {
             let survived = status == MutantStatus::Survived

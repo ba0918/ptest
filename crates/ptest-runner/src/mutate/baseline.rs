@@ -2,15 +2,18 @@
 use super::child_result::{exit_text, first_result};
 use super::fork::{Child, fork_requests};
 use super::{
-    Baseline, CasesLabels, Dealt, Event, Kept, Lane, Loaded, Recorded, Restart, Shared, Unit,
-    Unloadable, connected_now, count_before, exchange, file_job, finish_phase, in_lanes, internal,
+    Baseline, CasesLabels, Event, Kept, Loaded, Recorded, Restart, Shared, Unit, Unloadable,
+    connected_now, count_before, exchange, file_job, finish_phase, in_parents, internal,
     recorded_unit, restart_cold, restart_warm, start_loaded, stopped_problem, unavailable_problem,
     worker_problem,
 };
 use crate::failure::{failed_result, simple_failure};
-use crate::pool::{self, ParentHooks, Replacement, StopReason};
-use crate::protocol::{CaseResult, CasesRequest, Command, FailureKind, Reply, TestRequest};
+use crate::pool::{self, JobTest, ParentHooks, Replacement, StopReason, Stopped};
+use crate::protocol::{
+    CaseResult, CasesRequest, Command, Failure, FailureKind, Reply, TestRequest,
+};
 use crate::run::outcome_of;
+use crate::watching::Doing;
 use crate::worker::{ChildEnd, ForkRun, Listener, Worker};
 use ptest_core::problem::Problem;
 use std::cell::{Cell, RefCell};
@@ -20,66 +23,46 @@ use std::time::{Duration, Instant};
 
 pub(super) fn record_baseline(
     shared: &Shared<'_>,
-    dealt: &[Lane],
+    dealt: &[Vec<usize>],
     report: &mut dyn FnMut(Event),
 ) -> Result<Baseline, Problem> {
-    let finished = in_lanes(shared, dealt, report, |number, lane, events| {
-        // 親は、次の親を起動した後も、mutant の実行のために残す
-        lane.iter()
-            .map(|dealt| record_parent(shared, number, dealt, events))
-            .collect::<Option<Vec<_>>>()
+    let finished = in_parents(shared, dealt, report, |number, files, events| {
+        record_parent(
+            shared,
+            number,
+            number - 1,
+            files,
+            IsolatedTests::Between,
+            events,
+        )
     });
     finish_phase(shared, report)?;
     let mut recorded = Vec::new();
     let mut load_hits = HashSet::new();
-    let mut lanes = Vec::with_capacity(finished.len());
+    let mut parents = Vec::with_capacity(finished.len());
     for result in finished {
-        let Some(parents) = result else {
+        let Some(mut parent) = result else {
             return Err(internal(
                 "Cannot retrieve coverage from the PHP worker.".to_owned(),
             ));
         };
-        let mut lane = Vec::with_capacity(parents.len());
-        for parent in parents {
-            recorded.extend(parent.tests);
-            load_hits.extend(parent.load_hits);
-            // 最初の子を fork する前に、準備ファイルの読み込み前と接続数を比べる。
-            let worker = if let Some(mut worker) = parent.worker {
-                let Some(connected) = connected_now(shared, parent.before, &mut worker) else {
-                    finish_phase(shared, report)?;
-                    return Err(internal(
-                        "Lost communication with the PHP worker.".to_owned(),
-                    ));
-                };
-                Some(Loaded { worker, connected })
-            } else {
-                None
-            };
-            lane.push(Kept {
-                index: parent.index,
-                worker,
-                cold: parent.cold,
-                restart: parent.restart,
-            });
-        }
-        lanes.push(lane);
+        recorded.append(&mut parent.tests);
+        load_hits.extend(std::mem::take(&mut parent.load_hits));
+        let Some(kept) = parent.keep(shared) else {
+            finish_phase(shared, report)?;
+            return Err(internal(
+                "Lost communication with the PHP worker.".to_owned(),
+            ));
+        };
+        parents.push(kept);
     }
-    recorded.sort_by(|a, b| a.unit.id.cmp(&b.unit.id));
-    let ids = recorded
-        .iter()
-        .enumerate()
-        .map(|(index, r)| (r.unit.id.clone(), index))
-        .collect();
+    let ids = sort_by_id(&mut recorded);
     // 途中でワーカーを取り替えた親だけ、テストを実行し終えた状態に戻す。
-    if lanes.iter().flatten().any(|kept| kept.worker.is_none()) {
-        in_lanes(shared, &mut lanes, report, |number, lane, events| {
-            for kept in lane.iter_mut().filter(|kept| kept.worker.is_none()) {
+    if parents.iter().any(|kept| kept.worker.is_none()) {
+        in_parents(shared, &mut parents, report, |number, kept, events| {
+            if kept.worker.is_none() {
                 kept.worker =
                     restart_warm(shared, number, &mut kept.restart, (&recorded, &ids), events);
-                // 起動し直せなければ、実行は中止になっている
-                if kept.worker.is_none() {
-                    break;
-                }
             }
         });
     }
@@ -87,18 +70,31 @@ pub(super) fn record_baseline(
     Ok(Baseline {
         recorded,
         load_hits,
-        lanes,
+        parents,
         ids,
     })
 }
 
+/// `recorded` をテストの ID の順に並べて、ID から位置を引く表を返す。
+pub(super) fn sort_by_id(recorded: &mut [Recorded]) -> HashMap<String, usize> {
+    recorded.sort_by(|a, b| a.unit.id.cmp(&b.unit.id));
+    positions(recorded)
+}
+
+/// テストの ID から、`recorded` の位置を引く表。
+pub(super) fn positions(recorded: &[Recorded]) -> HashMap<String, usize> {
+    recorded
+        .iter()
+        .enumerate()
+        .map(|(index, r)| (r.unit.id.clone(), index))
+        .collect()
+}
+
 /// 親1つの、通過記録を取る実行の結果。
-struct RecordedParent {
-    /// 全ての親の中での位置。
-    index: usize,
-    tests: Vec<Recorded>,
+pub(super) struct RecordedParent {
+    pub(super) tests: Vec<Recorded>,
     /// 親が、準備ファイルとテストファイルの読み込みの間に通った行。
-    load_hits: Vec<u32>,
+    pub(super) load_hits: Vec<u32>,
     /// 配られた全てのテストを実行し終えた親。途中でワーカーを取り替えたなら `None`(起動し直す)。
     worker: Option<Worker>,
     /// 親を起動し直すときに、読み込むものと実行しないもの。
@@ -109,20 +105,152 @@ struct RecordedParent {
     before: Option<i64>,
 }
 
-/// 番号 `number` の親に、`dealt` のテストファイルを配った順に読み込ませ、そのテストを `ptest run` のワーカーと
-/// 同じく自分で実行させて、テストごとの通過記録、実行した mutant の演算子、時間を取る。失敗したテストは
-/// `events` に送る。続けられなければ、実行を中止して `None`。
-fn record_parent(
+impl RecordedParent {
+    /// mutant の実行に使う親にする。最初の子を fork する前に、準備ファイルの読み込み前と接続数を比べる。
+    /// 続けられなければ、実行を中止して `None`。
+    pub(super) fn keep(self, shared: &Shared<'_>) -> Option<Kept> {
+        let worker = match self.worker {
+            Some(mut worker) => {
+                let connected = connected_now(shared, self.before, &mut worker)?;
+                Some(Loaded { worker, connected })
+            }
+            None => None,
+        };
+        Some(Kept {
+            worker,
+            cold: self.cold,
+            restart: self.restart,
+        })
+    }
+}
+
+/// テストファイルを配られた親が、`#[Isolated]` のテストをどうするか。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IsolatedTests {
+    /// ファイルに書いた順の所で、テストを実行していない親を(まだ無ければ)起動して、その子で実行する。
+    Between,
+    /// 実行しない(呼び出し側が、この親を終わらせた後で [`record_isolated_tests`] を呼ぶ)。
+    Later,
+}
+
+/// 親1つの通過記録を取る実行の結果を、起きた順に受け取って集める。
+struct Recording<'s, 'a> {
+    shared: &'s Shared<'a>,
+    events: &'s Sender<Event>,
+    /// [`Recorded::parent`]。
+    parent: usize,
+    /// 最初のテストの [`Recorded::order`]。
+    first: usize,
+    tests: RefCell<Vec<Recorded>>,
+    labels: RefCell<CasesLabels>,
+}
+
+impl<'s, 'a> Recording<'s, 'a> {
+    fn new(shared: &'s Shared<'a>, events: &'s Sender<Event>, parent: usize, first: usize) -> Self {
+        Self {
+            shared,
+            events,
+            parent,
+            first,
+            tests: RefCell::new(Vec::new()),
+            labels: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// 失敗したテストは、`events` に送る。
+    fn on_event(&self, event: pool::Event) {
+        match event {
+            pool::Event::Cases {
+                file,
+                test,
+                labels: found,
+            } => {
+                self.labels.borrow_mut().insert((file, test), found.into());
+            }
+            pool::Event::Result {
+                worker,
+                file,
+                test,
+                mut result,
+                elapsed,
+            } => {
+                let shared = self.shared;
+                let mut unit =
+                    recorded_unit(shared, file, test, result.case, &self.labels.borrow());
+                unit.executions = result.executions;
+                let passed = result.failures.is_empty();
+                // タイムアウトか異常終了になったテストの通過記録は使わない
+                let broken = result
+                    .failures
+                    .iter()
+                    .any(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Crash));
+                let hits = (!broken).then(|| {
+                    let mut hits = std::mem::take(&mut result.hits);
+                    hits.sort_unstable();
+                    hits.dedup();
+                    hits
+                });
+                let operators = result.operators.take().map(|mut operators| {
+                    operators.sort_unstable();
+                    operators.dedup();
+                    operators
+                });
+                if !passed {
+                    send_failed(shared, self.events, &unit, worker, &result);
+                }
+                let mut tests = self.tests.borrow_mut();
+                let order = self.first + tests.len();
+                tests.push(Recorded {
+                    isolated: shared.files[file].tests[test].isolated.is_some(),
+                    unit,
+                    parent: self.parent,
+                    order,
+                    passed,
+                    hits,
+                    elapsed,
+                    operators,
+                    single: result
+                        .processes
+                        .take()
+                        .map(|sent| sent.single)
+                        .unwrap_or_default(),
+                });
+            }
+            pool::Event::Skipped { .. }
+            | pool::Event::Notice { .. }
+            | pool::Event::FileDone { .. }
+            | pool::Event::BootstrapHits { .. }
+            | pool::Event::LoadHits { .. }
+            | pool::Event::CasesHits { .. } => {}
+        }
+    }
+}
+
+/// 番号 `number`([`Recorded::parent`] は `parent`)の親に、テストファイル `files` を配った順に読み込ませ、その
+/// テストを `ptest run` のワーカーと同じく自分で実行させて、テストごとの通過記録、実行した mutant の演算子、時間を
+/// 取る。失敗したテストは `events` に送る。続けられなければ、実行を中止して `None`。
+pub(super) fn record_parent(
     shared: &Shared<'_>,
     number: usize,
-    dealt: &Dealt,
+    parent: usize,
+    files: &[usize],
+    isolated: IsolatedTests,
     events: &Sender<Event>,
 ) -> Option<RecordedParent> {
-    let files = &dealt.files;
     let pool_config = shared.parent_config(shared.options.watch.clone());
     let jobs = files
         .iter()
-        .map(|&file| (file, file_job(shared, &shared.files[file], &|_| None)))
+        .map(|&file| {
+            let mut job = file_job(shared, &shared.files[file], &|_| None);
+            if isolated == IsolatedTests::Later {
+                for test in &mut job.tests {
+                    if matches!(test, JobTest::Isolated(_)) {
+                        *test = JobTest::Skip;
+                    }
+                }
+            }
+            (file, job)
+        })
         .collect();
     let recorder = Recorder {
         shared,
@@ -133,77 +261,14 @@ fn record_parent(
         load_hits: RefCell::new(Vec::new()),
         cold: RefCell::new(HashMap::new()),
     };
-    let tests = RefCell::new(Vec::new());
-    let labels: RefCell<CasesLabels> = RefCell::new(HashMap::new());
-    let on_event = |event: pool::Event| match event {
-        pool::Event::Cases {
-            file,
-            test,
-            labels: found,
-        } => {
-            labels.borrow_mut().insert((file, test), found.into());
-        }
-        pool::Event::Result {
-            worker,
-            file,
-            test,
-            mut result,
-            elapsed,
-        } => {
-            let mut unit = recorded_unit(shared, file, test, result.case, &labels.borrow());
-            unit.executions = result.executions;
-            let passed = result.failures.is_empty();
-            // タイムアウトか異常終了になったテストの通過記録は使わない
-            let broken = result
-                .failures
-                .iter()
-                .any(|f| matches!(f.kind, FailureKind::Timeout | FailureKind::Crash));
-            let hits = (!broken).then(|| {
-                let mut hits = std::mem::take(&mut result.hits);
-                hits.sort_unstable();
-                hits.dedup();
-                hits
-            });
-            let operators = result.operators.take().map(|mut operators| {
-                operators.sort_unstable();
-                operators.dedup();
-                operators
-            });
-            if !passed {
-                send_failed(shared, events, &unit, worker, &result);
-            }
-            let mut tests = tests.borrow_mut();
-            let order = tests.len();
-            tests.push(Recorded {
-                isolated: shared.files[file].tests[test].isolated.is_some(),
-                unit,
-                parent: dealt.parent,
-                order,
-                passed,
-                hits,
-                elapsed,
-                operators,
-                single: result
-                    .processes
-                    .take()
-                    .map(|sent| sent.single)
-                    .unwrap_or_default(),
-            });
-        }
-        pool::Event::Skipped { .. }
-        | pool::Event::Notice { .. }
-        | pool::Event::FileDone { .. }
-        | pool::Event::BootstrapHits { .. }
-        | pool::Event::LoadHits { .. }
-        | pool::Event::CasesHits { .. } => {}
-    };
+    let recording = Recording::new(shared, events, parent, 0);
     let served = pool::serve_parent(
         &pool_config,
         number,
         jobs,
         &recorder,
         &shared.stop,
-        &on_event,
+        &|event| recording.on_event(event),
     );
     let mut worker = match served {
         Ok(worker) => worker,
@@ -220,19 +285,135 @@ fn record_parent(
     if !causes.is_empty() {
         let loaded = recorder.loaded.borrow();
         restart.exclude(shared, &causes, |file| !loaded.contains(&file));
-        if let Some(mut worker) = worker.take() {
-            worker.kill();
+        if let Some(worker) = worker.take() {
+            shared.replace(worker);
         }
     }
     Some(RecordedParent {
-        index: dealt.parent,
-        tests: tests.into_inner(),
+        tests: recording.tests.into_inner(),
         load_hits: recorder.load_hits.into_inner(),
         worker,
         restart,
         cold: recorder.cold.into_inner(),
         before: recorder.before.get(),
     })
+}
+
+/// 番号 `number`([`Recorded::parent`] は `parent`)の、テストを実行していない親を起動し、テストファイル `file` の
+/// `#[Isolated]` のテストを、その子で実行して、[`record_parent`] と同じ記録を取る。`first` は、最初のテストの
+/// [`Recorded::order`]。続けられなければ、実行を中止して `None`。
+pub(super) fn record_isolated_tests(
+    shared: &Shared<'_>,
+    number: usize,
+    (parent, first): (usize, usize),
+    file: usize,
+    events: &Sender<Event>,
+) -> Option<RecordedParent> {
+    let job = file_job(shared, &shared.files[file], &|_| None);
+    let requests = job
+        .tests
+        .iter()
+        .enumerate()
+        .filter_map(|(test, entry)| match entry {
+            JobTest::Isolated(request) => Some((test, request)),
+            JobTest::Run(_) | JobTest::Skip => None,
+        });
+    let recording = Recording::new(shared, events, parent, first);
+    let mut cold = HashMap::new();
+    let load_hits = match start_loaded(shared, number, &[file])? {
+        Ok(mut loaded) => {
+            // `#[Isolated]` のテストしか無いファイルでは、読み込みの間に通った行は、この親でだけ分かる
+            let hits = match take_load_hits(shared, &mut loaded.worker) {
+                Ok(hits) => hits,
+                Err(reason) => {
+                    let stopped = Stopped {
+                        worker: number,
+                        running: None,
+                        reason,
+                        output: Some(loaded.worker.last_output()),
+                    };
+                    shared.abort(stopped_problem(shared, &stopped));
+                    return None;
+                }
+            };
+            for (test, request) in requests {
+                if shared.stopping() {
+                    return None;
+                }
+                if let Some(watch) = &shared.options.watch {
+                    let id = shared.files[file].tests[test].id.clone();
+                    watch.start(number, Doing::Test(id));
+                }
+                let ran = record_isolated(shared, &mut loaded, (file, test), request);
+                if let Some(watch) = &shared.options.watch {
+                    watch.stop(number);
+                }
+                for event in ran? {
+                    recording.on_event(event);
+                }
+            }
+            cold.insert(file, loaded);
+            hits
+        }
+        Err(Unloadable { failure, hits }) => {
+            for (test, request) in requests {
+                for event in load_failures(number, (file, test), request, &failure) {
+                    recording.on_event(event);
+                }
+            }
+            hits
+        }
+    };
+    Some(RecordedParent {
+        tests: recording.tests.into_inner(),
+        load_hits,
+        worker: None,
+        restart: Restart::new(&[file]),
+        cold,
+        before: None,
+    })
+}
+
+/// `#[Isolated]` のテスト関数(ファイル `file` のテスト `test`。指示は `request`)の全ての組を、テストファイルの
+/// 読み込みの失敗 `failure` にした結果。
+fn load_failures(
+    number: usize,
+    (file, test): (usize, usize),
+    request: &TestRequest,
+    failure: &Failure,
+) -> Vec<pool::Event> {
+    let cases: Vec<Option<usize>> = match &request.cases {
+        CasesRequest::Listed { selected, .. } => selected.iter().copied().map(Some).collect(),
+        _ => vec![None],
+    };
+    cases
+        .into_iter()
+        .map(|case| {
+            let mut result = failed_result(failure.clone(), Vec::new(), Duration::ZERO);
+            result.case = case;
+            pool::Event::Result {
+                worker: number,
+                file,
+                test,
+                result,
+                elapsed: Duration::ZERO,
+            }
+        })
+        .collect()
+}
+
+/// テストファイルを読み込んだ親が、準備ファイルか前のファイルの後から、その読み込みまでの間に通った行。
+fn take_load_hits(shared: &Shared<'_>, worker: &mut Worker) -> Result<Vec<u32>, StopReason> {
+    worker.set_deadline(Instant::now().checked_add(shared.timeout()));
+    let answer = exchange(worker, &Command::LoadHits);
+    worker.set_deadline(None);
+    match answer {
+        Ok(Reply::LoadHits { hits, .. }) => Ok(hits),
+        Ok(Reply::CoverageUnavailable { message }) => Err(StopReason::Coverage(message)),
+        Ok(Reply::Process(problem)) => Err(StopReason::Process(problem)),
+        Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
+        Err(error) => Err(StopReason::Worker(error)),
+    }
 }
 
 /// 通過記録を取る実行で、`#[Isolated]` のテスト関数(ファイル `file` のテスト `test`。指示は `request`)を、
@@ -485,27 +666,7 @@ impl ParentHooks for Recorder<'_, '_> {
                 // 読み込みの失敗にする。その読み込みの間に通った行も、読み込みの間に通った行である
                 Some(Err(Unloadable { failure, hits })) => {
                     self.load_hits.borrow_mut().extend(hits);
-                    let cases: Vec<Option<usize>> = match &request.cases {
-                        CasesRequest::Listed { selected, .. } => {
-                            selected.iter().copied().map(Some).collect()
-                        }
-                        _ => vec![None],
-                    };
-                    return Ok(cases
-                        .into_iter()
-                        .map(|case| {
-                            let mut result =
-                                failed_result(failure.clone(), Vec::new(), Duration::ZERO);
-                            result.case = case;
-                            pool::Event::Result {
-                                worker: self.number,
-                                file,
-                                test,
-                                result,
-                                elapsed: Duration::ZERO,
-                            }
-                        })
-                        .collect());
+                    return Ok(load_failures(self.number, (file, test), request, &failure));
                 }
             },
         };
@@ -530,20 +691,10 @@ impl ParentHooks for Recorder<'_, '_> {
     }
 
     fn loaded(&self, file: usize, worker: &mut Worker) -> Result<(), StopReason> {
-        worker.set_deadline(Instant::now().checked_add(self.shared.timeout()));
-        let answer = exchange(worker, &Command::LoadHits);
-        worker.set_deadline(None);
-        match answer {
-            Ok(Reply::LoadHits { hits, .. }) => {
-                self.load_hits.borrow_mut().extend(hits);
-                self.loaded.borrow_mut().insert(file);
-                Ok(())
-            }
-            Ok(Reply::CoverageUnavailable { message }) => Err(StopReason::Coverage(message)),
-            Ok(Reply::Process(problem)) => Err(StopReason::Process(problem)),
-            Ok(reply) => Err(StopReason::Unexpected(format!("{reply:?}"))),
-            Err(error) => Err(StopReason::Worker(error)),
-        }
+        let hits = take_load_hits(self.shared, worker)?;
+        self.load_hits.borrow_mut().extend(hits);
+        self.loaded.borrow_mut().insert(file);
+        Ok(())
     }
 
     fn load_failed(&self, _file: usize, worker: &mut Worker) {

@@ -202,6 +202,40 @@ fn a_single_process_server_running_a_mutant_operator_from_a_pbt_test_stops_befor
 }
 
 #[test]
+fn a_single_process_server_of_a_later_isolated_file_stops_before_the_mutants_of_that_file() {
+    // 準備ファイルを読み込んだ親から fork した子の中なら、目印 `{file}-child` を残す
+    let mark = |file: &str| {
+        format!(
+            "#[BeforeEach]\nfunction mark(): void {{ if (getmypid() !== PARENT) {{ touch(getenv('MARKS') . '/{file}-child'); }} }}\n"
+        )
+    };
+    let project = process_project(
+        "timeout = 20\nisolate_files = true\nbootstrap = \"tests/bootstrap.php\"\n",
+    )
+    .file(
+        "tests/bootstrap.php",
+        "<?php\ndefine('PARENT', getmypid());\n",
+    )
+    .file("src/calc.php", CALC)
+    .file("public/index.php", ROUTER)
+    .tests("a", &format!("{IN_PROCESS}{}{TESTS}", mark("a")))
+    .tests("b", &format!("{IN_SERVER}{}{TESTS}", mark("b")));
+    let _server = start_server(&project, None);
+
+    let run = project.mutate(&["src/calc.php", "--workers", "1", "--verbose"]);
+
+    run.assert_error("process");
+    assert_eq!(run.of_type("summary"), Vec::<&Value>::new());
+    assert_eq!(marks_named(&project, "a-"), ["a-child"], "{}", run.stdout);
+    assert_eq!(
+        marks_named(&project, "b-"),
+        Vec::<String>::new(),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_single_process_server_running_no_target_mutant_does_not_stop() {
     let project = calc_project(IN_SERVER)
         .file("src/spare.php", "<?php\nfunction spare(int $a): int\n{\n    return $a + 1;\n}\n")

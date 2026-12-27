@@ -103,11 +103,14 @@ pub(super) struct Judgments {
     lines: HashMap<u32, LineTests>,
 }
 impl Judgments {
+    /// 全てのテストの通過記録 `recorded` から、テストで判定しない mutant の状態を決めて出力し、判定が要る mutant を
+    /// 集める。`begin` は、判定が要る mutant([`MutateOptions::chosen`] の位置、番号、行のキー)の、テストを決める前の
+    /// ものを返す。
     pub(super) fn prepare(
         options: &MutateOptions<'_>,
         recorded: &mut [Recorded],
         load_hits: &HashSet<u32>,
-        lanes: usize,
+        mut begin: impl FnMut(usize, u64, u32) -> Judged,
         report: &mut dyn FnMut(Event),
     ) -> Result<Self, Problem> {
         // テストで判定しない mutant の状態を決め、判定が要るものを集める
@@ -147,14 +150,11 @@ impl Judgments {
                 None => {
                     // 子の中での順番は、親がテストを実行した順
                     units.sort_unstable_by_key(|&u| (recorded[u].parent, recorded[u].order));
-                    judged.push(Judged::new(
-                        index,
-                        chosen.number,
-                        key,
+                    judged.push(Judged {
                         also_in_load,
                         units,
-                        lanes,
-                    ));
+                        ..begin(index, chosen.number, key)
+                    });
                 }
             }
         }
@@ -199,7 +199,7 @@ impl Judgments {
 pub(super) struct Judged {
     pub(super) chosen: usize,
     pub(super) number: u64,
-    key: u32,
+    pub(super) key: u32,
     also_in_load: bool,
     /// mutant のテスト([`Recorded`] の位置)。親ごとに、親が実行した順。
     pub(super) units: Vec<usize>,
@@ -208,7 +208,7 @@ pub(super) struct Judged {
     running: Mutex<Vec<RunningChild>>,
     /// 次に登録する子の番号。
     next: AtomicUsize,
-    /// この mutant をまだ見終えていない、親を動かすスレッドの数(実行中の表示のため)。
+    /// この mutant をまだ見終えていない親の数(実行中の表示のため)。
     left: AtomicUsize,
 }
 
@@ -255,24 +255,18 @@ enum Verdict {
 }
 
 impl Judged {
-    fn new(
-        chosen: usize,
-        number: u64,
-        key: u32,
-        also_in_load: bool,
-        units: Vec<usize>,
-        lanes: usize,
-    ) -> Self {
+    /// `parents` は、この mutant を見終えるのを待つ親の数([`Judged::parent_finished`])。
+    pub(super) fn new(chosen: usize, number: u64, key: u32, parents: usize) -> Self {
         Self {
             chosen,
             number,
             key,
-            also_in_load,
-            units,
+            also_in_load: false,
+            units: Vec::new(),
             state: Mutex::default(),
             running: Mutex::default(),
             next: AtomicUsize::new(0),
-            left: AtomicUsize::new(lanes),
+            left: AtomicUsize::new(parents),
         }
     }
 
@@ -341,8 +335,8 @@ impl Judged {
         matches!(self.state().verdict, Verdict::Killed(..))
     }
 
-    /// 親を動かすスレッドの1つが、その全ての親で見終えた。全てのスレッドが見終えたら、その状態。タイムアウトで実行し直すなら `None`。
-    pub(super) fn lane_finished(&self) -> Option<MutantStatus> {
+    /// 親の1つが見終えた。全ての親が見終えたら、その状態。タイムアウトで実行し直すなら `None`。
+    pub(super) fn parent_finished(&self) -> Option<MutantStatus> {
         if self.left.fetch_sub(1, Ordering::Relaxed) != 1 {
             return None;
         }
@@ -350,7 +344,13 @@ impl Judged {
         (state.verdict != Verdict::TimedOut).then(|| state.status())
     }
 
-    /// 実行し直した後の状態。
+    /// killed に決まっていて、それをまだ知らせていないか。知らせたものとして覚える(テストファイルごとに進める
+    /// 実行の、実行中の表示のため。mutant の行は待たずに、決まった時に1回だけ知らせる)。
+    pub(super) fn newly_killed(&self) -> bool {
+        self.killed() && self.left.swap(0, Ordering::Relaxed) != 0
+    }
+
+    /// 全てのテストファイルを終えたか、実行し直した後の状態。
     pub(super) fn status(&self) -> MutantStatus {
         self.state().status()
     }
@@ -398,17 +398,17 @@ mod tests {
 
     #[test]
     fn a_failure_in_another_parent_overrides_a_timeout_before_the_retry() {
-        let mutant = Judged::new(0, 1, 1, false, vec![0, 1], 2);
+        let mutant = Judged::new(0, 1, 1, 2);
         mutant.time_out();
-        assert_eq!(mutant.lane_finished(), None);
+        assert_eq!(mutant.parent_finished(), None);
         mutant.kill("second", FailureKind::Assertion);
-        assert_eq!(mutant.lane_finished(), Some(MutantStatus::Killed));
+        assert_eq!(mutant.parent_finished(), Some(MutantStatus::Killed));
         assert!(!mutant.timed_out());
     }
 
     #[test]
     fn a_missing_record_decides_nothing_until_another_test_kills_or_the_mutant_is_run_again() {
-        let mutant = Judged::new(0, 1, 1, false, vec![0, 1], 1);
+        let mutant = Judged::new(0, 1, 1, 1);
         mutant.passed("other", Some(1));
         mutant.leave_undecided();
         assert!(!mutant.decided());
@@ -418,15 +418,15 @@ mod tests {
         assert_eq!(mutant.status(), MutantStatus::Survived);
         mutant.leave_undecided();
         mutant.kill("later", FailureKind::Assertion);
-        assert_eq!(mutant.lane_finished(), Some(MutantStatus::Killed));
+        assert_eq!(mutant.parent_finished(), Some(MutantStatus::Killed));
     }
 
     #[test]
     fn a_retry_discards_passes_and_unreached_operators_from_the_first_attempt() {
-        let mutant = Judged::new(0, 1, 1, false, vec![0, 1], 1);
+        let mutant = Judged::new(0, 1, 1, 1);
         mutant.passed("first", Some(0));
         mutant.time_out();
-        assert_eq!(mutant.lane_finished(), None);
+        assert_eq!(mutant.parent_finished(), None);
         mutant.again();
         assert!(!mutant.decided());
         let judgments = Judgments {
