@@ -10,6 +10,7 @@ machines.
 - Per-test line and branch coverage (`ptest run --coverage`) and file-level uncovered locations (`ptest coverage`)
 - Running only the tests that a change can affect (`ptest run --affected`)
 - Mutation testing (`ptest mutate`), coverage-guided fuzzing (`ptest fuzz`), and property-based tests (`Ptest\Draw`)
+- A local dashboard that shows coverage and mutation results on the source code (`ptest dashboard`)
 - Coverage and mutation testing across child PHP processes, PHP inside containers, and long-running `php -S` and php-fpm servers
 - Built-in assertion functions and attributes bundled in the binary; nothing is added to your Composer dependencies
 
@@ -172,6 +173,24 @@ location:
 ```
 
 `ptest --help` lists the commands, attributes, and assertion functions.
+
+### Viewing the results in a browser
+
+Record the results, then start the dashboard:
+
+```sh
+ptest run --coverage
+ptest mutate
+ptest dashboard
+```
+
+`ptest dashboard` prints a `http://127.0.0.1:<port>/` URL. Open it to browse the directories and files, and to see
+uncovered lines, uncovered sides of branches, and the mutants that no test detected on the source code. Select a line to
+list the tests that ran it. Without `ptest mutate`, the dashboard shows coverage only.
+
+The dashboard only shows saved results; it does not run tests. Rerun `ptest run --coverage` or `ptest mutate` and reload
+the page to see new results. It accepts connections only from the same machine. Use `--port <number>` to choose the port,
+and press Ctrl-C to stop it.
 
 ### PHPStan and IDEs
 

@@ -9,6 +9,7 @@ ptest は PHP のテストランナーです。テストは `#[Test]` を付け�
 - テストごとの行と分岐のカバレッジ(`ptest run --coverage`)と、ファイルごとの未通過箇所の内訳(`ptest coverage`)
 - 変更が影響しうるテストだけの実行(`ptest run --affected`)
 - mutation testing(`ptest mutate`)、カバレッジ誘導の fuzzing(`ptest fuzz`)、property-based testing(`Ptest\Draw`)
+- カバレッジと mutation testing の結果を、ブラウザーでコードの上に重ねて見るダッシュボード(`ptest dashboard`)
 - テストが起動する別の PHP プロセス、コンテナ内の PHP、常駐の `php -S` と php-fpm のサーバーにまたがるカバレッジと mutation testing
 - 検証の関数と属性はバイナリに内蔵されており、Composer の依存には何も追加しません
 
@@ -169,6 +170,23 @@ ptest run --coverage
 ```
 
 `ptest --help` は、コマンド、属性、検証の関数を一覧表示します。
+
+### 結果をブラウザーで見る
+
+結果を記録してから、ダッシュボードを起動します。
+
+```sh
+ptest run --coverage
+ptest mutate
+ptest dashboard
+```
+
+`ptest dashboard` は `http://127.0.0.1:<ポート>/` の URL を表示します。開くと、ディレクトリとファイルを辿りながら、通っていない行、
+通っていない分岐の側、テストが検出しなかった mutant を、コードの上で確認できます。行を選ぶと、その行を通ったテストが出ます。
+`ptest mutate` を実行していなければ、カバレッジだけを表示します。
+
+ダッシュボードは保存した結果を表示するだけで、テストは実行しません。新しい結果を見るには、`ptest run --coverage` や `ptest mutate` を
+実行し直して、ページを読み込み直します。接続できるのは同じマシンからだけです。ポートは `--port <番号>` で指定でき、Ctrl-C で終了します。
 
 ### PHPStan と IDE
 

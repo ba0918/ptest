@@ -75,7 +75,7 @@ function rejects_zero_quantity_with_message(): void
 
 | 拡張が要る | 拡張が要らない |
 |---|---|
-| `ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` | `ptest run`、`ptest list`、`ptest coverage` |
+| `ptest run --coverage`、`ptest run --affected`、`ptest mutate`、`ptest fuzz` | `ptest run`、`ptest list`、`ptest coverage`、`ptest dashboard` |
 
 拡張が使えないと、拡張が要る操作は、テストを1件も実行せずに `error[extension]` を出して終了コード 2 で終わる。拡張が入っていないときは、次のように、実行した操作の名前と、拡張の要らない操作が出る。
 
@@ -179,6 +179,17 @@ function home_page(): void
 失敗行の `diagnostics.functions` と `diagnostics.browser` (操作、パス、通信、画面抜粋) を読む。
 `--diagnostics source` には `--format jsonl` と `--coverage` または `--affected` が必要。
 `--compare <ID>` と `--source-bytes <数>` は診断時だけ使える。
+
+## 人が結果を画面で見るとき
+
+`ptest dashboard` は、保存したカバレッジと `ptest mutate` の結果を、人がブラウザーでコードの上に重ねて見るためのコマンドである。利用者が画面で見たいときに案内する。
+
+- `ptest run --coverage` と `ptest mutate` の後に起動する。`ptest mutate` の結果が無ければ、カバレッジだけが出る。
+- 出力の `Dashboard:` の行の URL を開く。ポートは `--port <番号>` で決められる。
+- 見るだけで、テストは実行しない。記録し直した後は、ページを読み込み直す。
+- 起動したまま動き続け、Ctrl-C で止まる。
+
+エージェントが通っていない位置を調べるときは、ダッシュボードではなく `ptest coverage` を使う。
 
 ## 場面ごとに読むファイル
 
