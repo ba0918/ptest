@@ -10,11 +10,12 @@ FROM php:8.6-fpm@sha256:df9ead21fc3a43c80587a5461db3b859b0f6e3effe5da33a22fc762d
 FROM php:8.6-cli@sha256:9bc69093cdff73d2dcf12bc34f4c308b8496a27dc3e6a4d0c332877289c6bf13
 
 # The tests fork workers with pcntl, run git for --since, and send signals with kill (procps).
+# musl-tools has the C compiler for the musl target (CC_* below).
 # The PHP 8.6 image has no mbstring, which the test fixtures use; it needs the oniguruma headers to build.
 # docker-php-ext-install builds pcntl and mbstring from the PHP source inside the image.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends git procps libonig-dev; \
+    apt-get install -y --no-install-recommends git musl-tools procps libonig-dev; \
     rm -rf /var/lib/apt/lists/*; \
     docker-php-ext-install pcntl mbstring
 
@@ -50,7 +51,8 @@ ENV RUSTUP_HOME=/usr/local/rustup \
 COPY rust.sh /usr/local/lib/ptest-ci/rust.sh
 RUN sh /usr/local/lib/ptest-ci/rust.sh "$RUST_TOOLCHAIN"
 
-# The C compiler for the C code of the mimalloc crate, in builds for the musl target. It is the gcc of the base image,
-# so the digest above pins it. Without these variables the build looks for a musl compiler, which this image has not.
-ENV CC_x86_64_unknown_linux_musl=gcc \
-    CC_aarch64_unknown_linux_musl=gcc
+# The C compiler for the C code of the mimalloc crate, in builds for the musl target: a wrapper (musl-tools) that makes
+# gcc use the headers of musl. Not plain gcc: it would compile against the headers of glibc, whose structs can have
+# another layout than those of the musl that the binary is linked with, and the link would not fail.
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    CC_aarch64_unknown_linux_musl=musl-gcc
