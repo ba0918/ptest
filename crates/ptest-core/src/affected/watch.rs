@@ -4,8 +4,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock};
 
 use crate::discovery::files::{real_path, resolve};
 use crate::parallel;
@@ -102,7 +104,8 @@ struct Dir {
     path: PathBuf,
     /// 読む前に見たもの。
     look: Look,
-    names: Names,
+    /// 開けるファイルの数などが足りずに読めなければ `None`(中に何も無いものとして扱い、次にまた読む)。
+    names: Option<Names>,
 }
 
 /// ディレクトリの直下の、探した結果に関わる項目。
@@ -116,13 +119,32 @@ struct Names {
     links: Vec<(OsString, Target)>,
 }
 
-impl Dir {
-    fn read(start: usize, path: PathBuf, patterns: &[Pattern]) -> Dir {
-        let look = Look::at(&path);
+/// 探すディレクトリを開いている間、読み取りのロックを取る。書き込みのロックを取れば、ほかのスレッドは1つも開いて
+/// いない。
+static OPEN: RwLock<()> = RwLock::new(());
+
+impl Names {
+    /// `dir` を読む。同時に開いたために足りなくなったなら、ほかのスレッドが閉じるのを待って、1つだけで読み直す。
+    /// それでも足りなければ `None`。ほかの理由で読めなければ空。
+    fn read(dir: &Path, patterns: &[Pattern]) -> Option<Names> {
+        let read = || match fs::read_dir(dir) {
+            Ok(opened) => Some(Names::of(opened, patterns)),
+            Err(error) if is_shortage(&error) => None,
+            Err(_) => Some(Names::default()),
+        };
+        let together = {
+            let _open = OPEN.read().unwrap_or_else(PoisonError::into_inner);
+            read()
+        };
+        together.or_else(|| {
+            let _alone = OPEN.write().unwrap_or_else(PoisonError::into_inner);
+            read()
+        })
+    }
+
+    fn of(opened: fs::ReadDir, patterns: &[Pattern]) -> Names {
         let mut names = Names::default();
-        // 見たときに無かったものは、その後にできていても、無いものとする(また無くなると、違いが分からない)
-        let entries = look.exists().then(|| entries(&path));
-        for (entry, kind) in entries.into_iter().flatten() {
+        for (entry, kind) in with_kinds(opened) {
             if kind == EntryKind::Dir {
                 names.below.push(entry.file_name());
                 continue;
@@ -135,6 +157,28 @@ impl Dir {
                 }
             }
         }
+        names
+    }
+}
+
+/// 開けるファイルの数かメモリが足りないという、後では起きないかもしれないエラーか。
+fn is_shortage(error: &io::Error) -> bool {
+    // Linux と macOS で同じ番号
+    const ENOMEM: i32 = 12;
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    matches!(error.raw_os_error(), Some(ENOMEM | ENFILE | EMFILE))
+}
+
+impl Dir {
+    fn read(start: usize, path: PathBuf, patterns: &[Pattern]) -> Dir {
+        let look = Look::at(&path);
+        // 見たときに無かったものは、その後にできていても、無いものとする(また無くなると、違いが分からない)
+        let names = if look.exists() {
+            Names::read(&path, patterns)
+        } else {
+            Some(Names::default())
+        };
         Dir {
             start,
             path,
@@ -145,10 +189,11 @@ impl Dir {
 
     /// もう1度読んでも、同じものが見つかるか。
     fn is_current(&self) -> bool {
-        self.look.still(&self.path)
-            && (self.names.links)
-                .iter()
-                .all(|(name, target)| Target::of(&self.path.join(name)) == *target)
+        self.names.as_ref().is_some_and(|names| {
+            self.look.still(&self.path)
+                && (names.links.iter())
+                    .all(|(name, target)| Target::of(&self.path.join(name)) == *target)
+        })
     }
 }
 
@@ -208,7 +253,8 @@ impl Search {
                 changed |= (read.as_ref())
                     .is_some_and(|read| before.as_ref().is_none_or(|b| b.names != read.names));
                 let Some(dir) = read.or(before) else { continue };
-                below.extend((dir.names.below.iter()).map(|name| (dir.start, dir.path.join(name))));
+                let names = dir.names.iter().flat_map(|names| &names.below);
+                below.extend(names.map(|name| (dir.start, dir.path.join(name))));
                 found.push(dir);
             }
             level = below;
@@ -274,14 +320,14 @@ impl Search {
                 Some(real) => real.join(name),
                 None => real_path(&dir.path.join(name)),
             };
-            for name in &dir.names.files {
+            for name in dir.names.iter().flat_map(|names| &names.files) {
                 found.files.push(FoundFile {
                     path: dir.path.join(name),
                     real: real_of(name),
                     exists: true,
                 });
             }
-            for (name, target) in &dir.names.links {
+            for (name, target) in dir.names.iter().flat_map(|names| &names.links) {
                 if target.kind != Kind::Dir {
                     found.files.push(FoundFile {
                         path: dir.path.join(name),
@@ -346,8 +392,11 @@ enum EntryKind {
 
 /// `dir` の直下の項目。読めなければ空。
 fn entries(dir: &Path) -> impl Iterator<Item = (fs::DirEntry, EntryKind)> {
-    let entries = fs::read_dir(dir).into_iter().flatten();
-    entries.filter_map(Result::ok).map(|entry| {
+    fs::read_dir(dir).into_iter().flat_map(with_kinds)
+}
+
+fn with_kinds(opened: fs::ReadDir) -> impl Iterator<Item = (fs::DirEntry, EntryKind)> {
+    opened.filter_map(Result::ok).map(|entry| {
         let kind = match entry.file_type() {
             Ok(kind) if kind.is_dir() => EntryKind::Dir,
             Ok(kind) if !kind.is_symlink() => EntryKind::Other,
