@@ -12,4 +12,4 @@ The comparison reviewer's judgment on every difference that `differences.txt` ma
 
 file-nothing-selected, file-mutants-on, file-line-selected and file-stale are pixel-identical to the baseline.
 
-Checked at commits 1ec6a5e, 2f4048c and ff60d39: running the check of that commit took the evidence again and gave byte-identical files.
+Checked at commits 1ec6a5e, 2f4048c, ff60d39 and 2c79943: running the check of that commit took the evidence again and gave byte-identical files.
