@@ -259,7 +259,8 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
                 whole.contains(&key.file) && (plan.config.mutate_conditions || !conditions);
             unfiltered && (judged || !root.join(&key.file).exists())
         };
-        judged::save(&root, judged, gone).map_err(|p| vec![p])?;
+        let all = unfiltered && left_out.is_empty();
+        judged::save(&root, judged, all, gone).map_err(|p| vec![p])?;
     }
     reporter.report_missing(&root, args, &records);
     if chosen.is_empty()

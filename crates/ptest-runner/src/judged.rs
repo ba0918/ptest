@@ -4,9 +4,10 @@
 //! 前の実行の結果と合わせるのは読むとき([`load`])で、同じ関数は後に保存した方を使う。書くときに合わせると、
 //! `ptest mutate` が前の結果を読むことになり、壊れた保存が実行の結果に影響する。
 //!
-//! ファイルの名前は、判定した関数の並びの XXH64 である。同じ範囲の実行を繰り返しても、ファイルは増えない。
-//! 範囲を変えた実行で増えたファイルは、どの関数の結果も要らなくなったときに、次に保存した実行が消す([`save`])。
-//! それを結果を読まずに決めるため、どの関数を判定したかだけを、同じ名前で `.ptest/mutants-index/` の下にも置く。
+//! ファイルの名前([`Name`])は、保存した日時と、判定した範囲の XXH64 である。同じ範囲の前の実行のファイルと、どの
+//! 関数の結果も要らなくなったファイルは、保存した実行が消す([`save`])。それを結果を読まずに決めるため、どの関数を
+//! 判定したかだけを、範囲ごとに `.ptest/mutants-index/` の下にも置く。範囲が同じなら一覧の内容も同じなので、一覧を
+//! 先に書けば、一覧と結果のどちらを書けなくても、前の結果は元のまま残る。
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -81,14 +82,38 @@ struct Run<'a> {
     functions: Vec<JudgedFunction<'a>>,
 }
 
-/// 実行1回が判定した関数。
+/// 実行1回が判定した範囲。
 #[derive(Serialize, Deserialize)]
 struct Index {
-    /// [`Run::saved_at`]。
-    saved_at: u64,
     /// [`JudgedFunction::conditions`] の関数があるか。
     conditions: bool,
     functions: Vec<FunctionKey>,
+}
+
+/// 結果のファイルの名前。
+struct Name {
+    /// 保存した日時([`Run::saved_at`])。
+    saved_at: u64,
+    /// 範囲([`Index`])の XXH64。[`INDEX_DIR`] の下の名前でもある。
+    scope: String,
+}
+
+impl Name {
+    fn of(path: &Path) -> Option<Name> {
+        let (saved_at, scope) = path.file_stem()?.to_str()?.split_once('-')?;
+        Some(Name {
+            saved_at: saved_at.parse().ok()?,
+            scope: scope.to_owned(),
+        })
+    }
+
+    fn file(&self) -> String {
+        format!("{}-{}.{EXTENSION}", self.saved_at, self.scope)
+    }
+
+    fn index(&self) -> String {
+        format!("{}.{EXTENSION}", self.scope)
+    }
 }
 
 /// 保存した全ての結果を合わせたもの。
@@ -106,42 +131,53 @@ pub fn dir(root: &Path) -> PathBuf {
 
 /// 実行1回の結果を保存し、前の実行のファイルのうち、どの関数の結果も要らなくなったものを消す。要らないのは、後の
 /// 実行が判定し直した関数と、`gone` の関数の結果である。`gone` には、条件の mutant も判定した実行のものかも渡す。
+/// `whole` は、対象の全てのファイルを判定した実行か。判定した関数の一覧が壊れたか無くなった前のファイルは、そのときに
+/// 消す。失敗したときは、保存してある結果を変えない。
 pub fn save(
     root: &Path,
     functions: Vec<JudgedFunction<'_>>,
+    whole: bool,
     gone: impl Fn(&FunctionKey, bool) -> bool,
 ) -> Result<(), Problem> {
     let dir = dir(root);
     let index_dir = root.join(PTEST_DIR).join(INDEX_DIR);
-    write(&dir, &index_dir, functions, gone).map_err(|error| {
+    let failed = |place: &Path, error: &io::Error| {
         Problem::new(
             ProblemKind::Internal,
             format!(
                 "Cannot save mutation results to {} ({error}). Check write permissions on {PTEST_DIR}/.",
-                path_text(&dir)
+                path_text(place)
             ),
             Vec::new(),
         )
-    })
-}
-
-fn write(
-    dir: &Path,
-    index_dir: &Path,
-    functions: Vec<JudgedFunction<'_>>,
-    gone: impl Fn(&FunctionKey, bool) -> bool,
-) -> io::Result<()> {
-    for dir in [dir, index_dir] {
-        reject_link(dir)?;
-        fs::create_dir_all(dir)?;
-    }
-    let keys: Vec<FunctionKey> = functions.iter().map(|f| f.key.clone()).collect();
-    let name = format!("{}.{EXTENSION}", hex(xxh64(&serde_json::to_vec(&keys)?)));
+    };
+    let index = Index {
+        conditions: functions.iter().any(|f| f.conditions),
+        functions: functions.iter().map(|f| f.key.clone()).collect(),
+    };
     let since_epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     let saved_at = u64::try_from(since_epoch.as_nanos()).unwrap_or(u64::MAX);
-    let conditions = functions.iter().any(|f| f.conditions);
+    let name = write_index(&index_dir, &index, saved_at).map_err(|e| failed(&index_dir, &e))?;
+    write_results(&dir, &name, functions).map_err(|e| failed(&dir, &e))?;
+    remove_unneeded(&dir, &index_dir, &name, index, whole, gone);
+    Ok(())
+}
+
+fn write_index(dir: &Path, index: &Index, saved_at: u64) -> io::Result<Name> {
+    let bytes = serde_json::to_vec(index)?;
+    let name = Name {
+        saved_at,
+        scope: hex(xxh64(&bytes)),
+    };
+    prepare(dir)?;
+    write_atomic(&dir.join(name.index()), &bytes)?;
+    Ok(name)
+}
+
+fn write_results(dir: &Path, name: &Name, functions: Vec<JudgedFunction<'_>>) -> io::Result<()> {
+    prepare(dir)?;
     // 後から書く XXH64 の場所を先に取り、内容を1回だけ作る
     let mut bytes = hex(0).into_bytes();
     let hash = 0..bytes.len();
@@ -149,61 +185,68 @@ fn write(
     let body = bytes.len();
     let run = Run {
         ptest: PTEST_VERSION.to_owned(),
-        saved_at,
+        saved_at: name.saved_at,
         functions,
     };
     serde_json::to_writer(&mut bytes, &run)?;
     drop(run);
     let sum = hex(xxh64(&bytes[body..]));
     bytes[hash].copy_from_slice(sum.as_bytes());
-    write_atomic(&dir.join(&name), &bytes)?;
-    drop(bytes);
-    let index = Index {
-        saved_at,
-        conditions,
-        functions: keys,
-    };
-    write_atomic(&index_dir.join(&name), &serde_json::to_vec(&index)?)?;
-    remove_unneeded(dir, index_dir, &name, index, gone);
-    Ok(())
+    write_atomic(&dir.join(name.file()), &bytes)
 }
 
-/// `latest`(ファイルの名前は `name`)より前の実行のファイルのうち、どの関数の結果も要らなくなったものを消す。
-/// 消せなくても、読むときに後の結果が優先されるので、失敗にしない。
+fn prepare(dir: &Path) -> io::Result<()> {
+    reject_link(dir)?;
+    fs::create_dir_all(dir)
+}
+
+/// `latest`(範囲は `index`)より前の実行のファイルのうち、どの関数の結果も要らなくなったものを消す。消せなくても、
+/// 読むときに後の結果が優先されるので、失敗にしない。
 fn remove_unneeded(
     dir: &Path,
     index_dir: &Path,
-    name: &str,
-    latest: Index,
+    latest: &Name,
+    index: Index,
+    whole: bool,
     gone: impl Fn(&FunctionKey, bool) -> bool,
 ) {
-    let mut others: Vec<(PathBuf, Index)> = files(index_dir)
-        .filter(|path| path.file_name().is_some_and(|file| file != name))
-        .filter_map(|path| {
-            let index = serde_json::from_slice(&read_regular(&path)?).ok()?;
-            Some((path, index))
-        })
+    let mut runs: Vec<(PathBuf, Name)> = files(dir)
+        .filter_map(|path| Name::of(&path).map(|name| (path, name)))
         .collect();
-    others.sort_by_key(|(_, index)| std::cmp::Reverse(index.saved_at));
-    let mut later: HashSet<FunctionKey> = latest.functions.into_iter().collect();
-    for (path, index) in others {
+    runs.sort_by_key(|(_, name)| std::cmp::Reverse(name.saved_at));
+    // 残すファイルの範囲と、その関数。後に保存したものから順に足す
+    let mut scopes = HashSet::from([latest.scope.clone()]);
+    let mut later: HashSet<FunctionKey> = index.functions.into_iter().collect();
+    for (path, name) in runs {
         // 同時に終わった別の実行のファイルは、古くなっていない
-        let needed = index.saved_at > latest.saved_at
-            || index
-                .functions
-                .iter()
-                .any(|key| !later.contains(key) && !gone(key, index.conditions));
+        let newer = name.saved_at >= latest.saved_at;
+        let index_path = index_dir.join(name.index());
+        let needed = newer
+            || !scopes.contains(&name.scope)
+                && match read_index(&index_path) {
+                    Some(index) => {
+                        let needed = (index.functions.iter())
+                            .any(|key| !later.contains(key) && !gone(key, index.conditions));
+                        if needed {
+                            later.extend(index.functions);
+                        }
+                        needed
+                    }
+                    None => !whole,
+                };
         if needed {
-            later.extend(index.functions);
-        } else if let Some(file) = path.file_name() {
-            let results = dir.join(file);
-            let _ignored = fs::remove_file(&results);
-            // 結果が残ったら、次の実行が消せるように、一覧も残す
-            if !results.exists() {
-                let _ignored = fs::remove_file(&path);
-            }
+            scopes.insert(name.scope);
+            continue;
+        }
+        // 結果が残ったら、次の実行が消せるように、一覧も残す
+        if fs::remove_file(&path).is_ok() && !scopes.contains(&name.scope) {
+            let _ignored = fs::remove_file(&index_path);
         }
     }
+}
+
+fn read_index(path: &Path) -> Option<Index> {
+    serde_json::from_slice(&read_regular(path)?).ok()
 }
 
 fn files(dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -302,10 +345,17 @@ mod tests {
         save(
             root.path(),
             vec![judged("a.php", "f", "1"), judged("a.php", "g", "1")],
+            false,
             |_, _| false,
         )
         .unwrap();
-        save(root.path(), vec![judged("a.php", "g", "2")], |_, _| false).unwrap();
+        save(
+            root.path(),
+            vec![judged("a.php", "g", "2")],
+            false,
+            |_, _| false,
+        )
+        .unwrap();
 
         let saved = load(root.path(), |_| true);
 
@@ -321,7 +371,7 @@ mod tests {
                 .iter()
                 .map(|(name, hash)| judged("a.php", name, hash))
                 .collect();
-            super::save(root.path(), functions, |key, _| {
+            super::save(root.path(), functions, false, |key, _| {
                 gone.contains(&key.name.as_str())
             })
             .unwrap();
@@ -348,9 +398,88 @@ mod tests {
     }
 
     #[test]
+    fn a_save_that_fails_leaves_the_saved_results_as_they_were() {
+        let contents = |root: &Path| {
+            let mut all: Vec<_> = files(&dir(root))
+                .map(|path| (fs::read(&path).unwrap(), path))
+                .collect();
+            all.sort();
+            all
+        };
+        for blocked in [DIR, INDEX_DIR] {
+            let root = tempfile::tempdir().unwrap();
+            let save = |hash| {
+                save(
+                    root.path(),
+                    vec![judged("a.php", "f", hash)],
+                    false,
+                    |_, _| false,
+                )
+            };
+            save("1").unwrap();
+            let before = contents(root.path());
+            let blocked = root.path().join(PTEST_DIR).join(blocked);
+            let aside = root.path().join("aside");
+            fs::rename(&blocked, &aside).unwrap();
+            fs::write(&blocked, "").unwrap();
+
+            let error = save("2").unwrap_err();
+
+            assert!(error.message.contains(&*path_text(&blocked)), "{error:?}");
+            fs::remove_file(&blocked).unwrap();
+            fs::rename(&aside, &blocked).unwrap();
+            assert_eq!(contents(root.path()), before);
+
+            for index in files(&root.path().join(PTEST_DIR).join(INDEX_DIR)) {
+                fs::remove_file(&index).unwrap();
+                fs::create_dir(&index).unwrap();
+            }
+            save("2").unwrap_err();
+            assert_eq!(contents(root.path()), before);
+        }
+    }
+
+    #[test]
+    fn a_file_whose_functions_are_not_known_is_kept_until_the_same_or_the_whole_scope_is_judged() {
+        let root = tempfile::tempdir().unwrap();
+        let save = |functions: &[(&str, &str)], whole: bool| {
+            let functions = functions
+                .iter()
+                .map(|(name, hash)| judged("a.php", name, hash))
+                .collect();
+            super::save(root.path(), functions, whole, |_, _| false).unwrap();
+            hashes(&load(root.path(), |_| true))
+                .into_iter()
+                .map(|(name, hash)| format!("{name}{hash}"))
+                .collect::<Vec<_>>()
+        };
+        let count = || files(&dir(root.path())).count();
+        let lose_indexes = |damage: fn(&Path)| {
+            files(&root.path().join(PTEST_DIR).join(INDEX_DIR)).for_each(|path| damage(&path));
+        };
+        save(&[("f", "1"), ("g", "1")], false);
+        save(&[("f", "2")], false);
+        lose_indexes(|path| fs::remove_file(path).unwrap());
+
+        assert_eq!(save(&[("f", "3")], false), ["f3", "g1"]);
+        assert_eq!(count(), 2, "同じ範囲の前の結果は要らない");
+        lose_indexes(|path| fs::write(path, "{").unwrap());
+        assert_eq!(save(&[("h", "4")], false), ["f3", "g1", "h4"]);
+
+        assert_eq!(save(&[("f", "5"), ("h", "5")], true), ["f5", "h5"]);
+        assert_eq!(count(), 1);
+    }
+
+    #[test]
     fn results_of_files_that_are_not_wanted_are_neither_kept_nor_dated() {
         let root = tempfile::tempdir().unwrap();
-        save(root.path(), vec![judged("a.php", "f", "1")], |_, _| false).unwrap();
+        save(
+            root.path(),
+            vec![judged("a.php", "f", "1")],
+            false,
+            |_, _| false,
+        )
+        .unwrap();
 
         let saved = load(root.path(), |file| file == "b.php");
 
@@ -361,7 +490,13 @@ mod tests {
     #[test]
     fn a_damaged_file_and_another_version_are_treated_as_absent() {
         let root = tempfile::tempdir().unwrap();
-        save(root.path(), vec![judged("a.php", "f", "1")], |_, _| false).unwrap();
+        save(
+            root.path(),
+            vec![judged("a.php", "f", "1")],
+            false,
+            |_, _| false,
+        )
+        .unwrap();
         let path = files(&dir(root.path())).next().unwrap();
         let good = fs::read(&path).unwrap();
 
