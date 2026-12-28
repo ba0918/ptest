@@ -29,3 +29,8 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 COPY rust.sh /usr/local/lib/ptest-ci/rust.sh
 RUN sh /usr/local/lib/ptest-ci/rust.sh "$RUST_TOOLCHAIN"
+
+# The C compiler for the C code of the mimalloc crate, in builds for the musl target. It is the gcc of the base image,
+# so the digest above pins it. Without these variables the build looks for a musl compiler, which this image has not.
+ENV CC_x86_64_unknown_linux_musl=gcc \
+    CC_aarch64_unknown_linux_musl=gcc
