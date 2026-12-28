@@ -410,6 +410,80 @@ fn a_directory_dated_in_the_future_does_not_hide_a_new_exclusion() {
 }
 
 #[test]
+fn a_change_undone_while_the_page_was_being_made_does_not_stay_in_it() {
+    // ページを作る間に移すものと、移す先と、元に戻した後の `src/sub/b.php` の応答
+    for (from, to, status) in [
+        ("src/sub", "aside", 200),
+        ("src/legacy.inc", "aside", 404),
+        ("aside.inc", "src/legacy.inc", 200),
+    ] {
+        let project = gate().file("src/sub/b.php", "<?php\nfunction b() { return 1; }\n");
+        let php = project.root.join("held-php");
+        // `hold-1` がある間に呼ばれたら、それが無くなるまで待つ。`hold-2` も同じ
+        project.write(
+            "held-php",
+            format!(
+                "#!/bin/sh\nfor n in 1 2; do\n  if [ -e \"{root}/hold-$n\" ]; then\n    \
+                 : > \"{root}/held-$n\"\n    while [ -e \"{root}/hold-$n\" ]; do sleep 0.01; done\n    \
+                 break\n  fi\ndone\nexec \"{php}\" \"$@\"\n",
+                root = project.root.display(),
+                php = fixture("php-with-ptest").display(),
+            ),
+        );
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        fs::set_permissions(&php, mode).expect("実行できるようにする");
+        project.write(
+            "ptest.toml",
+            format!(
+                "php = \"{}\"\nsources_exclude = [\"src/*.inc\"]\n",
+                php.display()
+            ),
+        );
+        if from.ends_with(".inc") {
+            let source = project.root.join("src/sub/b.php");
+            std::os::unix::fs::symlink(source, project.root.join(from)).expect("リンクを作れる");
+        }
+        project.cover();
+        let dashboard = project.dashboard();
+        // 次のリクエストで作り直させる
+        project.write("src/other.php", "<?php\nfunction other() { return 1; }\n");
+        std::thread::sleep(Duration::from_millis(150));
+        let at = |name: &str| project.root.join(name);
+        let wait_for = |path: &Path| {
+            let waiting = Instant::now();
+            while !path.exists() {
+                assert!(
+                    waiting.elapsed() < Duration::from_secs(20),
+                    "php を起動しない"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        fs::write(at("hold-1"), "").expect("書ける");
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| dashboard.get("/"));
+            // 1回目の php は、ソースを探す前に終わる。2回目は、探した後に始まる
+            wait_for(&at("held-1"));
+            fs::rename(at(from), at(to)).expect("移せる");
+            fs::write(at("hold-2"), "").expect("書ける");
+            fs::remove_file(at("hold-1")).expect("消せる");
+            wait_for(&at("held-2"));
+            fs::rename(at(to), at(from)).expect("戻せる");
+            fs::remove_file(at("hold-2")).expect("消せる");
+            request.join().expect("応答がある");
+        });
+
+        for target in [
+            "/file?path=src/sub/b.php",
+            "/detail?path=src/sub/b.php&line=2",
+        ] {
+            assert_eq!(dashboard.get(target).status, status, "{from} {target}");
+        }
+    }
+}
+
+#[test]
 fn serving_every_kind_of_page_writes_nothing() {
     let project = gate();
     project.cover().mutate(&[]);

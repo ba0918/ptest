@@ -1,5 +1,6 @@
 //! 画面の内容を決めるファイルが変わったかを、内容を読まずに確かめる。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -55,11 +56,7 @@ impl Watched {
         if last.checked.is_none_or(|at| at < arrived) {
             let started = Instant::now();
             if last.search.refresh() {
-                let mut reals = Seen::default();
-                for real in last.search.found().into_reals() {
-                    reals.add(&[real.as_os_str().as_encoded_bytes()]);
-                }
-                last.reals = reals;
+                last.reals = Seen::paths(&last.search.found().into_reals());
             }
             last.checked = Some(started);
         }
@@ -71,34 +68,56 @@ impl Watched {
 pub struct Stamp {
     results: Results,
     files: Seen,
+    /// ファイルのあるディレクトリ。
+    dirs: Seen,
 }
 
 impl Stamp {
     pub fn take(root: &Path, watched: &Watched) -> Stamp {
+        let mut dirs = Seen::default();
+        // 設定などのファイルと、多くはテストとソースのディレクトリがある所
+        dirs.path(root);
         let results = Results::take(root, watched);
         let skipped = root.join(ptest_runner::library::PTEST_DIR);
         let php = |name: &[u8]| name.ends_with(b".php");
-        let dirs = watched.tests.iter().chain(&watched.sources);
-        let mut files = tree(dirs.map(|dir| root.join(dir)).collect(), &skipped, php);
+        let tops = watched.tests.iter().chain(&watched.sources);
+        let mut found = tree(tops.map(|dir| root.join(dir)).collect(), &skipped, php);
         let stores = vec![ptest_runner::store::dir(root), judged::dir(root)];
-        files.merge(&tree(stores, &skipped, |_| true));
-        Stamp { results, files }
+        found.merge(&tree(stores, &skipped, |_| true));
+        dirs.merge(&found.dirs);
+        Stamp {
+            results,
+            files: found.files,
+            dirs,
+        }
     }
 
     /// 次に同じものを取れたら、間に何も変わっていないと言えるか。
     pub fn settled(&self) -> bool {
-        self.files.trust.holds() && self.results.0.trust.holds()
+        self.files.trust.holds() && self.results.seen.trust.holds()
     }
 
     /// 次に何を取っても、変わったとみなす。
     pub fn unsettle(&mut self) {
         self.files.trust = Trust::Never;
-        self.results.0.trust = Trust::Never;
+        self.results.seen.trust = Trust::Never;
     }
 
     /// `self` の後に取った `now` まで、何も変わっていないか。
     pub fn still(&self, now: &Stamp) -> bool {
         self.results.still(&now.results) && self.files.still(&now.files)
+    }
+
+    /// `self` の後に取った `now` までの間に、変わって元に戻ったものも無いか。ディレクトリの項目を足すか消すか移すと、
+    /// 元に戻しても、そのディレクトリの状態は変わる。画面に関わらない項目でも変わるので、使い回すかは [`Stamp::still`]
+    /// で決める。
+    pub fn untouched(&self, now: &Stamp) -> bool {
+        self.still(now) && self.dirs.still(&now.dirs)
+    }
+
+    /// 取ったときに `sources_exclude` に当たっていたものの、実体のパスが `reals` か。
+    pub fn excludes(&self, reals: &HashSet<PathBuf>) -> bool {
+        self.results.excluded.same(&Seen::paths(reals))
     }
 
     /// `self` の後に取った `now` まで、設定、保存した結果、除外するファイルが変わっていないか。
@@ -108,7 +127,11 @@ impl Stamp {
 }
 
 /// [`Stamp`] のうち、ソースとテストのファイルを1つずつ見ずに分かるもの。
-pub struct Results(Seen);
+pub struct Results {
+    seen: Seen,
+    /// `sources_exclude` に当たるもの。
+    excluded: Seen,
+}
 
 impl Results {
     pub fn take(root: &Path, watched: &Watched) -> Results {
@@ -124,12 +147,14 @@ impl Results {
         for dir in [ptest_runner::store::dir(root), judged::dir(root)] {
             seen.path(&dir);
         }
-        seen.merge(&watched.excluded());
-        Results(seen)
+        Results {
+            seen,
+            excluded: watched.excluded(),
+        }
     }
 
     fn still(&self, now: &Results) -> bool {
-        self.0.still(&now.0)
+        self.seen.still(&now.seen) && self.excluded.still(&now.excluded)
     }
 }
 
@@ -183,6 +208,15 @@ impl Default for Seen {
 }
 
 impl Seen {
+    /// パスそのもの(状態は見ない)。
+    fn paths(paths: &HashSet<PathBuf>) -> Seen {
+        let mut seen = Seen::default();
+        for path in paths {
+            seen.add(&[path.as_os_str().as_encoded_bytes()]);
+        }
+        seen
+    }
+
     /// `self` の後に見た `now` まで、変わっていないと言えるか。
     fn still(&self, now: &Seen) -> bool {
         self.same(now) && self.trust.holds()
@@ -222,13 +256,27 @@ impl Seen {
     }
 }
 
+/// ディレクトリの下で見たもの。
+#[derive(Default)]
+struct Tree {
+    files: Seen,
+    dirs: Seen,
+}
+
+impl Tree {
+    fn merge(&mut self, other: &Tree) {
+        self.files.merge(&other.files);
+        self.dirs.merge(&other.dirs);
+    }
+}
+
 /// `dirs` の下の、名前が `wanted` に当たる全てのファイル。`skipped` の中と、ディレクトリへのリンクの先は見ない。
 /// 数万のファイルを1つずつ見るので、同じ深さのディレクトリを分け合って同時に進める。
-fn tree(dirs: Vec<PathBuf>, skipped: &Path, wanted: impl Fn(&[u8]) -> bool + Sync) -> Seen {
-    let mut all = Seen::default();
+fn tree(dirs: Vec<PathBuf>, skipped: &Path, wanted: impl Fn(&[u8]) -> bool + Sync) -> Tree {
+    let mut all = Tree::default();
     for dir in &dirs {
         let real = fs::canonicalize(dir).unwrap_or_default();
-        all.add(&[real.as_os_str().as_encoded_bytes()]);
+        all.files.add(&[real.as_os_str().as_encoded_bytes()]);
     }
     let mut level = dirs;
     while !level.is_empty() {
@@ -245,13 +293,14 @@ fn tree(dirs: Vec<PathBuf>, skipped: &Path, wanted: impl Fn(&[u8]) -> bool + Syn
 }
 
 /// `dir` の直下の、`wanted` に当たるファイルと、ディレクトリ。
-fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Seen, Vec<PathBuf>) {
-    let mut seen = Seen::default();
+fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Tree, Vec<PathBuf>) {
+    let mut seen = Tree::default();
     let mut below = Vec::new();
     let place = dir.as_os_str().as_encoded_bytes();
     let looked = SystemTime::now();
+    seen.dirs.look(place, &Look::at(dir));
     let Ok(entries) = fs::read_dir(dir) else {
-        seen.add(&[place, &[0, 0]]);
+        seen.files.add(&[place, &[0, 0]]);
         return (seen, below);
     };
     let place = xxh64(place).to_le_bytes();
@@ -272,9 +321,9 @@ fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Seen, Ve
         if kind.is_some_and(|kind| kind.is_file()) {
             // 開いてあるディレクトリから調べるので、パスを初めから辿るより速い
             let look = Look::of(entry.metadata().ok().as_ref(), looked);
-            seen.look(&[&place, name].concat(), &look);
+            seen.files.look(&[&place, name].concat(), &look);
         } else {
-            seen.path(&entry.path());
+            seen.files.path(&entry.path());
         }
     }
     (seen, below)

@@ -376,14 +376,22 @@ impl Models {
         let watched = Watched::of(&self.root, &config);
         // 作る前に取る。作っている間の変更は、次に取ったものとの違いになる
         let mut stamp = Stamp::take(&self.root, &watched);
+        let mut same_exclusion = true;
         let content = ptest_core::plan_dashboard(&self.root, cpu_count())
-            .and_then(|plan| build(&self.root, plan, compiles))
+            .and_then(|plan| {
+                same_exclusion = stamp.excludes(&plan.coverage.excluded);
+                build(&self.root, plan, compiles)
+            })
             .map(Arc::new);
         let repeats = match &content {
             Ok(_) => true,
             Err(problems) => problems.iter().all(|problem| only_from_files(problem.kind)),
         };
-        if !repeats || !config_seen.still(&SeenFile::at(&config_file)) {
+        // 作っている間だけ違っていて元に戻ったものがあると、`stamp` は次も同じなのに、作ったものは今の内容でない
+        let made_from_stamp = same_exclusion
+            && config_seen.still(&SeenFile::at(&config_file))
+            && stamp.untouched(&Stamp::take(&self.root, &watched));
+        if !repeats || !made_from_stamp {
             stamp.unsettle();
         }
         Ok(Built {
