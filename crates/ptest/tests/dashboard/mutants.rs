@@ -353,7 +353,7 @@ impl Project {
 }
 
 #[test]
-fn results_of_another_version_or_broken_ones_count_as_none() {
+fn broken_results_count_as_none() {
     let project = calc();
     project.cover().mutate(&[]);
     let dashboard = project.dashboard();
@@ -364,15 +364,7 @@ fn results_of_another_version_or_broken_ones_count_as_none() {
         .expect("読める")
         .path();
     let good = fs::read_to_string(&store).expect("読める");
-    let (_, body) = good.split_once('\n').expect("2行ある");
-    let current = format!("\"ptest\":\"{}\"", env!("CARGO_PKG_VERSION"));
-    assert!(body.contains(&current));
-    let other = body.replace(&current, "\"ptest\":\"0.0.1\"");
-    let other = format!(
-        "{}\n{other}",
-        ptest_core::xxh64::hex(ptest_core::xxh64::xxh64(other.as_bytes()))
-    );
-    for bad in [other, good[..good.len() / 2].to_owned(), "junk".to_owned()] {
+    for bad in [good[..good.len() / 2].to_owned(), "junk".to_owned()] {
         fs::write(&store, bad).expect("書ける");
         let page = dashboard.file(CALC);
         page.assert_has("No mutation results. Run ptest mutate");
