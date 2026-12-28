@@ -20,6 +20,7 @@ If you use the PHP extension, run `ptest setup` after upgrading. The extension m
 - `ptest mutate` reports a mutant as `no_record` when a test passed but another process returned no records while the mutant was active, and no other test found it. Before, it counted as killed (`crash`), although work after the response may only have been cut off by the time limit. Raising `record_wait` may let ptest judge it. `no_record` does not change the exit code, and the JSONL summary has its count.
 - `ptest coverage` and `ptest mutate` given a directory now also select files that links under it point to. Before, a linked file outside the directory was left out.
 - When the extension cannot write records, for example because no space is left, `error[process]` now names that as the cause.
+- The released binaries parse PHP sources faster on machines with several CPU cores. In a project with about 1,900 source files, `ptest list`, `ptest coverage` and `ptest run --affected` with nothing changed took about half as long, and `ptest run --coverage` and `ptest mutate` about a quarter less time. Output does not change, and you do not need to do or set anything. The ptest process itself uses more memory: up to about 100 MB more at its peak in that project.
 - The coding-agent skills cover php-fpm, `record_wait` and the changes above. Reinstall them with APM to update.
 
 ## [0.2.1]
