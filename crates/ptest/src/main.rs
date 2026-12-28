@@ -69,6 +69,13 @@ fn main() -> ExitCode {
         Ok(Command::Accept(accept)) => finish(mutation::accept(&accept), accept.format),
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
         Ok(Command::Setup(args)) => finish(setup::run(&args), args.format),
+        Ok(Command::Version) => {
+            write_all(
+                &mut std::io::stdout().lock(),
+                concat!("ptest ", env!("CARGO_PKG_VERSION"), "\n"),
+            );
+            ExitCode::SUCCESS
+        }
         Ok(Command::Help) => {
             write_all(
                 &mut std::io::stdout().lock(),
