@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         all
     })?;
-    judged::save(root, functions, |_, _| true).map_err(|problem| problem.message)?;
+    judged::save(root, functions, true, |_, _| true).map_err(|problem| problem.message)?;
     for entry in std::fs::read_dir(judged::dir(root))? {
         let path = entry?.path();
         let text = std::fs::read_to_string(&path)?;
