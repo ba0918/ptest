@@ -4,11 +4,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::discovery::files::{real_path, resolve};
+use crate::parallel;
 
 /// 書いたパスに当たるもの。
 #[derive(Default)]
@@ -213,7 +215,7 @@ impl Search {
         let mut changed = starts != last;
         let mut known: HashMap<(usize, PathBuf), (Dir, bool)> = HashMap::new();
         if !changed {
-            let current = dirs.iter().map(Dir::is_current).collect::<Vec<_>>();
+            let current = each(&dirs, Dir::is_current);
             if current.iter().all(|current| *current) {
                 self.starts = starts;
                 self.dirs = dirs;
@@ -233,17 +235,14 @@ impl Search {
             .map(|(index, start)| (index, start.path.clone()))
             .collect();
         while !level.is_empty() {
-            let read = level
-                .iter()
-                .map(|place| match known.get(place) {
-                    Some((_, true)) => None,
-                    _ => {
-                        let (start, path) = place;
-                        let patterns = &self.groups[starts[*start].group].1;
-                        Some(Dir::read(*start, path.clone(), patterns))
-                    }
-                })
-                .collect::<Vec<_>>();
+            let read = each(&level, |place| match known.get(place) {
+                Some((_, true)) => None,
+                _ => {
+                    let (start, path) = place;
+                    let patterns = &self.groups[starts[*start].group].1;
+                    Some(Dir::read(*start, path.clone(), patterns))
+                }
+            });
             let mut below = Vec::new();
             for (place, read) in level.iter().zip(read) {
                 let before = known.remove(place).map(|(dir, _)| dir);
@@ -343,6 +342,22 @@ impl Search {
         }
         found
     }
+}
+
+/// `items` のそれぞれに `work` を行う。数が多ければ、分け合って同時に進める。
+fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const CHUNK: usize = 64;
+    if items.len() <= CHUNK {
+        return items.iter().map(work).collect();
+    }
+    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let chunks: Vec<&[T]> = items.chunks(CHUNK).collect();
+    parallel::each(threads, chunks.len(), |index| {
+        chunks[index].iter().map(&work).collect::<Vec<R>>()
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// 探し始める場所ごとの、`patterns`。

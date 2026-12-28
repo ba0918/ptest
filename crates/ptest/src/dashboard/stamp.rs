@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ptest_core::affected::watch::{self, Search};
 use ptest_core::config::{CONFIG_FILE, Config};
@@ -28,6 +28,8 @@ struct Excluded {
     search: Search,
     /// 当たるものの、実体のパス。
     reals: Seen,
+    /// 最後に確かめ始めた時刻。
+    checked: Option<Instant>,
 }
 
 impl Watched {
@@ -40,19 +42,26 @@ impl Watched {
             excluded: Mutex::new(Excluded {
                 search: Search::new(root, &config.sources, &config.sources_exclude),
                 reals: Seen::default(),
+                checked: None,
             }),
         }
     }
 
     /// `sources_exclude` に今当たるもの。
     fn excluded(&self) -> Seen {
+        let arrived = Instant::now();
         let mut last = self.excluded.lock().unwrap_or_else(PoisonError::into_inner);
-        if last.search.refresh() {
-            let mut reals = Seen::default();
-            for real in last.search.found().into_reals() {
-                reals.add(&[real.as_os_str().as_encoded_bytes()]);
+        // 待っている間に、他のリクエストが確かめ始めて終えていれば、その結果は、届いたときより新しい
+        if last.checked.is_none_or(|at| at < arrived) {
+            let started = Instant::now();
+            if last.search.refresh() {
+                let mut reals = Seen::default();
+                for real in last.search.found().into_reals() {
+                    reals.add(&[real.as_os_str().as_encoded_bytes()]);
+                }
+                last.reals = reals;
             }
-            last.reals = reals;
+            last.checked = Some(started);
         }
         last.reals
     }
