@@ -1,14 +1,14 @@
 //! 画面の内容を決めるファイルが変わったかを、内容を読まずに確かめる。
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Instant, SystemTime};
 
-use ptest_core::affected::watch::{self, Search};
+use ptest_core::affected::watch::Search;
 use ptest_core::config::{CONFIG_FILE, Config};
 use ptest_core::parallel;
+use ptest_core::unchanged::{Look, Trust};
 use ptest_core::xxh64::xxh64;
 use ptest_runner::judged;
 
@@ -67,12 +67,10 @@ impl Watched {
     }
 }
 
-/// 画面の内容を決める全てのファイルの、場所と大きさと変更の時刻をまとめたもの。
+/// 画面の内容を決める全てのファイルの、場所と状態をまとめたもの。
 pub struct Stamp {
     results: Results,
     files: Seen,
-    /// 取ったときに、最後の変更から時間が経っていたか。
-    settled: bool,
 }
 
 impl Stamp {
@@ -84,32 +82,28 @@ impl Stamp {
         let mut files = tree(dirs.map(|dir| root.join(dir)).collect(), &skipped, php);
         let stores = vec![ptest_runner::store::dir(root), judged::dir(root)];
         files.merge(&tree(stores, &skipped, |_| true));
-        let now = SystemTime::now();
-        Stamp {
-            settled: files.older_than(now) && results.0.older_than(now),
-            results,
-            files,
-        }
+        Stamp { results, files }
     }
 
     /// 次に同じものを取れたら、間に何も変わっていないと言えるか。
     pub fn settled(&self) -> bool {
-        self.settled
+        self.files.trust.holds() && self.results.0.trust.holds()
     }
 
     /// 次に何を取っても、変わったとみなす。
     pub fn unsettle(&mut self) {
-        self.settled = false;
+        self.files.trust = Trust::Never;
+        self.results.0.trust = Trust::Never;
     }
 
     /// `self` の後に取った `now` まで、何も変わっていないか。
     pub fn still(&self, now: &Stamp) -> bool {
-        self.settled && self.results.same(&now.results) && self.files.same(&now.files)
+        self.results.still(&now.results) && self.files.still(&now.files)
     }
 
     /// `self` の後に取った `now` まで、設定、保存した結果、除外するファイルが変わっていないか。
     pub fn results_still(&self, now: &Results) -> bool {
-        self.settled && self.results.same(now)
+        self.results.still(now)
     }
 }
 
@@ -134,16 +128,25 @@ impl Results {
         Results(seen)
     }
 
-    fn same(&self, other: &Results) -> bool {
-        self.0.same(&other.0)
+    fn still(&self, now: &Results) -> bool {
+        self.0.still(&now.0)
     }
 }
 
-/// `path` のファイル1つの状態をまとめた値。
-pub fn state_of(path: &Path) -> u64 {
-    let mut seen = Seen::default();
-    seen.path(path);
-    seen.sum
+/// 見たファイル1つ。
+pub struct SeenFile(Seen);
+
+impl SeenFile {
+    pub fn at(path: &Path) -> SeenFile {
+        let mut seen = Seen::default();
+        seen.path(path);
+        SeenFile(seen)
+    }
+
+    /// `self` の後に見た `now` まで、変わっていないか。
+    pub fn still(&self, now: &SeenFile) -> bool {
+        self.0.still(&now.0)
+    }
 }
 
 /// 設定の `php` のコマンド `name` のファイル。見つからなければ `name` のまま。
@@ -165,8 +168,8 @@ struct Seen {
     /// 1つずつのハッシュの和。
     sum: u64,
     count: u64,
-    /// 最後の変更の時刻。
-    newest: SystemTime,
+    /// 全てについて言えるもの。
+    trust: Trust,
 }
 
 impl Default for Seen {
@@ -174,15 +177,15 @@ impl Default for Seen {
         Seen {
             sum: 0,
             count: 0,
-            newest: SystemTime::UNIX_EPOCH,
+            trust: Trust::Always,
         }
     }
 }
 
 impl Seen {
-    /// 最後の変更から `now` までに、[`watch::settled`] といえるだけの時間が経っているか。
-    fn older_than(&self, now: SystemTime) -> bool {
-        watch::settled(self.newest, now)
+    /// `self` の後に見た `now` まで、変わっていないと言えるか。
+    fn still(&self, now: &Seen) -> bool {
+        self.same(now) && self.trust.holds()
     }
 
     fn same(&self, other: &Seen) -> bool {
@@ -192,7 +195,7 @@ impl Seen {
     fn merge(&mut self, other: &Seen) {
         self.sum = self.sum.wrapping_add(other.sum);
         self.count += other.count;
-        self.newest = self.newest.max(other.newest);
+        self.trust = self.trust.min(other.trust);
     }
 
     fn add(&mut self, parts: &[&[u8]]) {
@@ -204,34 +207,18 @@ impl Seen {
     fn path(&mut self, path: &Path) {
         let name = path.as_os_str().as_encoded_bytes();
         let real = fs::canonicalize(path).unwrap_or_default();
-        self.file(
+        self.look(
             &[name, b"\0", real.as_os_str().as_encoded_bytes()].concat(),
-            fs::metadata(path).ok(),
+            &Look::at(path),
         );
     }
 
-    fn file(&mut self, name: &[u8], meta: Option<fs::Metadata>) {
-        let Some(meta) = meta else {
-            self.add(&[name, &[0, 1]]);
-            return;
-        };
-        let state = [
-            meta.len(),
-            meta.ino(),
-            meta.dev(),
-            meta.mtime().cast_unsigned(),
-            meta.mtime_nsec().cast_unsigned(),
-            meta.ctime().cast_unsigned(),
-            meta.ctime_nsec().cast_unsigned(),
-        ]
-        .map(u64::to_le_bytes);
-        let changed = SystemTime::UNIX_EPOCH
-            + Duration::new(
-                u64::try_from(meta.ctime()).unwrap_or(0),
-                u32::try_from(meta.ctime_nsec()).unwrap_or(0),
-            );
-        self.newest = self.newest.max(changed);
-        self.add(&[name, &[0], state.as_flattened()]);
+    fn look(&mut self, name: &[u8], look: &Look) {
+        self.trust = self.trust.min(look.trust);
+        match look.bytes() {
+            Some(state) => self.add(&[name, &[0], state.as_flattened()]),
+            None => self.add(&[name, &[0, 1]]),
+        }
     }
 }
 
@@ -262,6 +249,7 @@ fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Seen, Ve
     let mut seen = Seen::default();
     let mut below = Vec::new();
     let place = dir.as_os_str().as_encoded_bytes();
+    let looked = SystemTime::now();
     let Ok(entries) = fs::read_dir(dir) else {
         seen.add(&[place, &[0, 0]]);
         return (seen, below);
@@ -283,7 +271,8 @@ fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Seen, Ve
         }
         if kind.is_some_and(|kind| kind.is_file()) {
             // 開いてあるディレクトリから調べるので、パスを初めから辿るより速い
-            seen.file(&[&place, name].concat(), entry.metadata().ok());
+            let look = Look::of(entry.metadata().ok().as_ref(), looked);
+            seen.look(&[&place, name].concat(), &look);
         } else {
             seen.path(&entry.path());
         }

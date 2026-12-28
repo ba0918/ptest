@@ -16,7 +16,7 @@ use ptest_core::problem::{Problem, ProblemKind, path_text};
 use ptest_core::{ReportPlan, ReportTest};
 use ptest_runner::judged::{self, FunctionKey, JudgedFunction, JudgedMutant, Saved};
 
-use super::stamp::{self, Results, Stamp, Watched};
+use super::stamp::{self, Results, SeenFile, Stamp, Watched};
 use crate::cpu_count;
 use crate::report::{Moved, Records, Wanted, no_coverage, now_shapes, records, uncovered};
 
@@ -298,12 +298,18 @@ struct Compiles {
 }
 
 /// 確かめるのに使った php。
-#[derive(PartialEq, Eq)]
 struct Interpreter {
     command: String,
     version: String,
-    /// コマンドのファイルの状態。
-    file: u64,
+    /// コマンドのファイル。
+    file: SeenFile,
+}
+
+impl Interpreter {
+    /// `self` の後に見た `now` と同じものか。
+    fn still(&self, now: &Interpreter) -> bool {
+        (&self.command, &self.version) == (&now.command, &now.version) && self.file.still(&now.file)
+    }
 }
 
 impl Models {
@@ -361,7 +367,7 @@ impl Models {
 
     fn build(&self, compiles: &mut Compiles) -> Result<Built, Vec<Problem>> {
         let config_file = self.root.join(CONFIG_FILE);
-        let config_state = stamp::state_of(&config_file);
+        let config_seen = SeenFile::at(&config_file);
         let config = ptest_core::config::load_for(
             &self.root,
             cpu_count(),
@@ -377,7 +383,7 @@ impl Models {
             Ok(_) => true,
             Err(problems) => problems.iter().all(|problem| only_from_files(problem.kind)),
         };
-        if !repeats || stamp::state_of(&config_file) != config_state {
+        if !repeats || !config_seen.still(&SeenFile::at(&config_file)) {
             stamp.unsettle();
         }
         Ok(Built {
@@ -493,13 +499,13 @@ fn lint(root: &Path, plan: &ReportPlan, compiles: &mut Compiles) -> Result<(), V
     let php = Interpreter {
         command: plan.config.php.clone(),
         version: plan.php.version.clone(),
-        file: stamp::state_of(&stamp::command(root, &plan.config.php)),
+        file: SeenFile::at(&stamp::command(root, &plan.config.php)),
     };
     let mut known = std::mem::take(&mut compiles.files);
-    if compiles.php.as_ref() != Some(&php) {
+    if !(compiles.php.as_ref()).is_some_and(|last| last.still(&php)) {
         known.clear();
-        compiles.php = Some(php);
     }
+    compiles.php = Some(php);
     let mut unknown = Vec::new();
     for target in targets {
         match known.remove(&target.real) {

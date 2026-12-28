@@ -5,12 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::num::NonZeroUsize;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 use crate::discovery::files::{real_path, resolve};
 use crate::parallel;
+use crate::unchanged::Look;
 
 /// 書いたパスに当たるもの。
 #[derive(Default)]
@@ -101,10 +100,8 @@ struct Dir {
     /// [`Search::starts`] の中の位置。
     start: usize,
     path: PathBuf,
-    /// 読む前の状態。調べられなければ `None`。
-    state: Option<State>,
-    /// 読み始めたときに、最後の変更から時間が経っていたか。
-    settled: bool,
+    /// 読む前に見たもの。
+    look: Look,
     names: Names,
 }
 
@@ -119,49 +116,13 @@ struct Names {
     links: Vec<(OsString, Target)>,
 }
 
-/// 直下の項目が増えるか減るか替わると変わるもの。
-#[derive(PartialEq, Eq)]
-struct State {
-    dev: u64,
-    ino: u64,
-    modified: (i64, i64),
-    changed: (i64, i64),
-}
-
-impl State {
-    fn of(dir: &Path) -> Option<State> {
-        let metadata = fs::metadata(dir).ok()?;
-        Some(State {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            modified: (metadata.mtime(), metadata.mtime_nsec()),
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
-
-    fn settled(&self, now: SystemTime) -> bool {
-        let (seconds, nanos) = self.modified.max(self.changed);
-        let since_epoch = Duration::new(
-            u64::try_from(seconds).unwrap_or(0),
-            u32::try_from(nanos).unwrap_or(0),
-        );
-        settled(SystemTime::UNIX_EPOCH + since_epoch, now)
-    }
-}
-
-/// `changed` に変わったものが、`now` より後にまた変わったら、必ず違う時刻になるか。時刻の刻みは数ミリ秒あるので、
-/// 直前に変わったものは、この後に変わっても同じ時刻のことがある。
-pub fn settled(changed: SystemTime, now: SystemTime) -> bool {
-    const SETTLING: Duration = Duration::from_millis(100);
-    now.duration_since(changed).is_ok_and(|age| age > SETTLING)
-}
-
 impl Dir {
     fn read(start: usize, path: PathBuf, patterns: &[Pattern]) -> Dir {
-        let now = SystemTime::now();
-        let state = State::of(&path);
+        let look = Look::at(&path);
         let mut names = Names::default();
-        for (entry, kind) in entries(&path) {
+        // 見たときに無かったものは、その後にできていても、無いものとする(また無くなると、違いが分からない)
+        let entries = look.exists().then(|| entries(&path));
+        for (entry, kind) in entries.into_iter().flatten() {
             if kind == EntryKind::Dir {
                 names.below.push(entry.file_name());
                 continue;
@@ -177,16 +138,14 @@ impl Dir {
         Dir {
             start,
             path,
-            settled: state.as_ref().is_none_or(|state| state.settled(now)),
-            state,
+            look,
             names,
         }
     }
 
     /// もう1度読んでも、同じものが見つかるか。
     fn is_current(&self) -> bool {
-        self.settled
-            && State::of(&self.path) == self.state
+        self.look.still(&self.path)
             && (self.names.links)
                 .iter()
                 .all(|(name, target)| Target::of(&self.path.join(name)) == *target)
@@ -569,6 +528,7 @@ fn star_match<P, I>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn a_refreshed_search_finds_what_a_new_one_finds_after_every_kind_of_change() {

@@ -381,6 +381,35 @@ fn a_link_to_a_directory_pointed_at_a_source_after_the_start_excludes_it() {
 }
 
 #[test]
+fn a_directory_dated_in_the_future_does_not_hide_a_new_exclusion() {
+    let project = gate()
+        .file("ptest.toml", "sources_exclude = [\"src/**/*.inc\"]\n")
+        .file("src/b.php", "<?php\nfunction b() { return 1; }\n");
+    project.cover();
+    let sub = project.root.join("src");
+    let tomorrow = SystemTime::now() + Duration::from_secs(86400);
+    let date = || {
+        let dir = fs::File::open(&sub).expect("開ける");
+        dir.set_modified(tomorrow).expect("時刻を変えられる");
+    };
+    date();
+    // 書いた直後のファイルは変わったものとして扱うので、結果を使い回すようになるまで待つ
+    std::thread::sleep(Duration::from_millis(150));
+    let dashboard = project.dashboard();
+    let targets = ["/detail?path=src/b.php&line=2", "/file?path=src/b.php"];
+    for target in targets {
+        assert_eq!(dashboard.get(target).status, 200, "{target}");
+    }
+
+    std::os::unix::fs::symlink("b.php", sub.join("legacy.inc")).expect("リンクを作れる");
+    date();
+
+    for target in targets {
+        assert_eq!(dashboard.get(target).status, 404, "{target}");
+    }
+}
+
+#[test]
 fn serving_every_kind_of_page_writes_nothing() {
     let project = gate();
     project.cover().mutate(&[]);
