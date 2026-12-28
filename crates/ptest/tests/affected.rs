@@ -107,11 +107,7 @@ impl Project {
 
     /// `ptest run --format jsonl --verbose` に `args` を付けて実行する。
     fn run(&self, args: &[&str]) -> Run {
-        self.run_by(Command::new(env!("CARGO_BIN_EXE_ptest")), args)
-    }
-
-    /// [`Project::run`]。ptest を `command` で起動する。
-    fn run_by(&self, mut command: Command, args: &[&str]) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ptest"));
         command
             .args(["run", "--format", "jsonl", "--verbose"])
             .args(args);

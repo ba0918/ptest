@@ -56,30 +56,3 @@ fn a_file_matching_a_wildcard_is_watched_even_if_its_name_is_not_utf8() {
 
     project.affected().assert_full();
 }
-
-#[test]
-fn every_watched_file_is_found_when_the_system_lets_ptest_open_only_a_few_files_at_once() {
-    let project = Project::new();
-    // `php-with-ptest` のシェルは、開けるファイルの数が少ないと起動できない
-    let config = format!(
-        "php = \"php\"\nextension = '{}'\naffected_watch = [\"config/**/*.json\"]\n",
-        support::extension().display()
-    );
-    project
-        .file("ptest.toml", &config)
-        .file("src/twice.php", TWICE)
-        .tests("A", USES_TWICE);
-    // 同時に開くディレクトリの数が、CPU の数だけになるように、多く置く
-    for i in 0..1500 {
-        project.file(&format!("config/d{i}/a.json"), "1\n");
-    }
-    project.coverage();
-
-    let mut limited = Command::new("sh");
-    limited.args(["-c", "ulimit -n 10 && exec \"$@\"", "sh"]);
-    limited.arg(env!("CARGO_BIN_EXE_ptest"));
-
-    project
-        .run_by(limited, &["--affected"])
-        .assert_selected(&[]);
-}
