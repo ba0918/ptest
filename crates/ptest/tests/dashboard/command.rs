@@ -511,6 +511,26 @@ fn a_change_undone_while_the_page_was_being_made_does_not_stay_in_it() {
 }
 
 #[test]
+fn a_source_broken_only_while_php_compiled_it_is_shown_again_once_restored() {
+    let whole = "<?php\nfunction b() { return 1; }\n";
+    let held = Held::new("src/b.php", "<?php\nfunction b() { return 0; }\n");
+    let project = &held.project;
+    project.cover();
+    let dashboard = project.dashboard();
+
+    project.write("src/b.php", whole);
+    held.build(
+        &dashboard,
+        || (),
+        || project.write("src/b.php", "<?php\nfunction b() { return 1 }\n"),
+    );
+    project.write("src/b.php", whole);
+
+    dashboard.page("/").assert_has("b.php");
+    assert_eq!(dashboard.get("/file?path=src/b.php").status, 200);
+}
+
+#[test]
 fn serving_every_kind_of_page_writes_nothing() {
     let project = gate();
     project.cover().mutate(&[]);

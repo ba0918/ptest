@@ -382,10 +382,11 @@ impl Models {
         // 作る前に取る。作っている間の変更は、次に取ったものとの違いになる
         let mut stamp = Stamp::take(&self.root, &watched);
         let mut reads = Reads::kept();
+        let mut linted = None;
         let content = ptest_core::plan_dashboard(&self.root, cpu_count(), &mut reads)
             .and_then(|plan| {
-                lint(&self.root, &plan, compiles)?;
-                build(&self.root, plan, compiles, &stores, &mut same)
+                let linted = linted.insert(lint(&self.root, &plan, compiles)?);
+                build(&self.root, plan, linted, &stores, &mut same)
             })
             .map(Arc::new);
         let repeats = match &content {
@@ -397,6 +398,9 @@ impl Models {
         let made_from_stamp = same
             && config_seen.still(&SeenFile::at(&config_file))
             && stamp.read_by(&reads, &self.root, &watched);
+        if let Some(linted) = linted.filter(|_| made_from_stamp) {
+            *compiles = linted;
+        }
         if !repeats || !made_from_stamp {
             stamp.unsettle();
         }
@@ -525,9 +529,9 @@ fn build(
     Ok(model)
 }
 
-/// `compiles` を、今の対象のファイルごとの、php がコンパイルできるかにする。php が同じなら、内容の変わった
-/// ファイルだけを確かめる。
-fn lint(root: &Path, plan: &ReportPlan, compiles: &mut Compiles) -> Result<(), Vec<Problem>> {
+/// 今の対象のファイルごとの、php がコンパイルできるか。php が `last` のときと同じなら、内容の変わったファイルだけを
+/// 確かめる。
+fn lint(root: &Path, plan: &ReportPlan, last: &Compiles) -> Result<Compiles, Vec<Problem>> {
     let targets: Vec<_> = plan
         .selected
         .iter()
@@ -538,35 +542,33 @@ fn lint(root: &Path, plan: &ReportPlan, compiles: &mut Compiles) -> Result<(), V
         version: plan.php.version.clone(),
         file: SeenFile::at(&stamp::command(root, &plan.config.php)),
     };
-    let mut known = std::mem::take(&mut compiles.files);
-    if !(compiles.php.as_ref()).is_some_and(|last| last.still(&php)) {
-        known.clear();
-    }
-    compiles.php = Some(php);
+    let same_php = (last.php.as_ref()).is_some_and(|last| last.still(&php));
+    let mut files = HashMap::new();
     let mut unknown = Vec::new();
     for target in targets {
-        match known.remove(&target.real) {
-            Some(result) if result.0 == target.original => {
-                compiles.files.insert(target.real.clone(), result);
+        match last.files.get(&target.real) {
+            Some(result) if same_php && result.0 == target.original => {
+                files.insert(target.real.clone(), *result);
             }
             _ => unknown.push(target),
         }
     }
-    let files: Vec<&Path> = unknown.iter().map(|t| t.real.as_path()).collect();
+    let paths: Vec<&Path> = unknown.iter().map(|t| t.real.as_path()).collect();
     let failed = ptest_runner::coverage::lint_sources(
         &plan.config.php,
         root,
         plan.config.workers.get(),
-        &files,
+        &paths,
     )
     .map_err(|p| vec![p])?;
     for (index, target) in unknown.into_iter().enumerate() {
         let ok = failed.binary_search(&index).is_err();
-        compiles
-            .files
-            .insert(target.real.clone(), (target.original, ok));
+        files.insert(target.real.clone(), (target.original, ok));
     }
-    Ok(())
+    Ok(Compiles {
+        php: Some(php),
+        files,
+    })
 }
 
 /// カバレッジを最後に保存した日時。
