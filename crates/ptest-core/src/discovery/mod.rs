@@ -3,6 +3,7 @@
 pub mod attribute;
 pub mod collect;
 pub mod files;
+pub mod reads;
 pub mod sources;
 
 use std::collections::HashSet;
@@ -15,6 +16,7 @@ use crate::problem::{Problem, ProblemKind};
 use attribute::AttrKind;
 use collect::{Facts, SyntaxError, Target, TestInfo};
 use files::{SourceFile, WalkError};
+use reads::Reads;
 use sources::{SourceDirs, SourceTree};
 
 /// ファイルの中身を解析した結果。
@@ -92,11 +94,21 @@ pub fn discover(
     test_dirs: &[PathBuf],
     syntax: SyntaxVersion,
 ) -> Result<Discovery, Problem> {
+    discover_reading(root, test_dirs, syntax, &mut Reads::default())
+}
+
+fn discover_reading(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    syntax: SyntaxVersion,
+    reads: &mut Reads,
+) -> Result<Discovery, Problem> {
     let (sources, walk_errors) = files::php_files(root, test_dirs);
+    reads.tests(root, &sources, &walk_errors);
     let files = std::thread::scope(|scope| {
         let parsing = std::thread::Builder::new()
             .stack_size(PARSE_STACK_BYTES)
-            .spawn_scoped(scope, || parse_all(sources, syntax))
+            .spawn_scoped(scope, || parse_all(sources, syntax, reads))
             .map_err(|error| thread_problem(&error))?;
         Ok(parsing
             .join()
@@ -119,7 +131,20 @@ pub fn discover_with_sources(
     syntax: SyntaxVersion,
     threads: NonZeroUsize,
 ) -> Result<Discovery, Problem> {
-    let mut discovery = discover(root, test_dirs, syntax)?;
+    let reads = &mut Reads::default();
+    discover_with_sources_reading(root, test_dirs, sources, syntax, threads, reads)
+}
+
+/// [`discover_with_sources`]。読んだものを `reads` に残す。
+pub fn discover_with_sources_reading(
+    root: &Path,
+    test_dirs: &[PathBuf],
+    sources: SourceDirs<'_>,
+    syntax: SyntaxVersion,
+    threads: NonZeroUsize,
+    reads: &mut Reads,
+) -> Result<Discovery, Problem> {
+    let mut discovery = discover_reading(root, test_dirs, syntax, reads)?;
     let in_tests: HashSet<&Path> = discovery
         .files
         .iter()
@@ -131,7 +156,7 @@ pub fn discover_with_sources(
         .iter()
         .flat_map(|dir| [resolved.join(dir), real.join(dir)])
         .collect();
-    let sources: Vec<SourceFile> = SourceTree::find(root, sources)
+    let sources: Vec<SourceFile> = SourceTree::find_reading(root, sources, reads)
         .files
         .into_iter()
         .filter(|file| {
@@ -146,7 +171,7 @@ pub fn discover_with_sources(
         .iter()
         .map(|file| {
             (file.utf8_path && file.unreadable.is_none())
-                .then(|| fs::read(&file.absolute).ok())
+                .then(|| reads.read(&file.absolute).ok())
                 .flatten()
         })
         .collect();
@@ -183,7 +208,11 @@ fn thread_problem(error: &std::io::Error) -> Problem {
     )
 }
 
-fn parse_all(sources: Vec<SourceFile>, syntax: SyntaxVersion) -> Vec<DiscoveredFile> {
+fn parse_all(
+    sources: Vec<SourceFile>,
+    syntax: SyntaxVersion,
+    reads: &mut Reads,
+) -> Vec<DiscoveredFile> {
     sources
         .into_iter()
         .map(|file| {
@@ -192,7 +221,7 @@ fn parse_all(sources: Vec<SourceFile>, syntax: SyntaxVersion) -> Vec<DiscoveredF
             } else if let Some(reason) = &file.unreadable {
                 FileContent::Unreadable(reason.clone())
             } else {
-                match fs::read(&file.absolute) {
+                match reads.read(&file.absolute) {
                     Ok(bytes) => content_of(&bytes, syntax),
                     Err(error) => FileContent::Unreadable(error.to_string()),
                 }

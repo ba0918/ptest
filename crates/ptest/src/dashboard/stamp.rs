@@ -8,8 +8,10 @@ use std::time::{Instant, SystemTime};
 
 use ptest_core::affected::watch::Search;
 use ptest_core::config::{CONFIG_FILE, Config};
+use ptest_core::discovery::files::{is_php, resolve, top};
+use ptest_core::discovery::reads::Reads;
 use ptest_core::parallel;
-use ptest_core::unchanged::{Look, Trust};
+use ptest_core::unchanged::{Look, Paths, Trust};
 use ptest_core::xxh64::xxh64;
 use ptest_runner::judged;
 
@@ -28,7 +30,7 @@ pub struct Watched {
 struct Excluded {
     search: Search,
     /// 当たるものの、実体のパス。
-    reals: Seen,
+    reals: Paths,
     /// 最後に確かめ始めた時刻。
     checked: Option<Instant>,
 }
@@ -42,21 +44,21 @@ impl Watched {
             php: config.php.clone(),
             excluded: Mutex::new(Excluded {
                 search: Search::new(root, &config.sources, &config.sources_exclude),
-                reals: Seen::default(),
+                reals: Paths::default(),
                 checked: None,
             }),
         }
     }
 
     /// `sources_exclude` に今当たるもの。
-    fn excluded(&self) -> Seen {
+    fn excluded(&self) -> Paths {
         let arrived = Instant::now();
         let mut last = self.excluded.lock().unwrap_or_else(PoisonError::into_inner);
         // 待っている間に、他のリクエストが確かめ始めて終えていれば、その結果は、届いたときより新しい
         if last.checked.is_none_or(|at| at < arrived) {
             let started = Instant::now();
             if last.search.refresh() {
-                last.reals = Seen::paths(&last.search.found().into_reals());
+                last.reals = last.search.found().into_reals().iter().collect();
             }
             last.checked = Some(started);
         }
@@ -68,28 +70,36 @@ impl Watched {
 pub struct Stamp {
     results: Results,
     files: Seen,
-    /// ファイルのあるディレクトリ。
-    dirs: Seen,
+    /// [`Reads::found`] と比べるもの。
+    found: Paths,
 }
 
 impl Stamp {
     pub fn take(root: &Path, watched: &Watched) -> Stamp {
-        let mut dirs = Seen::default();
-        // 設定などのファイルと、多くはテストとソースのディレクトリがある所
-        dirs.path(root);
+        Stamp::look(root, watched, false).0
+    }
+
+    /// `listed` なら、テストとソースのファイルごとの [`Look::of_entry`] も返す。
+    fn look(root: &Path, watched: &Watched, listed: bool) -> (Stamp, Vec<u64>) {
         let results = Results::take(root, watched);
-        let skipped = root.join(ptest_runner::library::PTEST_DIR);
-        let php = |name: &[u8]| name.ends_with(b".php");
+        let resolved = resolve(root);
+        let skipped = resolved.join(ptest_runner::library::PTEST_DIR);
+        // 計画が探すのと同じパスにする
         let tops = watched.tests.iter().chain(&watched.sources);
-        let mut found = tree(tops.map(|dir| root.join(dir)).collect(), &skipped, php);
+        let tops = tops.map(|dir| top(&resolved, dir)).collect();
+        let Tree {
+            mut files,
+            found,
+            entries,
+        } = tree(tops, &skipped, is_php, listed);
         let stores = vec![ptest_runner::store::dir(root), judged::dir(root)];
-        found.merge(&tree(stores, &skipped, |_| true));
-        dirs.merge(&found.dirs);
-        Stamp {
+        files.merge(&tree(stores, &skipped, |_| true, false).files);
+        let stamp = Stamp {
             results,
-            files: found.files,
-            dirs,
-        }
+            files,
+            found,
+        };
+        (stamp, entries)
     }
 
     /// 次に同じものを取れたら、間に何も変わっていないと言えるか。
@@ -108,16 +118,14 @@ impl Stamp {
         self.results.still(&now.results) && self.files.still(&now.files)
     }
 
-    /// `self` の後に取った `now` までの間に、変わって元に戻ったものも無いか。ディレクトリの項目を足すか消すか移すと、
-    /// 元に戻しても、そのディレクトリの状態は変わる。画面に関わらない項目でも変わるので、使い回すかは [`Stamp::still`]
-    /// で決める。
-    pub fn untouched(&self, now: &Stamp) -> bool {
-        self.still(now) && self.dirs.still(&now.dirs)
-    }
-
-    /// 取ったときに `sources_exclude` に当たっていたものの、実体のパスが `reals` か。
-    pub fn excludes(&self, reals: &HashSet<PathBuf>) -> bool {
-        self.results.excluded.same(&Seen::paths(reals))
+    /// `reads` が、`self` と、今のどちらとも同じ状態のものか。
+    pub fn read_by(&self, reads: &Reads, root: &Path, watched: &Watched) -> bool {
+        let (now, entries) = Stamp::look(root, watched, true);
+        let entries: HashSet<u64> = entries.into_iter().collect();
+        self.files.same(&now.files)
+            && self.results.same(&now.results)
+            && reads.found(self.found, self.results.excluded)
+            && reads.all_in(&entries)
     }
 
     /// `self` の後に取った `now` まで、設定、保存した結果、除外するファイルが変わっていないか。
@@ -130,7 +138,7 @@ impl Stamp {
 pub struct Results {
     seen: Seen,
     /// `sources_exclude` に当たるもの。
-    excluded: Seen,
+    excluded: Paths,
 }
 
 impl Results {
@@ -154,7 +162,11 @@ impl Results {
     }
 
     fn still(&self, now: &Results) -> bool {
-        self.seen.still(&now.seen) && self.excluded.still(&now.excluded)
+        self.same(now) && self.seen.trust.holds()
+    }
+
+    fn same(&self, now: &Results) -> bool {
+        self.seen.same(&now.seen) && self.excluded == now.excluded
     }
 }
 
@@ -171,6 +183,11 @@ impl SeenFile {
     /// `self` の後に見た `now` まで、変わっていないか。
     pub fn still(&self, now: &SeenFile) -> bool {
         self.0.still(&now.0)
+    }
+
+    /// 同じ状態か。間に変わっていないとは言えない。
+    pub fn same(&self, other: &SeenFile) -> bool {
+        self.0.same(&other.0)
     }
 }
 
@@ -208,15 +225,6 @@ impl Default for Seen {
 }
 
 impl Seen {
-    /// パスそのもの(状態は見ない)。
-    fn paths(paths: &HashSet<PathBuf>) -> Seen {
-        let mut seen = Seen::default();
-        for path in paths {
-            seen.add(&[path.as_os_str().as_encoded_bytes()]);
-        }
-        seen
-    }
-
     /// `self` の後に見た `now` まで、変わっていないと言えるか。
     fn still(&self, now: &Seen) -> bool {
         self.same(now) && self.trust.holds()
@@ -233,8 +241,13 @@ impl Seen {
     }
 
     fn add(&mut self, parts: &[&[u8]]) {
-        self.sum = self.sum.wrapping_add(xxh64(&parts.concat()));
+        self.add_hash(xxh64(&parts.concat()), Trust::Always);
+    }
+
+    fn add_hash(&mut self, hash: u64, trust: Trust) {
+        self.sum = self.sum.wrapping_add(hash);
         self.count += 1;
+        self.trust = self.trust.min(trust);
     }
 
     /// `path` の状態。リンクは、リンクの先と、その場所を見る。
@@ -260,19 +273,19 @@ impl Seen {
 #[derive(Default)]
 struct Tree {
     files: Seen,
-    dirs: Seen,
-}
-
-impl Tree {
-    fn merge(&mut self, other: &Tree) {
-        self.files.merge(&other.files);
-        self.dirs.merge(&other.dirs);
-    }
+    found: Paths,
+    /// 頼まれたときだけの、ファイルごとの [`Look::of_entry`]。
+    entries: Vec<u64>,
 }
 
 /// `dirs` の下の、名前が `wanted` に当たる全てのファイル。`skipped` の中と、ディレクトリへのリンクの先は見ない。
 /// 数万のファイルを1つずつ見るので、同じ深さのディレクトリを分け合って同時に進める。
-fn tree(dirs: Vec<PathBuf>, skipped: &Path, wanted: impl Fn(&[u8]) -> bool + Sync) -> Tree {
+fn tree(
+    dirs: Vec<PathBuf>,
+    skipped: &Path,
+    wanted: impl Fn(&Path) -> bool + Sync,
+    listed: bool,
+) -> Tree {
     let mut all = Tree::default();
     for dir in &dirs {
         let real = fs::canonicalize(dir).unwrap_or_default();
@@ -281,11 +294,13 @@ fn tree(dirs: Vec<PathBuf>, skipped: &Path, wanted: impl Fn(&[u8]) -> bool + Syn
     let mut level = dirs;
     while !level.is_empty() {
         let found = parallel::each(cpu_count().get(), level.len(), |index| {
-            list(&level[index], skipped, &wanted)
+            list(&level[index], skipped, &wanted, listed)
         });
         level = Vec::new();
         for (seen, below) in found {
-            all.merge(&seen);
+            all.files.merge(&seen.files);
+            all.found = all.found.and(seen.found);
+            all.entries.extend(seen.entries);
             level.extend(below);
         }
     }
@@ -293,17 +308,26 @@ fn tree(dirs: Vec<PathBuf>, skipped: &Path, wanted: impl Fn(&[u8]) -> bool + Syn
 }
 
 /// `dir` の直下の、`wanted` に当たるファイルと、ディレクトリ。
-fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Tree, Vec<PathBuf>) {
+fn list(
+    dir: &Path,
+    skipped: &Path,
+    wanted: impl Fn(&Path) -> bool,
+    listed: bool,
+) -> (Tree, Vec<PathBuf>) {
     let mut seen = Tree::default();
     let mut below = Vec::new();
+    // 計画は、ここの下のものを使わない
+    let unused = dir.starts_with(skipped);
     let place = dir.as_os_str().as_encoded_bytes();
     let looked = SystemTime::now();
-    seen.dirs.look(place, &Look::at(dir));
     let Ok(entries) = fs::read_dir(dir) else {
         seen.files.add(&[place, &[0, 0]]);
+        if !unused {
+            seen.found.add(dir);
+        }
         return (seen, below);
     };
-    let place = xxh64(place).to_le_bytes();
+    let place = Paths::place(dir);
     for entry in entries.filter_map(Result::ok) {
         let kind = entry.file_type().ok();
         if kind.is_some_and(|kind| kind.is_dir()) {
@@ -314,16 +338,25 @@ fn list(dir: &Path, skipped: &Path, wanted: impl Fn(&[u8]) -> bool) -> (Tree, Ve
             continue;
         }
         let name = entry.file_name();
-        let name = name.as_encoded_bytes();
-        if !wanted(name) {
+        if !wanted(Path::new(&name)) {
             continue;
         }
-        if kind.is_some_and(|kind| kind.is_file()) {
+        let is_file = kind.is_some_and(|kind| kind.is_file());
+        // ディレクトリへのリンクは、計画が使わない
+        if !unused && (is_file || !entry.path().is_dir()) {
+            seen.found.add_in(place, &name);
+        }
+        if is_file {
             // 開いてあるディレクトリから調べるので、パスを初めから辿るより速い
             let look = Look::of(entry.metadata().ok().as_ref(), looked);
-            seen.files.look(&[&place, name].concat(), &look);
+            let state = look.of_entry(place, &name);
+            seen.files.add_hash(state, look.trust);
+            seen.entries.extend(listed.then_some(state));
         } else {
-            seen.files.path(&entry.path());
+            let path = entry.path();
+            seen.files.path(&path);
+            seen.entries
+                .extend(listed.then(|| Look::at(&path).of_entry(place, &name)));
         }
     }
     (seen, below)

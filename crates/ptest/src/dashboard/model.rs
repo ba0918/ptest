@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime};
 
 use ptest_core::config::CONFIG_FILE;
 use ptest_core::coverage::Fingerprint;
+use ptest_core::discovery::reads::Reads;
 use ptest_core::instrument::{InstrumentError, Outline, with_instrumenter};
 use ptest_core::mutation::{MutantKind, Mutations};
 use ptest_core::php_version::PhpFacts;
@@ -211,8 +212,8 @@ impl Model {
             .unwrap_or_default()
     }
 
-    /// `ptest mutate` の結果の mutant を数えて、ファイルに入れる。
-    fn count_mutants(&mut self) -> io::Result<()> {
+    /// `ptest mutate` の結果の mutant を数えて、ファイルに入れる。読んだソースが、どれも解析したときの内容なら真。
+    fn count_mutants(&mut self) -> io::Result<bool> {
         let mut with_mutants: Vec<&str> = self
             .judged
             .values()
@@ -248,10 +249,12 @@ impl Model {
                 count(self.shown(path, mutations).into_iter())
             },
         )?;
-        for (index, counts) in indexes.into_iter().zip(found) {
+        let mut same = true;
+        for (index, (read, counts)) in indexes.into_iter().zip(found) {
+            same &= read == Some(self.files[index].original);
             self.files[index].mutants = counts.unwrap_or_default();
         }
-        Ok(())
+        Ok(same)
     }
 }
 
@@ -368,6 +371,8 @@ impl Models {
     fn build(&self, compiles: &mut Compiles) -> Result<Built, Vec<Problem>> {
         let config_file = self.root.join(CONFIG_FILE);
         let config_seen = SeenFile::at(&config_file);
+        let stores = Stores::at(&self.root);
+        let mut same = true;
         let config = ptest_core::config::load_for(
             &self.root,
             cpu_count(),
@@ -376,21 +381,22 @@ impl Models {
         let watched = Watched::of(&self.root, &config);
         // 作る前に取る。作っている間の変更は、次に取ったものとの違いになる
         let mut stamp = Stamp::take(&self.root, &watched);
-        let mut same_exclusion = true;
-        let content = ptest_core::plan_dashboard(&self.root, cpu_count())
+        let mut reads = Reads::kept();
+        let content = ptest_core::plan_dashboard(&self.root, cpu_count(), &mut reads)
             .and_then(|plan| {
-                same_exclusion = stamp.excludes(&plan.coverage.excluded);
-                build(&self.root, plan, compiles)
+                lint(&self.root, &plan, compiles)?;
+                build(&self.root, plan, compiles, &stores, &mut same)
             })
             .map(Arc::new);
         let repeats = match &content {
             Ok(_) => true,
             Err(problems) => problems.iter().all(|problem| only_from_files(problem.kind)),
         };
-        // 作っている間だけ違っていて元に戻ったものがあると、`stamp` は次も同じなのに、作ったものは今の内容でない
-        let made_from_stamp = same_exclusion
+        // 作っている間だけ違っていて元に戻ったものがあると、`stamp` は次も同じなのに、作ったものは今の内容でない。
+        // だから、読んだものが、前と後のどちらとも同じときだけ残す
+        let made_from_stamp = same
             && config_seen.still(&SeenFile::at(&config_file))
-            && stamp.untouched(&Stamp::take(&self.root, &watched));
+            && stamp.read_by(&reads, &self.root, &watched);
         if !repeats || !made_from_stamp {
             stamp.unsettle();
         }
@@ -419,8 +425,28 @@ fn only_from_files(kind: ProblemKind) -> bool {
     )
 }
 
-fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model, Vec<Problem>> {
-    lint(root, &plan, compiles)?;
+/// 保存した結果のディレクトリ。
+struct Stores([SeenFile; 2]);
+
+impl Stores {
+    fn at(root: &Path) -> Stores {
+        let dirs = [ptest_runner::store::dir(root), judged::dir(root)];
+        Stores(dirs.map(|dir| SeenFile::at(&dir)))
+    }
+
+    fn same(&self, other: &Stores) -> bool {
+        self.0.iter().zip(&other.0).all(|(a, b)| a.same(b))
+    }
+}
+
+/// 読んだ保存した結果とソースが、`stores` と `plan` のときと違えば、`same` を偽にする。
+fn build(
+    root: &Path,
+    plan: ReportPlan,
+    compiles: &Compiles,
+    stores: &Stores,
+    same: &mut bool,
+) -> Result<Model, Vec<Problem>> {
     let selected: Vec<_> = plan
         .selected
         .iter()
@@ -432,11 +458,13 @@ fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model
         side_tests: 0,
         line: None,
     };
+    *same &= stores.same(&Stores::at(root));
     let Records {
         used,
         missing,
         moved,
     } = records(root, &plan.php, &plan.tests, &shapes, wanted);
+    *same &= stores.same(&Stores::at(root));
     if used == 0 {
         return Err(vec![no_coverage()]);
     }
@@ -486,7 +514,8 @@ fn build(root: &Path, plan: ReportPlan, compiles: &mut Compiles) -> Result<Model
         judged,
         accepted,
     };
-    model.count_mutants().map_err(|error| {
+    *same &= stores.same(&Stores::at(root));
+    *same &= model.count_mutants().map_err(|error| {
         vec![Problem::new(
             ProblemKind::Internal,
             format!("Cannot create a parsing thread ({error}). Check memory and process limits (e.g. ulimit)."),

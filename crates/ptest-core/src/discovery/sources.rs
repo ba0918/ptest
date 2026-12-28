@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::files::{SourceFile, WalkError, php_files, real_path};
+use super::reads::Reads;
 use crate::affected::watch;
 
 /// 設定の `sources` と `sources_exclude`(書かれたまま)。
@@ -28,8 +29,14 @@ pub struct SourceTree {
 
 impl SourceTree {
     pub fn find(root: &Path, sources: SourceDirs<'_>) -> SourceTree {
+        SourceTree::find_reading(root, sources, &mut Reads::default())
+    }
+
+    /// [`SourceTree::find`]。見つけたものを `reads` に残す。
+    pub fn find_reading(root: &Path, sources: SourceDirs<'_>, reads: &mut Reads) -> SourceTree {
         let (files, mut walk_errors) = php_files(root, sources.dirs);
         let matched = watch::find(root, sources.dirs, sources.exclude).into_reals();
+        reads.sources(root, &files, &walk_errors, &matched);
         if !matched.is_empty() {
             walk_errors.retain(|error| !matched.contains(&real_path(&root.join(&error.path))));
         }

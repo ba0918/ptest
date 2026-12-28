@@ -24,6 +24,11 @@ pub struct SourceFile {
     pub links: Vec<PathBuf>,
 }
 
+/// 探すファイルの名前か。
+pub fn is_php(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "php")
+}
+
 /// 探す途中で読めなかったディレクトリ。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WalkError {
@@ -43,7 +48,7 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
     let mut found = Vec::new();
     let mut errors = Vec::new();
     for dir in dirs {
-        let top = resolve(&root.join(dir));
+        let top = top(&root, dir);
         let start = found.len();
         let real_top = fs::canonicalize(&top).ok();
         walk(&root, &top, real_top.as_deref(), &mut found, &mut errors);
@@ -82,6 +87,11 @@ pub fn php_files(root: &Path, dirs: &[PathBuf]) -> (Vec<SourceFile>, Vec<WalkErr
         }
     }
     (kept, errors)
+}
+
+/// 設定に書いた `dir` の、探し始めるパス。`root` は [`resolve`] したもの。
+pub fn top(root: &Path, dir: &Path) -> PathBuf {
+    resolve(&root.join(dir))
 }
 
 /// `dir` 以下を探す。`real_dir` は `dir` のリンクを解決した実体のパス(分からなければ `None`)。
@@ -126,7 +136,7 @@ fn walk(
         };
         if file_type.is_dir() {
             walk(root, &path, real.as_deref(), found, errors);
-        } else if path.extension().is_some_and(|e| e == "php") {
+        } else if is_php(&path) {
             let link = match real {
                 Some(real) if file_type.is_file() => {
                     found.push(SourceFile {

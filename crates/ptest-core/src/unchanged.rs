@@ -1,9 +1,12 @@
 //! 読んだパスが、その後に変わっていないかを、読み直さずに確かめる。何を「変わっていない」とするかは、ここだけで決める。
 
+use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+use crate::xxh64::xxh64;
 
 /// パス1つを見たときの状態。読む前に見ておき、後でもう1度見て比べる。
 #[derive(Clone, Copy)]
@@ -56,6 +59,15 @@ impl Look {
         self.state.map(|state| state.map(u64::to_le_bytes))
     }
 
+    /// [`Paths::place`] が `place` のディレクトリの直下の `name` が、この状態であることのハッシュ。
+    pub fn of_entry(&self, place: u64, name: &OsStr) -> u64 {
+        let state = self.bytes();
+        let state = state
+            .as_ref()
+            .map_or(&[1][..], |state| state.as_flattened());
+        xxh64(&[&place.to_le_bytes(), name.as_encoded_bytes(), &[0], state].concat())
+    }
+
     /// 見てから今まで、`path` が変わっていないと言えるか。
     pub fn still(&self, path: &Path) -> bool {
         self.trust != Trust::Never && Look::at(path).state == self.state && self.trust.holds()
@@ -100,6 +112,56 @@ impl Trust {
             Trust::Until(until) => SystemTime::now() < until,
             Trust::Always => true,
         }
+    }
+}
+
+/// パスの集まりをまとめたもの。足した順番で変わらない。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Paths {
+    /// 1つずつのハッシュの和。
+    sum: u64,
+    count: u64,
+}
+
+impl Paths {
+    pub fn add(&mut self, path: &Path) {
+        let (place, name) = Paths::split(path);
+        self.add_in(place, name);
+    }
+
+    /// [`Paths::place`] が `place` のディレクトリの直下の、`name`。
+    pub fn add_in(&mut self, place: u64, name: &OsStr) {
+        let key = [&place.to_le_bytes(), name.as_encoded_bytes()].concat();
+        self.sum = self.sum.wrapping_add(xxh64(&key));
+        self.count += 1;
+    }
+
+    pub(crate) fn split(path: &Path) -> (u64, &OsStr) {
+        let dir = path.parent().unwrap_or(path);
+        (Paths::place(dir), path.file_name().unwrap_or_default())
+    }
+
+    pub fn place(dir: &Path) -> u64 {
+        xxh64(dir.as_os_str().as_encoded_bytes())
+    }
+
+    /// 両方のパスを集めたもの。
+    #[must_use]
+    pub fn and(self, other: Paths) -> Paths {
+        Paths {
+            sum: self.sum.wrapping_add(other.sum),
+            count: self.count + other.count,
+        }
+    }
+}
+
+impl<'p> FromIterator<&'p PathBuf> for Paths {
+    fn from_iter<I: IntoIterator<Item = &'p PathBuf>>(paths: I) -> Paths {
+        let mut all = Paths::default();
+        for path in paths {
+            all.add(path);
+        }
+        all
     }
 }
 

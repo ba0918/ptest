@@ -409,46 +409,50 @@ fn a_directory_dated_in_the_future_does_not_hide_a_new_exclusion() {
     }
 }
 
-#[test]
-fn a_change_undone_while_the_page_was_being_made_does_not_stay_in_it() {
-    // ページを作る間に移すものと、移す先と、元に戻した後の `src/sub/b.php` の応答
-    for (from, to, status) in [
-        ("src/sub", "aside", 200),
-        ("src/legacy.inc", "aside", 404),
-        ("aside.inc", "src/legacy.inc", 200),
-    ] {
-        let project = gate().file("src/sub/b.php", "<?php\nfunction b() { return 1; }\n");
-        let php = project.root.join("held-php");
+/// ページを作っている間に、決まった所で `php` を止められるプロジェクト。止めるためのファイルは、プロジェクトの
+/// ディレクトリの状態を変えないように、外に置く。
+struct Held {
+    project: Project,
+    control: tempfile::TempDir,
+}
+
+impl Held {
+    fn new(source: &str, text: &str) -> Held {
+        let held = Held {
+            project: gate().file(source, text),
+            control: tempfile::tempdir().expect("一時ディレクトリを作れる"),
+        };
+        let php = held.project.root.join("held-php");
         // `hold-1` がある間に呼ばれたら、それが無くなるまで待つ。`hold-2` も同じ
-        project.write(
+        held.project.write(
             "held-php",
             format!(
-                "#!/bin/sh\nfor n in 1 2; do\n  if [ -e \"{root}/hold-$n\" ]; then\n    \
-                 : > \"{root}/held-$n\"\n    while [ -e \"{root}/hold-$n\" ]; do sleep 0.01; done\n    \
+                "#!/bin/sh\nfor n in 1 2; do\n  if [ -e \"{control}/hold-$n\" ]; then\n    \
+                 : > \"{control}/held-$n\"\n    while [ -e \"{control}/hold-$n\" ]; do sleep 0.01; done\n    \
                  break\n  fi\ndone\nexec \"{php}\" \"$@\"\n",
-                root = project.root.display(),
+                control = held.control.path().display(),
                 php = fixture("php-with-ptest").display(),
             ),
         );
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         fs::set_permissions(&php, mode).expect("実行できるようにする");
-        project.write(
+        held.project.write(
             "ptest.toml",
             format!(
                 "php = \"{}\"\nsources_exclude = [\"src/*.inc\"]\n",
                 php.display()
             ),
         );
-        if from.ends_with(".inc") {
-            let source = project.root.join("src/sub/b.php");
-            std::os::unix::fs::symlink(source, project.root.join(from)).expect("リンクを作れる");
-        }
-        project.cover();
-        let dashboard = project.dashboard();
-        // 次のリクエストで作り直させる
-        project.write("src/other.php", "<?php\nfunction other() { return 1; }\n");
+        held
+    }
+
+    /// 次のリクエストでページを作り直させ、ソースを探す前に `before` を、探して読んだ後の `php -l` の前に `after` を
+    /// 行う。
+    fn build(&self, dashboard: &Dashboard, before: impl FnOnce(), after: impl FnOnce()) {
+        let other = "<?php\nfunction other() { return 1; }\n";
+        self.project.write("src/other.php", other);
         std::thread::sleep(Duration::from_millis(150));
-        let at = |name: &str| project.root.join(name);
+        let at = |name: &str| self.control.path().join(name);
         let wait_for = |path: &Path| {
             let waiting = Instant::now();
             while !path.exists() {
@@ -459,20 +463,43 @@ fn a_change_undone_while_the_page_was_being_made_does_not_stay_in_it() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-
         fs::write(at("hold-1"), "").expect("書ける");
         std::thread::scope(|scope| {
             let request = scope.spawn(|| dashboard.get("/"));
-            // 1回目の php は、ソースを探す前に終わる。2回目は、探した後に始まる
             wait_for(&at("held-1"));
-            fs::rename(at(from), at(to)).expect("移せる");
+            before();
             fs::write(at("hold-2"), "").expect("書ける");
             fs::remove_file(at("hold-1")).expect("消せる");
             wait_for(&at("held-2"));
-            fs::rename(at(to), at(from)).expect("戻せる");
+            after();
             fs::remove_file(at("hold-2")).expect("消せる");
             request.join().expect("応答がある");
         });
+    }
+}
+
+#[test]
+fn a_change_undone_while_the_page_was_being_made_does_not_stay_in_it() {
+    // ページを作る間に移すものと、移す先と、元に戻した後の `src/sub/b.php` の応答
+    for (from, to, status) in [
+        ("src/sub", "aside", 200),
+        ("src/legacy.inc", "aside", 404),
+        ("aside.inc", "src/legacy.inc", 200),
+    ] {
+        let held = Held::new("src/sub/b.php", "<?php\nfunction b() { return 1; }\n");
+        let project = &held.project;
+        let at = |name: &str| project.root.join(name);
+        if from.ends_with(".inc") {
+            std::os::unix::fs::symlink(at("src/sub/b.php"), at(from)).expect("リンクを作れる");
+        }
+        project.cover();
+        let dashboard = project.dashboard();
+
+        held.build(
+            &dashboard,
+            || fs::rename(at(from), at(to)).expect("移せる"),
+            || fs::rename(at(to), at(from)).expect("戻せる"),
+        );
 
         for target in [
             "/file?path=src/sub/b.php",

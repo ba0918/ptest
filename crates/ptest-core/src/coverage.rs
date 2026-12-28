@@ -13,6 +13,7 @@ use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::collect::{SyntaxCause, TestInfo};
 use crate::discovery::files::{SourceFile, resolve};
+use crate::discovery::reads::Reads;
 use crate::discovery::sources::SourceTree;
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
@@ -187,10 +188,32 @@ pub fn plan(
     threads: NonZeroUsize,
     instrumentation: Instrumentation,
 ) -> Result<CoveragePlan, Vec<Problem>> {
+    let reads = &mut Reads::default();
+    plan_reading(
+        root,
+        config,
+        discovery,
+        syntax,
+        threads,
+        instrumentation,
+        reads,
+    )
+}
+
+/// [`plan`]。読んだものを `reads` に残す。
+pub fn plan_reading(
+    root: &Path,
+    config: &Config,
+    discovery: &Discovery,
+    syntax: SyntaxVersion,
+    threads: NonZeroUsize,
+    instrumentation: Instrumentation,
+    reads: &mut Reads,
+) -> Result<CoveragePlan, Vec<Problem>> {
     let mutating = instrumentation == Instrumentation::Mutants;
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
-    let tree = SourceTree::find(root, config.source_dirs());
+    let tree = SourceTree::find_reading(root, config.source_dirs(), reads);
     let mut problems: Vec<Problem> = tree
         .walk_errors
         .iter()
@@ -212,7 +235,7 @@ pub fn plan(
     let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
     // 読むのは、このスレッドで順に行う。同時に読んでも速くならず、スレッドごとに malloc がアドレス空間を
     // 確保するので、上限(`ulimit -v`)があると、計装のスレッドを作る余地が無くなった
-    let contents: Vec<Read> = files.iter().map(read).collect();
+    let contents: Vec<Read> = files.iter().map(|f| read(f, reads)).collect();
     let mut space = KeySpace::new();
     // mutant の番号は、ファイルごとに、前のファイルのバイト数の合計 + 1 から振る。二項演算子の mutant は、
     // 1 バイトに2件を超えず、条件の mutant を合わせても、ファイルのバイト数を超えない(最も詰めた
@@ -312,7 +335,7 @@ pub fn plan(
         }
     }
     drop(steps);
-    let vendor_contents: Vec<Read> = vendor.iter().map(read).collect();
+    let vendor_contents: Vec<Read> = vendor.iter().map(|f| read(f, reads)).collect();
     let vendor_records = on_threads(threads, vendor.len(), |_, index| {
         match &vendor_contents[index] {
             Read::Source(bytes) => Some(SourceRecord::vendor(
@@ -555,14 +578,14 @@ fn on_threads_spawning<R: Send>(
 }
 
 /// ファイルの中身を読む。
-fn read(file: &SourceFile) -> Read {
+fn read(file: &SourceFile, reads: &mut Reads) -> Read {
     if !file.utf8_path {
         return Read::Failed(FileContent::PathNotUtf8);
     }
     if let Some(reason) = &file.unreadable {
         return Read::Failed(FileContent::Unreadable(reason.clone()));
     }
-    match fs::read(&file.absolute) {
+    match reads.read(&file.absolute) {
         Ok(bytes) => Read::Source(bytes),
         Err(error) => Read::Failed(FileContent::Unreadable(error.to_string())),
     }
