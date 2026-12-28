@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// 新しく作るスレッドのスタックの大きさ(`std::thread::Builder` の既定)。
 const THREAD_STACK: u64 = 2 * 1024 * 1024;
 
-/// glibc の malloc が、スレッドごとに確保するアドレス空間(64 ビットでは 64 MiB)。スレッドが終わっても残る。
+/// スタックのほかに、スレッド1つに見込むアドレス空間。glibc の malloc がスレッドごとに確保する arena の大きさ
+/// (64 ビットでは 64 MiB)から決めた値で、mimalloc が確保する量ではない。mimalloc でも、スレッドの数を減らさ
+/// ないと、同時に解析するソースのメモリで上限に届き、本体が止まる(abort)ことがある。1,898 ファイルのカバレッジ
+/// の計測を 144〜1024 MiB の上限で測ると、減らさないときだけ、464〜880 MiB の多くの上限で止まった(musl のビルド)。
 const THREAD_HEAP: u64 = 64 * 1024 * 1024;
 
 /// スレッドのほかに残しておくアドレス空間(読んだソースと計装済みコード、ほかの処理)。
@@ -137,7 +140,7 @@ mod tests {
 
     #[test]
     fn threads_fit_in_the_address_space_left_and_there_is_always_one() {
-        // スレッド1つにスタックと malloc の領域 64 MiB、ほかに 128 MiB を残す
+        // スレッド1つにスタックと 64 MiB、ほかに 128 MiB を残す
         let stack = 64 * MIB;
         assert_eq!(threads_within(10, stack, None, 900 * MIB), 10);
         assert_eq!(threads_within(10, stack, Some(1000 * MIB), 100 * MIB), 6);
