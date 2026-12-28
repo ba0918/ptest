@@ -342,6 +342,45 @@ fn a_file_excluded_through_another_name_after_the_start_is_no_longer_served() {
 }
 
 #[test]
+fn a_link_to_a_directory_pointed_at_a_source_after_the_start_excludes_it() {
+    let link = |to: &str, at: &Path| std::os::unix::fs::symlink(to, at).expect("リンクを作れる");
+    // `sources` の外の、向きを変えるリンクと、その前と後の先
+    for (first, turned, before, after) in [
+        ("../alias", "alias", "outside/dir", "src/b.php"),
+        // リンクの先のリンク
+        ("../outside/two", "outside/three", "dir", "../src/b.php"),
+        // 途中のディレクトリがリンクで、その先に、ソースと同じ名前のディレクトリがある
+        ("../via/b.php", "via", "outside/v", "src"),
+    ] {
+        let project = gate()
+            .file("ptest.toml", "sources_exclude = [\"src/**/*.inc\"]\n")
+            .file("src/b.php", "<?php\nfunction b() { return 1; }\n")
+            .file("outside/dir/keep.txt", "")
+            .file("outside/v/b.php/keep.txt", "");
+        link("three", &project.root.join("outside/two"));
+        let turned = project.root.join(turned);
+        link(before, &turned);
+        link(first, &project.root.join("src/legacy.inc"));
+        project.cover();
+        // 書いた直後のファイルは変わったものとして扱うので、結果を使い回すようになるまで待つ
+        std::thread::sleep(Duration::from_millis(150));
+        let dashboard = project.dashboard();
+        let targets = ["/detail?path=src/b.php&line=2", "/file?path=src/b.php"];
+        for target in targets {
+            assert_eq!(dashboard.get(target).status, 200, "{first} {target}");
+        }
+
+        fs::remove_file(&turned).expect("消せる");
+        link(after, &turned);
+
+        for target in targets {
+            assert_eq!(dashboard.get(target).status, 404, "{first} {target}");
+        }
+        dashboard.page("/").assert_lacks("b.php");
+    }
+}
+
+#[test]
 fn serving_every_kind_of_page_writes_nothing() {
     let project = gate();
     project.cover().mutate(&[]);

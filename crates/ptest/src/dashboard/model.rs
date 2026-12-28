@@ -367,7 +367,7 @@ impl Models {
             cpu_count(),
             ptest_core::config::Purpose::Instrument,
         )?;
-        let watched = Watched::of(&config);
+        let watched = Watched::of(&self.root, &config);
         // 作る前に取る。作っている間の変更は、次に取ったものとの違いになる
         let mut stamp = Stamp::take(&self.root, &watched);
         let content = ptest_core::plan_dashboard(&self.root, cpu_count())

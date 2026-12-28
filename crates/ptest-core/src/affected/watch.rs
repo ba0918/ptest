@@ -1,9 +1,12 @@
 //! 設定の `affected_watch` と `sources_exclude` に書いたパスに当たるファイルを探す。どちらも [`find`] を使うので、
 //! 同じ書き方は、同じファイルに当たる。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::discovery::files::{real_path, resolve};
 
@@ -13,9 +16,6 @@ pub struct Found {
     pub files: Vec<FoundFile>,
     /// 下の全てのファイルに名前によらず当たるディレクトリの、実体のパス(読めないものを含む)。
     pub dirs: Vec<PathBuf>,
-    /// 探した全てのディレクトリ。[`tops`] と、この中の項目の名前と、見つけたリンクの先が変わらなければ、もう1度
-    /// 探しても同じものが見つかる。
-    pub walked: Vec<PathBuf>,
 }
 
 impl Found {
@@ -26,14 +26,6 @@ impl Found {
     }
 }
 
-/// `patterns` ごとの、探し始める場所。
-pub fn tops(root: &Path, patterns: &[String]) -> Vec<PathBuf> {
-    patterns
-        .iter()
-        .map(|pattern| Pattern::new(root, pattern).top)
-        .collect()
-}
-
 pub struct FoundFile {
     /// 見つけたパス(途中のリンクも、このファイルがリンクでも、解決しない)。
     pub path: PathBuf,
@@ -41,64 +33,326 @@ pub struct FoundFile {
     pub real: PathBuf,
     /// リンク切れなどで調べられないものでないか。
     pub exists: bool,
-    /// リンクかもしれないか。偽なら、実体は、見つけたディレクトリの中にある。
-    pub link: bool,
 }
 
 /// `patterns`(設定に書いたまま)に当たるものを探す。ディレクトリへのリンクはたどらない。ただし、`sources` の
 /// ディレクトリへ通るリンクだけは、その `sources` から先を探す(`sources` のファイルには、出力に使うパスでも
 /// 当たるようにする。ほかのリンクもたどると、リンクの循環やプロジェクトの外に入る)。
 pub fn find(root: &Path, sources: &[PathBuf], patterns: &[String]) -> Found {
+    let mut search = Search::new(root, sources, patterns);
+    search.refresh();
+    search.found()
+}
+
+/// [`find`] で見つかるものを、変わったディレクトリだけを読み直して、今のものにし続ける。
+pub struct Search {
+    root: PathBuf,
+    sources: Vec<PathBuf>,
+    patterns: Vec<String>,
+    /// 探し始める場所が同じパターンの組。
+    groups: Vec<(PathBuf, Vec<Pattern>)>,
+    starts: Vec<Start>,
+    dirs: Vec<Dir>,
+}
+
+/// 探し始める場所。
+#[derive(PartialEq, Eq)]
+struct Start {
+    /// [`Search::groups`] の中の位置。
+    group: usize,
+    path: PathBuf,
+    target: Target,
+}
+
+/// パスの、リンクを解決した先。
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    /// 解決できなければ `None`。
+    real: Option<PathBuf>,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Dir,
+    /// ディレクトリでないもの。
+    File,
+    /// リンク切れなどで調べられないもの。
+    Unknown,
+}
+
+impl Target {
+    fn of(path: &Path) -> Target {
+        Target {
+            kind: match fs::metadata(path) {
+                Ok(metadata) if metadata.is_dir() => Kind::Dir,
+                Ok(_) => Kind::File,
+                Err(_) => Kind::Unknown,
+            },
+            real: fs::canonicalize(path).ok(),
+        }
+    }
+}
+
+/// 探したディレクトリ1つ。
+struct Dir {
+    /// [`Search::starts`] の中の位置。
+    start: usize,
+    path: PathBuf,
+    /// 読む前の状態。調べられなければ `None`。
+    state: Option<State>,
+    /// 読み始めたときに、最後の変更から時間が経っていたか。
+    settled: bool,
+    names: Names,
+}
+
+/// ディレクトリの直下の、探した結果に関わる項目。
+#[derive(Default, PartialEq, Eq)]
+struct Names {
+    below: Vec<OsString>,
+    /// パターンに当たる、リンクでもディレクトリでもないもの。
+    files: Vec<OsString>,
+    /// パターンに当たるリンク。ディレクトリへのリンクも持つ。リンクの先は、このディレクトリを変えずに、ファイルに
+    /// 変わることがある。
+    links: Vec<(OsString, Target)>,
+}
+
+/// 直下の項目が増えるか減るか替わると変わるもの。
+#[derive(PartialEq, Eq)]
+struct State {
+    dev: u64,
+    ino: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl State {
+    fn of(dir: &Path) -> Option<State> {
+        let metadata = fs::metadata(dir).ok()?;
+        Some(State {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    fn settled(&self, now: SystemTime) -> bool {
+        let (seconds, nanos) = self.modified.max(self.changed);
+        let since_epoch = Duration::new(
+            u64::try_from(seconds).unwrap_or(0),
+            u32::try_from(nanos).unwrap_or(0),
+        );
+        settled(SystemTime::UNIX_EPOCH + since_epoch, now)
+    }
+}
+
+/// `changed` に変わったものが、`now` より後にまた変わったら、必ず違う時刻になるか。時刻の刻みは数ミリ秒あるので、
+/// 直前に変わったものは、この後に変わっても同じ時刻のことがある。
+pub fn settled(changed: SystemTime, now: SystemTime) -> bool {
+    const SETTLING: Duration = Duration::from_millis(100);
+    now.duration_since(changed).is_ok_and(|age| age > SETTLING)
+}
+
+impl Dir {
+    fn read(start: usize, path: PathBuf, patterns: &[Pattern]) -> Dir {
+        let now = SystemTime::now();
+        let state = State::of(&path);
+        let mut names = Names::default();
+        for (entry, kind) in entries(&path) {
+            if kind == EntryKind::Dir {
+                names.below.push(entry.file_name());
+                continue;
+            }
+            let file = entry.path();
+            if patterns.iter().any(|p| p.matches(&file)) {
+                match kind {
+                    EntryKind::Link => names.links.push((entry.file_name(), Target::of(&file))),
+                    _ => names.files.push(entry.file_name()),
+                }
+            }
+        }
+        Dir {
+            start,
+            path,
+            settled: state.as_ref().is_none_or(|state| state.settled(now)),
+            state,
+            names,
+        }
+    }
+
+    /// もう1度読んでも、同じものが見つかるか。
+    fn is_current(&self) -> bool {
+        self.settled
+            && State::of(&self.path) == self.state
+            && (self.names.links)
+                .iter()
+                .all(|(name, target)| Target::of(&self.path.join(name)) == *target)
+    }
+}
+
+impl Search {
+    pub fn new(root: &Path, sources: &[PathBuf], patterns: &[String]) -> Search {
+        Search {
+            root: root.to_path_buf(),
+            sources: sources.to_vec(),
+            patterns: patterns.to_vec(),
+            groups: Vec::new(),
+            starts: Vec::new(),
+            dirs: Vec::new(),
+        }
+    }
+
+    /// 前に呼んだときから変わったディレクトリを読み直す。[`Search::found`] が変わったかもしれなければ真。
+    pub fn refresh(&mut self) -> bool {
+        // 途中で止まったら、次に全てを読み直すように、終わるまで空にしておく
+        let last = std::mem::take(&mut self.starts);
+        let dirs = std::mem::take(&mut self.dirs);
+        self.groups = groups(&self.root, &self.patterns);
+        let starts = self.now_starts();
+        let mut changed = starts != last;
+        let mut known: HashMap<(usize, PathBuf), (Dir, bool)> = HashMap::new();
+        if !changed {
+            let current = dirs.iter().map(Dir::is_current).collect::<Vec<_>>();
+            if current.iter().all(|current| *current) {
+                self.starts = starts;
+                self.dirs = dirs;
+                return false;
+            }
+            known = dirs
+                .into_iter()
+                .zip(current)
+                .map(|(dir, current)| ((dir.start, dir.path.clone()), (dir, current)))
+                .collect();
+        }
+        let mut found = Vec::new();
+        let mut level: Vec<(usize, PathBuf)> = starts
+            .iter()
+            .enumerate()
+            .filter(|(_, start)| start.target.kind == Kind::Dir)
+            .map(|(index, start)| (index, start.path.clone()))
+            .collect();
+        while !level.is_empty() {
+            let read = level
+                .iter()
+                .map(|place| match known.get(place) {
+                    Some((_, true)) => None,
+                    _ => {
+                        let (start, path) = place;
+                        let patterns = &self.groups[starts[*start].group].1;
+                        Some(Dir::read(*start, path.clone(), patterns))
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut below = Vec::new();
+            for (place, read) in level.iter().zip(read) {
+                let before = known.remove(place).map(|(dir, _)| dir);
+                changed |= (read.as_ref())
+                    .is_some_and(|read| before.as_ref().is_none_or(|b| b.names != read.names));
+                let Some(dir) = read.or(before) else { continue };
+                below.extend((dir.names.below.iter()).map(|name| (dir.start, dir.path.join(name))));
+                found.push(dir);
+            }
+            level = below;
+        }
+        self.starts = starts;
+        self.dirs = found;
+        changed
+    }
+
+    fn now_starts(&self) -> Vec<Start> {
+        let mut starts = Vec::new();
+        for (group, (top, _)) in self.groups.iter().enumerate() {
+            let start = |path: &Path| Start {
+                group,
+                path: path.to_path_buf(),
+                target: Target::of(path),
+            };
+            let mut first = start(top);
+            if first.target.kind == Kind::Unknown && !top.is_symlink() {
+                // 無いか、調べられないディレクトリ
+                first.target.kind = Kind::Dir;
+            }
+            let is_dir = first.target.kind == Kind::Dir;
+            starts.push(first);
+            if !is_dir {
+                continue;
+            }
+            for dir in &self.sources {
+                let dir = resolve(&self.root.join(dir));
+                if through_link(top, &dir) {
+                    let mut start = start(&dir);
+                    start.target.kind = Kind::Dir;
+                    starts.push(start);
+                }
+            }
+        }
+        starts
+    }
+
+    /// 最後に [`Search::refresh`] を呼んだときに見つかったもの。
+    pub fn found(&self) -> Found {
+        let mut found = Found::default();
+        for start in &self.starts {
+            let patterns = &self.groups[start.group].1;
+            if start.target.kind != Kind::Dir && patterns.iter().any(|p| p.matches(&start.path)) {
+                found.files.push(FoundFile {
+                    path: start.path.clone(),
+                    real: (start.target.real.clone()).unwrap_or_else(|| real_path(&start.path)),
+                    exists: start.target.kind == Kind::File,
+                });
+            }
+        }
+        for dir in &self.dirs {
+            let start = &self.starts[dir.start];
+            // 途中にリンクは無いので、解決し直さなくても分かる
+            let real =
+                (start.target.real.as_ref()).map(|real| match dir.path.strip_prefix(&start.path) {
+                    Ok(below) if below.as_os_str().is_empty() => real.clone(),
+                    Ok(below) => real.join(below),
+                    Err(_) => real_path(&dir.path),
+                });
+            let real_of = |name: &OsString| match &real {
+                Some(real) => real.join(name),
+                None => real_path(&dir.path.join(name)),
+            };
+            for name in &dir.names.files {
+                found.files.push(FoundFile {
+                    path: dir.path.join(name),
+                    real: real_of(name),
+                    exists: true,
+                });
+            }
+            for (name, target) in &dir.names.links {
+                if target.kind != Kind::Dir {
+                    found.files.push(FoundFile {
+                        path: dir.path.join(name),
+                        real: target.real.clone().unwrap_or_else(|| real_of(name)),
+                        exists: target.kind == Kind::File,
+                    });
+                }
+            }
+            if (self.groups[start.group].1)
+                .iter()
+                .any(|p| p.covers(&dir.path))
+            {
+                found
+                    .dirs
+                    .push(real.unwrap_or_else(|| real_path(&dir.path)));
+            }
+        }
+        found
+    }
+}
+
+/// 探し始める場所ごとの、`patterns`。
+fn groups(root: &Path, patterns: &[String]) -> Vec<(PathBuf, Vec<Pattern>)> {
     let mut by_top: BTreeMap<PathBuf, Vec<Pattern>> = BTreeMap::new();
     for pattern in patterns {
         let pattern = Pattern::new(root, pattern);
         by_top.entry(pattern.top.clone()).or_default().push(pattern);
     }
-    let mut found = Found::default();
-    for (top, patterns) in &by_top {
-        let mut visit = |item: Item<'_>| match item {
-            Item::Dir { path, real } => {
-                found.walked.push(path.to_path_buf());
-                if patterns.iter().any(|p| p.covers(path)) {
-                    found
-                        .dirs
-                        .push(real.map_or_else(|| real_path(path), Path::to_path_buf));
-                }
-            }
-            Item::File { path, real, exists } => {
-                if patterns.iter().any(|p| p.matches(path)) {
-                    found.files.push(FoundFile {
-                        path: path.to_path_buf(),
-                        link: real.is_none(),
-                        real: real.unwrap_or_else(|| real_path(path)),
-                        exists,
-                    });
-                }
-            }
-        };
-        match fs::metadata(top) {
-            Ok(metadata) if !metadata.is_dir() => visit(Item::File {
-                path: top,
-                real: None,
-                exists: true,
-            }),
-            Err(_) if top.is_symlink() => visit(Item::File {
-                path: top,
-                real: None,
-                exists: false,
-            }),
-            _ => {
-                walk(top, fs::canonicalize(top).ok().as_deref(), &mut visit);
-                for dir in sources {
-                    let dir = resolve(&root.join(dir));
-                    if through_link(top, &dir) {
-                        walk(&dir, fs::canonicalize(&dir).ok().as_deref(), &mut visit);
-                    }
-                }
-            }
-        }
-    }
-    found
+    by_top.into_iter().collect()
 }
 
 /// `top` の下の `dir` までの途中(`dir` 自身を含む)に、リンクがあるか。
@@ -108,48 +362,40 @@ fn through_link(top: &Path, dir: &Path) -> bool {
         .any(Path::is_symlink)
 }
 
-/// [`walk`] が見つけたもの。`real` は、リンクを解決し直さずに分かる実体のパス(分からなければ `None`)。
-pub enum Item<'a> {
-    Dir {
-        path: &'a Path,
-        real: Option<&'a Path>,
-    },
-    File {
-        path: &'a Path,
-        real: Option<PathBuf>,
-        /// リンク切れなどで調べられないものでないか。
-        exists: bool,
-    },
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntryKind {
+    Dir,
+    /// リンクか、種類の分からないもの。
+    Link,
+    Other,
 }
 
-/// `dir` 自身と、その下の全てのディレクトリとファイルを `visit` に渡す。ディレクトリへのリンクはたどらず、
-/// ファイルへのリンクは渡す。`real_dir` は `dir` のリンクを解決した実体のパス(分からなければ `None`)。
-pub fn walk(dir: &Path, real_dir: Option<&Path>, visit: &mut impl FnMut(Item<'_>)) {
-    visit(Item::Dir {
-        path: dir,
-        real: real_dir,
-    });
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
+/// `dir` の直下の項目。読めなければ空。
+fn entries(dir: &Path) -> impl Iterator<Item = (fs::DirEntry, EntryKind)> {
+    let entries = fs::read_dir(dir).into_iter().flatten();
+    entries.filter_map(Result::ok).map(|entry| {
+        let kind = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => EntryKind::Dir,
+            Ok(kind) if !kind.is_symlink() => EntryKind::Other,
+            _ => EntryKind::Link,
+        };
+        (entry, kind)
+    })
+}
+
+/// `dir` の下の全てのファイルを `visit` に渡す。ディレクトリへのリンクはたどらず、ファイルへのリンクは渡し、
+/// リンク切れなどで調べられないものは渡さない。
+pub fn walk(dir: &Path, visit: &mut impl FnMut(&Path)) {
+    for (entry, kind) in entries(dir) {
         let path = &entry.path();
-        let real = || real_dir.map(|real| real.join(entry.file_name()));
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => walk(path, real().as_deref(), visit),
-            Ok(kind) if !kind.is_symlink() => visit(Item::File {
-                path,
-                real: real(),
-                exists: true,
-            }),
-            _ => match fs::metadata(path) {
-                Ok(metadata) if metadata.is_dir() => {}
-                target => visit(Item::File {
-                    path,
-                    real: None,
-                    exists: target.is_ok(),
-                }),
-            },
+        match kind {
+            EntryKind::Dir => walk(path, visit),
+            EntryKind::Other => visit(path),
+            EntryKind::Link => {
+                if fs::metadata(path).is_ok_and(|metadata| !metadata.is_dir()) {
+                    visit(path);
+                }
+            }
         }
     }
 }
@@ -308,6 +554,84 @@ fn star_match<P, I>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refreshed_search_finds_what_a_new_one_finds_after_every_kind_of_change() {
+        use std::os::unix::fs::symlink;
+        type Change = fn(&Path);
+        let dir = tempfile::tempdir().unwrap();
+        let root = &fs::canonicalize(dir.path()).unwrap();
+        for sub in ["src/a/deep", "src/b", "far/src/in", "far/other", "out"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for file in ["src/a/x.inc", "src/a/deep/y.inc", "far/src/in/z.inc", "f"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        symlink("far", root.join("linked")).unwrap();
+        symlink("../out", root.join("src/to_dir.inc")).unwrap();
+        symlink("nowhere", root.join("src/broken.inc")).unwrap();
+        let sources = [PathBuf::from("src"), PathBuf::from("linked/src")];
+        let patterns = ["**/*.inc", "src/b/**", "later/*.inc", "src/a/x.inc"].map(str::to_owned);
+        let found = |search: &Search| {
+            let found = search.found();
+            let mut files: Vec<_> = (found.files.into_iter())
+                .map(|file| (file.path, file.real, file.exists))
+                .collect();
+            files.sort();
+            let mut dirs = found.dirs;
+            dirs.sort();
+            (files, dirs)
+        };
+        let settle = || std::thread::sleep(Duration::from_millis(120));
+        let mut search = Search::new(root, &sources, &patterns);
+        assert!(search.refresh());
+        settle();
+        search.refresh();
+        assert!(!search.refresh());
+
+        let changes: [Change; 9] = [
+            |root| fs::write(root.join("src/a/deep/new.inc"), "").unwrap(),
+            |root| fs::remove_file(root.join("src/a/deep/y.inc")).unwrap(),
+            |root| fs::rename(root.join("src/a/deep"), root.join("src/b/moved")).unwrap(),
+            // リンクの先が、ディレクトリからファイルに替わる
+            |root| {
+                fs::remove_dir(root.join("out")).unwrap();
+                fs::write(root.join("out"), "").unwrap();
+            },
+            |root| fs::write(root.join("src/nowhere"), "").unwrap(),
+            |root| {
+                fs::create_dir(root.join("later")).unwrap();
+                fs::write(root.join("later/l.inc"), "").unwrap();
+            },
+            // `sources` に通るリンクの向きが変わる
+            |root| {
+                fs::remove_file(root.join("linked")).unwrap();
+                symlink("far/other", root.join("linked")).unwrap();
+            },
+            |root| {
+                fs::create_dir(root.join("far/other/src")).unwrap();
+                fs::write(root.join("far/other/src/o.inc"), "").unwrap();
+            },
+            // ディレクトリが、同じ名前のリンクに替わる
+            |root| {
+                fs::rename(root.join("src/a"), root.join("src/c")).unwrap();
+                symlink("c", root.join("src/a")).unwrap();
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            settle();
+            search.refresh();
+            let before = found(&search);
+
+            change(root);
+
+            assert!(search.refresh(), "{index}");
+            let mut new = Search::new(root, &sources, &patterns);
+            new.refresh();
+            assert_eq!(found(&search), found(&new), "{index}");
+            assert_ne!(found(&search), before, "{index}");
+        }
+    }
 
     #[test]
     fn star_does_not_cross_a_slash() {
