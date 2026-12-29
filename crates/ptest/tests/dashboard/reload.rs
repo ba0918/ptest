@@ -802,6 +802,24 @@ fn a_source_linked_from_the_test_directory_is_not_a_duplicate_of_itself() {
     reloads.dashboard.file("src/helper.php");
 }
 
+#[test]
+fn a_source_directory_replaced_by_a_file_is_an_error_until_it_is_a_directory_again() {
+    let project = small().file("ptest.toml", "sources = [\"src\", \"src/zone\"]\n");
+    let zone = project.root.join("src/zone");
+    fs::create_dir(&zone).expect("ディレクトリを作れる");
+    project.cover();
+    let mut reloads = Reloads::of(&project);
+
+    reloads.errors("ファイルにする", "config", |_| {
+        fs::remove_dir(&zone).expect("消せる");
+        fs::write(&zone, "").expect("書ける");
+    });
+    reloads.changes("ディレクトリに戻す", |_| {
+        fs::remove_file(&zone).expect("消せる");
+        fs::create_dir(&zone).expect("ディレクトリを作れる");
+    });
+}
+
 /// 毎回同じ順に出る乱数(xorshift64)。
 struct Random(u64);
 

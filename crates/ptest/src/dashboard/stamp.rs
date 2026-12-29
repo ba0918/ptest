@@ -194,9 +194,12 @@ impl Seen {
 
     /// ディレクトリ `path` があるかと、その場所。中が変わっても、変わったことにしない。
     fn dir(&mut self, path: &Path) {
-        let real = fs::canonicalize(path).ok().filter(|real| real.is_dir());
+        self.dir_at(path, &real_dir(path));
+    }
+
+    /// [`Seen::dir`] の、[`real_dir`] が `real` のもの。
+    fn dir_at(&mut self, path: &Path, real: &Path) {
         let name = path.as_os_str().as_encoded_bytes();
-        let real = real.unwrap_or_default();
         self.add(&[name, b"\0", real.as_os_str().as_encoded_bytes()]);
     }
 
@@ -218,6 +221,12 @@ impl Seen {
             state,
         ]);
     }
+}
+
+/// ディレクトリ `path` の実体のパス。ディレクトリでなければ空。
+fn real_dir(path: &Path) -> PathBuf {
+    let real = fs::canonicalize(path).ok();
+    real.filter(|real| real.is_dir()).unwrap_or_default()
 }
 
 /// テストかソースのファイル1つを見たときの状態。数万のファイルの分を持つので、[`Look`] の状態はハッシュにする。
@@ -294,13 +303,12 @@ pub fn tree(root: &Path, watched: &Watched, known: &Known) -> Tree {
     let mut tops: Vec<(PathBuf, PathBuf)> = (watched.dirs.iter())
         .map(|dir| {
             let dir = top(&resolved, dir);
-            let real = fs::canonicalize(&dir).unwrap_or_default();
+            let real = real_dir(&dir);
             (dir, real)
         })
         .collect();
     for (dir, real) in &tops {
-        let name = dir.as_os_str().as_encoded_bytes();
-        (all.fixed).add(&[name, b"\0", real.as_os_str().as_encoded_bytes()]);
+        all.fixed.dir_at(dir, real);
     }
     tops.sort();
     let mut level: Vec<PathBuf> = Vec::new();
