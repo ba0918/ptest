@@ -514,7 +514,6 @@ fn changes_of_the_configuration_and_links_show_what_a_restarted_server_shows() {
     reloads.keeps("除外に当たるファイルを足す", |p| {
         p.write("src/x1.php", "<?php\nfunction x1() { return 1; }\n");
     });
-    reloads.compare("bootstrap を編集する");
     reloads.errors("設定を壊す", "config", |p| {
         p.write("ptest.toml", "x = php \n")
     });

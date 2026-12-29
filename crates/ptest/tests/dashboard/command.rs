@@ -540,9 +540,14 @@ fn serving_every_kind_of_page_writes_nothing() {
     dashboard.page("/");
     dashboard.file("src/gate.php");
     dashboard.detail("src/gate.php", "line=3");
-    dashboard.stop("INT");
-
     assert_eq!(project.contents(), before);
+
+    // 変わったものを作り直すときも、php のバージョンの確認を含めて、何も書かない
+    project.write("src/added.php", "<?php\nfunction added() { return 1; }\n");
+    let edited = project.contents();
+    dashboard.page("/").assert_has("added.php");
+    dashboard.stop("INT");
+    assert_eq!(project.contents(), edited);
 }
 
 #[test]
