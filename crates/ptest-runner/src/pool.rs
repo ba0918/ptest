@@ -30,7 +30,9 @@ use crate::protocol::{
     CaseResult, Command, Failure, FailureKind, Notice, Place, ProcessProblem, Reply, TestRequest,
 };
 use crate::watching::{Doing, Watching};
-use crate::worker::{Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError};
+use crate::worker::{
+    DRIVER_STACK_BYTES, Listener, Quit, Stopper, Worker, WorkerConfig, WorkerError,
+};
 
 /// 実行の設定。
 #[derive(Clone)]
@@ -355,6 +357,7 @@ fn run_until_spawning(
             };
             let spawned = if may_spawn(number) {
                 std::thread::Builder::new()
+                    .stack_size(DRIVER_STACK_BYTES)
                     .spawn_scoped(scope, drive)
                     .map(drop)
             } else {

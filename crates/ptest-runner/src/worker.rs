@@ -1185,7 +1185,16 @@ pub(crate) fn new_token() -> String {
         .collect()
 }
 
-/// スレッドを作る。`std::thread::spawn` は作れないと異常終了するので使わない。`may_spawn` が偽を
+/// ワーカーを動かすスレッドのスタックの大きさ。デバッグビルドで、ptest のテストは 256 KiB でも全て通った。既定の
+/// 2 MiB をワーカーの数だけ確保すると、アドレス空間の上限(`ulimit -v`)が小さいとき、本体のメモリが足りなくなる。
+pub(crate) const DRIVER_STACK_BYTES: usize = 1024 * 1024;
+
+/// 標準エラー出力を渡すスレッドと、定期的に目を覚ますスレッドのスタックの大きさ。どちらも 8 KiB のバッファのほかに
+/// ほとんど使わない。既定の 2 MiB をワーカーの数だけ確保すると、アドレス空間の上限(`ulimit -v`)が小さいとき、
+/// ワーカーを動かすスレッドのスタックが入らないことがある。
+const HELPER_STACK_BYTES: usize = 512 * 1024;
+
+/// 補助のスレッドを作る。`std::thread::spawn` は作れないと異常終了するので使わない。`may_spawn` が偽を
 /// 返したら、OS がスレッドを作らせなかったものとして扱う(検査のため)。
 fn spawn_thread<T: Send + 'static>(
     may_spawn: &dyn Fn() -> bool,
@@ -1194,7 +1203,9 @@ fn spawn_thread<T: Send + 'static>(
     if !may_spawn() {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    std::thread::Builder::new().spawn(work)
+    std::thread::Builder::new()
+        .stack_size(HELPER_STACK_BYTES)
+        .spawn(work)
 }
 
 /// ワーカーの標準エラー出力を読み続け、出た時点で渡し先に渡す。末尾は、終わったときのメッセージの

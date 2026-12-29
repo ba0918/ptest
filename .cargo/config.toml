@@ -1,0 +1,41 @@
+# mimalloc の C のコードをコンパイルするときの設定。mimalloc は、割り当てに使う領域(arena)をまとめて確保する。既定では
+# 1 GiB、確保できなければ 128 MiB である。`ulimit -v` の値によっては、残りのアドレス空間に、解析のスレッドのスタック
+# (上限が小さいときの 41 MiB か 32 MiB)も入らず、本体がスレッドを作れずに中止する。1回に確保する大きさを 8 MiB に
+# して、これを避ける。
+#
+# - MI_DEFAULT_ARENA_RESERVE=8192: 1回に確保する大きさ(KiB)。領域の数が増えると、mimalloc が大きくしていく。
+# - MI_ARENA_SLICE_SHIFT=15、MI_BCHUNK_BITS_SHIFT=7: 領域を分ける単位を、64 KiB から 32 KiB に、1まとまりの単位の数を
+#   512 から 128 にする。mimalloc が確保する最小の大きさは、この2つで決まる。既定のままだと、上の値を小さくしても
+#   64 MiB を確保する。
+# - MI_ENABLE_LARGE_PAGES=0: 大きい割り当てを、1つずつ、その大きさで確保する。既定では、サイズの種類ごとに
+#   4 MiB をまとめて確保する。
+#
+# 32 KiB の単位は、ページが 64 KiB の aarch64 のカーネルでは、OS のページより小さい。mimalloc のコメント(types.h、
+# page.c)は、単位がページ以上であることを前提にしている。それでも、aarch64 の musl のリリースビルドを、ページを
+# 64 KiB にした qemu-aarch64 7.2(`-p 65536`)で動かすと、`ptest list`、`ptest run`、`ptest coverage` の出力は 4 KiB の
+# ときと同じだった。mimalloc の内部の検査(MI_DEBUG=3)を有効にしたビルドで、`ptest list` を 200 回、`ptest run` と
+# `ptest coverage` を 20 回ずつ動かしても、検査に掛からなかった。実機では確認していない。
+#
+# 単位を 64 KiB のままにすると、`ptest list` が遅くなる。1,898 ファイルのサンプルでは 1〜3 割遅くなり、本体の最大の
+# メモリも 31 MiB から 42 MiB に増えた。6 万ファイルでは約 6 % 遅くなり、メモリはほとんど変わらなかった(x86_64 の musl)。
+#
+# ページが 4 KiB の qemu-aarch64 では、内部の検査を有効にしたビルドが、まれに、`_mi_os_free_ex` の検査
+# (csize >= size)で止まる(`ptest list` は 600 回のうち 11 回、`ptest coverage` は 20 回のうち 1 回)。x86_64 の musl の
+# ビルドでは、`ptest list` を 700 回動かしても止まらなかった。原因は、mimalloc のソースと、止まったときの大きさ(確保
+# した 8 KiB に対して、渡されたのは 32 KiB)からの推測で、スレッドの管理のデータを OS から直接確保したときに、mimalloc
+# が、解放する大きさを単位に切り上げて渡すためと考えている。ソースでは、実際に解放するのは確保した大きさなので、検査の
+# 無いビルド(ptest のビルドは全てそう)には影響しないはずである。
+#
+# 上限がさらに小さいときは、この設定だけでは足りない。解析のスレッドのスタックも小さくする
+# (`crates/ptest-core/src/discovery/mod.rs` の `parse_stack_bytes`)。
+#
+# 領域を使わない設定(MI_DEFAULT_ARENA_RESERVE=0)は取らない。割り当てのたびに OS を呼ぶので、上限が無いときの
+# `ptest list` が遅くなる。mimalloc のクレートには、これらを変える feature も、`unsafe` の無い関数も無い。
+#
+# 変数の名前には、target をハイフンのまま使う。cc クレートは、これを `CFLAGS` や `CFLAGS_x86_64_unknown_linux_musl` と
+# 合わせて読むので、利用者がそれらを設定していても、両方が使われる。
+[env]
+"CFLAGS_x86_64-unknown-linux-musl" = "-DMI_DEFAULT_ARENA_RESERVE=8192 -DMI_ARENA_SLICE_SHIFT=15 -DMI_BCHUNK_BITS_SHIFT=7 -DMI_ENABLE_LARGE_PAGES=0"
+"CFLAGS_aarch64-unknown-linux-musl" = "-DMI_DEFAULT_ARENA_RESERVE=8192 -DMI_ARENA_SLICE_SHIFT=15 -DMI_BCHUNK_BITS_SHIFT=7 -DMI_ENABLE_LARGE_PAGES=0"
+"CFLAGS_x86_64-unknown-linux-gnu" = "-DMI_DEFAULT_ARENA_RESERVE=8192 -DMI_ARENA_SLICE_SHIFT=15 -DMI_BCHUNK_BITS_SHIFT=7 -DMI_ENABLE_LARGE_PAGES=0"
+"CFLAGS_aarch64-unknown-linux-gnu" = "-DMI_DEFAULT_ARENA_RESERVE=8192 -DMI_ARENA_SLICE_SHIFT=15 -DMI_BCHUNK_BITS_SHIFT=7 -DMI_ENABLE_LARGE_PAGES=0"

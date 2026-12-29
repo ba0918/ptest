@@ -25,6 +25,12 @@ use ptest_runner::share::Share;
 use ptest_runner::watching::Watching;
 use ptest_runner::worker::OutputSink;
 
+/// プロセス全体のアロケーター。musl のアロケーターは、プロセス全体で1つのロックを使うので、ソースを複数の
+/// スレッドで解析すると遅い。musl だけで替えると、配布するものと、開発とテストで動かすものが別になるので、
+/// どのビルドでも使う。
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// 失敗したテストがあったときの終了コード。
 const EXIT_TEST_FAILED: u8 = 1;
 

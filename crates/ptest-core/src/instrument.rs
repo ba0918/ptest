@@ -5,8 +5,8 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 mod walk;
-use crate::discovery::PARSE_STACK_BYTES;
 use crate::discovery::collect::SyntaxError;
+use crate::discovery::{PARSE_STACK_BYTES, parse_stack_bytes};
 use crate::mutation::Found;
 use crate::php_version::SyntaxVersion;
 
@@ -288,7 +288,7 @@ pub fn instrument(
 pub fn with_instrumenter<T: Send>(work: impl FnOnce(&Instrumenter) -> T + Send) -> io::Result<T> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
-            .stack_size(PARSE_STACK_BYTES)
+            .stack_size(parse_stack_bytes())
             .spawn_scoped(scope, || {
                 work(&Instrumenter {
                     on_parse_thread: PhantomData,
@@ -324,13 +324,14 @@ pub(crate) fn with_instrumenters_spawning<T: Send>(
         PARSE_STACK_BYTES as u64,
     ))
     .unwrap_or(count);
+    let stack = parse_stack_bytes();
     std::thread::scope(|scope| {
         let mut workers = Vec::with_capacity(count.get());
         let mut refused = None;
         for n in 0..count.get() {
             let spawned = if may_spawn(n) {
                 std::thread::Builder::new()
-                    .stack_size(PARSE_STACK_BYTES)
+                    .stack_size(stack)
                     .spawn_scoped(scope, move || {
                         work(&Instrumenter {
                             on_parse_thread: PhantomData,
