@@ -1,14 +1,16 @@
-//! アドレス空間の上限(`ulimit -v`)の下で `ptest run` を実行して、上限の値によらず、テストを実行し終える
-//! ことを確かめる。
+//! アドレス空間の上限(`ulimit -v`)の下で `ptest run` と `ptest list` を実行して、上限の値によらず、最後まで
+//! 終わることを確かめる。
+//!
+//! 上限が小さいときは、本体のアロケーター(mimalloc)がまとめて確保するアドレス空間が大きいと、解析のスレッドを
+//! 作れずに中止する。`.cargo/config.toml` の設定で、1回に確保する大きさを小さくしている。`ptest list` の検査は、
+//! その設定が無いビルドで失敗する。
 //!
 //! 本体の Rust のコードは mimalloc で割り当てるが、スレッドを作ると、glibc の中の処理が glibc の malloc を使う。
 //! glibc の malloc は、スレッドごとにアドレス空間を 64 MiB ずつ確保する(arena)。上限の中で足りなくなると、
 //! スレッドを作れずに実行を中止する。どの上限で起きるかは 64 MiB の周期でずれるので、1つの値ではなく、2周期分の
 //! 上限を 8 MiB ずつ試す。
-//!
-//! 本体が arena を1つにするのは Linux の glibc だけなので、検査もそこでだけ行う。
 
-#![cfg(all(target_os = "linux", target_env = "gnu"))]
+#![cfg(target_os = "linux")]
 
 mod support;
 
@@ -16,7 +18,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -25,6 +27,10 @@ use serde_json::Value;
 /// 上から始める。
 const LIMITS_MIB: std::ops::RangeInclusive<u64> = 384..=512;
 const STEP_MIB: usize = 8;
+
+/// `ptest list` で試す、小さい上限(MiB)。解析のスレッドのスタック(64 MiB)と、本体のほかの部分は入るが、
+/// アロケーターが 128 MiB をまとめて確保すると、スタックの場所が残らない。
+const SMALL_LIMITS_MIB: std::ops::RangeInclusive<u64> = 152..=200;
 
 /// ワーカーの数。マシンの CPU の数によらず、同じ数のスレッドを作らせる。
 const WORKERS: &str = "8";
@@ -67,47 +73,63 @@ fn project(ptest_toml: &str) -> tempfile::TempDir {
     dir
 }
 
+/// `mib` MiB の上限の下で、`root` で `ptest` に `args` を付けて、環境に `env` を足して実行する。終了の状態、
+/// 標準出力、標準エラー出力を返す。
+fn ptest_under_limit(
+    root: &Path,
+    mib: u64,
+    args: &[&str],
+    env: &[(&str, &Path)],
+) -> (ExitStatus, String, String) {
+    let logs = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let stdout = logs.path().join("stdout");
+    let stderr = logs.path().join("stderr");
+    let mut child = Command::new("sh")
+        .arg("-c")
+        // 止まったときの core を残さない
+        .arg("ulimit -c 0; ulimit -v \"$1\" && shift && exec \"$@\"")
+        .arg("sh")
+        .arg((mib * 1024).to_string())
+        .arg(env!("CARGO_BIN_EXE_ptest"))
+        .args(args)
+        .envs(env.iter().copied())
+        // 検査を実行する環境に設定があると、本体が設定しなくても通ってしまう
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("PTEST_ARENA_RESTARTED")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
+        .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
+        .spawn()
+        .expect("sh を起動できる");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("終了の状態を読める") {
+            break status;
+        }
+        if started.elapsed() > RUN_LIMIT {
+            let _ignored = child.kill();
+            let _ignored = child.wait();
+            panic!("{mib} MiB の上限で、ptest が {RUN_LIMIT:?} で終わらない");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let out = fs::read_to_string(&stdout).unwrap_or_default();
+    let err = String::from_utf8_lossy(&fs::read(&stderr).unwrap_or_default()).into_owned();
+    (status, out, err)
+}
+
 /// 上限ごとに `ptest run --format jsonl --workers WORKERS` に `args` を付けて、環境に `env` を足して実行し、
 /// 全てのテストが通ったことを `check` で確かめる。うまくいかなかった上限を全て集めて、まとめて失敗にする。
 fn sweep(root: &Path, args: &[&str], env: &[(&str, &Path)], check: impl Fn(&Value) -> bool) {
-    let logs = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let args = [
+        &["run", "--format", "jsonl", "--workers", WORKERS][..],
+        args,
+    ]
+    .concat();
     let mut failures = String::new();
     for mib in LIMITS_MIB.step_by(STEP_MIB) {
-        let stdout = logs.path().join("stdout");
-        let stderr = logs.path().join("stderr");
-        let mut child = Command::new("sh")
-            .arg("-c")
-            // 止まったときの core を残さない
-            .arg("ulimit -c 0; ulimit -v \"$1\" && shift && exec \"$@\"")
-            .arg("sh")
-            .arg((mib * 1024).to_string())
-            .arg(env!("CARGO_BIN_EXE_ptest"))
-            .args(["run", "--format", "jsonl", "--workers", WORKERS])
-            .args(args)
-            .envs(env.iter().copied())
-            // 検査を実行する環境に設定があると、本体が設定しなくても通ってしまう
-            .env_remove("MALLOC_ARENA_MAX")
-            .env_remove("PTEST_ARENA_RESTARTED")
-            .current_dir(root)
-            .stdin(Stdio::null())
-            .stdout(fs::File::create(&stdout).expect("ファイルを作れる"))
-            .stderr(fs::File::create(&stderr).expect("ファイルを作れる"))
-            .spawn()
-            .expect("sh を起動できる");
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().expect("終了の状態を読める") {
-                break status;
-            }
-            if started.elapsed() > RUN_LIMIT {
-                let _ignored = child.kill();
-                let _ignored = child.wait();
-                panic!("{mib} MiB の上限で、ptest が {RUN_LIMIT:?} で終わらない");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let out = fs::read_to_string(&stdout).unwrap_or_default();
-        let err = String::from_utf8_lossy(&fs::read(&stderr).unwrap_or_default()).into_owned();
+        let (status, out, err) = ptest_under_limit(root, mib, &args, env);
         let summary = out
             .lines()
             .last()
@@ -150,4 +172,28 @@ fn coverage_run_finishes_under_any_address_space_limit_with_many_workers() {
         &[("PTEST_TEST_EXTENSION", support::extension())],
         |summary| summary["coverage"]["lines_covered"] == 1,
     );
+}
+
+#[test]
+fn list_finishes_under_a_small_address_space_limit() {
+    let project = project("");
+    let mut failures = String::new();
+
+    for mib in SMALL_LIMITS_MIB.step_by(STEP_MIB) {
+        let (status, out, err) =
+            ptest_under_limit(project.path(), mib, &["list", "--format", "jsonl"], &[]);
+
+        let listed = out.lines().count() as u64;
+        if status.code() != Some(0) || listed != FILES {
+            let _ = writeln!(
+                failures,
+                "{mib} MiB: 終了コード {:?}、シグナル {:?}、テスト {listed} 件、標準エラー出力 {:?}",
+                status.code(),
+                status.signal(),
+                err.trim(),
+            );
+        }
+    }
+
+    assert!(failures.is_empty(), "\n{failures}");
 }

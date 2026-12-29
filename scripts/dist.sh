@@ -25,7 +25,9 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 version="$("$root/scripts/version.sh")"
 name="ptest-$version-$target.tar.gz"
 
-cargo build --release --locked --package ptest --target "$target" --manifest-path "$root/Cargo.toml"
+# cargo finds .cargo/config.toml (the build settings of mimalloc) from the current directory, not from --manifest-path.
+cargo build --release --locked --package ptest --target "$target" --manifest-path "$root/Cargo.toml" \
+  --config "$root/.cargo/config.toml"
 binary="${CARGO_TARGET_DIR:-$root/target}/$target/release/ptest"
 
 staging="$(mktemp -d)"
