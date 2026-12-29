@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use ptest_core::affected::version::stored_path;
-use ptest_core::config::{self, CONFIG_FILE, Config, Purpose};
+use ptest_core::config::{self, CONFIG_FILE, Config, DEFAULT_BOOTSTRAP, Purpose};
 use ptest_core::coverage::Fingerprint;
 use ptest_core::discovery::files::{SourceFile, resolve};
 use ptest_core::mutation::{Mutations, over_mutations};
@@ -340,8 +340,9 @@ impl Made {
         compiled: &mut Option<Compiled>,
         progress: &Progress,
     ) -> Result<Made, Vec<Problem>> {
-        let config_file = root.join(CONFIG_FILE);
-        let config_seen = SeenFile::at(&config_file);
+        // 設定を決めるファイル。既定の準備ファイルは、あるかどうかで設定が変わる
+        let config_files = [CONFIG_FILE, DEFAULT_BOOTSTRAP].map(|file| root.join(file));
+        let config_seen = config_files.each_ref().map(|file| SeenFile::at(file));
         let config = config::load_for(root, cpu_count(), Purpose::Instrument)?;
         let config = Arc::new(config);
         let watched = Watched::of(root, &config);
@@ -428,7 +429,8 @@ impl Made {
         made.model.entries.change(|_| false, entries);
         made.finish(root);
         // 読んだ設定が、上で見た状態のものか
-        made.unsettled |= !config_seen.still(&SeenFile::at(&config_file))
+        made.unsettled |= (config_seen.iter().zip(&config_files))
+            .any(|(seen, file)| !seen.still(&SeenFile::at(file)))
             || !(made.interpreter.file)
                 .same(&SeenFile::at(&stamp::command(root, &made.config.php)));
         Ok(made)

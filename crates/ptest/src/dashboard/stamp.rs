@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
 use ptest_core::affected::watch::Search;
-use ptest_core::config::{CONFIG_FILE, Config};
+use ptest_core::config::{CONFIG_FILE, Config, DEFAULT_BOOTSTRAP};
 use ptest_core::discovery::files::{is_php, resolve, top};
 use ptest_core::parallel;
 use ptest_core::unchanged::{Look, Paths, Trust};
@@ -20,7 +20,8 @@ use crate::cpu_count;
 pub struct Watched {
     /// テストとソースのディレクトリ(設定に書いたまま)。
     dirs: Vec<PathBuf>,
-    bootstrap: Option<PathBuf>,
+    /// 準備ファイル。無ければ、できると使う既定のもの。
+    bootstrap: PathBuf,
     /// ブラウザテストのディレクトリ。
     browser: Option<PathBuf>,
     php: String,
@@ -45,7 +46,7 @@ impl Watched {
                 .chain(&config.sources)
                 .cloned()
                 .collect(),
-            bootstrap: config.bootstrap.clone(),
+            bootstrap: (config.bootstrap.clone()).unwrap_or_else(|| DEFAULT_BOOTSTRAP.into()),
             browser: (config.browser.as_ref()).map(|browser| browser.directory.clone()),
             php: config.php.clone(),
             excluded: Mutex::new(Excluded {
@@ -86,9 +87,7 @@ impl Results {
     pub fn take(root: &Path, watched: &Watched) -> Results {
         let mut settings = Seen::default();
         settings.path(&root.join(CONFIG_FILE));
-        if let Some(bootstrap) = &watched.bootstrap {
-            settings.path(&root.join(bootstrap));
-        }
+        settings.path(&root.join(&watched.bootstrap));
         if let Some(browser) = &watched.browser {
             settings.dir(&root.join(browser));
         }

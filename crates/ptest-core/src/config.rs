@@ -79,8 +79,8 @@ pub const TEMPLATE: &str = r##"## ptest settings. Every setting is commented out
 ## [browser]: enable browser tests in tests/Browser, served from public.
 "##;
 
-/// 設定に書かれていないときに使う準備ファイル。
-const DEFAULT_BOOTSTRAP: &str = "vendor/autoload.php";
+/// 設定に書かれていないときに、あれば使う準備ファイル。
+pub const DEFAULT_BOOTSTRAP: &str = "vendor/autoload.php";
 
 /// 既定値と設定ファイルを合わせた設定。
 #[derive(Debug, Clone, PartialEq, Eq)]

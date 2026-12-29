@@ -820,6 +820,24 @@ fn a_source_directory_replaced_by_a_file_is_an_error_until_it_is_a_directory_aga
     });
 }
 
+#[test]
+fn a_source_that_becomes_the_default_bootstrap_is_no_longer_shown() {
+    let project = with_helper();
+    project.cover();
+    let mut reloads = Reloads::of(&project);
+    let status = |reloads: &Reloads| reloads.dashboard.get("/file?path=src/helper.php").status;
+    assert_eq!(status(&reloads), 200);
+
+    reloads.changes("既定の準備ファイルを足す", |p| {
+        link(p, "../src/helper.php", "vendor/autoload.php");
+    });
+    assert_eq!(status(&reloads), 404);
+    reloads.changes("既定の準備ファイルを消す", |p| {
+        p.remove("vendor/autoload.php");
+    });
+    assert_eq!(status(&reloads), 200);
+}
+
 /// 毎回同じ順に出る乱数(xorshift64)。
 struct Random(u64);
 
