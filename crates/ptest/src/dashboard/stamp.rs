@@ -277,16 +277,28 @@ pub fn tree(root: &Path, watched: &Watched, known: &Known) -> Tree {
     let skipped = resolved.join(ptest_runner::library::PTEST_DIR);
     let mut all = Tree::default();
     // 計画が探すのと同じパスにする
-    let mut tops: Vec<PathBuf> = watched.dirs.iter().map(|dir| top(&resolved, dir)).collect();
-    for dir in &tops {
-        let real = fs::canonicalize(dir).unwrap_or_default();
+    let mut tops: Vec<(PathBuf, PathBuf)> = (watched.dirs.iter())
+        .map(|dir| {
+            let dir = top(&resolved, dir);
+            let real = fs::canonicalize(&dir).unwrap_or_default();
+            (dir, real)
+        })
+        .collect();
+    for (dir, real) in &tops {
         let name = dir.as_os_str().as_encoded_bytes();
         (all.fixed).add(&[name, b"\0", real.as_os_str().as_encoded_bytes()]);
     }
     tops.sort();
-    // 上のディレクトリから見つかるものは、2度見ない
-    tops.dedup_by(|dir, above| dir.starts_with(above));
-    let mut level = tops;
+    let mut level: Vec<PathBuf> = Vec::new();
+    for (at, (dir, real)) in tops.iter().enumerate() {
+        // 上のディレクトリから見つかるものは、2度見ない。間にリンクがあれば、上のディレクトリからは見つからない
+        let found = tops[..at].iter().any(|(above, real_above)| {
+            (dir.strip_prefix(above)).is_ok_and(|below| *real == real_above.join(below))
+        });
+        if !found {
+            level.push(dir.clone());
+        }
+    }
     while !level.is_empty() {
         level.retain(|dir| !dir.starts_with(&skipped));
         let threads = cpu_count().get().min(level.len().div_ceil(DIRS_PER_THREAD));

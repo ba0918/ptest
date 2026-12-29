@@ -608,15 +608,17 @@ fn changes_of_the_configuration_and_links_show_what_a_restarted_server_shows() {
     reloads.compare("bootstrap を編集する");
 }
 
+/// `bin/php.sh` を php として使う設定。
+fn scripted() -> String {
+    format!("php = \"{}\"\n", fixture("scripted-php").display())
+}
+
 /// php のバージョンを切り替えるラッパー。`bin/version` があると、そのバージョンを名乗り、`src/legacy.php` を
 /// コンパイルできない。ラッパーのコマンドのファイルは変わらない。
 fn switching() -> Project {
     let php = fixture("php-with-ptest");
     small()
-        .file(
-            "ptest.toml",
-            format!("php = \"{}\"\n", fixture("scripted-php").display()),
-        )
+        .file("ptest.toml", scripted())
         .file("src/legacy.php", "<?php\nfunction legacy() { return 1; }\n")
         .file(
             "bin/php.sh",
@@ -698,6 +700,54 @@ fn a_php_switched_behind_its_command_is_noticed_with_the_next_change() {
             );
         }
     }
+}
+
+/// `sources` に、`src` と、その下の、`elsewhere` へのリンクと、普通のディレクトリを書く。
+fn with_linked_sources(project: Project, php: &str) -> Project {
+    let project = project
+        .file("elsewhere/notes.txt", "")
+        .file("src/zone/z.php", "<?php\nfunction z() { return 1; }\n")
+        .file(
+            "ptest.toml",
+            format!("{php}sources = [\"src\", \"src/linked\", \"src/zone\"]\n"),
+        );
+    std::os::unix::fs::symlink("../elsewhere", project.root.join("src/linked"))
+        .expect("リンクを作れる");
+    project
+}
+
+const LINKED: &str = "<?php\nfunction linked($a) { return $a + 1; }\n";
+
+#[test]
+fn files_in_a_configured_directory_that_is_a_link_below_another_one_are_followed() {
+    let project = with_linked_sources(small(), "");
+    project.cover();
+    let mut reloads = Reloads::of(&project);
+
+    reloads.changes("リンクの先に足す", |p| {
+        p.write("elsewhere/added.php", LINKED)
+    });
+    assert!(reloads.last.iter().any(|(url, ..)| url.contains("linked")));
+    reloads.changes("リンクの先を編集する", |p| {
+        p.write("elsewhere/added.php", LINKED.replace("+ 1", "+ 1 + 2"));
+    });
+    reloads.changes("リンクの先から消す", |p| {
+        p.remove("elsewhere/added.php")
+    });
+}
+
+/// 全体を作り直すと、起動する php が替わったことに気付くので、替えてもページが変わらなければ、作り直していない。
+#[test]
+fn a_reload_without_a_change_does_not_rebuild_a_project_with_a_linked_directory() {
+    let project = with_linked_sources(switching(), &scripted());
+    project.write("elsewhere/there.php", LINKED);
+    let dashboard = project.cover().dashboard();
+    dashboard.page("/?filter=legacy").assert_has("legacy.php");
+
+    let [version, _] = other_versions();
+    project.write("bin/version", version);
+
+    dashboard.page("/?filter=legacy").assert_has("legacy.php");
 }
 
 /// 毎回同じ順に出る乱数(xorshift64)。
