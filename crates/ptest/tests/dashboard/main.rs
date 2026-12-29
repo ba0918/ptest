@@ -6,10 +6,14 @@ mod file;
 mod list;
 mod memory;
 mod mutants;
+mod progress;
 mod reload;
 
 #[path = "../support/execution.rs"]
 mod execution;
+#[expect(dead_code, reason = "書き換えた行の数は ptest run の検査で使う")]
+#[path = "../support/pty.rs"]
+mod pty;
 #[path = "../support/mod.rs"]
 mod support;
 use execution::{HEADER, fixture};

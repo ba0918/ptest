@@ -9,6 +9,7 @@ mod list;
 mod model;
 mod models;
 mod page;
+mod progress;
 mod server;
 mod stamp;
 
@@ -26,7 +27,7 @@ pub fn run(args: &DashboardArgs) -> CommandResult {
     exit_on_signals().map_err(|error| vec![signal_problem(&error)])?;
     let root = project_root().map_err(|p| vec![p])?;
     let models = Models::new(root);
-    models.start();
+    progress::while_starting(&models);
     let problems = models.problems();
     if !problems.is_empty() {
         return Err(problems);

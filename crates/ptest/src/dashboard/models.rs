@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
@@ -81,6 +82,22 @@ impl Interpreter {
     }
 }
 
+/// 全体を作るときの進み具合。
+#[derive(Default)]
+pub struct Progress {
+    done: AtomicUsize,
+    /// 分かるまでは 0。
+    total: AtomicUsize,
+}
+
+impl Progress {
+    /// 処理したファイルの数と総数。総数がまだ分からなければ `None`。
+    pub fn files(&self) -> Option<(usize, usize)> {
+        let total = self.total.load(Ordering::Acquire);
+        (total > 0).then(|| (self.done.load(Ordering::Relaxed), total))
+    }
+}
+
 impl Models {
     pub fn new(root: PathBuf) -> Models {
         Models {
@@ -93,12 +110,14 @@ impl Models {
         }
     }
 
-    /// 最初の内容を作る。
-    pub fn start(&self) {
+    /// 最初の内容を作る。待っている間、`tell` を `every` ごとに呼ぶ。終わったときの進み具合を返す。
+    pub fn start(&self, every: Duration, mut tell: impl FnMut(&Progress)) -> Arc<Progress> {
+        let progress = Arc::new(Progress::default());
         let shared = Arc::clone(&self.shared);
-        self.worker
-            .submit(move || shared.refresh(Instant::now()))
-            .wait();
+        let watched = Arc::clone(&progress);
+        let made = (self.worker).submit(move || shared.refresh(Instant::now(), &progress));
+        made.wait(every, || tell(&watched));
+        watched
     }
 
     /// 今の内容か、作れない理由で `show` した結果。
@@ -127,7 +146,9 @@ impl Models {
         loop {
             let arrived = Instant::now();
             let shared = Arc::clone(&self.shared);
-            (self.worker).submit(move || shared.refresh(arrived)).wait();
+            (self.worker)
+                .submit(move || shared.refresh(arrived, &Progress::default()))
+                .wait(Duration::MAX, || {});
             let content = self.shared.read();
             // 確かめた後に、他のリクエストのために作り始めて失敗したときだけ、何も無い
             if !matches!(*content, Content::Nothing) {
@@ -154,7 +175,7 @@ impl Shared {
     }
 
     /// 作ったものを、`arrived` より後に確かめた今の内容にする。
-    fn refresh(&self, arrived: Instant) {
+    fn refresh(&self, arrived: Instant, progress: &Progress) {
         let mut refreshing = (self.refreshing.lock()).unwrap_or_else(PoisonError::into_inner);
         // 待っている間に、他のリクエストが確かめ始めて終えていれば、その結果は、届いたときより新しい
         if refreshing.checked.is_some_and(|at| at >= arrived) {
@@ -191,14 +212,14 @@ impl Shared {
         };
         *content = match updated {
             Some(made) => Content::Made(made),
-            None => match Made::whole(&self.root, &mut refreshing.compiled) {
+            None => match Made::whole(&self.root, &mut refreshing.compiled, progress) {
                 Ok(made) => Content::Made(Box::new(made)),
                 Err(problems) => Content::Failed(problems),
             },
         };
         drop(content);
-        return_memory();
         refreshing.checked = Some(started);
+        return_memory();
     }
 }
 
@@ -314,7 +335,11 @@ impl Made {
     }
 
     /// 全体を作る。
-    fn whole(root: &Path, compiled: &mut Option<Compiled>) -> Result<Made, Vec<Problem>> {
+    fn whole(
+        root: &Path,
+        compiled: &mut Option<Compiled>,
+        progress: &Progress,
+    ) -> Result<Made, Vec<Problem>> {
         let config_file = root.join(CONFIG_FILE);
         let config_seen = SeenFile::at(&config_file);
         let config = config::load_for(root, cpu_count(), Purpose::Instrument)?;
@@ -372,8 +397,11 @@ impl Made {
             config,
         };
         made.read_accepted(root);
+        progress.total.store(all.places.len(), Ordering::Release);
         let places: Vec<&Place> = all.places.iter().collect();
-        let mut files = made.examine(root, &places).map_err(|p| vec![p])?;
+        let mut files = made
+            .examine(root, &places, Some(&progress.done))
+            .map_err(|p| vec![p])?;
         for (entry, _) in &mut files {
             let (file, original) = (entry.file, entry.original);
             if let Source::Target(target) = &mut entry.source {
@@ -457,7 +485,7 @@ impl Made {
             self.read_accepted(root);
         }
         let places: Vec<&Place> = files.places.iter().collect();
-        let examined = match self.examine(root, &places) {
+        let examined = match self.examine(root, &places, None) {
             Ok(examined) => examined,
             Err(problem) => {
                 self.problems = vec![problem];
@@ -507,13 +535,21 @@ impl Made {
     }
 
     /// `places` を調べる。mutant の結果のあるファイルは、画面に出す mutant も数える。
-    fn examine(&self, root: &Path, places: &[&Place]) -> Result<Vec<(Entry, State)>, Problem> {
+    fn examine(
+        &self,
+        root: &Path,
+        places: &[&Place],
+        done: Option<&AtomicUsize>,
+    ) -> Result<Vec<(Entry, State)>, Problem> {
         if places.is_empty() {
             return Ok(Vec::new());
         }
         let model = &self.model;
         let resolved = resolve(root);
-        let survey = self.survey(root);
+        let survey = Survey {
+            done,
+            ..self.survey(root)
+        };
         let judged: HashSet<&str> = model.judged.files().collect();
         survey.examine(
             places,
@@ -537,6 +573,7 @@ impl Made {
             config: &self.config,
             syntax: self.model.php.syntax,
             threads: cpu_count(),
+            done: None,
         }
     }
 
@@ -988,10 +1025,15 @@ impl Worker {
 }
 
 impl Submitted {
-    /// 終わるまで待つ。仕事は、終わるか止まるかを必ず送る。
-    fn wait(self) {
-        if let Ok(Err(panic)) = self.0.recv() {
-            resume_unwind(panic);
+    /// 終わるまで、`every` ごとに `meanwhile` を呼びながら待つ。
+    fn wait(self, every: Duration, mut meanwhile: impl FnMut()) {
+        loop {
+            match self.0.recv_timeout(every) {
+                Ok(done) => return done.unwrap_or_else(|panic| resume_unwind(panic)),
+                Err(mpsc::RecvTimeoutError::Timeout) => meanwhile(),
+                // 仕事は、終わるか止まるかを必ず送る
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
 }

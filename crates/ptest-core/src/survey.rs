@@ -10,6 +10,7 @@ use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use crate::ReportTest;
@@ -272,6 +273,8 @@ pub struct Survey<'s> {
     pub config: &'s Config,
     pub syntax: SyntaxVersion,
     pub threads: NonZeroUsize,
+    /// 調べ終えたファイルの数を足す所。
+    pub done: Option<&'s AtomicUsize>,
 }
 
 impl Survey<'_> {
@@ -287,7 +290,11 @@ impl Survey<'_> {
         on_threads(self.threads, places.len(), |instrumenter, index| {
             let place = places[index];
             let (examined, found) = self.one(instrumenter, place, mutants(place));
-            keep(place, examined, found)
+            let kept = keep(place, examined, found);
+            if let Some(done) = self.done {
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+            kept
         })
         .map_err(|error| parser_thread_problem(&error))
     }
