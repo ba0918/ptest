@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use ptest_core::affected::version::stored_path;
@@ -41,6 +41,23 @@ struct Shared {
     content: RwLock<Content>,
     /// 確かめている間と作っている間、ロックする。
     refreshing: Mutex<Refreshing>,
+    returning: Arc<Mutex<Returning>>,
+}
+
+/// メモリを返させるスレッド([`return_memory`])の様子。
+#[derive(Default)]
+enum Returning {
+    #[default]
+    Idle,
+    Waiting,
+    /// 待っている間に、また使い終わったメモリがある。
+    Again,
+}
+
+impl Returning {
+    fn lock(returning: &Mutex<Returning>) -> MutexGuard<'_, Returning> {
+        returning.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// 作ったもの。
@@ -105,6 +122,7 @@ impl Models {
                 root,
                 content: RwLock::new(Content::Nothing),
                 refreshing: Mutex::default(),
+                returning: Arc::default(),
             }),
             worker: Worker::new(),
         }
@@ -219,7 +237,7 @@ impl Shared {
         };
         drop(content);
         refreshing.checked = Some(started);
-        return_memory();
+        return_memory(&self.returning);
     }
 }
 
@@ -228,14 +246,39 @@ impl Shared {
 /// mimalloc は、使い終わったメモリを、しばらく取っておいてから返す。返すのは、時間が過ぎた後に、どれかのスレッドが
 /// メモリを確保するか、スレッドが終わるときなので、リクエストを待っている間は返らない。だから、その時間が過ぎた後に
 /// 終わるスレッドを作る。作れなければ、返さないまま続ける。
-fn return_memory() {
+///
+/// 待っているスレッドがあれば、新しく作らず、そのスレッドがもう1度待ってから終わる。更新が続いても、待っている
+/// スレッドは1つだけである。
+fn return_memory(returning: &Arc<Mutex<Returning>>) {
     /// mimalloc が取っておく時間(1 秒)より、少し長い時間。
     const KEPT: Duration = Duration::from_millis(1100);
-    let _ignored = std::thread::Builder::new().stack_size(64 * 1024).spawn(|| {
-        std::hint::black_box(vec![0_u8; 1024]);
-        std::thread::sleep(KEPT);
-        std::hint::black_box(vec![0_u8; 1024]);
+    {
+        let mut state = Returning::lock(returning);
+        if !matches!(*state, Returning::Idle) {
+            *state = Returning::Again;
+            return;
+        }
+        *state = Returning::Waiting;
+    }
+    let shared = Arc::clone(returning);
+    let thread = std::thread::Builder::new().stack_size(64 * 1024);
+    let spawned = thread.spawn(move || {
+        loop {
+            std::hint::black_box(vec![0_u8; 1024]);
+            std::thread::sleep(KEPT);
+            std::hint::black_box(vec![0_u8; 1024]);
+            let mut state = Returning::lock(&shared);
+            if let Returning::Again = *state {
+                *state = Returning::Waiting;
+            } else {
+                *state = Returning::Idle;
+                return;
+            }
+        }
     });
+    if spawned.is_err() {
+        *Returning::lock(returning) = Returning::Idle;
+    }
 }
 
 /// 作ったものと、それを決めたファイルの状態。
