@@ -54,7 +54,7 @@ fn a_terminal_shows_the_progress_in_one_line_that_is_gone_before_the_url() {
             port.parse().expect("ポートの番号"),
             "/?dir=src&filter=added",
         );
-        assert!(page.contains("1 file under"), "{page}");
+        assert!(page.contains("added.php"), "{page}");
         terminate(pid);
     });
 
