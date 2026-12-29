@@ -5,6 +5,7 @@ mod command;
 mod file;
 mod list;
 mod mutants;
+mod reload;
 
 #[path = "../support/execution.rs"]
 mod execution;
