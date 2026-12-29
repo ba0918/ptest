@@ -18,14 +18,22 @@ const OTHER_ADDRESS_SPACE: u64 = 128 * 1024 * 1024;
 /// 作れる数。少なくとも 1。上限が無いか分からなければ `wanted`。スレッドを作れても、その後にメモリを確保
 /// できないと本体が止まる(abort)ので、作る前に減らす。
 pub fn threads_within_address_space(wanted: usize, stack: u64) -> usize {
-    let limit = std::fs::read_to_string("/proc/self/limits")
-        .ok()
-        .and_then(|text| address_space_limit(&text));
-    let used = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|text| address_space_used(&text))
-        .unwrap_or(0);
-    threads_within(wanted, stack, limit, used)
+    threads_within(
+        wanted,
+        stack,
+        address_space_limit_of_this_process(),
+        address_space_used_by_this_process(),
+    )
+}
+
+/// スタックが `stack` バイトのスレッドが1つ、アドレス空間の上限の中に収まる見込みか。上限が無いか分からなければ真。
+/// [`threads_within_address_space`] は、収まる見込みが無くても 1 を返す。
+pub(crate) fn one_thread_fits(stack: u64) -> bool {
+    one_thread_fits_within(
+        stack,
+        address_space_limit_of_this_process(),
+        address_space_used_by_this_process(),
+    )
 }
 
 /// このプロセスのアドレス空間の上限(`ulimit -v` の soft limit、バイト)。無制限か読めなければ `None`。
@@ -35,17 +43,35 @@ pub fn address_space_limit_of_this_process() -> Option<u64> {
         .and_then(|text| address_space_limit(&text))
 }
 
+/// このプロセスが今使っているアドレス空間(バイト)。読めなければ 0。
+fn address_space_used_by_this_process() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| address_space_used(&text))
+        .unwrap_or(0)
+}
+
 /// [`threads_within_address_space`]。上限 `limit`(バイト。無ければ `None`)と、今使っている `used` から。
 fn threads_within(wanted: usize, stack: u64, limit: Option<u64>, used: u64) -> usize {
     let Some(limit) = limit else {
         return wanted;
     };
+    usize::try_from(threads_that_fit(stack, limit, used))
+        .unwrap_or(usize::MAX)
+        .clamp(1, wanted.max(1))
+}
+
+/// [`one_thread_fits`]。上限 `limit` と、今使っている `used` から。
+fn one_thread_fits_within(stack: u64, limit: Option<u64>, used: u64) -> bool {
+    limit.is_none_or(|limit| threads_that_fit(stack, limit, used) >= 1)
+}
+
+/// スタックが `stack` バイトのスレッドが、上限 `limit` の残りに収まる数。
+fn threads_that_fit(stack: u64, limit: u64, used: u64) -> u64 {
     let room = limit
         .saturating_sub(used)
         .saturating_sub(OTHER_ADDRESS_SPACE);
-    usize::try_from(room / (stack + THREAD_HEAP))
-        .unwrap_or(usize::MAX)
-        .clamp(1, wanted.max(1))
+    room / (stack + THREAD_HEAP)
 }
 
 /// `/proc/self/limits` の内容から、アドレス空間の上限(soft limit、バイト)。無制限か読めなければ `None`。
@@ -148,6 +174,15 @@ mod tests {
         assert_eq!(threads_within(10, stack, Some(300 * MIB), 100 * MIB), 1);
         assert_eq!(threads_within(10, stack, Some(50 * MIB), 100 * MIB), 1);
         assert_eq!(threads_within(10, 2 * MIB, Some(400 * MIB), 100 * MIB), 2);
+    }
+
+    #[test]
+    fn whether_one_thread_fits_is_told_apart_from_the_one_thread_that_is_always_made() {
+        let stack = 64 * MIB;
+        assert!(one_thread_fits_within(stack, None, 900 * MIB));
+        assert!(one_thread_fits_within(stack, Some(356 * MIB), 100 * MIB));
+        assert!(!one_thread_fits_within(stack, Some(355 * MIB), 100 * MIB));
+        assert!(!one_thread_fits_within(stack, Some(50 * MIB), 100 * MIB));
     }
 
     #[test]
