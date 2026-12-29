@@ -469,6 +469,49 @@ fn result_files_removed_one_after_another_take_their_mutants_with_them() {
 }
 
 #[test]
+fn an_older_result_file_put_back_as_the_latest_one_is_removed_shows_the_one_between() {
+    let project = small();
+    let before = project.cover().stored();
+    let aside = tempfile::tempdir().expect("一時ディレクトリを作れる");
+    let copy = |path: &Path| aside.path().join(path.file_name().expect("名前がある"));
+    // 同じ関数の結果を、確認を足しながら3回保存する。前の結果のファイルは、次の実行が消すので、写しておく
+    let mut results = Vec::new();
+    for (from, to) in [
+        (" \\one(1);", " \\one(1);"),
+        (" \\one(1);", " assert_eq(0, \\one(1));"),
+        (" \\one(5);", " assert_eq(6, \\one(5));"),
+    ] {
+        project.replace("tests/One.php", from, to);
+        project.mutate(&["src/one.php"]);
+        let path = (project.stored().into_iter())
+            .find(|path| {
+                !before.contains(path) && path.starts_with(ptest_runner::judged::dir(&project.root))
+            })
+            .expect("結果がある");
+        fs::copy(&path, copy(&path)).expect("写せる");
+        results.push(path);
+    }
+    let restore = |path: &Path| {
+        fs::copy(copy(path), path).expect("戻せる");
+    };
+    project.cover();
+    restore(&results[1]);
+    settle();
+    let mut reloads = Reloads::of(&project);
+
+    reloads.changes(
+        "最新の結果を消して、最も古い結果を戻す",
+        |_| {
+            fs::remove_file(&results[2]).expect("消せる");
+            restore(&results[0]);
+        },
+    );
+    reloads.changes("間の結果も消す", |_| {
+        fs::remove_file(&results[1]).expect("消せる");
+    });
+}
+
+#[test]
 fn stored_files_broken_removed_and_restored_show_what_a_restarted_server_shows() {
     let project = small();
     project.cover().mutate(&["src/one.php"]);

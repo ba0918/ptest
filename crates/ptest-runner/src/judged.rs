@@ -173,12 +173,14 @@ impl Saved {
         let old: Vec<Order> = (self.runs.values())
             .filter_map(|run| Some(Arc::clone(&run.read.as_ref()?.order)))
             .collect();
+        // 無くなった実行の結果を置き換えたものより新しい結果が、変わっていない実行にあるかもしれないか
+        let mut lost = false;
         for (name, look) in now {
             if !self.runs.contains_key(&name) {
                 let read = read(&dir.join(&name)).map(|run| {
                     self.reads += 1;
                     let order = Arc::new((run.saved_at, name.clone(), self.reads));
-                    self.add(order, run, &gone, &mut changed)
+                    self.add(order, run, &gone, &mut changed, &mut lost)
                 });
                 self.runs.insert(name, SavedRun { look, read });
             }
@@ -186,7 +188,6 @@ impl Saved {
         if gone.is_empty() {
             return changed;
         }
-        let mut lost = false;
         self.files.retain(|file, kept| {
             let before = kept.len();
             kept.retain(|kept| !gone.contains(&kept.run));
@@ -197,11 +198,11 @@ impl Saved {
             !kept.is_empty()
         });
         if lost {
-            // 無くなった結果より古いものは持っていないので、読み直す
+            // 無くなった結果に負けたものは持っていないので、読み直す
             for order in old {
                 if let Some(run) = read(&dir.join(&order.1)) {
                     // 変わっていない実行なので、前に読んだときと同じものとして足す
-                    self.add(order, run, &gone, &mut changed);
+                    self.add(order, run, &gone, &mut changed, &mut lost);
                 }
             }
         }
@@ -216,13 +217,15 @@ impl Saved {
                 .all(|(name, run)| now.get(name).is_some_and(|look| run.look.still_as(look)))
     }
 
-    /// 実行 `run`(順は `order`)の結果を足す。`gone` の実行の結果は、日時によらず置き換える。
+    /// 実行 `run`(順は `order`)の結果を足す。`gone` の実行の結果は、日時によらず置き換えて、それが `run` より新しければ
+    /// `lost` を真にする。
     fn add(
         &mut self,
         order: Order,
         run: Run<'static>,
         gone: &HashSet<Order>,
         changed: &mut HashSet<String>,
+        lost: &mut bool,
     ) -> Judged {
         let mut files = Vec::new();
         for function in run.functions {
@@ -239,8 +242,11 @@ impl Saved {
                 .find(|kept| kept.function.key == function.key);
             let new = match &same {
                 Some(kept) => {
-                    if kept.run >= order && !gone.contains(&kept.run) {
-                        continue;
+                    if kept.run >= order {
+                        if !gone.contains(&kept.run) {
+                            continue;
+                        }
+                        *lost = true;
                     }
                     kept.function != function
                 }
@@ -688,6 +694,34 @@ mod tests {
             HashSet::from(["b.php".to_owned()])
         );
         assert!(hashes(&saved).is_empty());
+    }
+
+    #[test]
+    fn an_older_file_put_back_as_the_latest_one_goes_away_does_not_win_over_the_ones_between() {
+        let root = tempfile::tempdir().unwrap();
+        let aside = tempfile::tempdir().unwrap();
+        // 同じ範囲の前の結果は、保存するときに消えるので、写しておく
+        let mut paths = Vec::new();
+        for hash in ["1", "2", "3"] {
+            let functions = vec![judged("a.php", "f", hash)];
+            save(root.path(), functions, false, |_, _| false).unwrap();
+            let path = files(&dir(root.path())).next().unwrap();
+            fs::copy(&path, aside.path().join(path.file_name().unwrap())).unwrap();
+            paths.push(path);
+        }
+        let restore = |path: &Path| {
+            fs::copy(aside.path().join(path.file_name().unwrap()), path).unwrap();
+        };
+        restore(&paths[1]);
+        settle(root.path());
+        let mut saved = load(root.path());
+        assert_eq!(hashes(&saved), [("f", "3")]);
+
+        fs::remove_file(&paths[2]).unwrap();
+        restore(&paths[0]);
+        saved.refresh(root.path());
+
+        assert_eq!(hashes(&saved), [("f", "2")]);
     }
 
     #[test]
