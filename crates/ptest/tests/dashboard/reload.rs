@@ -766,7 +766,10 @@ fn files_in_a_configured_directory_that_is_a_link_below_another_one_are_followed
 fn a_reload_without_a_change_does_not_rebuild_a_project_with_a_linked_directory() {
     let project = with_linked_sources(switching(), &scripted());
     project.write("elsewhere/there.php", LINKED);
-    let dashboard = project.cover().dashboard();
+    project.cover();
+    // 保存した直後の記録は次のリクエストで読み直されるので、起動の前に待つ
+    settle();
+    let dashboard = project.dashboard();
     dashboard.page("/?filter=legacy").assert_has("legacy.php");
 
     let [version, _] = other_versions();
