@@ -9,6 +9,15 @@
 # - MI_ENABLE_LARGE_PAGES=0: 大きい割り当てを、1つずつ、その大きさで確保する。既定では、サイズの種類ごとに
 #   4 MiB をまとめて確保する。
 #
+# 32 KiB の単位は、ページが 64 KiB の aarch64 のカーネルでは、OS のページより小さい。mimalloc のコメント(types.h、
+# page.c)は、単位がページ以上であることを前提にしている。それでも、aarch64 の musl のリリースビルドを、ページを
+# 64 KiB にした qemu-aarch64 7.2(`-p 65536`)で動かすと、`ptest list`、`ptest run`、`ptest coverage` の出力は 4 KiB の
+# ときと同じで、mimalloc の内部の検査(MI_DEBUG=3)にも掛からなかった。実機では確認していない。単位を 64 KiB のままに
+# すると、`ptest list` が約 1 割遅くなり、メモリも増える。
+#
+# 上限がさらに小さいときは、この設定だけでは足りない。解析のスレッドのスタックも小さくする
+# (`crates/ptest-core/src/discovery/mod.rs` の `parse_stack_bytes`)。
+#
 # 領域を使わない設定(MI_DEFAULT_ARENA_RESERVE=0)は取らない。割り当てのたびに OS を呼ぶので、上限が無いときの
 # `ptest list` が遅くなる。mimalloc のクレートには、これらを変える feature も、`unsafe` の無い関数も無い。
 #
