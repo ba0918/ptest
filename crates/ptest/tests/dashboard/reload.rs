@@ -437,6 +437,37 @@ fn mutation_results_and_accepted_records_show_what_a_restarted_server_shows() {
     });
 }
 
+/// 保存した直後のファイルとして読み直されない古さになるまで待つ。
+fn settle() {
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+#[test]
+fn result_files_removed_one_after_another_take_their_mutants_with_them() {
+    let project = small();
+    project.cover();
+    let before = project.stored();
+    project.mutate(&["src/one.php"]);
+    let with_one = project.stored();
+    project.mutate(&["src/deep/two.php"]);
+    let with_two = project.stored();
+    settle();
+    let mut reloads = Reloads::of(&project);
+    let remove = |paths: &BTreeSet<PathBuf>, but: &BTreeSet<PathBuf>| {
+        for path in paths.difference(but) {
+            fs::remove_file(path).expect("消せる");
+        }
+    };
+
+    reloads.changes("1つ目の結果を消す", |_| remove(&with_one, &before));
+    reloads.changes("2つ目の結果を消す", |_| {
+        remove(&with_two, &with_one)
+    });
+    reloads.changes("実行し直す", |p| {
+        p.mutate(&["src/one.php"]);
+    });
+}
+
 #[test]
 fn stored_files_broken_removed_and_restored_show_what_a_restarted_server_shows() {
     let project = small();
