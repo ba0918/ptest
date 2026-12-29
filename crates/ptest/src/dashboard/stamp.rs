@@ -1,6 +1,6 @@
 //! 画面の内容を決めるファイルが変わったかを、内容を読まずに確かめる。
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -9,7 +9,6 @@ use std::time::{Instant, SystemTime};
 use ptest_core::affected::watch::Search;
 use ptest_core::config::{CONFIG_FILE, Config};
 use ptest_core::discovery::files::{is_php, resolve, top};
-use ptest_core::discovery::reads::Reads;
 use ptest_core::parallel;
 use ptest_core::unchanged::{Look, Paths, Trust};
 use ptest_core::xxh64::xxh64;
@@ -19,8 +18,8 @@ use crate::cpu_count;
 
 /// 画面の内容を決めるファイルのうち、設定で決まるもの。
 pub struct Watched {
-    tests: Vec<PathBuf>,
-    sources: Vec<PathBuf>,
+    /// テストとソースのディレクトリ(設定に書いたまま)。
+    dirs: Vec<PathBuf>,
     bootstrap: Option<PathBuf>,
     php: String,
     excluded: Mutex<Excluded>,
@@ -38,8 +37,12 @@ struct Excluded {
 impl Watched {
     pub fn of(root: &Path, config: &Config) -> Watched {
         Watched {
-            tests: config.tests.clone(),
-            sources: config.sources.clone(),
+            dirs: config
+                .tests
+                .iter()
+                .chain(&config.sources)
+                .cloned()
+                .collect(),
             bootstrap: config.bootstrap.clone(),
             php: config.php.clone(),
             excluded: Mutex::new(Excluded {
@@ -66,107 +69,45 @@ impl Watched {
     }
 }
 
-/// 画面の内容を決める全てのファイルの、場所と状態をまとめたもの。
-pub struct Stamp {
-    results: Results,
-    files: Seen,
-    /// [`Reads::found`] と比べるもの。
-    found: Paths,
-}
-
-impl Stamp {
-    pub fn take(root: &Path, watched: &Watched) -> Stamp {
-        Stamp::look(root, watched, false).0
-    }
-
-    /// `listed` なら、テストとソースのファイルごとの [`Look::of_entry`] も返す。
-    fn look(root: &Path, watched: &Watched, listed: bool) -> (Stamp, Vec<u64>) {
-        let results = Results::take(root, watched);
-        let resolved = resolve(root);
-        let skipped = resolved.join(ptest_runner::library::PTEST_DIR);
-        // 計画が探すのと同じパスにする
-        let tops = watched.tests.iter().chain(&watched.sources);
-        let tops = tops.map(|dir| top(&resolved, dir)).collect();
-        let Tree {
-            mut files,
-            found,
-            entries,
-        } = tree(tops, &skipped, is_php, listed);
-        let stores = vec![ptest_runner::store::dir(root), judged::dir(root)];
-        files.merge(&tree(stores, &skipped, |_| true, false).files);
-        let stamp = Stamp {
-            results,
-            files,
-            found,
-        };
-        (stamp, entries)
-    }
-
-    /// 次に同じものを取れたら、間に何も変わっていないと言えるか。
-    pub fn settled(&self) -> bool {
-        self.files.trust.holds() && self.results.seen.trust.holds()
-    }
-
-    /// 次に何を取っても、変わったとみなす。
-    pub fn unsettle(&mut self) {
-        self.files.trust = Trust::Never;
-        self.results.seen.trust = Trust::Never;
-    }
-
-    /// `self` の後に取った `now` まで、何も変わっていないか。
-    pub fn still(&self, now: &Stamp) -> bool {
-        self.results.still(&now.results) && self.files.still(&now.files)
-    }
-
-    /// `reads` が、`self` と、今のどちらとも同じ状態のものか。
-    pub fn read_by(&self, reads: &Reads, root: &Path, watched: &Watched) -> bool {
-        let (now, entries) = Stamp::look(root, watched, true);
-        let entries: HashSet<u64> = entries.into_iter().collect();
-        self.files.same(&now.files)
-            && self.results.same(&now.results)
-            && reads.found(self.found, self.results.excluded)
-            && reads.all_in(&entries)
-    }
-
-    /// `self` の後に取った `now` まで、設定、保存した結果、除外するファイルが変わっていないか。
-    pub fn results_still(&self, now: &Results) -> bool {
-        self.results.still(now)
-    }
-}
-
-/// [`Stamp`] のうち、ソースとテストのファイルを1つずつ見ずに分かるもの。
+/// ソースとテストのファイルを1つずつ見ずに分かるもの。
 pub struct Results {
-    seen: Seen,
+    /// 設定、準備ファイル、php のコマンドのファイル。
+    settings: Seen,
+    /// 保存した結果のディレクトリと、確認済みの記録のファイル。
+    stores: Seen,
     /// `sources_exclude` に当たるもの。
-    excluded: Paths,
+    pub excluded: Paths,
 }
 
 impl Results {
     pub fn take(root: &Path, watched: &Watched) -> Results {
-        let mut seen = Seen::default();
-        for file in [CONFIG_FILE, ptest_core::accepted::FILE] {
-            seen.path(&root.join(file));
-        }
+        let mut settings = Seen::default();
+        settings.path(&root.join(CONFIG_FILE));
         if let Some(bootstrap) = &watched.bootstrap {
-            seen.path(&root.join(bootstrap));
+            settings.path(&root.join(bootstrap));
         }
-        seen.path(&command(root, &watched.php));
+        settings.path(&command(root, &watched.php));
+        let mut stores = Seen::default();
+        stores.path(&root.join(ptest_core::accepted::FILE));
         // 保存は名前を替えて書くので、中のファイルが変わると、ディレクトリの変更の時刻が変わる
         for dir in [ptest_runner::store::dir(root), judged::dir(root)] {
-            seen.path(&dir);
+            stores.path(&dir);
         }
         Results {
-            seen,
+            settings,
+            stores,
             excluded: watched.excluded(),
         }
     }
 
-    fn still(&self, now: &Results) -> bool {
-        self.same(now) && self.seen.trust.holds()
+    /// `self` の後に取った `now` まで、何も変わっていないか。
+    pub fn still(&self, now: &Results) -> bool {
+        self.settings_still(now) && self.stores.still(&now.stores)
     }
 
-    fn same(&self, now: &Results) -> bool {
-        self.seen.same(&now.seen) && self.excluded == now.excluded
+    /// `self` の後に取った `now` まで、設定と除外するファイルが変わっていないか。
+    pub fn settings_still(&self, now: &Results) -> bool {
+        self.settings.still(&now.settings) && self.excluded == now.excluded
     }
 }
 
@@ -206,7 +147,7 @@ pub fn command(root: &Path, name: &str) -> PathBuf {
 
 /// 見つけたもののまとめ。見つけた順番で変わらない。
 #[derive(Clone, Copy)]
-struct Seen {
+pub struct Seen {
     /// 1つずつのハッシュの和。
     sum: u64,
     count: u64,
@@ -226,7 +167,7 @@ impl Default for Seen {
 
 impl Seen {
     /// `self` の後に見た `now` まで、変わっていないと言えるか。
-    fn still(&self, now: &Seen) -> bool {
+    pub fn still(&self, now: &Seen) -> bool {
         self.same(now) && self.trust.holds()
     }
 
@@ -241,122 +182,155 @@ impl Seen {
     }
 
     fn add(&mut self, parts: &[&[u8]]) {
-        self.add_hash(xxh64(&parts.concat()), Trust::Always);
-    }
-
-    fn add_hash(&mut self, hash: u64, trust: Trust) {
-        self.sum = self.sum.wrapping_add(hash);
+        self.sum = self.sum.wrapping_add(xxh64(&parts.concat()));
         self.count += 1;
-        self.trust = self.trust.min(trust);
     }
 
     /// `path` の状態。リンクは、リンクの先と、その場所を見る。
     fn path(&mut self, path: &Path) {
         let name = path.as_os_str().as_encoded_bytes();
         let real = fs::canonicalize(path).unwrap_or_default();
-        self.look(
-            &[name, b"\0", real.as_os_str().as_encoded_bytes()].concat(),
-            &Look::at(path),
-        );
+        let look = Look::at(path);
+        self.trust = self.trust.min(look.trust);
+        let state = look.bytes();
+        let state = state
+            .as_ref()
+            .map_or(&[1][..], |state| state.as_flattened());
+        self.add(&[
+            name,
+            b"\0",
+            real.as_os_str().as_encoded_bytes(),
+            &[0],
+            state,
+        ]);
+    }
+}
+
+/// テストかソースのファイル1つを見たときの状態。数万のファイルの分を持つので、[`Look`] の状態はハッシュにする。
+#[derive(Clone, Copy)]
+pub struct State {
+    hash: u64,
+    trust: Trust,
+}
+
+impl State {
+    pub fn of(look: &Look) -> State {
+        State {
+            hash: look.of_entry(0, "".as_ref()),
+            trust: look.trust,
+        }
     }
 
-    fn look(&mut self, name: &[u8], look: &Look) {
-        self.trust = self.trust.min(look.trust);
-        match look.bytes() {
-            Some(state) => self.add(&[name, &[0], state.as_flattened()]),
-            None => self.add(&[name, &[0, 1]]),
+    /// `self` の後に見た `now` まで、変わっていないと言えるか。
+    pub fn still(&self, now: &State) -> bool {
+        self.hash == now.hash && self.trust.holds()
+    }
+
+    /// 同じ状態か。間に変わっていないとは言えない。
+    pub fn is_same(&self, other: &State) -> bool {
+        self.hash == other.hash
+    }
+
+    /// 次に何を見ても、変わったとみなすもの。
+    pub fn doubted(self) -> State {
+        State {
+            trust: Trust::Never,
+            ..self
         }
     }
 }
 
-/// ディレクトリの下で見たもの。
-#[derive(Default)]
-struct Tree {
-    files: Seen,
-    found: Paths,
-    /// 頼まれたときだけの、ファイルごとの [`Look::of_entry`]。
-    entries: Vec<u64>,
+/// [`key`] ごとの、見たときの状態。
+pub type Known = HashMap<u64, State>;
+
+/// テストかソースのファイル `path` の見分け方。
+pub fn key(path: &Path) -> u64 {
+    let dir = path.parent().unwrap_or(path);
+    key_in(
+        Paths::place(dir),
+        path.file_name().unwrap_or_default().as_encoded_bytes(),
+    )
 }
 
-/// `dirs` の下の、名前が `wanted` に当たる全てのファイル。`skipped` の中と、ディレクトリへのリンクの先は見ない。
+fn key_in(place: u64, name: &[u8]) -> u64 {
+    xxh64(&[&place.to_le_bytes(), name].concat())
+}
+
+/// テストとソースのディレクトリの下で見たもの。
+#[derive(Default)]
+pub struct Tree {
+    /// ファイルごとに見ないもの: 探し始める場所、リンクなどの通常でないファイル、読めないディレクトリ。
+    pub fixed: Seen,
+    /// 通常のファイルの [`key`]。
+    pub keys: Vec<u64>,
+    /// `known` と同じだと言えない通常のファイルの、パスと、今の状態。
+    pub changed: Vec<(PathBuf, State)>,
+}
+
+/// テストとソースのディレクトリの下の、`.php` ファイル。ルートの `.ptest/` の中と、ディレクトリへのリンクの先は見ない。
 /// 数万のファイルを1つずつ見るので、同じ深さのディレクトリを分け合って同時に進める。
-fn tree(
-    dirs: Vec<PathBuf>,
-    skipped: &Path,
-    wanted: impl Fn(&Path) -> bool + Sync,
-    listed: bool,
-) -> Tree {
+pub fn tree(root: &Path, watched: &Watched, known: &Known) -> Tree {
+    let resolved = resolve(root);
+    let skipped = resolved.join(ptest_runner::library::PTEST_DIR);
     let mut all = Tree::default();
-    for dir in &dirs {
+    // 計画が探すのと同じパスにする
+    let mut tops: Vec<PathBuf> = watched.dirs.iter().map(|dir| top(&resolved, dir)).collect();
+    for dir in &tops {
         let real = fs::canonicalize(dir).unwrap_or_default();
-        all.files.add(&[real.as_os_str().as_encoded_bytes()]);
+        let name = dir.as_os_str().as_encoded_bytes();
+        (all.fixed).add(&[name, b"\0", real.as_os_str().as_encoded_bytes()]);
     }
-    let mut level = dirs;
+    tops.sort();
+    // 上のディレクトリから見つかるものは、2度見ない
+    tops.dedup_by(|dir, above| dir.starts_with(above));
+    let mut level = tops;
     while !level.is_empty() {
+        level.retain(|dir| !dir.starts_with(&skipped));
         let found = parallel::each(cpu_count().get(), level.len(), |index| {
-            list(&level[index], skipped, &wanted, listed)
+            list(&level[index], known)
         });
         level = Vec::new();
         for (seen, below) in found {
-            all.files.merge(&seen.files);
-            all.found = all.found.and(seen.found);
-            all.entries.extend(seen.entries);
+            all.fixed.merge(&seen.fixed);
+            all.keys.extend(seen.keys);
+            all.changed.extend(seen.changed);
             level.extend(below);
         }
     }
     all
 }
 
-/// `dir` の直下の、`wanted` に当たるファイルと、ディレクトリ。
-fn list(
-    dir: &Path,
-    skipped: &Path,
-    wanted: impl Fn(&Path) -> bool,
-    listed: bool,
-) -> (Tree, Vec<PathBuf>) {
+/// `dir` の直下の、`.php` ファイルと、ディレクトリ。
+fn list(dir: &Path, known: &Known) -> (Tree, Vec<PathBuf>) {
     let mut seen = Tree::default();
     let mut below = Vec::new();
-    // 計画は、ここの下のものを使わない
-    let unused = dir.starts_with(skipped);
-    let place = dir.as_os_str().as_encoded_bytes();
     let looked = SystemTime::now();
     let Ok(entries) = fs::read_dir(dir) else {
-        seen.files.add(&[place, &[0, 0]]);
-        if !unused {
-            seen.found.add(dir);
-        }
+        (seen.fixed).add(&[dir.as_os_str().as_encoded_bytes(), &[0, 0]]);
         return (seen, below);
     };
     let place = Paths::place(dir);
     for entry in entries.filter_map(Result::ok) {
         let kind = entry.file_type().ok();
         if kind.is_some_and(|kind| kind.is_dir()) {
-            let path = entry.path();
-            if path != skipped {
-                below.push(path);
-            }
+            below.push(entry.path());
             continue;
         }
         let name = entry.file_name();
-        if !wanted(Path::new(&name)) {
+        if !is_php(Path::new(&name)) {
             continue;
         }
-        let is_file = kind.is_some_and(|kind| kind.is_file());
-        // ディレクトリへのリンクは、計画が使わない
-        if !unused && (is_file || !entry.path().is_dir()) {
-            seen.found.add_in(place, &name);
+        if !kind.is_some_and(|kind| kind.is_file()) {
+            seen.fixed.path(&entry.path());
+            continue;
         }
-        if is_file {
-            // 開いてあるディレクトリから調べるので、パスを初めから辿るより速い
-            let look = Look::of(entry.metadata().ok().as_ref(), looked);
-            let state = look.of_entry(place, &name);
-            seen.files.add_hash(state, look.trust);
-            seen.entries.extend(listed.then_some(state));
-        } else {
-            let path = entry.path();
-            seen.files.path(&path);
-            seen.entries
-                .extend(listed.then(|| Look::at(&path).of_entry(place, &name)));
+        // 開いてあるディレクトリから調べるので、パスを初めから辿るより速い
+        let look = Look::of(entry.metadata().ok().as_ref(), looked);
+        let key = key_in(place, name.as_encoded_bytes());
+        let state = State::of(&look);
+        seen.keys.push(key);
+        if !known.get(&key).is_some_and(|known| known.still(&state)) {
+            seen.changed.push((entry.path(), state));
         }
     }
     (seen, below)

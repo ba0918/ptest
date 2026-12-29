@@ -37,13 +37,13 @@ impl Total {
         for (sum, count) in self.mutants.iter_mut().zip(entry.mutants) {
             *sum += count;
         }
-        if entry.stale > 0 {
+        if entry.counts.stale > 0 {
             self.stale += 1;
             return;
         }
         for (sum, pair) in [
-            (&mut self.lines, entry.lines),
-            (&mut self.sides, entry.sides),
+            (&mut self.lines, entry.counts.lines),
+            (&mut self.sides, entry.counts.sides),
         ] {
             sum.0 += pair.0;
             sum.1 += pair.1;
@@ -93,11 +93,16 @@ impl View<'_> {
 }
 
 pub fn page(model: &Model, query: &Query) -> Page {
+    let all = model.under("");
     let dir = match query.get("dir") {
         Some(dir) => dir.strip_suffix('/').unwrap_or(dir),
-        None => only_directory(&model.files),
+        None => only_directory(&all),
     };
-    let entries = model.under(dir);
+    let entries = if dir.is_empty() {
+        all.clone()
+    } else {
+        model.under(dir)
+    };
     if entries.is_empty() && !dir.is_empty() {
         return missing();
     }
@@ -108,7 +113,7 @@ pub fn page(model: &Model, query: &Query) -> Page {
         matches_page: query.number("matches").unwrap_or(1).max(1),
     };
     let mut total = Total::default();
-    for entry in entries {
+    for entry in &entries {
         total.add(entry);
     }
     let judged = model.judged_at.is_some();
@@ -118,8 +123,8 @@ pub fn page(model: &Model, query: &Query) -> Page {
     let body = format!(
         "{}<main class=\"panes\">{}{}</main>",
         header(&view, &total, &statuses),
-        children(&view, entries, judged),
-        ranking(&view, entries, &statuses)
+        children(&view, &entries, judged),
+        ranking(&view, &entries, &statuses)
     );
     let title = if dir.is_empty() {
         "Files".to_owned()
@@ -130,7 +135,7 @@ pub fn page(model: &Model, query: &Query) -> Page {
 }
 
 /// 全てのファイルが1つのディレクトリの下にだけあるなら、その名前。無ければ空(プロジェクトのルート)。
-fn only_directory(files: &[Entry]) -> &str {
+fn only_directory<'m>(files: &[&'m Entry]) -> &'m str {
     let mut tops = files.iter().map(|f| segment(&f.path));
     let Some(first) = tops.next() else { return "" };
     let is_dir = files[0].path.len() > first.len();
@@ -181,10 +186,10 @@ enum Child<'m> {
 }
 
 /// 開いているディレクトリの直下の、サブディレクトリとファイルの表。
-fn children(view: &View<'_>, entries: &[Entry], judged: bool) -> String {
+fn children(view: &View<'_>, entries: &[&Entry], judged: bool) -> String {
     let mut dirs: BTreeMap<&str, Total> = BTreeMap::new();
     let mut files = Vec::new();
-    for entry in entries {
+    for &entry in entries {
         let relative = view.relative(&entry.path);
         let first = segment(relative);
         if first.len() == relative.len() {
@@ -238,9 +243,9 @@ fn children(view: &View<'_>, entries: &[Entry], judged: bool) -> String {
                 escape(split(&entry.path).1),
                 String::new(),
                 String::new(),
-                entry.stale > 0,
-                entry.lines,
-                entry.sides,
+                entry.counts.stale > 0,
+                entry.counts.lines,
+                entry.counts.sides,
                 entry.mutants,
             ),
         };
@@ -296,19 +301,20 @@ fn children(view: &View<'_>, entries: &[Entry], judged: bool) -> String {
 }
 
 /// 通っていない行の多いファイルの表。絞っているときは、パスの順の、絞った結果の表。
-fn ranking(view: &View<'_>, entries: &[Entry], statuses: &[usize]) -> String {
+fn ranking(view: &View<'_>, entries: &[&Entry], statuses: &[usize]) -> String {
     let place = escape(&view.place());
     let filtering = !view.filter.is_empty();
     let wanted = folded(view.filter);
     let mut found: Vec<&Entry> = entries
         .iter()
+        .copied()
         .filter(|entry| {
             if filtering {
                 folded(&entry.path)
                     .windows(wanted.len())
                     .any(|w| same(w, &wanted))
             } else {
-                entry.stale == 0 && uncovered(entry.lines) > 0
+                entry.counts.stale == 0 && uncovered(entry.counts.lines) > 0
             }
         })
         .collect();
@@ -329,7 +335,7 @@ fn ranking(view: &View<'_>, entries: &[Entry], statuses: &[usize]) -> String {
             ..*view
         });
     } else {
-        found.sort_by_key(|entry| Reverse(uncovered(entry.lines)));
+        found.sort_by_key(|entry| Reverse(uncovered(entry.counts.lines)));
         let of = counted(entries.len() as u64, "file", "files");
         heading = format!(
             "<h2>Most uncovered files</h2><p>{}{} of {of} under {place}</p>",
@@ -393,12 +399,12 @@ fn ranked(view: &View<'_>, entry: &Entry, wanted: &[(char, usize)], statuses: &[
         marked(&entry.path, offset..offset + cut, &marks),
         marked(&entry.path, offset + cut..entry.path.len(), &marks)
     );
-    if entry.stale > 0 {
+    if entry.counts.stale > 0 {
         row.push_str("<td colspan=\"6\" class=\"stt\"><i class=\"g stl\"></i>changed</td>");
     } else {
-        row.push_str(&remaining(entry.lines, " unl"));
-        row.push_str(&bar(entry.lines));
-        row.push_str(&remaining(entry.sides, ""));
+        row.push_str(&remaining(entry.counts.lines, " unl"));
+        row.push_str(&bar(entry.counts.lines));
+        row.push_str(&remaining(entry.counts.sides, ""));
     }
     for &at in statuses {
         let _ = write!(

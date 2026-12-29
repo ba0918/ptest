@@ -16,6 +16,7 @@ pub mod php_version;
 pub mod problem;
 pub mod setup;
 pub mod since;
+pub mod survey;
 pub mod unchanged;
 pub mod xxh64;
 
@@ -25,7 +26,6 @@ use std::path::{Path, PathBuf};
 use check::{RunFile, RunTest, SelectedTest, Selection};
 use config::{Config, Purpose};
 use coverage::CoveragePlan;
-use discovery::reads::Reads;
 use extension::ExtensionUse;
 use php_version::PhpFacts;
 use problem::{Notice, Problem};
@@ -387,35 +387,14 @@ pub fn plan_report(
     cpu_count: NonZeroUsize,
     paths: &[PathBuf],
 ) -> Result<ReportPlan, Vec<Problem>> {
-    report_plan(root, cpu_count, Some(paths), &mut Reads::default())
-}
-
-/// `ptest dashboard` の確認と解析。計装の対象の全てのファイルを出す対象にする他は、[`plan_report`] と同じ。
-/// 読んだものを `reads` に残す。
-pub fn plan_dashboard(
-    root: &Path,
-    cpu_count: NonZeroUsize,
-    reads: &mut Reads,
-) -> Result<ReportPlan, Vec<Problem>> {
-    report_plan(root, cpu_count, None, reads)
-}
-
-/// `paths` が `None` なら、計装の対象の全てのファイルを出す。
-fn report_plan(
-    root: &Path,
-    cpu_count: NonZeroUsize,
-    paths: Option<&[PathBuf]>,
-    reads: &mut Reads,
-) -> Result<ReportPlan, Vec<Problem>> {
     let config = config::load_for(root, cpu_count, Purpose::Instrument)?;
     let php = php_version::inspect(&config.php, root).map_err(|p| vec![p])?;
-    let discovery = discovery::discover_with_sources_reading(
+    let discovery = discovery::discover_with_sources(
         root,
         &config.tests,
         config.source_dirs(),
         php.syntax,
         cpu_count,
-        reads,
     )
     .map_err(|p| vec![p])?;
     let checked = check::check_for_run(
@@ -427,16 +406,15 @@ fn report_plan(
             filter: None,
         },
     );
-    let planned = coverage::plan_reading(
+    let planned = coverage::plan(
         root,
         &config,
         &discovery,
         php.syntax,
         cpu_count,
         coverage::Instrumentation::Branches,
-        reads,
     );
-    let outside = mutation::check_paths(root, &config, paths.unwrap_or_default());
+    let outside = mutation::check_paths(root, &config, paths);
     let planned = match (checked, planned, outside) {
         (Ok(_), Ok(planned), Ok(())) => planned,
         (checked, planned, outside) => {
@@ -448,16 +426,7 @@ fn report_plan(
             return Err(problems);
         }
     };
-    let selected = match paths {
-        Some(paths) => report_targets(root, &planned, paths)?,
-        None => planned
-            .targets
-            .iter()
-            .enumerate()
-            .filter(|(_, target)| !target.excluded)
-            .map(|(index, _)| (index, false))
-            .collect(),
-    };
+    let selected = report_targets(root, &planned, paths)?;
     let tests = discovery
         .files
         .iter()

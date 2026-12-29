@@ -1,6 +1,6 @@
 //! カバレッジ、版、準備ファイルの記録のバイナリ形式。
 use super::{Compact, Entry, Outside};
-use ptest_core::affected::shape::FunctionShape;
+use ptest_core::affected::shape::{FunctionShape, Shape};
 use ptest_core::affected::version::{SourceEntry, TestEntry, Version};
 use ptest_core::xxh64::{hex, xxh64};
 use std::collections::{BTreeMap, HashMap};
@@ -9,10 +9,10 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 /// ファイルの初めに置く印。
-const MAGIC: &[u8; 8] = b"ptestcov";
+pub(super) const MAGIC: &[u8; 8] = b"ptestcov";
 
 /// 形式の版。
-const VERSION: u8 = 3;
+pub(super) const VERSION: u8 = 3;
 
 const VERSION_MAGIC: &[u8; 8] = b"ptestver";
 const BOOTSTRAP_MAGIC: &[u8; 8] = b"ptestout";
@@ -270,28 +270,15 @@ pub fn encode_version(version: &Version) -> (String, Vec<u8>) {
             put_bytes(out, name.as_bytes());
         }
     };
-    let numbers = |out: &mut Vec<u8>, numbers: &[u32]| {
-        put_number(out, numbers.len() as u64);
-        for number in numbers {
-            put_number(out, u64::from(*number));
-        }
-    };
     put_number(&mut out, version.sources.len() as u64);
     for (path, entry) in &version.sources {
         put_bytes(&mut out, path.as_os_str().as_encoded_bytes());
-        out.extend_from_slice(&entry.outside.to_le_bytes());
-        put_number(&mut out, entry.functions.len() as u64);
-        for function in &entry.functions {
-            put_bytes(&mut out, function.name.as_bytes());
-            put_number(&mut out, u64::from(function.first));
-            put_number(&mut out, u64::from(function.last));
-            out.extend_from_slice(&function.body.to_le_bytes());
-            out.push(u8::from(function.recorded));
-            numbers(&mut out, &function.statements);
-            numbers(&mut out, &function.branches);
-        }
-        numbers(&mut out, &entry.outside_statements);
-        numbers(&mut out, &entry.outside_branches);
+        put_shape(
+            &mut out,
+            entry.outside,
+            &entry.functions,
+            [&entry.outside_statements, &entry.outside_branches],
+        );
         names(&mut out, &entry.names);
     }
     put_number(&mut out, version.tests.len() as u64);
@@ -317,6 +304,79 @@ pub fn encode_version(version: &Version) -> (String, Vec<u8>) {
     (hex(sum), out)
 }
 
+/// ファイル1つの形の、版の中での形。`outside` は、名前のある関数の外の文と分岐。
+fn put_shape(out: &mut Vec<u8>, hash: u64, functions: &[FunctionShape], outside: [&[u32]; 2]) {
+    let numbers = |out: &mut Vec<u8>, numbers: &[u32]| {
+        put_number(out, numbers.len() as u64);
+        for number in numbers {
+            put_number(out, u64::from(*number));
+        }
+    };
+    out.extend_from_slice(&hash.to_le_bytes());
+    put_number(out, functions.len() as u64);
+    for function in functions {
+        put_bytes(out, function.name.as_bytes());
+        put_number(out, u64::from(function.first));
+        put_number(out, u64::from(function.last));
+        out.extend_from_slice(&function.body.to_le_bytes());
+        out.push(u8::from(function.recorded));
+        numbers(out, &function.statements);
+        numbers(out, &function.branches);
+    }
+    for places in outside {
+        numbers(out, places);
+    }
+}
+
+/// ファイル1つの形を、版の中での形([`scan_version`] が渡すもの)にする。版に入れないものは落ちる。
+pub fn pack_shape(shape: &Shape) -> Vec<u8> {
+    let mut out = Vec::new();
+    let outside = [&shape.outside_statements[..], &shape.outside_branches];
+    put_shape(&mut out, shape.outside, &shape.functions, outside);
+    out
+}
+
+/// [`pack_shape`] で作ったものを戻す。
+pub fn unpack_shape(packed: &[u8]) -> Option<Shape> {
+    let mut reader = Reader {
+        bytes: packed,
+        at: 0,
+    };
+    let shape = reader.shape()?;
+    reader.finished().then_some(shape)
+}
+
+/// 保存した版 `bytes` を、`sources` のファイルごとに `source`(パスと形)を呼びながら読む。ptest と php の版を返す。途中で
+/// 切れているか、形が違えば `None`(それまでに `source` を呼んでいることがある)。
+pub(super) fn scan_version(
+    bytes: &[u8],
+    mut source: impl FnMut(&[u8], &[u8]),
+) -> Option<(String, String)> {
+    let mut reader = Reader::checked(bytes, VERSION_MAGIC)?;
+    let versions = (reader.text()?, reader.text()?);
+    for _ in 0..reader.number()? {
+        let path = reader.bytes()?;
+        let start = reader.at;
+        reader.skip_shape()?;
+        let shape = &reader.bytes[start..reader.at];
+        reader.skip_names()?;
+        source(path, shape);
+    }
+    for _ in 0..reader.number()? {
+        reader.bytes()?;
+        reader.take(8)?;
+        reader.flag()?;
+        reader.skip_names()?;
+    }
+    for _ in 0..reader.number()? {
+        reader.bytes()?;
+        if reader.flag()? {
+            reader.take(8)?;
+        }
+    }
+    reader.finished().then_some(versions)
+}
+
 /// 保存した版を読む。途中で切れているか、形が違えば `None`。
 pub fn decode_version(bytes: &[u8]) -> Option<Version> {
     let mut reader = Reader::checked(bytes, VERSION_MAGIC)?;
@@ -327,21 +387,13 @@ pub fn decode_version(bytes: &[u8]) -> Option<Version> {
     };
     for _ in 0..reader.number()? {
         let path = reader.path()?;
-        let outside = reader.u64()?;
-        let mut functions = Vec::new();
-        for _ in 0..reader.number()? {
-            functions.push(FunctionShape {
-                name: reader.text()?,
-                first: u32::try_from(reader.number()?).ok()?,
-                last: u32::try_from(reader.number()?).ok()?,
-                body: reader.u64()?,
-                recorded: reader.flag()?,
-                statements: reader.numbers()?,
-                branches: reader.numbers()?,
-            });
-        }
-        let outside_statements = reader.numbers()?;
-        let outside_branches = reader.numbers()?;
+        let Shape {
+            outside,
+            functions,
+            outside_statements,
+            outside_branches,
+            ..
+        } = reader.shape()?;
         let names = reader.names()?;
         version.sources.insert(
             path,
@@ -431,7 +483,7 @@ pub(super) fn decode_bootstrap(bytes: &[u8]) -> Option<BTreeMap<String, Vec<(Pat
     reader.finished().then_some(records)
 }
 
-fn put_number(out: &mut Vec<u8>, mut number: u64) {
+pub(super) fn put_number(out: &mut Vec<u8>, mut number: u64) {
     loop {
         let low = (number & 0x7f) as u8;
         number >>= 7;
@@ -495,6 +547,58 @@ impl<'a> Reader<'a> {
             names.push(self.text()?);
         }
         Some(names)
+    }
+
+    fn skip_names(&mut self) -> Option<()> {
+        for _ in 0..self.number()? {
+            self.bytes()?;
+        }
+        Some(())
+    }
+
+    /// [`put_shape`] の形。
+    fn shape(&mut self) -> Option<Shape> {
+        let outside = self.u64()?;
+        let mut functions = Vec::new();
+        for _ in 0..self.number()? {
+            functions.push(FunctionShape {
+                name: self.text()?,
+                first: u32::try_from(self.number()?).ok()?,
+                last: u32::try_from(self.number()?).ok()?,
+                body: self.u64()?,
+                recorded: self.flag()?,
+                statements: self.numbers()?,
+                branches: self.numbers()?,
+            });
+        }
+        Some(Shape {
+            outside,
+            functions,
+            outside_statements: self.numbers()?,
+            outside_branches: self.numbers()?,
+            ..Shape::default()
+        })
+    }
+
+    /// [`Reader::shape`] を、値を作らずに読み飛ばす。
+    fn skip_shape(&mut self) -> Option<()> {
+        let skip_numbers = |reader: &mut Self| {
+            for _ in 0..reader.number()? {
+                reader.number()?;
+            }
+            Some(())
+        };
+        self.take(8)?;
+        for _ in 0..self.number()? {
+            self.bytes()?;
+            self.number()?;
+            self.number()?;
+            self.take(9)?;
+            skip_numbers(self)?;
+            skip_numbers(self)?;
+        }
+        skip_numbers(self)?;
+        skip_numbers(self)
     }
 
     fn numbers(&mut self) -> Option<Vec<u32>> {

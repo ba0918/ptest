@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use super::model::Models;
+use super::models::Models;
 use super::page::{self, Page};
 use super::{detail, file, list};
 

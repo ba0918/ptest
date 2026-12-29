@@ -13,7 +13,6 @@ use crate::check::{content_problem, walk_problem};
 use crate::config::Config;
 use crate::discovery::collect::{SyntaxCause, TestInfo};
 use crate::discovery::files::{SourceFile, resolve};
-use crate::discovery::reads::Reads;
 use crate::discovery::sources::SourceTree;
 use crate::discovery::{DiscoveredFile, Discovery, FileContent};
 use crate::instrument::{
@@ -188,36 +187,14 @@ pub fn plan(
     threads: NonZeroUsize,
     instrumentation: Instrumentation,
 ) -> Result<CoveragePlan, Vec<Problem>> {
-    let reads = &mut Reads::default();
-    plan_reading(
-        root,
-        config,
-        discovery,
-        syntax,
-        threads,
-        instrumentation,
-        reads,
-    )
-}
-
-/// [`plan`]。読んだものを `reads` に残す。
-pub fn plan_reading(
-    root: &Path,
-    config: &Config,
-    discovery: &Discovery,
-    syntax: SyntaxVersion,
-    threads: NonZeroUsize,
-    instrumentation: Instrumentation,
-    reads: &mut Reads,
-) -> Result<CoveragePlan, Vec<Problem>> {
     let mutating = instrumentation == Instrumentation::Mutants;
     let started = Instant::now();
     let excluded = Excluded::new(root, config, discovery);
-    let tree = SourceTree::find_reading(root, config.source_dirs(), reads);
+    let tree = SourceTree::find(root, config.source_dirs());
     let mut problems: Vec<Problem> = tree
         .walk_errors
         .iter()
-        .filter(|error| !excluded.dir(&root.join(&error.path)))
+        .filter(|error| !excluded.outside.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
     let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
@@ -235,7 +212,7 @@ pub fn plan_reading(
     let thread_problems = |error: io::Error| vec![thread_problem(&error.to_string())];
     // 読むのは、このスレッドで順に行う。同時に読んでも速くならず、スレッドごとに malloc がアドレス空間を
     // 確保するので、上限(`ulimit -v`)があると、計装のスレッドを作る余地が無くなった
-    let contents: Vec<Read> = files.iter().map(|f| read(f, reads)).collect();
+    let contents: Vec<Read> = files.iter().map(read).collect();
     let mut space = KeySpace::new();
     // mutant の番号は、ファイルごとに、前のファイルのバイト数の合計 + 1 から振る。二項演算子の mutant は、
     // 1 バイトに2件を超えず、条件の mutant を合わせても、ファイルのバイト数を超えない(最も詰めた
@@ -335,7 +312,7 @@ pub fn plan_reading(
         }
     }
     drop(steps);
-    let vendor_contents: Vec<Read> = vendor.iter().map(|f| read(f, reads)).collect();
+    let vendor_contents: Vec<Read> = vendor.iter().map(read).collect();
     let vendor_records = on_threads(threads, vendor.len(), |_, index| {
         match &vendor_contents[index] {
             Read::Source(bytes) => Some(SourceRecord::vendor(
@@ -365,7 +342,7 @@ pub fn plan_reading(
             }
             Outcome::TooManyLines
             | Outcome::Instrumented(Err(InstrumentError::KeyRange { .. })) => {
-                problems.push(too_many_lines(&file));
+                problems.push(too_many_lines(&file.path));
             }
             Outcome::Instrumented(Ok((result, original, keys, mutations))) => {
                 targets.push(Target {
@@ -416,7 +393,7 @@ pub fn plan_reading(
 /// 解析できなかったファイルに、`<?php` と `<?=` でない開始タグ `<?` があれば、短い開始タグが原因として扱う。
 /// `<?php if ($x) { ?> ... <? } ?>` のように、短い開始タグの中にコードの続きがあるファイルは、`<?` を
 /// コードの外の文字として読むので、短い開始タグを見つける前に解析に失敗する。
-fn short_tag_as_cause(error: InstrumentError, source: &[u8]) -> InstrumentError {
+pub(crate) fn short_tag_as_cause(error: InstrumentError, source: &[u8]) -> InstrumentError {
     match error {
         InstrumentError::Syntax(mut syntax)
             if syntax.cause == SyntaxCause::Parse && has_short_open_tag(source) =>
@@ -444,8 +421,15 @@ fn has_short_open_tag(source: &[u8]) -> bool {
 
 /// 計装しないファイルとディレクトリ。
 struct Excluded {
-    /// テストファイルと準備ファイルの実体のパス。
-    files: HashSet<PathBuf>,
+    /// テストファイルの実体のパス。
+    tests: HashSet<PathBuf>,
+    outside: Outside,
+}
+
+/// 計装しないファイルとディレクトリのうち、中身を見ずに分かるもの。
+pub(crate) struct Outside {
+    /// 準備ファイルの実体のパス。
+    bootstrap: Option<PathBuf>,
     /// ルートの `vendor/` と `.ptest/`。書いたままの形と、リンクを解決した形。
     dirs: Vec<PathBuf>,
     /// ルートの `vendor/`。書いたままの形と、リンクを解決した形。
@@ -454,17 +438,37 @@ struct Excluded {
 
 impl Excluded {
     fn new(root: &Path, config: &Config, discovery: &Discovery) -> Excluded {
-        let mut files: HashSet<PathBuf> = discovery
+        let tests = discovery
             .files
             .iter()
             .filter(|file| file.is_test_file())
             .map(|file| file.file.real.clone())
             .collect();
-        if let Some(bootstrap) = &config.bootstrap
-            && let Ok(real) = fs::canonicalize(root.join(bootstrap))
-        {
-            files.insert(real);
+        Excluded {
+            tests,
+            outside: Outside::new(root, config.bootstrap.as_deref()),
         }
+    }
+
+    /// ルートの `vendor/` の下にあり、テストファイルでも準備ファイルでもないファイルか。
+    fn vendor(&self, file: &SourceFile) -> bool {
+        !self.tests.contains(&file.real)
+            && self.outside.bootstrap.as_ref() != Some(&file.real)
+            && self
+                .outside
+                .vendor
+                .iter()
+                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
+    }
+
+    fn file(&self, file: &SourceFile) -> bool {
+        self.tests.contains(&file.real) || self.outside.file(file)
+    }
+}
+
+impl Outside {
+    pub(crate) fn new(root: &Path, bootstrap: Option<&Path>) -> Outside {
+        let bootstrap = bootstrap.and_then(|path| fs::canonicalize(root.join(path)).ok());
         let resolved = resolve(root);
         let real = fs::canonicalize(root).unwrap_or_else(|_| resolved.clone());
         let dirs = EXCLUDED_DIRS
@@ -472,33 +476,27 @@ impl Excluded {
             .flat_map(|dir| [resolved.join(dir), real.join(dir)])
             .collect();
         let vendor = [resolved.join("vendor"), real.join("vendor")];
-        Excluded {
-            files,
+        Outside {
+            bootstrap,
             dirs,
             vendor,
         }
     }
 
-    /// ルートの `vendor/` の下にあり、テストファイルでも準備ファイルでもないファイルか。
-    fn vendor(&self, file: &SourceFile) -> bool {
-        !self.files.contains(&file.real)
-            && self
-                .vendor
-                .iter()
-                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
-    }
-
-    fn dir(&self, path: &Path) -> bool {
+    pub(crate) fn dir(&self, path: &Path) -> bool {
         let path = resolve(path);
         self.dirs.iter().any(|dir| path.starts_with(dir))
     }
 
-    fn file(&self, file: &SourceFile) -> bool {
-        self.files.contains(&file.real)
-            || self
-                .dirs
-                .iter()
-                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
+    pub(crate) fn file(&self, file: &SourceFile) -> bool {
+        self.bootstrap.as_ref() == Some(&file.real) || self.below(file)
+    }
+
+    /// ルートの `vendor/` か `.ptest/` の下にあるファイルか。
+    pub(crate) fn below(&self, file: &SourceFile) -> bool {
+        self.dirs
+            .iter()
+            .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
     }
 }
 
@@ -578,26 +576,26 @@ fn on_threads_spawning<R: Send>(
 }
 
 /// ファイルの中身を読む。
-fn read(file: &SourceFile, reads: &mut Reads) -> Read {
+fn read(file: &SourceFile) -> Read {
     if !file.utf8_path {
         return Read::Failed(FileContent::PathNotUtf8);
     }
     if let Some(reason) = &file.unreadable {
         return Read::Failed(FileContent::Unreadable(reason.clone()));
     }
-    match reads.read(&file.absolute) {
+    match fs::read(&file.absolute) {
         Ok(bytes) => Read::Source(bytes),
         Err(error) => Read::Failed(FileContent::Unreadable(error.to_string())),
     }
 }
 
-fn too_many_lines(file: &SourceFile) -> Problem {
+pub(crate) fn too_many_lines(path: &Path) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
             "Source line count exceeds the ptest limit ({} lines) at {}. Narrow sources.",
             u32::MAX,
-            crate::problem::path_text(&file.path)
+            crate::problem::path_text(path)
         ),
         Vec::new(),
     )

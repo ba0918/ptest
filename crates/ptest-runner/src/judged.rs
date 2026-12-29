@@ -1,7 +1,7 @@
 //! `ptest mutate` の結果の保存。読むのは `ptest dashboard` だけである。
 //!
 //! 実行1回につき1つのファイルを、`.ptest/mutants/` の下に置く。1行目が内容の XXH64、2行目からが JSON である。
-//! 前の実行の結果と合わせるのは読むとき([`load`])で、同じ関数は後に保存した方を使う。書くときに合わせると、
+//! 前の実行の結果と合わせるのは読むとき([`Saved`])で、同じ関数は後に保存した方を使う。書くときに合わせると、
 //! `ptest mutate` が前の結果を読むことになり、壊れた保存が実行の結果に影響する。
 //!
 //! ファイルの名前([`Name`])は、保存した日時と、判定した範囲の XXH64 である。同じ範囲の前の実行のファイルと、どの
@@ -10,15 +10,17 @@
 //! 先に書けば、一覧と結果のどちらを書けなくても、前の結果は元のまま残る。
 
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use ptest_core::affected::version::PTEST_VERSION;
 use ptest_core::problem::{Problem, ProblemKind, path_text};
+use ptest_core::unchanged::Look;
 use ptest_core::xxh64::{hex, xxh64};
 use serde::{Deserialize, Serialize};
 
@@ -116,12 +118,171 @@ impl Name {
     }
 }
 
-/// 保存した全ての結果を合わせたもの。
+/// 保存した全ての結果を、ファイルごとに合わせたもの。同じ関数は、後に保存した方だけを持つ。
 #[derive(Debug, Default)]
 pub struct Saved {
-    /// 使える保存を最後に保存した日時。使える保存が無ければ `None`。
-    pub saved_at: Option<SystemTime>,
-    pub functions: HashMap<FunctionKey, JudgedFunction<'static>>,
+    runs: HashMap<OsString, SavedRun>,
+    /// 出力に使う形のパスごと。
+    files: HashMap<String, Vec<Kept>>,
+    /// 実行を読んだ回数。
+    reads: u64,
+}
+
+/// 保存した実行1回。
+#[derive(Debug)]
+struct SavedRun {
+    /// 読む前に見た状態。
+    look: Look,
+    /// 読めないか、ptest の版が違えば `None`。
+    read: Option<Judged>,
+}
+
+#[derive(Debug)]
+struct Judged {
+    order: Order,
+    /// 判定した関数のあるファイルのパスの XXH64。
+    files: Vec<u64>,
+}
+
+/// 保存した日時([`Run::saved_at`])と、同じ日時のものの順を決めるファイルの名前と、何回目に読んだものか(同じファイルを
+/// 読み直す前のものと見分ける)。
+type Order = Arc<(u64, OsString, u64)>;
+
+#[derive(Debug)]
+struct Kept {
+    /// この結果を持つ実行。
+    run: Order,
+    function: JudgedFunction<'static>,
+}
+
+impl Saved {
+    /// 保存した結果を、`root` に今あるものに合わせる。変わった実行のファイルだけを読む。結果の変わったかもしれない
+    /// ファイルを返す。ファイルは1つずつ読んで合わせ、全てを同時にメモリに置かない。
+    pub fn refresh(&mut self, root: &Path) -> HashSet<String> {
+        let dir = dir(root);
+        let now = looks(&dir);
+        let mut gone: HashSet<Order> = HashSet::new();
+        self.runs.retain(|name, run| {
+            let still = now.get(name).is_some_and(|look| run.look.still_as(look));
+            if !still {
+                gone.extend(run.read.take().map(|read| read.order));
+            }
+            still
+        });
+        let mut changed = HashSet::new();
+        let old: Vec<OsString> = self.runs.keys().cloned().collect();
+        for (name, look) in now {
+            if !self.runs.contains_key(&name) {
+                let read = read(&dir.join(&name))
+                    .map(|run| self.add(name.clone(), run, &gone, &mut changed));
+                self.runs.insert(name, SavedRun { look, read });
+            }
+        }
+        if gone.is_empty() {
+            return changed;
+        }
+        let mut lost = false;
+        self.files.retain(|file, kept| {
+            let before = kept.len();
+            kept.retain(|kept| !gone.contains(&kept.run));
+            if kept.len() < before {
+                lost = true;
+                changed.insert(file.clone());
+            }
+            !kept.is_empty()
+        });
+        if lost {
+            // 無くなった結果より古いものは持っていないので、読み直す
+            for name in old {
+                let run = read(&dir.join(&name));
+                if let Some(run) = run {
+                    self.add(name, run, &gone, &mut changed);
+                }
+            }
+        }
+        changed
+    }
+
+    /// 今ある結果が、最後の [`Saved::refresh`] のときのままか。
+    pub fn is_current(&self, root: &Path) -> bool {
+        let now = looks(&dir(root));
+        now.len() == self.runs.len()
+            && (self.runs.iter())
+                .all(|(name, run)| now.get(name).is_some_and(|look| run.look.still_as(look)))
+    }
+
+    /// 実行 `run` の結果を足す。`gone` の実行の結果は、日時によらず置き換える。
+    fn add(
+        &mut self,
+        name: OsString,
+        run: Run<'static>,
+        gone: &HashSet<Order>,
+        changed: &mut HashSet<String>,
+    ) -> Judged {
+        self.reads += 1;
+        let order = Arc::new((run.saved_at, name, self.reads));
+        let mut files = Vec::new();
+        for function in run.functions {
+            let file = function.key.file.as_str();
+            files.push(xxh64(file.as_bytes()));
+            if !self.files.contains_key(file) {
+                self.files.insert(file.to_owned(), Vec::new());
+            }
+            let Some(kept) = self.files.get_mut(file) else {
+                continue;
+            };
+            let same = kept
+                .iter_mut()
+                .find(|kept| kept.function.key == function.key);
+            let new = match &same {
+                Some(kept) => {
+                    if kept.run >= order && !gone.contains(&kept.run) {
+                        continue;
+                    }
+                    kept.function != function
+                }
+                None => true,
+            };
+            if new && !changed.contains(file) {
+                changed.insert(file.to_owned());
+            }
+            let run = Arc::clone(&order);
+            match same {
+                Some(kept) => *kept = Kept { run, function },
+                None => kept.push(Kept { run, function }),
+            }
+        }
+        files.sort_unstable();
+        files.dedup();
+        Judged { order, files }
+    }
+
+    /// ファイル `file`(出力に使う形のパス)の関数の結果。
+    pub fn of(&self, file: &str) -> impl Iterator<Item = &JudgedFunction<'static>> {
+        let kept = self.files.get(file).map_or(&[][..], Vec::as_slice);
+        kept.iter().map(|kept| &kept.function)
+    }
+
+    /// 結果のある全てのファイル。
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
+    /// 使える保存を最後に保存した日時。`wanted` のファイル(パスの XXH64)の結果を持つか、判定した関数を1つも持たない
+    /// 保存(mutant の無いプロジェクトの実行)を、使えるものとする。無ければ `None`。
+    pub fn saved_at(&self, wanted: impl Fn(u64) -> bool) -> Option<SystemTime> {
+        let runs = self.runs.values().filter_map(|run| run.read.as_ref());
+        runs.filter(|run| run.files.is_empty() || run.files.iter().any(|&file| wanted(file)))
+            .map(|run| SystemTime::UNIX_EPOCH + Duration::from_nanos(run.order.0))
+            .max()
+    }
+}
+
+/// `dir` の結果のファイルの、名前と今の状態。
+fn looks(dir: &Path) -> HashMap<OsString, Look> {
+    files(dir)
+        .filter_map(|path| Some((path.file_name()?.to_owned(), Look::at(&path))))
+        .collect()
 }
 
 /// `root` のプロジェクトの、結果を置くディレクトリ。
@@ -258,42 +419,6 @@ fn files(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .filter(|path| path.extension().is_some_and(|e| e == EXTENSION))
 }
 
-/// `root` のプロジェクトに保存してある結果のうち、`wanted` のファイル(出力に使う形のパス)のもの。ptest の版が
-/// 違うものと、読めないものは、無いものとして扱う。ファイルは1つずつ読んで合わせ、全てを同時にメモリに置かない。
-pub fn load(root: &Path, wanted: impl Fn(&str) -> bool) -> Saved {
-    let mut last = None;
-    let mut functions: HashMap<FunctionKey, (u64, JudgedFunction<'static>)> = HashMap::new();
-    for run in files(&dir(root)).filter_map(|path| read(&path)) {
-        // mutant の無いプロジェクトの実行は、判定した関数を持たない
-        let mut used = run.functions.is_empty();
-        for function in run.functions {
-            if !wanted(&function.key.file) {
-                continue;
-            }
-            used = true;
-            match functions.entry(function.key.clone()) {
-                Entry::Occupied(mut kept) if kept.get().0 < run.saved_at => {
-                    kept.insert((run.saved_at, function));
-                }
-                Entry::Occupied(_) => {}
-                Entry::Vacant(place) => {
-                    place.insert((run.saved_at, function));
-                }
-            }
-        }
-        if used {
-            last = last.max(Some(run.saved_at));
-        }
-    }
-    Saved {
-        saved_at: last.map(|at| SystemTime::UNIX_EPOCH + Duration::from_nanos(at)),
-        functions: functions
-            .into_iter()
-            .map(|(key, (_, function))| (key, function))
-            .collect(),
-    }
-}
-
 /// `path` の内容。FIFO などは、開くと止まることがあるので読まない。
 fn read_regular(path: &Path) -> Option<Vec<u8>> {
     fs::metadata(path).ok()?.is_file().then_some(())?;
@@ -329,10 +454,16 @@ mod tests {
         }
     }
 
+    fn load(root: &Path) -> Saved {
+        let mut saved = Saved::default();
+        saved.refresh(root);
+        saved
+    }
+
     fn hashes(saved: &Saved) -> Vec<(&str, &str)> {
         let mut all: Vec<_> = saved
-            .functions
-            .values()
+            .files()
+            .flat_map(|file| saved.of(file))
             .map(|f| (f.key.name.as_str(), f.hash.as_str()))
             .collect();
         all.sort_unstable();
@@ -357,10 +488,10 @@ mod tests {
         )
         .unwrap();
 
-        let saved = load(root.path(), |_| true);
+        let saved = load(root.path());
 
         assert_eq!(hashes(&saved), [("f", "1"), ("g", "2")]);
-        assert!(saved.saved_at.is_some());
+        assert!(saved.saved_at(|_| true).is_some());
     }
 
     #[test]
@@ -385,16 +516,13 @@ mod tests {
         assert_eq!(save(&[("f", "3")], &[]), 2, "同じ範囲");
         assert_eq!(save(&[("g", "4")], &[]), 3, "h は最初の実行にしか無い");
         assert_eq!(
-            hashes(&load(root.path(), |_| true)),
+            hashes(&load(root.path())),
             [("f", "3"), ("g", "4"), ("h", "1")]
         );
 
         assert_eq!(save(&[("g", "5")], &["h"]), 2);
         assert_eq!(save(&[("f", "6"), ("g", "6")], &[]), 1);
-        assert_eq!(
-            hashes(&load(root.path(), |_| true)),
-            [("f", "6"), ("g", "6")]
-        );
+        assert_eq!(hashes(&load(root.path())), [("f", "6"), ("g", "6")]);
     }
 
     #[test]
@@ -448,7 +576,7 @@ mod tests {
                 .map(|(name, hash)| judged("a.php", name, hash))
                 .collect();
             super::save(root.path(), functions, whole, |_, _| false).unwrap();
-            hashes(&load(root.path(), |_| true))
+            hashes(&load(root.path()))
                 .into_iter()
                 .map(|(name, hash)| format!("{name}{hash}"))
                 .collect::<Vec<_>>()
@@ -471,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn results_of_files_that_are_not_wanted_are_neither_kept_nor_dated() {
+    fn a_run_with_no_function_in_the_wanted_files_does_not_date_the_results() {
         let root = tempfile::tempdir().unwrap();
         save(
             root.path(),
@@ -481,10 +609,49 @@ mod tests {
         )
         .unwrap();
 
-        let saved = load(root.path(), |file| file == "b.php");
+        let saved = load(root.path());
 
-        assert!(saved.functions.is_empty());
-        assert_eq!(saved.saved_at, None);
+        assert_eq!(saved.saved_at(|file| file == xxh64(b"b.php")), None);
+        assert!(saved.saved_at(|file| file == xxh64(b"a.php")).is_some());
+    }
+
+    #[test]
+    fn results_followed_from_run_to_run_are_the_ones_read_anew() {
+        let root = tempfile::tempdir().unwrap();
+        let save = |functions: &[(&str, &str, &str)]| {
+            let functions = functions
+                .iter()
+                .map(|(file, name, hash)| judged(file, name, hash))
+                .collect();
+            super::save(root.path(), functions, false, |_, _| false).unwrap();
+        };
+        let mut followed = Saved::default();
+        let mut follow = |changed: &[&str]| {
+            let mut found: Vec<_> = followed.refresh(root.path()).into_iter().collect();
+            found.sort();
+            // 保存した直後のファイルは読み直すが、同じ結果なら、変わったことにしない
+            assert_eq!(found, changed);
+            assert_eq!(hashes(&followed), hashes(&load(root.path())));
+            hashes(&followed)
+                .into_iter()
+                .map(|(name, hash)| format!("{name}{hash}"))
+                .collect::<Vec<_>>()
+        };
+        save(&[("a.php", "f", "1"), ("b.php", "g", "1")]);
+        assert_eq!(follow(&["a.php", "b.php"]), ["f1", "g1"]);
+        save(&[("a.php", "f", "2")]);
+        assert_eq!(follow(&["a.php"]), ["f2", "g1"]);
+        let latest = files(&dir(root.path())).max().unwrap();
+        let bytes = fs::read(&latest).unwrap();
+
+        fs::remove_file(&latest).unwrap();
+        assert_eq!(follow(&["a.php"]), ["f1", "g1"], "古い結果に戻る");
+        fs::write(&latest, &bytes).unwrap();
+        assert_eq!(follow(&["a.php"]), ["f2", "g1"]);
+        fs::write(&latest, &bytes[..bytes.len() / 2]).unwrap();
+        assert_eq!(follow(&["a.php"]), ["f1", "g1"]);
+        fs::remove_dir_all(dir(root.path())).unwrap();
+        assert!(follow(&["a.php", "b.php"]).is_empty());
     }
 
     #[test]
@@ -512,9 +679,9 @@ mod tests {
         let old = format!("{}\n{old}", hex(xxh64(old.as_bytes())));
         for bad in [flipped, good[..good.len() / 2].to_vec(), old.into_bytes()] {
             fs::write(&path, bad).unwrap();
-            let saved = load(root.path(), |_| true);
-            assert!(saved.functions.is_empty());
-            assert_eq!(saved.saved_at, None);
+            let saved = load(root.path());
+            assert_eq!(saved.files().count(), 0);
+            assert_eq!(saved.saved_at(|_| true), None);
         }
     }
 }

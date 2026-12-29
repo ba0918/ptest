@@ -25,10 +25,7 @@ pub fn fragment(model: &Model, query: &Query) -> Page {
         return changed();
     };
     let view = View::new(model, entry, source);
-    if query
-        .get("version")
-        .is_some_and(|v| v != view.version(entry))
-    {
+    if query.get("version").is_some_and(|v| v != view.version()) {
         return changed();
     }
     let shown = if let Some(line) = query.number("line") {

@@ -281,7 +281,7 @@ impl Moved {
 /// 記録のときにその文の行を通っていれば、今のその文の行を通ったとする。そうでなければ、記録のときの関数を
 /// 通っていたときだけ、記録の後に変わったものとする。記録の後に足した関数には、何も足さない。
 #[derive(Default)]
-struct Relocation {
+pub(crate) struct Relocation {
     /// 中身が同じ部分の、記録のときの行から今の行へ(行1つに文がいくつもあれば、今の行もいくつもある)。
     lines: HashMap<u32, Vec<u32>>,
     /// 中身が同じ部分の、記録のときの分岐の番号から今の分岐の番号へ。
@@ -294,7 +294,7 @@ struct Relocation {
 
 impl Relocation {
     /// 記録のときの形 `before` を、今の形 `now` に移すもの。
-    fn new(before: &SourceEntry, now: &Shape) -> Self {
+    pub(crate) fn new(before: &SourceEntry, now: &Shape) -> Self {
         let mut relocation = Relocation::default();
         let by_name: HashMap<&str, usize> = before
             .functions
@@ -362,7 +362,7 @@ impl Relocation {
     }
 
     /// テスト `test`(何件目の記録かと ID)が記録のときに通った行 `lines` を、`moved` に足す。
-    fn add_lines(
+    pub(crate) fn add_lines(
         &self,
         moved: &mut Moved,
         (ordinal, id): (usize, &str),
@@ -385,7 +385,7 @@ impl Relocation {
     }
 
     /// テスト `test`(何件目の記録かと ID)が記録のときに進んだ側 `sides` を、`moved` に足す。
-    fn add_sides(
+    pub(crate) fn add_sides(
         &self,
         moved: &mut Moved,
         (ordinal, id): (usize, &str),
@@ -400,6 +400,31 @@ impl Relocation {
                     .entry(new * 2 + which)
                     .or_default()
                     .add(ordinal, id, wanted.side_tests);
+            }
+            for &changed in self.changed_branches.get(&branch).into_iter().flatten() {
+                moved.mark(changed);
+            }
+        }
+    }
+}
+
+impl Relocation {
+    /// いくつものテストが記録のときに通った行 `lines` と、進んだ側ごとのテストの数 `sides` を、`moved` に足す。同じ
+    /// テストを、2度足さないこと。
+    pub(crate) fn add_counted(&self, moved: &mut Moved, lines: &[u32], sides: &[(u32, u32)]) {
+        let nameless = Wanted {
+            side_tests: 0,
+            line: None,
+        };
+        self.add_lines(moved, (0, ""), lines, nameless);
+        for &(side, tests) in sides {
+            let (branch, which) = (side / 2, side % 2);
+            let news = self.branches.get(&branch).map_or(&[][..], Vec::as_slice);
+            for (at, new) in news.iter().enumerate() {
+                if !news[..at].contains(new) {
+                    let passed = moved.sides.entry(new * 2 + which).or_default();
+                    passed.count += tests as usize;
+                }
             }
             for &changed in self.changed_branches.get(&branch).into_iter().flatten() {
                 moved.mark(changed);

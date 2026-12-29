@@ -11,6 +11,7 @@
 //! ときに確かめる。途中で切れたものや形の違うものは、無いものとして扱う。
 
 mod codec;
+mod scan;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -26,13 +27,14 @@ use ptest_core::xxh64::{hex, xxh64};
 use crate::atomic_file::write_atomic;
 use crate::library::PTEST_DIR;
 use codec::{decode_compact, encode_compact};
-pub use codec::{decode_version, encode_version};
+pub use codec::{decode_version, encode_version, pack_shape, unpack_shape};
+pub use scan::{Hit, Summary, places_in, summarize};
 
 /// `.ptest/` の下の、カバレッジを置くディレクトリ。計装済みコードと違い、実行のたびには消さない。
 const DIR: &str = "coverage";
 
 /// 保存したファイルの拡張子。
-const EXTENSION: &str = "cov";
+pub const EXTENSION: &str = "cov";
 
 /// 版のファイルの拡張子。
 const VERSION_EXTENSION: &str = "ver";
@@ -132,7 +134,7 @@ pub fn dir(root: &Path) -> PathBuf {
 }
 
 /// テストファイル `test_file` のカバレッジを置くファイルの名前。
-fn file_name(test_file: &Path) -> String {
+pub fn file_name(test_file: &Path) -> String {
     format!(
         "{}.{EXTENSION}",
         hex(xxh64(test_file.as_os_str().as_encoded_bytes()))
@@ -226,13 +228,17 @@ pub(crate) fn save_version(dir: &Path, version: &Version) -> io::Result<String> 
 
 /// `dir` の版 `name`。無いか、読めないか、形が違えば `None`。
 fn load_version(dir: &Path, name: &str) -> Option<Version> {
+    decode_version(&read_version_file(dir, name)?)
+}
+
+fn read_version_file(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    read_regular(version_path(dir, name)?).ok()
+}
+
+fn version_path(dir: &Path, name: &str) -> Option<PathBuf> {
     // 名前はファイル名にするので、16 進の数字だけを受け付ける
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    read_regular(dir.join(format!("{name}.{VERSION_EXTENSION}")))
-        .ok()
-        .and_then(|bytes| decode_version(&bytes))
+    let hexadecimal = !name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit());
+    hexadecimal.then(|| dir.join(format!("{name}.{VERSION_EXTENSION}")))
 }
 
 /// 準備ファイルの読み込み中に通った行の記録(それを取った実行の版の名前ごと)を `dir` に書く。
@@ -428,6 +434,21 @@ pub fn read_stored(root: &Path, test_file: &Path) -> StoredFile {
             .collect(),
         labels: decoded.labels,
     }
+}
+
+/// [`read_version`] の版の、ptest と php の版。版の `sources` のファイルごとに、`source`(パスと、[`pack_shape`] の形)を
+/// 呼ぶ。`None` を返すときも、それまでに `source` を呼んでいることがある。
+pub fn scan_version(
+    root: &Path,
+    name: &str,
+    source: impl FnMut(&[u8], &[u8]),
+) -> Option<(String, String)> {
+    codec::scan_version(&read_version_file(&dir(root), name)?, source)
+}
+
+/// 名前 `name` の版を置くファイル。版の名前でなければ `None`。
+pub fn version_file(root: &Path, name: &str) -> Option<PathBuf> {
+    version_path(&dir(root), name)
 }
 
 /// `root` のプロジェクトに保存してある、名前 `name` の版。無いか読めなければ `None`。

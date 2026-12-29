@@ -5,7 +5,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 mod walk;
-use crate::discovery::collect::SyntaxError;
+use crate::discovery::collect::{Facts, SyntaxError};
 use crate::discovery::{PARSE_STACK_BYTES, parse_stack_bytes};
 use crate::mutation::Found;
 use crate::php_version::SyntaxVersion;
@@ -424,6 +424,37 @@ impl Instrumenter {
         })
     }
 
+    /// `source` を1回だけ解析して、[`Instrumenter::outline`]、[`crate::discovery::collect::collect`]、
+    /// [`Instrumenter::mutations`] と同じものを作る。
+    pub(crate) fn examine(
+        &self,
+        source: &[u8],
+        syntax: SyntaxVersion,
+        conditions: bool,
+        wanted: Wanted,
+    ) -> Examined {
+        let text = parsable(source);
+        let arena = php_rs_parser::bumpalo::Bump::new();
+        let parsed = match crate::discovery::collect::parse(&arena, &text, syntax) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return Examined {
+                    facts: wanted.facts.then(|| Err(error.clone())),
+                    outlined: wanted.outline.then_some(Err(error)),
+                };
+            }
+        };
+        let facts = wanted
+            .facts
+            .then(|| crate::discovery::collect::collect_parsed(&text, &parsed));
+        let outlined = wanted.outline.then(|| {
+            let plan = walk::walk(&text, &parsed, None, true, conditions)?;
+            let (_, _, outlined) = outlined(source, &text, plan);
+            Ok(outlined)
+        });
+        Examined { facts, outlined }
+    }
+
     /// [`crate::mutation::mutations`] と同じ一覧を、このスレッドの上で作る。
     pub fn mutations(
         &self,
@@ -435,6 +466,29 @@ impl Instrumenter {
         let found = walk::analyze(source, syntax, None, false, conditions)?.found;
         Ok(crate::mutation::build(source, path, &found))
     }
+}
+
+/// [`Instrumenter::examine`] で作るもの。
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted {
+    pub facts: bool,
+    pub outline: bool,
+}
+
+/// [`Instrumenter::examine`] の結果。頼まれなかったものは `None`。
+pub(crate) struct Examined {
+    pub facts: Option<Result<Facts, SyntaxError>>,
+    pub outlined: Option<Result<Outlined, SyntaxError>>,
+}
+
+/// ソース1つの、埋め込まずに分かること。
+pub(crate) struct Outlined {
+    pub outline: Outline,
+    /// 分岐の記録の数。
+    pub probes: u64,
+    /// 計装の対象から外したファイルか([`Instrumented::excluded`])。
+    pub excluded: bool,
+    pub found: Found,
 }
 
 /// ソース1つの、カバレッジを出す位置([`Instrumenter::outline`])。
@@ -502,33 +556,53 @@ fn analyze_walking(
     branches: bool,
     conditions: bool,
 ) -> Result<(Analyzed, Found), InstrumentError> {
+    let plan = walk::analyze(source, syntax, switching, branches, conditions)
+        .map_err(InstrumentError::Syntax)?;
+    let (insertions, probes, outlined) = outlined(source, &parsable(source), plan);
+    let analyzed = Analyzed {
+        lines: line_count(source),
+        insertions,
+        recorded: outlined.outline.lines,
+        branches: outlined.outline.branches,
+        probes,
+        shape: outlined.outline.shape,
+        excluded: outlined.excluded,
+        label: label_prefix(source),
+    };
+    Ok((analyzed, outlined.found))
+}
+
+/// 歩いた結果 `plan` の、埋め込むものと、埋め込まずに分かること。`text` は [`parsable`] の `source`。
+fn outlined(
+    source: &[u8],
+    text: &str,
+    plan: walk::Plan,
+) -> (Vec<(u32, Insertion)>, Vec<Vec<u32>>, Outlined) {
     let walk::Plan {
         insertions,
         mut recorded,
         mut statements,
         found,
-        branches: found_branches,
+        branches,
         probes,
         excluded,
-    } = walk::analyze(source, syntax, switching, branches, conditions)
-        .map_err(InstrumentError::Syntax)?;
+    } = plan;
     recorded.sort_unstable();
     recorded.dedup();
     statements.sort_unstable();
-    let at: Vec<u32> = found_branches.iter().map(|branch| branch.at).collect();
-    let shape =
-        crate::affected::shape::shape(source, &parsable(source), &found.units, &statements, &at);
-    let analyzed = Analyzed {
-        lines: line_count(source),
-        insertions,
-        recorded,
-        branches: found_branches,
-        probes,
-        shape,
+    let at: Vec<u32> = branches.iter().map(|branch| branch.at).collect();
+    let shape = crate::affected::shape::shape(source, text, &found.units, &statements, &at);
+    let outlined = Outlined {
+        outline: Outline {
+            lines: recorded,
+            branches,
+            shape,
+        },
+        probes: probes.len() as u64,
         excluded,
-        label: label_prefix(source),
+        found,
     };
-    Ok((analyzed, found))
+    (insertions, probes, outlined)
 }
 
 /// 計装する。`switching` が `Some(最初の番号)` なら、mutant の切り替えも埋め込む。歩いて見つけた mutant の

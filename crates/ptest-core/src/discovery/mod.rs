@@ -3,7 +3,6 @@
 pub mod attribute;
 pub mod collect;
 pub mod files;
-pub mod reads;
 pub mod sources;
 
 use std::collections::HashSet;
@@ -16,7 +15,6 @@ use crate::problem::{Problem, ProblemKind};
 use attribute::AttrKind;
 use collect::{Facts, SyntaxError, Target, TestInfo};
 use files::{SourceFile, WalkError};
-use reads::Reads;
 use sources::{SourceDirs, SourceTree};
 
 /// ファイルの中身を解析した結果。
@@ -114,22 +112,12 @@ pub fn discover(
     test_dirs: &[PathBuf],
     syntax: SyntaxVersion,
 ) -> Result<Discovery, Problem> {
-    discover_reading(root, test_dirs, syntax, &mut Reads::default())
-}
-
-fn discover_reading(
-    root: &Path,
-    test_dirs: &[PathBuf],
-    syntax: SyntaxVersion,
-    reads: &mut Reads,
-) -> Result<Discovery, Problem> {
     let (sources, walk_errors) = files::php_files(root, test_dirs);
-    reads.tests(root, &sources, &walk_errors);
     let files = std::thread::scope(|scope| {
         let parsing = std::thread::Builder::new()
             .stack_size(parse_stack_bytes())
-            .spawn_scoped(scope, || parse_all(sources, syntax, reads))
-            .map_err(|error| thread_problem(&error))?;
+            .spawn_scoped(scope, || parse_all(sources, syntax))
+            .map_err(|error| parser_thread_problem(&error))?;
         Ok(parsing
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -151,20 +139,7 @@ pub fn discover_with_sources(
     syntax: SyntaxVersion,
     threads: NonZeroUsize,
 ) -> Result<Discovery, Problem> {
-    let reads = &mut Reads::default();
-    discover_with_sources_reading(root, test_dirs, sources, syntax, threads, reads)
-}
-
-/// [`discover_with_sources`]。読んだものを `reads` に残す。
-pub fn discover_with_sources_reading(
-    root: &Path,
-    test_dirs: &[PathBuf],
-    sources: SourceDirs<'_>,
-    syntax: SyntaxVersion,
-    threads: NonZeroUsize,
-    reads: &mut Reads,
-) -> Result<Discovery, Problem> {
-    let mut discovery = discover_reading(root, test_dirs, syntax, reads)?;
+    let mut discovery = discover(root, test_dirs, syntax)?;
     let in_tests: HashSet<&Path> = discovery
         .files
         .iter()
@@ -176,7 +151,7 @@ pub fn discover_with_sources_reading(
         .iter()
         .flat_map(|dir| [resolved.join(dir), real.join(dir)])
         .collect();
-    let sources: Vec<SourceFile> = SourceTree::find_reading(root, sources, reads)
+    let sources: Vec<SourceFile> = SourceTree::find(root, sources)
         .files
         .into_iter()
         .filter(|file| {
@@ -191,7 +166,7 @@ pub fn discover_with_sources_reading(
         .iter()
         .map(|file| {
             (file.utf8_path && file.unreadable.is_none())
-                .then(|| reads.read(&file.absolute).ok())
+                .then(|| fs::read(&file.absolute).ok())
                 .flatten()
         })
         .collect();
@@ -204,7 +179,7 @@ pub fn discover_with_sources_reading(
             }
         })
     })
-    .map_err(|error| thread_problem(&error))?;
+    .map_err(|error| parser_thread_problem(&error))?;
     let parsed = sources
         .into_iter()
         .zip(parsed)
@@ -218,7 +193,7 @@ pub fn discover_with_sources_reading(
 
 /// 解析用のスレッドを作れなかったときの問題。現在のスレッドで解析すると、深い入れ子でスタックが
 /// 尽きてプロセスが落ちるので、代わりに解析することはしない。
-fn thread_problem(error: &std::io::Error) -> Problem {
+pub(crate) fn parser_thread_problem(error: &std::io::Error) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
@@ -228,11 +203,7 @@ fn thread_problem(error: &std::io::Error) -> Problem {
     )
 }
 
-fn parse_all(
-    sources: Vec<SourceFile>,
-    syntax: SyntaxVersion,
-    reads: &mut Reads,
-) -> Vec<DiscoveredFile> {
+fn parse_all(sources: Vec<SourceFile>, syntax: SyntaxVersion) -> Vec<DiscoveredFile> {
     sources
         .into_iter()
         .map(|file| {
@@ -241,7 +212,7 @@ fn parse_all(
             } else if let Some(reason) = &file.unreadable {
                 FileContent::Unreadable(reason.clone())
             } else {
-                match reads.read(&file.absolute) {
+                match fs::read(&file.absolute) {
                     Ok(bytes) => content_of(&bytes, syntax),
                     Err(error) => FileContent::Unreadable(error.to_string()),
                 }
@@ -253,22 +224,26 @@ fn parse_all(
 
 /// ファイルの中身を解析する。UTF-8 として正しくなければ解析しない。
 fn content_of(bytes: &[u8], syntax: SyntaxVersion) -> FileContent {
-    match std::str::from_utf8(bytes) {
-        Ok(source) => match collect::collect(source, syntax) {
-            Ok(facts) => FileContent::Parsed(facts),
-            Err(error) => FileContent::Syntax(error),
-        },
-        Err(error) => {
-            // 解析器の行と同じく、改行(LF)で行を数える
-            let newlines = bytes[..error.valid_up_to()]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
-            FileContent::NotUtf8 {
-                line: u32::try_from(newlines + 1).unwrap_or(u32::MAX),
-            }
-        }
+    if let Some(content) = not_utf8(bytes) {
+        return content;
     }
+    match collect::collect(&crate::instrument::parsable(bytes), syntax) {
+        Ok(facts) => FileContent::Parsed(facts),
+        Err(error) => FileContent::Syntax(error),
+    }
+}
+
+/// UTF-8 として正しくなければ、その内容([`FileContent::NotUtf8`])。
+pub(crate) fn not_utf8(bytes: &[u8]) -> Option<FileContent> {
+    let error = std::str::from_utf8(bytes).err()?;
+    // 解析器の行と同じく、改行(LF)で行を数える
+    let newlines = bytes[..error.valid_up_to()]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    Some(FileContent::NotUtf8 {
+        line: u32::try_from(newlines + 1).unwrap_or(u32::MAX),
+    })
 }
 
 #[cfg(test)]

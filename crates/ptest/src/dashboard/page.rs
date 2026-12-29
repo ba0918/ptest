@@ -5,7 +5,8 @@ use std::time::SystemTime;
 
 use ptest_core::problem::Problem;
 
-use super::model::{Model, Models};
+use super::model::Model;
+use super::models::Models;
 use crate::output;
 
 pub const STYLE: &str = include_str!("style.css");
@@ -21,26 +22,26 @@ pub enum Page {
 
 /// 今の内容で `render` した画面。内容を作れなければ、そのエラーの文面の画面。
 pub fn with_model(models: &Models, render: impl FnOnce(&Model) -> Page) -> Page {
-    match models.current() {
-        Ok(model) => render(&model),
+    models.with(|current| match current {
+        Ok(model) => render(model),
         Err(problems) => Page::Failed(shell(
             "Error",
             None,
             &format!(
                 "<main class=\"message\"><h1>ptest cannot show the results now</h1><pre>{}</pre><p>Fix the problem, then reload the page.</p></main>",
-                escape(&error_text(&problems))
+                escape(&error_text(problems))
             ),
         )),
-    }
+    })
 }
 
 /// [`with_model`] の、前に出した画面の一部だけを返すもの。最後に作った内容を使う。ソースが変わっていれば、
 /// `render` が、読んだ内容との違いで気付く。
 pub fn fragment_with_model(models: &Models, render: impl FnOnce(&Model) -> Page) -> Page {
-    match models.last() {
-        Ok(model) => render(&model),
-        Err(problems) => Page::Failed(format!("<pre>{}</pre>", escape(&error_text(&problems)))),
-    }
+    models.with_last(|last| match last {
+        Ok(model) => render(model),
+        Err(problems) => Page::Failed(format!("<pre>{}</pre>", escape(&error_text(problems)))),
+    })
 }
 
 fn error_text(problems: &[Problem]) -> String {
@@ -65,17 +66,18 @@ pub fn shell(title: &str, model: Option<&Model>, body: &str) -> String {
     let mut recorded = String::new();
     let mut notice = String::new();
     if let Some(model) = model {
-        if let Some(at) = model.covered_at {
+        if let Some(at) = model.coverage.covered_at {
             let _ = write!(recorded, "<p>Coverage recorded {}</p>", time(at));
         }
         recorded.push_str(&match model.judged_at {
             Some(at) => format!("<p>Mutants recorded {}</p>", time(at)),
             None => "<p>No mutation results. Run <kbd>ptest mutate</kbd></p>".to_owned(),
         });
-        if model.missing > 0 {
+        let missing = model.coverage.missing();
+        if missing > 0 {
             notice = format!(
                 "<p class=\"notice\">{}</p>",
-                escape(&output::notice_message(model.missing))
+                escape(&output::notice_message(missing))
             );
         }
     }

@@ -9,11 +9,11 @@ use ptest_core::xxh64::{hex, xxh64};
 use ptest_runner::judged::JudgedMutant;
 
 use super::highlight;
-use super::model::{Entry, Judgement, Model, STATUSES, Source, count};
+use super::model::{Content, Entry, Judgement, Model, STATUSES, count};
 use super::page::{Page, ancestors, counted, encode, escape, missing, number, ratio, shell, split};
 use super::server::Query;
 use crate::output::side_text;
-use crate::report::{Uncovered, branch_code, side_name, uncovered};
+use crate::report::{Moved, Uncovered, branch_code, side_name, uncovered};
 
 /// 行の状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,9 @@ struct Row {
 
 /// ファイル1つの、画面に出す内容。
 pub struct View<'m> {
-    pub source: Source,
+    pub source: Content,
+    /// 今の位置に移した記録。
+    moved: Moved,
     found: Uncovered,
     states: Vec<State>,
     units: Units,
@@ -50,13 +52,14 @@ pub struct View<'m> {
 }
 
 impl<'m> View<'m> {
-    pub fn new(model: &'m Model, entry: &'m Entry, source: Source) -> View<'m> {
+    pub fn new(model: &'m Model, entry: &'m Entry, source: Content) -> View<'m> {
         let shape = &source.outline.shape;
+        let moved = model.moved(entry, &source);
         let found = uncovered(
             &source.outline.lines,
             source.outline.branches.len(),
             shape,
-            &entry.moved,
+            &moved,
         );
         let mutants = model.shown(&entry.path, &source.mutations);
         let units = Units::of(&source);
@@ -74,12 +77,12 @@ impl<'m> View<'m> {
         for &line in &found.lines {
             set(line, State::Uncovered);
         }
-        let stale = entry.moved.stale.iter().map(|&index| {
+        let stale = moved.stale.iter().map(|&index| {
             let function = &shape.functions[index];
             function.first..=function.last
         });
         let outside = (0..shape.anonymous.len())
-            .filter(|_| entry.moved.stale_outside)
+            .filter(|_| moved.stale_outside)
             .map(|index| units.anonymous_lines(&source, index));
         for line in stale
             .chain(outside)
@@ -90,6 +93,7 @@ impl<'m> View<'m> {
         }
         View {
             source,
+            moved,
             found,
             states,
             units,
@@ -98,11 +102,11 @@ impl<'m> View<'m> {
     }
 
     /// 内容の版。選んだものの問い合わせが、ページを作ったときと同じソースと結果を指すか確かめるのに使う。
-    pub fn version(&self, entry: &Entry) -> String {
+    pub fn version(&self) -> String {
         let mut shown = xxh64(&self.source.bytes).to_le_bytes().to_vec();
         shown.extend(self.states.iter().map(|&state| state as u8));
         for &(number, side) in &self.found.sides {
-            let other = entry.moved.sides.get(&(number * 2 + 1 - side as u32));
+            let other = self.moved.sides.get(&(number * 2 + 1 - side as u32));
             let tests = other.map_or(0, |came| came.count);
             shown.extend(number.to_le_bytes());
             shown.push(side as u8);
@@ -149,7 +153,7 @@ struct Units {
 }
 
 impl Units {
-    fn of(source: &Source) -> Units {
+    fn of(source: &Content) -> Units {
         let shape = &source.outline.shape;
         // 同じ行に同じ名前の宣言があっても、書いた順に対応を取る
         type ByPlace<'s> = HashMap<(u32, &'s str), VecDeque<usize>>;
@@ -185,7 +189,7 @@ impl Units {
     }
 
     /// 無名の関数 `index` の行。
-    fn anonymous_lines(&self, source: &Source, index: usize) -> RangeInclusive<u32> {
+    fn anonymous_lines(&self, source: &Content, index: usize) -> RangeInclusive<u32> {
         let line = source.outline.shape.anonymous[index].1;
         let unit = self.anonymous[index];
         line..=unit.map_or(line, |unit| source.mutations.functions[unit].end_line)
@@ -218,7 +222,7 @@ pub fn page(model: &Model, query: &Query) -> Page {
         "{}<main class=\"file\" data-path=\"{}\" data-version=\"{}\"><div class=\"code\">{}</div>\n{}\n<aside class=\"side\">{}{}{}</aside></main>",
         header(entry, &view, judged),
         escape(&entry.path),
-        view.version(entry),
+        view.version(),
         code(entry, &view, &rows),
         strip(&view),
         unselected(judged),
@@ -265,7 +269,7 @@ fn rows(model: &Model, entry: &Entry, view: &View<'_>) -> Vec<Row> {
             &function.name,
             function.first..=function.last,
             view.units.named[index],
-            entry.moved.stale.contains(&index),
+            view.moved.stale.contains(&index),
         );
         row.uncovered_lines = distinct(&function.statements)
             .filter(|line| uncovered.contains(&(function.first + line)))
@@ -281,7 +285,7 @@ fn rows(model: &Model, entry: &Entry, view: &View<'_>) -> Vec<Row> {
             name,
             view.units.anonymous_lines(source, index),
             view.units.anonymous[index],
-            entry.moved.stale_outside,
+            view.moved.stale_outside,
         ));
     }
     // 名前のある関数の外の行と分岐は、それを含む一番内側の無名の関数に数え、無ければ関数の外に数える
@@ -360,20 +364,20 @@ fn header(entry: &Entry, view: &View<'_>, judged: bool) -> String {
         ancestors(dir),
         escape(name)
     );
-    if entry.stale > 0 {
+    if entry.counts.stale > 0 {
         let _ = write!(
             out,
             "<p class=\"stt\"><i class=\"g stl\"></i>No percentages: {} changed since {} recorded</p>",
-            counted(entry.stale as u64, "function", "functions"),
-            if entry.stale == 1 {
+            counted(entry.counts.stale as u64, "function", "functions"),
+            if entry.counts.stale == 1 {
                 "it was"
             } else {
                 "they were"
             }
         );
     } else {
-        out.push_str(&ratio("lines", entry.lines));
-        out.push_str(&ratio("branches", entry.sides));
+        out.push_str(&ratio("lines", entry.counts.lines));
+        out.push_str(&ratio("branches", entry.counts.sides));
     }
     if judged {
         out.push_str("<div class=\"end\">");
@@ -405,7 +409,7 @@ fn code(entry: &Entry, view: &View<'_>, rows: &[Row]) -> String {
     }
     for (number, branch, sides) in view.branches() {
         notes.entry(branch.line).or_default().push_str(&branch_note(
-            entry,
+            &view.moved,
             &view.source,
             number,
             branch,
@@ -520,16 +524,15 @@ fn shell_word(text: &str) -> String {
 }
 
 fn branch_note(
-    entry: &Entry,
-    source: &Source,
+    moved: &Moved,
+    source: &Content,
     number: u32,
     branch: &Branch,
     sides: &[usize],
 ) -> String {
     let (what, names) = branch_text(branch, sides);
     let other = match sides {
-        [side] => entry
-            .moved
+        [side] => moved
             .sides
             .get(&(number * 2 + 1 - *side as u32))
             .map(|came| came.count),

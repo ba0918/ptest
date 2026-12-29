@@ -17,6 +17,7 @@ use php_ast::visitor::{
     Visitor, walk_attribute, walk_class_member, walk_enum_member, walk_expr, walk_param,
     walk_property_hook, walk_stmt,
 };
+use php_rs_parser::ArenaParseResult;
 use php_rs_parser::source_map::SourceMap;
 
 use crate::discovery::collect::{
@@ -52,7 +53,18 @@ pub(super) fn analyze(
     let text = parsable(source);
     let arena = php_rs_parser::bumpalo::Bump::new();
     let result = parse(&arena, &text, syntax)?;
-    let mut walker = Walker::new(&text, &result.source_map);
+    walk(&text, &result, switching, branches, conditions)
+}
+
+/// [`analyze`] の、`text` を解析した `result` を歩くもの。
+pub(super) fn walk(
+    text: &str,
+    result: &ArenaParseResult<'_, '_>,
+    switching: Option<u64>,
+    branches: bool,
+    conditions: bool,
+) -> Result<Plan, SyntaxError> {
+    let mut walker = Walker::new(text, &result.source_map);
     walker.switching = switching;
     walker.conditions = conditions;
     walker.embed = branches && switching.is_none();

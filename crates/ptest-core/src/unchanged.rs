@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use crate::xxh64::xxh64;
 
 /// パス1つを見たときの状態。読む前に見ておき、後でもう1度見て比べる。
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Look {
     /// 調べられなければ `None`。
     state: Option<[u64; 7]>,
@@ -70,7 +70,12 @@ impl Look {
 
     /// 見てから今まで、`path` が変わっていないと言えるか。
     pub fn still(&self, path: &Path) -> bool {
-        self.trust != Trust::Never && Look::at(path).state == self.state && self.trust.holds()
+        self.trust != Trust::Never && self.still_as(&Look::at(path))
+    }
+
+    /// `self` の後に同じパスを見た `now` まで、変わっていないと言えるか。
+    pub fn still_as(&self, now: &Look) -> bool {
+        self.state == now.state && self.trust.holds()
     }
 }
 
