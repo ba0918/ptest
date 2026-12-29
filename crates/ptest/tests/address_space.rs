@@ -28,8 +28,9 @@ use serde_json::Value;
 const LIMITS_MIB: std::ops::RangeInclusive<u64> = 384..=512;
 const STEP_MIB: usize = 8;
 
-/// `ptest list` で試す、小さい上限(MiB)。解析のスレッドのスタック(64 MiB)と、本体のほかの部分は入るが、
-/// アロケーターが 128 MiB をまとめて確保すると、スタックの場所が残らない。
+/// `ptest list` で試す、小さい上限(MiB)。どの上限でも、解析のスレッドのスタックは、既定の 64 MiB ではなく、上限が
+/// 小さいときの大きさ(glibc では 41 MiB、musl では 32 MiB)になる。そのスタックと、本体のほかの部分は入るが、
+/// アロケーターが 128 MiB をまとめて確保すると、小さい方の上限では、スタックの場所が残らない。
 const SMALL_LIMITS_MIB: std::ops::RangeInclusive<u64> = 152..=200;
 
 /// ワーカーの数。マシンの CPU の数によらず、同じ数のスレッドを作らせる。
