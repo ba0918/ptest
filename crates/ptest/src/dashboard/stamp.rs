@@ -21,6 +21,8 @@ pub struct Watched {
     /// テストとソースのディレクトリ(設定に書いたまま)。
     dirs: Vec<PathBuf>,
     bootstrap: Option<PathBuf>,
+    /// ブラウザテストのディレクトリ。
+    browser: Option<PathBuf>,
     php: String,
     excluded: Mutex<Excluded>,
 }
@@ -44,6 +46,7 @@ impl Watched {
                 .cloned()
                 .collect(),
             bootstrap: config.bootstrap.clone(),
+            browser: (config.browser.as_ref()).map(|browser| browser.directory.clone()),
             php: config.php.clone(),
             excluded: Mutex::new(Excluded {
                 search: Search::new(root, &config.sources, &config.sources_exclude),
@@ -71,7 +74,7 @@ impl Watched {
 
 /// ソースとテストのファイルを1つずつ見ずに分かるもの。
 pub struct Results {
-    /// 設定、準備ファイル、php のコマンドのファイル。
+    /// 設定、準備ファイル、ブラウザテストのディレクトリの場所、php のコマンドのファイル。
     settings: Seen,
     /// 保存した結果のディレクトリと、確認済みの記録のファイル。
     stores: Seen,
@@ -85,6 +88,9 @@ impl Results {
         settings.path(&root.join(CONFIG_FILE));
         if let Some(bootstrap) = &watched.bootstrap {
             settings.path(&root.join(bootstrap));
+        }
+        if let Some(browser) = &watched.browser {
+            settings.dir(&root.join(browser));
         }
         settings.path(&command(root, &watched.php));
         let mut stores = Seen::default();
@@ -184,6 +190,14 @@ impl Seen {
     fn add(&mut self, parts: &[&[u8]]) {
         self.sum = self.sum.wrapping_add(xxh64(&parts.concat()));
         self.count += 1;
+    }
+
+    /// ディレクトリ `path` があるかと、その場所。中が変わっても、変わったことにしない。
+    fn dir(&mut self, path: &Path) {
+        let real = fs::canonicalize(path).ok().filter(|real| real.is_dir());
+        let name = path.as_os_str().as_encoded_bytes();
+        let real = real.unwrap_or_default();
+        self.add(&[name, b"\0", real.as_os_str().as_encoded_bytes()]);
     }
 
     /// `path` の状態。リンクは、リンクの先と、その場所を見る。

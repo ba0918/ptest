@@ -608,6 +608,31 @@ fn changes_of_the_configuration_and_links_show_what_a_restarted_server_shows() {
     reloads.compare("bootstrap を編集する");
 }
 
+#[test]
+fn a_browser_test_directory_removed_and_restored_shows_what_a_restarted_server_shows() {
+    let project = small()
+        .file("public/index.php", "<?php\n")
+        .file("ptest.toml", "[browser]\ndirectory = \"tests/Browser\"\n");
+    let directory = project.root.join("tests/Browser");
+    fs::create_dir(&directory).expect("ディレクトリを作れる");
+    project.cover();
+    let mut reloads = Reloads::of(&project);
+
+    reloads.errors(
+        "ブラウザテストのディレクトリを消す",
+        "config",
+        |_| {
+            fs::remove_dir(&directory).expect("消せる");
+        },
+    );
+    reloads.changes(
+        "ブラウザテストのディレクトリを戻す",
+        |_| {
+            fs::create_dir(&directory).expect("ディレクトリを作れる");
+        },
+    );
+}
+
 /// `bin/php.sh` を php として使う設定。
 fn scripted() -> String {
     format!("php = \"{}\"\n", fixture("scripted-php").display())
