@@ -20,7 +20,7 @@ pub struct SourceTree {
     /// 読めなかったディレクトリ(中の全てのファイルを除外したものを除く)。
     pub walk_errors: Vec<WalkError>,
     /// 除外した `.php` ファイル。
-    excluded: Vec<SourceFile>,
+    pub excluded: Vec<SourceFile>,
     /// `sources_exclude` に当たる全てのファイル(`.php` でないものを含む)と、下の全てのファイルに当たる
     /// ディレクトリの、実体のパス。
     pub matched: HashSet<PathBuf>,
@@ -29,13 +29,7 @@ pub struct SourceTree {
 impl SourceTree {
     pub fn find(root: &Path, sources: SourceDirs<'_>) -> SourceTree {
         let (files, mut walk_errors) = php_files(root, sources.dirs);
-        let found = watch::find(root, sources.dirs, sources.exclude);
-        let matched: HashSet<PathBuf> = found
-            .files
-            .into_iter()
-            .map(|file| file.real)
-            .chain(found.dirs)
-            .collect();
+        let matched = watch::find(root, sources.dirs, sources.exclude).into_reals();
         if !matched.is_empty() {
             walk_errors.retain(|error| !matched.contains(&real_path(&root.join(&error.path))));
         }

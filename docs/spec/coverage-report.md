@@ -237,7 +237,7 @@ src/Gate.php  lines 80.0% (4/5)  branches 50.0% (2/4)
 - しきい値と比べて終了コードを変える仕組み([目的](#目的))
 - C2(パス網羅)
 - mutation、PBT、fuzz と合わせて判定するゲート
-- 人が見るためのダッシュボード、HTML や Clover などのレポート
+- HTML や Clover などのレポートのファイル。人が画面で見るためのものは、[ダッシュボード](dashboard.md)にある
 - どの入力でも通らない分岐の側に印を付けること。通らないかどうかは、ptest には決められない
 - JSONL への、穴の無いファイルの数と、`ptest coverage` への案内
 - MCC(MC/DC)。`&&` と `||` の片方の条件だけで結果が変わる組を試していない穴は、`ptest mutate` の[条件の mutant](mutation.md#条件の-mutant)で見つける

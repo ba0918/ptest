@@ -206,7 +206,14 @@ struct TooDeep {
 /// ソースを解析して情報を集める。解析できなければ、最初の誤りの位置を返す。
 pub fn collect(source: &str, syntax: SyntaxVersion) -> Result<Facts, SyntaxError> {
     let arena = php_rs_parser::bumpalo::Bump::new();
-    let result = parse(&arena, source, syntax)?;
+    collect_parsed(source, &parse(&arena, source, syntax)?)
+}
+
+/// [`collect`] の、`source` を解析した `result` から集めるもの。
+pub(crate) fn collect_parsed(
+    source: &str,
+    result: &ArenaParseResult<'_, '_>,
+) -> Result<Facts, SyntaxError> {
     let mut collector = Collector {
         source,
         lines: &result.source_map,

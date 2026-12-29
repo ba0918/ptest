@@ -12,11 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 mimalloc = "0.1.52"
+php-lexer = "0.29.1"
 ptest-core = { path = "../ptest-core" }
 ptest-runner = { path = "../ptest-runner" }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+signal-hook = { version = "0.4.4", default-features = false }
 
 [lints]
 workspace = true

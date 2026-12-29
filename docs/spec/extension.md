@@ -59,18 +59,18 @@ ptest が php ワーカーに読み込ませる、C で書いた PHP の拡張�
 
 - この表は、本体が起動する php(設定の `php`)についての確認である。別のプロセスの php は、本体が実行の前に調べない。別のプロセスの拡張は、CLI、`php -S`(cli-server)、php-fpm で動き、OPcache が働いていても使える([別のプロセスでの動き](#別のプロセスでの動き))。それ以外の実行方法では何もしない。
 
-- 拡張が入っていないときのエラーには、実行した操作(`ptest mutate`、`ptest run --coverage` など)に拡張が要ること、[`ptest setup`](install.md#ptest-setup) を実行すること、拡張の要らない操作(`--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage`)を書く。php の拡張のディレクトリのパスとビルドのコマンドは書かない。
+- 拡張が入っていないときのエラーには、実行した操作(`ptest mutate`、`ptest run --coverage` など)に拡張が要ること、[`ptest setup`](install.md#ptest-setup) を実行すること、拡張の要らない操作(`--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage`、`ptest dashboard`)を書く。php の拡張のディレクトリのパスとビルドのコマンドは書かない。
 - バージョンが違うときのエラーの直し方は、その拡張がどこから読み込まれたかで変える。[既定の置き場所](#入れ方)の拡張なら、`ptest setup` を実行すること。利用者の php の設定で読み込まれた拡張、`extension` に指定したファイル、php の拡張のディレクトリの拡張なら、`ptest setup` では直らないので、その拡張を今の本体のものに入れ替えるか、読み込みの指定を外すこと。
 
 ```text
 $ ptest mutate
-error[extension]: ptest mutate requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list and ptest coverage work without the extension.
+error[extension]: ptest mutate requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list, ptest coverage and ptest dashboard work without the extension.
 ```
 
 文面は定めない。
 
 - 本体は、これらに当たっても、利用者の php の設定を変えて動かすことはしない(OPcache を無効にして起動する、など)。`--coverage` の有無で php の構成を変えないためである。
-- `--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage` では、これらを確認しない。
+- `--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage`、`ptest dashboard` では、これらを確認しない。
 - 設定の `php` に `php-cgi` を指定した場合は、この確認より前に、`--coverage` の有無に関わらず「php が使えない」の[実行前のエラー](test-run.md#実行前のエラー)になる(本体のバージョンの問い合わせに答えられないため)。
 
 確認: 拡張が入っていない php で `ptest run --coverage` を実行すると、テストは1件も実行されず、入れ方を示して終了コード 2 で終わる。

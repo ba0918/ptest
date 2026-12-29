@@ -194,7 +194,7 @@ pub fn plan(
     let mut problems: Vec<Problem> = tree
         .walk_errors
         .iter()
-        .filter(|error| !excluded.dir(&root.join(&error.path)))
+        .filter(|error| !excluded.outside.dir(&root.join(&error.path)))
         .map(walk_problem)
         .collect();
     let (files, excluded_files): (Vec<SourceFile>, Vec<SourceFile>) =
@@ -342,7 +342,7 @@ pub fn plan(
             }
             Outcome::TooManyLines
             | Outcome::Instrumented(Err(InstrumentError::KeyRange { .. })) => {
-                problems.push(too_many_lines(&file));
+                problems.push(too_many_lines(&file.path));
             }
             Outcome::Instrumented(Ok((result, original, keys, mutations))) => {
                 targets.push(Target {
@@ -393,7 +393,7 @@ pub fn plan(
 /// 解析できなかったファイルに、`<?php` と `<?=` でない開始タグ `<?` があれば、短い開始タグが原因として扱う。
 /// `<?php if ($x) { ?> ... <? } ?>` のように、短い開始タグの中にコードの続きがあるファイルは、`<?` を
 /// コードの外の文字として読むので、短い開始タグを見つける前に解析に失敗する。
-fn short_tag_as_cause(error: InstrumentError, source: &[u8]) -> InstrumentError {
+pub(crate) fn short_tag_as_cause(error: InstrumentError, source: &[u8]) -> InstrumentError {
     match error {
         InstrumentError::Syntax(mut syntax)
             if syntax.cause == SyntaxCause::Parse && has_short_open_tag(source) =>
@@ -421,8 +421,15 @@ fn has_short_open_tag(source: &[u8]) -> bool {
 
 /// 計装しないファイルとディレクトリ。
 struct Excluded {
-    /// テストファイルと準備ファイルの実体のパス。
-    files: HashSet<PathBuf>,
+    /// テストファイルの実体のパス。
+    tests: HashSet<PathBuf>,
+    outside: Outside,
+}
+
+/// 計装しないファイルとディレクトリのうち、中身を見ずに分かるもの。
+pub(crate) struct Outside {
+    /// 準備ファイルの実体のパス。
+    bootstrap: Option<PathBuf>,
     /// ルートの `vendor/` と `.ptest/`。書いたままの形と、リンクを解決した形。
     dirs: Vec<PathBuf>,
     /// ルートの `vendor/`。書いたままの形と、リンクを解決した形。
@@ -431,17 +438,37 @@ struct Excluded {
 
 impl Excluded {
     fn new(root: &Path, config: &Config, discovery: &Discovery) -> Excluded {
-        let mut files: HashSet<PathBuf> = discovery
+        let tests = discovery
             .files
             .iter()
             .filter(|file| file.is_test_file())
             .map(|file| file.file.real.clone())
             .collect();
-        if let Some(bootstrap) = &config.bootstrap
-            && let Ok(real) = fs::canonicalize(root.join(bootstrap))
-        {
-            files.insert(real);
+        Excluded {
+            tests,
+            outside: Outside::new(root, config.bootstrap.as_deref()),
         }
+    }
+
+    /// ルートの `vendor/` の下にあり、テストファイルでも準備ファイルでもないファイルか。
+    fn vendor(&self, file: &SourceFile) -> bool {
+        !self.tests.contains(&file.real)
+            && self.outside.bootstrap.as_ref() != Some(&file.real)
+            && self
+                .outside
+                .vendor
+                .iter()
+                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
+    }
+
+    fn file(&self, file: &SourceFile) -> bool {
+        self.tests.contains(&file.real) || self.outside.file(file)
+    }
+}
+
+impl Outside {
+    pub(crate) fn new(root: &Path, bootstrap: Option<&Path>) -> Outside {
+        let bootstrap = bootstrap.and_then(|path| fs::canonicalize(root.join(path)).ok());
         let resolved = resolve(root);
         let real = fs::canonicalize(root).unwrap_or_else(|_| resolved.clone());
         let dirs = EXCLUDED_DIRS
@@ -449,33 +476,27 @@ impl Excluded {
             .flat_map(|dir| [resolved.join(dir), real.join(dir)])
             .collect();
         let vendor = [resolved.join("vendor"), real.join("vendor")];
-        Excluded {
-            files,
+        Outside {
+            bootstrap,
             dirs,
             vendor,
         }
     }
 
-    /// ルートの `vendor/` の下にあり、テストファイルでも準備ファイルでもないファイルか。
-    fn vendor(&self, file: &SourceFile) -> bool {
-        !self.files.contains(&file.real)
-            && self
-                .vendor
-                .iter()
-                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
-    }
-
-    fn dir(&self, path: &Path) -> bool {
+    pub(crate) fn dir(&self, path: &Path) -> bool {
         let path = resolve(path);
         self.dirs.iter().any(|dir| path.starts_with(dir))
     }
 
-    fn file(&self, file: &SourceFile) -> bool {
-        self.files.contains(&file.real)
-            || self
-                .dirs
-                .iter()
-                .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
+    pub(crate) fn file(&self, file: &SourceFile) -> bool {
+        self.bootstrap.as_ref() == Some(&file.real) || self.below(file)
+    }
+
+    /// ルートの `vendor/` か `.ptest/` の下にあるファイルか。
+    pub(crate) fn below(&self, file: &SourceFile) -> bool {
+        self.dirs
+            .iter()
+            .any(|dir| file.absolute.starts_with(dir) || file.real.starts_with(dir))
     }
 }
 
@@ -568,13 +589,13 @@ fn read(file: &SourceFile) -> Read {
     }
 }
 
-fn too_many_lines(file: &SourceFile) -> Problem {
+pub(crate) fn too_many_lines(path: &Path) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
             "Source line count exceeds the ptest limit ({} lines) at {}. Narrow sources.",
             u32::MAX,
-            crate::problem::path_text(&file.path)
+            crate::problem::path_text(path)
         ),
         Vec::new(),
     )

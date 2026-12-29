@@ -1395,6 +1395,185 @@ echo '<div id="orders">'.$db->query('SELECT group_concat(item) FROM orders')->fe
                                 self.assertIn(client,ready)
                 run.result()
 
+    def dashboard(self, script):
+        """Opens the pages of `ptest dashboard` with `script` (JavaScript) and returns the JSON it returns."""
+        self.write("ptest.toml", self.config+"mutate_conditions = false\n")
+        self.write("src/lib.php", """<?php
+function gate($a) {
+    if ($a > 0) {
+        return $a + 1;
+    }
+    return 'zero';
+}
+""" + "// filler\n" * 100)
+        self.write("src/other.php", "<?php\nfunction other($a) {\n    return $a * 2;\n}\n")
+        self.write("tests/main.php", r"""<?php
+require_once 'src/lib.php';
+#[Ptest\Test] function positive() { gate(1); \Ptest\assert_eq(1, 1); }
+""")
+        self.cli("--coverage", code=0)
+        self.assertEqual(subprocess.run([BIN, "mutate"], cwd=self.root, capture_output=True).returncode, 1)
+        server = subprocess.Popen([BIN, "dashboard"], cwd=self.root, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.terminate)
+        url = server.stdout.readline().removeprefix("Dashboard: ").strip()
+        node = subprocess.run(["node", "-e", """
+let playwright; try { playwright = require('playwright') } catch { playwright = require('playwright-core') }
+(async () => {
+  const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME || undefined });
+  const errors = [];
+  const open = async options => {
+    const page = await (await browser.newContext(options)).newPage();
+    page.on('pageerror', e => errors.push(String(e)));
+    page.on('console', m => { if (m.type() === 'error') errors.push(m.text()) });
+    return page;
+  };
+  const url = process.argv[1], file = url + 'file?path=src/lib.php';
+  const theme = page => page.evaluate(() => document.documentElement.dataset.theme);
+  const detail = async (page, click) => {
+    await click();
+    await page.waitForSelector('.detail h2');
+    return page.locator('.detail').innerText();
+  };
+  try {
+    const result = await (async () => {""" + script + """})();
+    console.log(JSON.stringify({ result, errors }));
+  } finally { await browser.close() }
+})().catch(e => { console.error(e); process.exit(1) });
+""", url], capture_output=True, text=True, timeout=60)
+        self.assertEqual(node.returncode, 0, node.stderr)
+        seen = json.loads(node.stdout)
+        self.assertEqual(seen["errors"], [])
+        return seen["result"]
+
+    def test_dashboard_theme(self):
+        seen = self.dashboard("""
+    const seen = {};
+    for (const colorScheme of ['dark', 'light']) {
+      const page = await open({ colorScheme });
+      await page.goto(url);
+      const shown = [await theme(page)];
+      for (const scheme of [colorScheme === 'dark' ? 'light' : 'dark', colorScheme]) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await page.waitForFunction(t => document.documentElement.dataset.theme === t, scheme);
+      }
+      const back = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+      const before = await back();
+      await page.click('.theme');
+      shown.push(await theme(page), before === await back() ? 'same colours' : 'other colours');
+      await page.goto(file);
+      shown.push(await theme(page));
+      await page.reload();
+      shown.push(await theme(page));
+      seen[colorScheme] = shown;
+    }
+    return seen;""")
+        self.assertEqual(seen, {
+            "dark": ["dark", "light", "other colours", "light", "light"],
+            "light": ["light", "dark", "other colours", "dark", "dark"],
+        })
+
+    def test_dashboard_selection(self):
+        seen = self.dashboard("""
+    const page = await open({ viewport: { width: 1200, height: 700 } });
+    await page.goto(file);
+    const seen = { before: await page.locator('.detail').innerText(), html: (await page.content()).includes('positive') };
+    seen.line = await detail(page, () => page.click('#L3 code'));
+    const next = async (select, text) => {
+      await select();
+      await page.waitForFunction(t => document.querySelector('.detail h2')?.innerText.includes(t), text);
+      return page.locator('.detail').innerText();
+    };
+    seen.branch = await next(() => page.click('.note.br a'), 'branch');
+    seen.mutant = await next(() => page.click('.note.mu:has-text("$a + 1")'), 'mutant');
+    seen.uncovered = await next(() => page.click('#L6'), 'Line 6');
+    seen.keyboard = await next(async () => { await page.focus('#L4 > a'); await page.keyboard.press('Enter') }, 'Line 4');
+    seen.selected = await page.locator('.sel').count();
+    seen.scrolled = await page.evaluate(() => scrollY);
+    const frame = () => page.locator('.strip u').evaluate(e => parseFloat(e.style.top));
+    seen.frame = [await frame()];
+    await page.evaluate(() => scrollTo(0, 1000));
+    await page.waitForFunction(() => parseFloat(document.querySelector('.strip u').style.top) > 0);
+    seen.frame.push(await frame() > 20);
+    return seen;""")
+        self.assertIn("Select a line, branch or mutant", seen["before"])
+        self.assertFalse(seen["html"])
+        self.assertIn("Line 3, covered", seen["line"])
+        self.assertIn("positive", seen["line"])
+        self.assertIn("Line 3, if branch not covered: false", seen["branch"])
+        self.assertIn("positive", seen["branch"])
+        self.assertIn("- $a + 1\n+ $a - 1", seen["mutant"])
+        self.assertIn("positive", seen["mutant"])
+        self.assertIn("Line 6, uncovered", seen["uncovered"])
+        self.assertNotIn("positive", seen["uncovered"])
+        self.assertIn("Line 4, covered", seen["keyboard"])
+        self.assertEqual((seen["selected"], seen["scrolled"], seen["frame"]), (1, 0, [0, True]))
+
+    def test_dashboard_mutant_switch(self):
+        seen = self.dashboard("""
+    const page = await open();
+    const look = () => page.evaluate(() => {
+      const visible = s => [...document.querySelectorAll(s)].filter(e => e.getClientRects().length).length;
+      return { mutants: visible('.note.mu'), branches: visible('.note.br'), uncovered: visible('.ln.unc'), covered: visible('.ln.cov'),
+        columns: visible('.outline th'), checked: document.querySelector('.toggle').getAttribute('aria-checked'),
+        head: document.querySelector('.fhead .end').innerText };
+    });
+    const list = () => page.locator('main.panes').innerText();
+    await page.goto(url);
+    const listOn = await list();
+    await page.goto(file);
+    const on = await look();
+    await page.click('.note.mu >> nth=0');
+    await page.waitForSelector('.detail h2');
+    await page.click('.toggle');
+    const off = await look();
+    const detail = await page.locator('.detail').innerText();
+    await page.goto(url);
+    const listOff = await list();
+    await page.goto(url + 'file?path=src/other.php');
+    const other = await look();
+    await page.reload();
+    const again = await look();
+    await page.focus('.toggle');
+    await page.keyboard.press('Space');
+    const back = await look();
+    return { on, off, other, again, back, detail, list: listOn === listOff && listOn.includes('Mutants') };""")
+        on, off = seen["on"], seen["off"]
+        self.assertGreater(on["mutants"], 1)
+        self.assertEqual((off["mutants"], on["columns"], off["columns"]), (0, 4, 3))
+        for key in ("branches", "uncovered", "covered"):
+            self.assertEqual(on[key], off[key])
+            self.assertGreater(on[key], 0)
+        self.assertEqual((on["checked"], off["checked"]), ("true", "false"))
+        self.assertIn(f"{on['mutants']} hidden", off["head"])
+        self.assertNotIn("survived", off["head"])
+        self.assertIn("Select a line or branch", seen["detail"])
+        self.assertTrue(seen["list"])
+        self.assertEqual((seen["other"]["mutants"], seen["other"]["checked"]), (0, "false"))
+        self.assertEqual(seen["again"], seen["other"])
+        self.assertEqual((seen["back"]["mutants"], seen["back"]["checked"]), (1, "true"))
+
+    def test_dashboard_mutant_switch_in_another_tab(self):
+        seen = self.dashboard("""
+    const page = await open();
+    await page.goto(file);
+    await detail(page, () => page.click('.note.mu >> nth=0'));
+    const other = await page.context().newPage();
+    await other.goto(file);
+    await other.click('.toggle');
+    await page.waitForFunction(() => document.documentElement.dataset.mutants === 'off');
+    const mutant = await page.locator('.detail').innerText();
+    await detail(page, () => page.click('#L3 code'));
+    await other.click('.toggle');
+    await page.waitForFunction(() => document.documentElement.dataset.mutants === 'on');
+    await other.click('.toggle');
+    await page.waitForFunction(() => document.documentElement.dataset.mutants === 'off');
+    return { mutant, line: await page.locator('.detail').innerText(), selected: await page.locator('.sel').count() };""")
+        self.assertIn("Select a line or branch", seen["mutant"])
+        self.assertIn("Line 3, covered", seen["line"])
+        self.assertEqual(seen["selected"], 1)
+
     @unittest.skipUnless(socket.has_ipv6,"IPv6 required")
     def test_ipv6_https(self):
         self.browser()

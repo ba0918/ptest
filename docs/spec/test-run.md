@@ -322,7 +322,7 @@ Writing tests (Ptest namespace; see functions.php and attributes.php in .ptest/l
 ## 作らないもの
 
 - 通過記録を使った探索は [`ptest fuzz`](fuzz.md) で行う
-- TUI(後の仕様)
+- TUI([ダッシュボード](dashboard.md#見送った案)で見送った)
 - テスト単位でワーカーに配る並列実行
 - テストの実行順のシャッフル
 - Windows ネイティブ対応

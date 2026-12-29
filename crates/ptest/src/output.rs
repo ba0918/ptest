@@ -9,7 +9,10 @@ pub(crate) use jsonl::{
 };
 pub(crate) use jsonl::{fuzz_line, fuzz_summary};
 pub(crate) use mutation::*;
-pub(crate) use report::{coverage_notice_line, coverage_notice_text, report_lines, report_text};
+pub(crate) use report::{
+    coverage_notice_line, coverage_notice_text, notice_message, report_lines, report_text,
+    side_text,
+};
 
 use ptest_core::check::SelectedTest;
 use ptest_core::problem::{Location, Notice, Problem, path_text};

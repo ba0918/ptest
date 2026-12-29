@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use super::shape::{FunctionShape, Shape};
-use super::watch::{self, Item};
+use super::watch;
 use crate::config::{CONFIG_FILE, Config};
 use crate::discovery::collect::Facts;
 use crate::discovery::files::display_path;
@@ -314,14 +314,7 @@ fn watched(
         files.push(root.join(bootstrap));
     }
     for dir in &config.tests {
-        watch::walk(&root.join(dir), None, &mut |item| {
-            if let Item::File {
-                path, exists: true, ..
-            } = item
-            {
-                files.push(path.to_path_buf());
-            }
-        });
+        watch::walk(&root.join(dir), &mut |path| files.push(path.to_path_buf()));
     }
     // テストファイルは、別名(リンク)や `..` を含むパスで見つけても除く
     files.retain(|file| !fs::canonicalize(file).is_ok_and(|real| test_files.contains(&real)));

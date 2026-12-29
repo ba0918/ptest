@@ -2,31 +2,37 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ptest_core::ReportPlan;
 use ptest_core::affected::select::same_minor;
 use ptest_core::affected::shape::Shape;
 use ptest_core::affected::version::{PTEST_VERSION, Version, stored_path};
 use ptest_core::coverage::{KnownCases, KnownTest, Target};
+use ptest_core::php_version::PhpFacts;
+use ptest_core::{ReportPlan, ReportTest};
 use ptest_runner::store::{self, StoredFile, StoredTest};
 
-use super::{Moved, Records, Relocation};
+use super::{Moved, Records, Relocation, Wanted};
 
 /// 今見つかるテストの、保存した記録のうち使えるもの(読める形式で、ptest の版と PHP の minor 版が今と同じ)を
-/// 対象のファイル `selected` ごとに今の位置に移して合わせたものと、使える記録の無いテストの件数。記録は1件ずつ
-/// 読んで足し、全てを一度にメモリに置かない。
-pub(super) fn records(root: &Path, plan: &ReportPlan, selected: &[(&Target, bool)]) -> Records {
+/// 対象のファイル `files`(出力に使う形のパスと今の形)ごとに今の位置に移して合わせたものと、使える記録の無いテストの件数。記録は1件ずつ
+/// 読んで足し、全てを一度にメモリに置かない。テストの ID は `wanted` のものだけを残す。
+pub(crate) fn records(
+    root: &Path,
+    php: &PhpFacts,
+    tests: &[(PathBuf, Vec<ReportTest>)],
+    files: &[(&Path, &Shape)],
+    wanted: Wanted,
+) -> Records {
     let mut versions = HashMap::new();
-    let mut collect = Collect::new(root, plan, selected);
+    let mut collect = Collect::new(root, files, wanted);
     let mut missing = 0;
-    for (test_file, tests) in &plan.tests {
+    for (test_file, tests) in tests {
         let mut stored = store::read_stored(root, &stored_path(root, test_file));
         for test in tests {
             let absent = add_test(&test.known, &mut stored, |id, record| {
                 let version = versions.entry(record.version.clone()).or_insert_with(|| {
                     store::read_version(root, &record.version)
                         .filter(|version| {
-                            version.ptest == PTEST_VERSION
-                                && same_minor(&version.php, &plan.php.version)
+                            version.ptest == PTEST_VERSION && same_minor(&version.php, &php.version)
                         })
                         .map(|version| SourceVersion {
                             version,
@@ -99,31 +105,29 @@ struct SourceVersion {
 
 /// 記録を1件ずつ、対象のファイルごとに今の位置に移して足すもの。
 struct Collect<'a> {
-    /// 対象のファイルの保存する形のパスから、`selected` の位置へ。
+    /// 対象のファイルの保存する形のパスから、対象の中の位置へ。
     index: HashMap<PathBuf, usize>,
     /// 対象のファイルの、今の形。
     shapes: Vec<&'a Shape>,
     /// 足した記録の件数。
     used: usize,
     moved: Vec<Moved>,
+    wanted: Wanted,
 }
 
 impl<'a> Collect<'a> {
-    fn new(root: &Path, plan: &'a ReportPlan, selected: &[(&Target, bool)]) -> Self {
-        let shapes = now_shapes(plan);
-        let index = selected
+    fn new(root: &Path, files: &[(&Path, &'a Shape)], wanted: Wanted) -> Self {
+        let index = files
             .iter()
             .enumerate()
-            .map(|(i, (target, _))| (stored_path(root, &target.path), i))
+            .map(|(i, (path, _))| (stored_path(root, path), i))
             .collect();
         Collect {
             index,
-            shapes: selected
-                .iter()
-                .map(|(target, _)| shapes.get(target.path.as_path()).copied().unwrap_or(&EMPTY))
-                .collect(),
+            shapes: files.iter().map(|(_, shape)| *shape).collect(),
             used: 0,
-            moved: selected.iter().map(|_| Moved::default()).collect(),
+            moved: files.iter().map(|_| Moved::default()).collect(),
+            wanted,
         }
     }
 
@@ -131,15 +135,16 @@ impl<'a> Collect<'a> {
     fn add(&mut self, id: &str, record: &StoredTest, version: &mut SourceVersion) {
         let test = (self.used, id);
         self.used += 1;
+        let wanted = self.wanted;
         let places = record.places();
         for (path, lines) in &places.lines {
             if let Some((relocation, moved)) = self.relocation(path, version) {
-                relocation.add_lines(moved, lines);
+                relocation.add_lines(moved, test, lines, wanted);
             }
         }
         for (path, sides) in &places.sides {
             if let Some((relocation, moved)) = self.relocation(path, version) {
-                relocation.add_sides(moved, test, sides);
+                relocation.add_sides(moved, test, sides, wanted);
             }
         }
     }
@@ -165,13 +170,24 @@ impl<'a> Collect<'a> {
 }
 
 /// 形の無いファイルの形。
-pub(super) static EMPTY: std::sync::LazyLock<Shape> = std::sync::LazyLock::new(Shape::default);
+static EMPTY: std::sync::LazyLock<Shape> = std::sync::LazyLock::new(Shape::default);
 
-/// 今のファイルの形。
-pub(super) fn now_shapes(plan: &ReportPlan) -> HashMap<&Path, &Shape> {
-    plan.coverage
+/// 対象のファイルごとの、出力に使う形のパスと今の形。
+pub(crate) fn now_shapes<'p>(
+    plan: &'p ReportPlan,
+    selected: &[(&'p Target, bool)],
+) -> Vec<(&'p Path, &'p Shape)> {
+    let shapes: HashMap<&Path, &Shape> = plan
+        .coverage
         .sources
         .iter()
         .map(|source| (source.path.as_path(), &source.shape))
+        .collect();
+    selected
+        .iter()
+        .map(|(target, _)| {
+            let path = target.path.as_path();
+            (path, shapes.get(path).copied().unwrap_or(&EMPTY))
+        })
         .collect()
 }

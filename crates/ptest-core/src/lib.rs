@@ -16,6 +16,8 @@ pub mod php_version;
 pub mod problem;
 pub mod setup;
 pub mod since;
+pub mod survey;
+pub mod unchanged;
 pub mod xxh64;
 
 use std::num::NonZeroUsize;

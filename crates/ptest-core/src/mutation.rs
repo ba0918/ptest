@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use php_ast::ast::BinaryOp;
 use php_lexer::{Lexer, TokenKind};
 
+use crate::coverage::Fingerprint;
 use crate::instrument::{InstrumentError, with_instrumenter};
 use crate::php_version::SyntaxVersion;
 use crate::xxh64::{hex, xxh64};
@@ -134,6 +135,8 @@ pub struct Mutant {
     pub replacement_operator: String,
     /// その演算子を含む、通過記録のある一番内側の文の開始行。
     pub line: u32,
+    /// 元のコード(二項演算子の式か条件)が始まる行。文の途中の行にもなる。
+    pub code_line: u32,
     /// その演算子を含む関数かメソッドの名前。
     pub function: String,
     /// その演算子を含む関数かメソッドの宣言([`Mutations::functions`] の番号)。同じ名前の宣言が
@@ -175,6 +178,21 @@ pub struct Mutations {
     pub functions: Vec<Function>,
 }
 
+impl Mutations {
+    /// 関数ごとの、同じ名前の宣言の中での順番(0 から)。
+    pub fn ordinals(&self) -> Vec<usize> {
+        let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        self.functions
+            .iter()
+            .map(|function| {
+                let count = seen.entry(&function.name).or_insert(0);
+                *count += 1;
+                *count - 1
+            })
+            .collect()
+    }
+}
+
 /// `source`(プロジェクトのルートからの相対パス `path` のファイル)の mutant と関数の一覧。`conditions` なら、
 /// 条件の mutant も作る。解析は、深い入れ子でもスタックが尽きないように、専用のスレッドで行う。
 pub fn mutations(
@@ -186,6 +204,29 @@ pub fn mutations(
     with_instrumenter(|instrumenter| instrumenter.mutations(source, syntax, path, conditions))
         .map_err(|error| InstrumentError::Thread(error.to_string()))?
         .map_err(InstrumentError::Syntax)
+}
+
+/// `files`(出力に使う形のパスと実体のパス)ごとに、読んだ内容(読めなければ `None`)と、今の mutant と関数の一覧を
+/// `work` に渡した結果(読めないか解析できなければ `None`)。`threads` 個までのスレッドで分け合う。一覧は大きいので、
+/// 全てのファイルの分を同時にメモリに置かないように、スレッドの中で `work` に渡して手放す。
+pub fn over_mutations<R: Send>(
+    files: &[(&std::path::Path, &std::path::Path)],
+    syntax: SyntaxVersion,
+    conditions: bool,
+    threads: std::num::NonZeroUsize,
+    work: impl Fn(usize, &Mutations) -> R + Sync,
+) -> std::io::Result<Vec<(Option<Fingerprint>, Option<R>)>> {
+    crate::coverage::on_threads(threads, files.len(), |instrumenter, index| {
+        let (path, real) = files[index];
+        let Ok(source) = std::fs::read(real) else {
+            return (None, None);
+        };
+        let found = instrumenter
+            .mutations(&source, syntax, &path.to_string_lossy(), conditions)
+            .ok()
+            .map(|found| work(index, &found));
+        (Some(Fingerprint::of(&source)), found)
+    })
 }
 
 /// ID の区切りの文字。演算子と名前のある関数の名前には現れない。名前のある関数の外のものの名前
@@ -406,6 +447,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                             operator: written.to_owned(),
                             replacement_operator: replacement.to_owned(),
                             line: site.line,
+                            code_line: lines(site.span.0),
                             function: function.clone(),
                             unit: site.unit,
                             original: shorten_condition(&squeeze(written)),
@@ -446,6 +488,7 @@ pub(crate) fn build(source: &[u8], path: &str, found: &Found) -> Mutations {
                     operator: operator.clone(),
                     replacement_operator: replacement.to_owned(),
                     line: site.line,
+                    code_line: lines(site.expr.0),
                     function: function.clone(),
                     unit: site.unit,
                     original: shorten(&left, &operator, &right),

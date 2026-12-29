@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod failed;
 mod failure;
 pub mod fuzz;
+pub mod judged;
 pub mod library;
 pub mod mutate;
 mod paths;

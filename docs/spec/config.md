@@ -110,8 +110,8 @@ ptest の PHP 側のライブラリ(属性のクラス、検証の関数、php �
 
 ptest が作るファイルは、この節の終わりに挙げる例外を除いて、プロジェクトのルートの `.ptest/` の下に置く。
 
-- 置くのは、PHP 側のライブラリ、[`ptest setup`](install.md#ptest-setup) がビルドした拡張、計装済みコードとその対応表、カバレッジ、キャッシュ、[PBT の失敗した seed](pbt.md#seed-の保存と再現) である。
-- `.ptest/` を削除しても、次の実行で必要なものは作り直される。ただし、保存した PBT の seed と [fuzz の入力](fuzz.md#入力の探索と保存)は失われ、その失敗は次の実行で見つかるとは限らない。前回失敗したテストの記録と[保存したカバレッジ](coverage.md#保存)も失われ、次の `--affected` は全件を実行する。[`ptest setup`](install.md#ptest-setup) が置いた拡張(既定の置き場所のものと、`.ptest/share/ptest.so` に置いたコンテナ用のもの)も失われるので、`ptest setup` をやり直す。
+- 置くのは、PHP 側のライブラリ、[`ptest setup`](install.md#ptest-setup) がビルドした拡張、計装済みコードとその対応表、カバレッジ、[`ptest mutate` の結果](dashboard.md#ptest-mutate-の結果の保存)、キャッシュ、[PBT の失敗した seed](pbt.md#seed-の保存と再現) である。
+- `.ptest/` を削除しても、次の実行で必要なものは作り直される。ただし、保存した PBT の seed と [fuzz の入力](fuzz.md#入力の探索と保存)は失われ、その失敗は次の実行で見つかるとは限らない。前回失敗したテストの記録と[保存したカバレッジ](coverage.md#保存)も失われ、次の `--affected` は全件を実行する。[保存した `ptest mutate` の結果](dashboard.md#ptest-mutate-の結果の保存)も失われ、ダッシュボードは、`ptest mutate` を実行し直すまで mutant を出さない。[`ptest setup`](install.md#ptest-setup) が置いた拡張(既定の置き場所のものと、`.ptest/share/ptest.so` に置いたコンテナ用のもの)も失われるので、`ptest setup` をやり直す。
 - `.ptest/` の中の構成とファイルの形式は定めない。例外は、CI に持ち込む[保存したカバレッジ](affected.md#ci-への持ち込み)の置き場の `.ptest/coverage/`、利用者がコンテナにマウントする[別のプロセス](processes.md#サーバーの起動)のための `.ptest/share/`、利用者が道具の設定に書く [`.ptest/lib/current`](#php-側のライブラリ)、拡張の[既定の置き場所](extension.md#入れ方)の `.ptest/ext/`、[常駐ブラウザの接続情報](browser.md#常駐)の `.ptest/browser/` である(置き場だけを定め、形式は定めない)。
 - `.ptest/share/` の下で計装する実行が作り、消すのは、`[[containers]]` の名前のディレクトリと `_local/` だけである。作るのは計装する実行(`--coverage` か `--affected` を付けた `ptest run`、`ptest mutate`、`ptest fuzz`)の始めで、計装しない実行は `.ptest/share/` に触らない。`.ptest/share/ptest.so`(利用者が [`ptest setup --output`](install.md#ptest-setup) で置くか、自分で置いた、コンテナ用の拡張)には、計装する実行は触らない。
 - ptest は `.ptest/` の外にファイルを作らず、プロジェクトのファイルを書き換えない。例外は、`ptest accept` が書く[確認済みの記録](mutation.md#確認済みの記録)のファイルと、[`ptest setup`](install.md#ptest-setup) が作る `ptest.toml` のひな形(`ptest.toml` が無いときだけ)、`ptest setup --output` に指定したファイルである。`.ptest/` をバージョン管理の対象から外すのは、利用者が行う。

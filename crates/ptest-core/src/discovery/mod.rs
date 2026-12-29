@@ -117,7 +117,7 @@ pub fn discover(
         let parsing = std::thread::Builder::new()
             .stack_size(parse_stack_bytes())
             .spawn_scoped(scope, || parse_all(sources, syntax))
-            .map_err(|error| thread_problem(&error))?;
+            .map_err(|error| parser_thread_problem(&error))?;
         Ok(parsing
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
@@ -179,7 +179,7 @@ pub fn discover_with_sources(
             }
         })
     })
-    .map_err(|error| thread_problem(&error))?;
+    .map_err(|error| parser_thread_problem(&error))?;
     let parsed = sources
         .into_iter()
         .zip(parsed)
@@ -193,7 +193,7 @@ pub fn discover_with_sources(
 
 /// 解析用のスレッドを作れなかったときの問題。現在のスレッドで解析すると、深い入れ子でスタックが
 /// 尽きてプロセスが落ちるので、代わりに解析することはしない。
-fn thread_problem(error: &std::io::Error) -> Problem {
+pub(crate) fn parser_thread_problem(error: &std::io::Error) -> Problem {
     Problem::new(
         ProblemKind::Internal,
         format!(
@@ -224,22 +224,26 @@ fn parse_all(sources: Vec<SourceFile>, syntax: SyntaxVersion) -> Vec<DiscoveredF
 
 /// ファイルの中身を解析する。UTF-8 として正しくなければ解析しない。
 fn content_of(bytes: &[u8], syntax: SyntaxVersion) -> FileContent {
-    match std::str::from_utf8(bytes) {
-        Ok(source) => match collect::collect(source, syntax) {
-            Ok(facts) => FileContent::Parsed(facts),
-            Err(error) => FileContent::Syntax(error),
-        },
-        Err(error) => {
-            // 解析器の行と同じく、改行(LF)で行を数える
-            let newlines = bytes[..error.valid_up_to()]
-                .iter()
-                .filter(|&&b| b == b'\n')
-                .count();
-            FileContent::NotUtf8 {
-                line: u32::try_from(newlines + 1).unwrap_or(u32::MAX),
-            }
-        }
+    if let Some(content) = not_utf8(bytes) {
+        return content;
     }
+    match collect::collect(&crate::instrument::parsable(bytes), syntax) {
+        Ok(facts) => FileContent::Parsed(facts),
+        Err(error) => FileContent::Syntax(error),
+    }
+}
+
+/// UTF-8 として正しくなければ、その内容([`FileContent::NotUtf8`])。
+pub(crate) fn not_utf8(bytes: &[u8]) -> Option<FileContent> {
+    let error = std::str::from_utf8(bytes).err()?;
+    // 解析器の行と同じく、改行(LF)で行を数える
+    let newlines = bytes[..error.valid_up_to()]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count();
+    Some(FileContent::NotUtf8 {
+        line: u32::try_from(newlines + 1).unwrap_or(u32::MAX),
+    })
 }
 
 #[cfg(test)]

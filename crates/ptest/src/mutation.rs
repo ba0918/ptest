@@ -8,11 +8,12 @@ use ptest_core::coverage::CoveragePlan;
 use ptest_core::mutation::Chosen;
 use ptest_core::problem::{Notice, Problem, ProblemKind};
 use ptest_runner::coverage::{Prepared, Reports, Setup, prepare};
+use ptest_runner::judged::{self, FunctionKey, JudgedFunction, JudgedMutant};
 use ptest_runner::mutate::{self, MutantOutcome, MutantStatus, MutateOptions, MutateReporter};
 use ptest_runner::run::TestOutcome;
 use ptest_runner::share::Share;
 use ptest_runner::watching::Watching;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -91,6 +92,15 @@ fn left_out_targets(plan: &CoveragePlan, left_out: &[PathBuf]) -> Vec<usize> {
         .enumerate()
         .filter(|(_, target)| left_out.contains(&target.path))
         .map(|(index, _)| index)
+        .collect()
+}
+
+/// 絞り込みの無い実行が、全ての mutant を判定したファイル(出力に使う形のパス)。
+fn wholly_judged(plan: &CoveragePlan, left_out: &HashSet<PathBuf>) -> HashSet<String> {
+    plan.targets
+        .iter()
+        .filter(|target| target.mutations.is_some() && !left_out.contains(&target.path))
+        .map(|target| ptest_core::problem::path_text(&target.path))
         .collect()
 }
 
@@ -181,6 +191,8 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
         &args.ids,
     )
     .map_err(|p| vec![p])?;
+    let unfiltered = args.paths.is_empty() && args.ids.is_empty() && args.since.is_none();
+    let left_out: HashSet<PathBuf> = prepared.left_out.iter().cloned().collect();
     *reports = Some(prepared.process.reports.clone());
     let placed = share.place(&prepared).map_err(|p| vec![p])?;
     let processes = Arc::new(share.settings(
@@ -231,6 +243,25 @@ fn mutate_reporting(args: &MutateArgs, reports: &mut Option<Reports>) -> Command
         reporter.summary.tests_failed = ran.tests_failed;
         reporter.summary.workers = ran.workers;
     }
+    // 判定した関数の無い、絞り込んだ実行では、保存するものが無い。絞り込みの無い実行は、mutant の無い
+    // プロジェクトでも、実行したことを残す
+    let judged = reporter.judged(plan.config.mutate_conditions);
+    if unfiltered || !judged.is_empty() {
+        let whole = if unfiltered {
+            wholly_judged(&plan.coverage, &left_out)
+        } else {
+            HashSet::new()
+        };
+        // 全体を判定したファイルの、この実行に無い関数は、もう無いか、mutant を持たない。ただし、この実行が対象に
+        // しなかった条件の mutant だけを持つことがある
+        let gone = |key: &FunctionKey, conditions: bool| {
+            let judged =
+                whole.contains(&key.file) && (plan.config.mutate_conditions || !conditions);
+            unfiltered && (judged || !root.join(&key.file).exists())
+        };
+        let all = unfiltered && left_out.is_empty();
+        judged::save(&root, judged, all, gone).map_err(|p| vec![p])?;
+    }
     reporter.report_missing(&root, args, &records);
     if chosen.is_empty()
         && let Some(live) = &reporter.live
@@ -266,6 +297,8 @@ struct MutateOutput<'a> {
     sources: code::Sources,
     /// 実行中の表示(text 形式で、標準出力が端末のときだけ)。
     live: Option<Arc<live::Live>>,
+    /// `killed` でない mutant([`Chosen`] の位置の順)と、`not_reaching` の件数。`not_reaching` は出す分だけを持つ。
+    remaining: BTreeMap<usize, (MutantOutcome, usize)>,
 }
 
 impl<'a> MutateOutput<'a> {
@@ -317,7 +350,54 @@ impl<'a> MutateOutput<'a> {
             paint,
             sources: code::Sources::default(),
             live,
+            remaining: BTreeMap::new(),
         }
+    }
+
+    /// 全ての mutant を対象にした関数ごとの結果。一部の mutant だけを対象にした関数は入れない。
+    /// `conditions` は、設定の `mutate_conditions`。
+    fn judged(&self, conditions: bool) -> Vec<JudgedFunction<'_>> {
+        let mut judged: BTreeMap<(usize, usize), (usize, Vec<JudgedMutant<'_>>)> = BTreeMap::new();
+        for (index, chosen) in self.chosen.iter().enumerate() {
+            let (mutant, _) = mutant_of(self.plan, *chosen);
+            let (count, remaining) = judged.entry((chosen.target, mutant.unit)).or_default();
+            *count += 1;
+            let outcome = self.remaining.get(&index);
+            remaining.extend(outcome.map(|outcome| judged_mutant(mutant, outcome)));
+        }
+        let mut functions = Vec::new();
+        let mut current = None;
+        for ((index, unit), (count, mutants)) in judged {
+            let target = &self.plan.targets[index];
+            let Some((mutations, _)) = &target.mutations else {
+                continue;
+            };
+            // ファイルごとに1回だけ数える
+            if current.as_ref().is_none_or(|(at, _, _)| *at != index) {
+                let mut totals = vec![0; mutations.functions.len()];
+                for mutant in &mutations.mutants {
+                    totals[mutant.unit] += 1;
+                }
+                current = Some((index, totals, mutations.ordinals()));
+            }
+            let Some((_, totals, ordinals)) = &current else {
+                continue;
+            };
+            if totals[unit] == count {
+                let function = &mutations.functions[unit];
+                functions.push(JudgedFunction {
+                    key: FunctionKey {
+                        file: ptest_core::problem::path_text(&target.path),
+                        name: function.name.clone(),
+                        ordinal: ordinals[unit],
+                    },
+                    hash: function.hash.clone(),
+                    conditions,
+                    mutants,
+                });
+            }
+        }
+        functions
     }
 
     fn report_missing(
@@ -388,6 +468,38 @@ impl<'a> MutateOutput<'a> {
     }
 }
 
+/// 保存する、`mutant` の結果 `outcome`。
+fn judged_mutant<'a>(
+    mutant: &'a ptest_core::mutation::Mutant,
+    (outcome, not_reaching_total): &'a (MutantOutcome, usize),
+) -> JudgedMutant<'a> {
+    JudgedMutant {
+        id: mutant.id.as_str().into(),
+        status: status_text(outcome.status).into(),
+        line: mutant.line,
+        original: mutant.original.as_str().into(),
+        replacement: mutant.replacement.as_str().into(),
+        tests: outcome.tests.as_slice().into(),
+        tests_total: outcome.tests_total,
+        also_in_load: outcome.also_in_load,
+        unexecuted: outcome.unexecuted,
+        tests_not_reaching: outcome.not_reaching.as_slice().into(),
+        tests_not_reaching_total: *not_reaching_total,
+    }
+}
+
+/// JSONL の `status` の値。
+fn status_text(status: MutantStatus) -> &'static str {
+    match status {
+        MutantStatus::Killed => "killed",
+        MutantStatus::Survived => "survived",
+        MutantStatus::NoRecord => "no_record",
+        MutantStatus::ExcludedTests => "excluded_tests",
+        MutantStatus::LoadOnly => "load_only",
+        MutantStatus::NoTests => "no_tests",
+    }
+}
+
 enum Confirmation<'a> {
     Absent,
     Unneeded(&'a ptest_core::accepted::Record),
@@ -452,7 +564,21 @@ impl MutateReporter for MutateOutput<'_> {
         self.print(&text);
     }
 
-    fn mutant(&mut self, outcome: &MutantOutcome) {
+    fn mutant(&mut self, mut outcome: MutantOutcome) {
+        self.report_mutant(&outcome);
+        if outcome.status != MutantStatus::Killed {
+            let not_reaching = outcome.not_reaching.len();
+            outcome.not_reaching.truncate(mutate::TESTS_SHOWN);
+            outcome.not_reaching.shrink_to_fit();
+            self.remaining
+                .insert(outcome.chosen, (outcome, not_reaching));
+        }
+    }
+}
+
+impl MutateOutput<'_> {
+    /// `outcome` を数えて、要るものを出す。
+    fn report_mutant(&mut self, outcome: &MutantOutcome) {
         let chosen = self.chosen[outcome.chosen];
         match self.confirmation(chosen, outcome.status) {
             Confirmation::Absent => {}
@@ -466,40 +592,21 @@ impl MutateReporter for MutateOutput<'_> {
                 return;
             }
         }
-        let status = match outcome.status {
-            MutantStatus::Killed => {
-                self.summary.killed += 1;
-                "killed"
-            }
-            MutantStatus::Survived => {
-                self.summary.survived += 1;
-                "survived"
-            }
-            MutantStatus::NoRecord => {
-                self.summary.no_record += 1;
-                "no_record"
-            }
-            MutantStatus::ExcludedTests => {
-                self.summary.excluded_tests += 1;
-                "excluded_tests"
-            }
-            MutantStatus::LoadOnly => {
-                self.summary.load_only += 1;
-                "load_only"
-            }
-            MutantStatus::NoTests => {
-                self.summary.no_tests += 1;
-                "no_tests"
-            }
+        let count = match outcome.status {
+            MutantStatus::Killed => &mut self.summary.killed,
+            MutantStatus::Survived => &mut self.summary.survived,
+            MutantStatus::NoRecord => &mut self.summary.no_record,
+            MutantStatus::ExcludedTests => &mut self.summary.excluded_tests,
+            MutantStatus::LoadOnly => &mut self.summary.load_only,
+            MutantStatus::NoTests => &mut self.summary.no_tests,
         };
+        *count += 1;
         if outcome.status == MutantStatus::Killed && !self.verbose {
             return;
         }
-        self.write_mutant(outcome, status);
+        self.write_mutant(outcome, status_text(outcome.status));
     }
-}
 
-impl MutateOutput<'_> {
     fn write_mutant(&mut self, outcome: &MutantOutcome, status: &'static str) {
         let (mutant, target) = mutant_of(self.plan, self.chosen[outcome.chosen]);
         let line = output::MutantLine {

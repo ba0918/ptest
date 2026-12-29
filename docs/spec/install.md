@@ -49,7 +49,7 @@ ptest setup [--output <ファイル>] [--format <text|jsonl>]
 - 出力とエラーは、他のコマンドと同じく英語で書く([CLI とログの言語](release.md#cli-とログの言語))。
 - `--format jsonl` では、成功したときに [`setup` の行](output.md#setup-の行)を1つ出し、エラーのときは [`error` の行](output.md#error-の行)を出す。
 
-`ptest setup` が要るのは、拡張を使う操作だけである。`--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage` は、`ptest setup` を実行していないプロジェクトでも動く。
+`ptest setup` が要るのは、拡張を使う操作だけである。`--coverage` も `--affected` も付けない `ptest run`、`ptest list`、`ptest coverage`、[`ptest dashboard`](dashboard.md) は、`ptest setup` を実行していないプロジェクトでも動く。
 
 利用者が明示的に実行したときだけビルドする。`ptest run` などの他のコマンドが、拡張が無いことを理由にビルドを始めてはならない。
 

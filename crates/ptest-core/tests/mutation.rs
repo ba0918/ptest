@@ -1001,3 +1001,21 @@ fn php_evaluates_every_replacement_like_the_operands_in_parentheses_with_the_ope
         wrong.join("\n")
     );
 }
+
+#[test]
+fn the_code_line_is_where_the_replaced_code_starts_while_the_line_stays_at_the_statement() {
+    let source = "<?php\nfunction f($a, $b) {\n    if ($a > 1) {\n        return 1;\n    } elseif ($b < 2\n        && $a === $b) {\n        return 2;\n    }\n    return 0;\n}\n";
+    let mut lines: Vec<(String, u32, u32)> = list(source)
+        .mutants
+        .into_iter()
+        .map(|m| (m.original, m.line, m.code_line))
+        .collect();
+    lines.dedup();
+
+    for (original, line, code_line) in [("$a > 1", 3, 3), ("$b < 2", 3, 5), ("$a === $b", 3, 6)] {
+        assert!(
+            lines.contains(&(original.to_owned(), line, code_line)),
+            "{original}: {lines:?}"
+        );
+    }
+}

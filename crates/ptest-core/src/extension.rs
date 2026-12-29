@@ -391,7 +391,7 @@ pub(crate) fn check_with(
             ),
             // 拡張のディレクトリのパスとビルドのコマンドは書かない
             Source::Settings | Source::ExtensionDir => format!(
-                "{operation} requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list and ptest coverage work without the extension."
+                "{operation} requires the ptest extension, which is missing from the configured PHP. Run ptest setup. Only ptest run (without --coverage or --affected), ptest list, ptest coverage and ptest dashboard work without the extension."
             ),
         }));
     } else if Some(found.version.as_str()) != required_version() {

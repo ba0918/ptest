@@ -48,7 +48,17 @@ impl Ran {
 }
 
 /// 高さ `rows`、幅 `cols` の擬似端末を標準出力と標準エラー出力にして `command` を実行する。標準入力は空。
-pub fn run(mut command: Command, rows: u16, cols: u16) -> Ran {
+pub fn run(command: Command, rows: u16, cols: u16) -> Ran {
+    run_watched(command, rows, cols, |_, _| {})
+}
+
+/// [`run`]。終わるまで繰り返し、それまでに端末に書かれたものとプロセスの番号を `watch` に渡す。
+pub fn run_watched(
+    mut command: Command,
+    rows: u16,
+    cols: u16,
+    mut watch: impl FnMut(&str, u32),
+) -> Ran {
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
         .expect("擬似端末を開ける");
     grantpt(&master).expect("擬似端末を使える");
@@ -101,6 +111,8 @@ pub fn run(mut command: Command, rows: u16, cols: u16) -> Ran {
             let _ignored = child.kill();
             panic!("ptest が {RUN_LIMIT:?} で終わらない");
         }
+        let written = bytes.lock().expect("読んだバイト列を取れる").clone();
+        watch(&String::from_utf8_lossy(&written), child.id());
         std::thread::sleep(Duration::from_millis(10));
     };
     // php のワーカーが少し遅れて端末を閉じることがあるので、読み終わるのを少し待つ
