@@ -775,6 +775,33 @@ fn a_reload_without_a_change_does_not_rebuild_a_project_with_a_linked_directory(
     dashboard.page("/?filter=legacy").assert_has("legacy.php");
 }
 
+const HELPER: &str = "<?php\nfunction helper($a) { return $a + 1; }\n";
+
+/// 通すテストの無い `src/helper.php` が、他のソースと並んであるもの。
+fn with_helper() -> Project {
+    small().file("src/helper.php", HELPER)
+}
+
+fn link(project: &Project, to: &str, at: &str) {
+    let at = project.root.join(at);
+    fs::create_dir_all(at.parent().expect("親がある")).expect("ディレクトリを作れる");
+    std::os::unix::fs::symlink(to, at).expect("リンクを作れる");
+}
+
+#[test]
+fn a_source_linked_from_the_test_directory_is_not_a_duplicate_of_itself() {
+    let project = with_helper();
+    project.cover();
+    let mut reloads = Reloads::of(&project);
+
+    link(&project, "../src/helper.php", "tests/helper.php");
+    // `ptest coverage` は、エラーにせず、ソースとして出す
+    project.coverage("src/helper.php");
+    reloads.compare("テストのディレクトリにリンクを足す");
+
+    reloads.dashboard.file("src/helper.php");
+}
+
 /// 毎回同じ順に出る乱数(xorshift64)。
 struct Random(u64);
 

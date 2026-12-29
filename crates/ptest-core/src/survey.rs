@@ -354,7 +354,10 @@ impl Survey<'_> {
                 outlined: None,
             }
         };
-        if let Some(Ok(facts)) = &facts {
+        // 別のパスでテストのディレクトリにもあるファイルの名前は、そちらで数える
+        if let Some(Ok(facts)) = &facts
+            && (place.tests || place.named)
+        {
             examined.names = names(facts);
         }
         let mut is_test_file = false;
