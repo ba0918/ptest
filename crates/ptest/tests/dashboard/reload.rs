@@ -298,6 +298,16 @@ fn edits_of_sources_and_tests_show_what_a_restarted_server_shows() {
             );
         },
     );
+    reloads.changes("同じ名前の宣言の行を動かす", |p| {
+        p.replace("src/deep/same.php", "\nfunction", "\n\nfunction");
+    });
+    reloads.changes("同じ名前をもう1度宣言する", |p| {
+        p.replace(
+            "src/deep/same.php",
+            "function third() {}\n",
+            "if (true) {\n    function third() {}\n} else {\n    function third() {}\n}\n",
+        );
+    });
     reloads.changes("同じ名前を直す", |p| {
         p.write(
             "src/deep/same.php",

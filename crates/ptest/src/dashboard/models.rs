@@ -588,13 +588,16 @@ impl Made {
             model,
             pending,
             seen,
+            test_problems,
             ..
         } = self;
         let mut touch = |before: Option<&Entry>, now: Option<&Entry>| {
             let Some(entry) = now.or(before) else { return };
             let of = |entry: Option<&Entry>| entry.is_some_and(|entry| entry.test.is_some());
+            // 誤りの文面は、名前を宣言した行と回数でも変わる
             pending.check |= of(before)
                 || of(now)
+                || !test_problems.is_empty()
                 || before.map(|entry| &entry.names) != now.map(|entry| &entry.names);
             if of(before) || of(now) {
                 let tests = |entry: Option<&Entry>| {
