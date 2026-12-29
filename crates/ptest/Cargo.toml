@@ -11,6 +11,7 @@ name = "ptest"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc = "0.1.52"
 php-lexer = "0.29.1"
 ptest-core = { path = "../ptest-core" }
 ptest-runner = { path = "../ptest-runner" }

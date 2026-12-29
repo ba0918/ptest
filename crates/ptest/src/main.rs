@@ -26,6 +26,12 @@ use ptest_runner::share::Share;
 use ptest_runner::watching::Watching;
 use ptest_runner::worker::OutputSink;
 
+/// プロセス全体のアロケーター。musl のアロケーターは、プロセス全体で1つのロックを使うので、ソースを複数の
+/// スレッドで解析すると遅い。musl だけで替えると、配布するものと、開発とテストで動かすものが別になるので、
+/// どのビルドでも使う。
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// 失敗したテストがあったときの終了コード。
 const EXIT_TEST_FAILED: u8 = 1;
 
@@ -71,6 +77,13 @@ fn main() -> ExitCode {
         Ok(Command::Coverage(coverage)) => finish(report::run(&coverage), coverage.format),
         Ok(Command::Dashboard(args)) => finish(dashboard::run(&args), Format::Text),
         Ok(Command::Setup(args)) => finish(setup::run(&args), args.format),
+        Ok(Command::Version) => {
+            write_all(
+                &mut std::io::stdout().lock(),
+                concat!("ptest ", env!("CARGO_PKG_VERSION"), "\n"),
+            );
+            ExitCode::SUCCESS
+        }
         Ok(Command::Help) => {
             write_all(
                 &mut std::io::stdout().lock(),

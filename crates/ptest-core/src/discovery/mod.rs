@@ -87,6 +87,26 @@ pub struct Discovery {
 /// だった。それに余裕を持たせる。確保は使った分だけなので、浅いファイルでは小さく済む。
 pub(crate) const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
 
+/// アドレス空間の上限(`ulimit -v`)が小さくて [`PARSE_STACK_BYTES`] のスタックが収まりそうにないときの大きさ。
+/// 入れ子の上限まで再帰しても足りる(括弧、配列、呼び出し、クロージャなどを深く重ねて測ると、リリースビルドは
+/// 3 MiB、デバッグビルドは 12 MiB で足りた)。
+///
+/// glibc は、終わったスレッドのスタックを、合わせて 40 MiB まで OS に返さずに取っておく。40 MiB 以下にすると、解析が
+/// 終わった後も、テストの実行の間、アドレス空間を使い続けるので、glibc では、それをわずかに超える 41 MiB にする。
+/// musl は取っておかないので、より小さい上限で動くように 32 MiB にする。
+const SMALL_PARSE_STACK_BYTES: usize = if cfg!(target_env = "gnu") { 41 } else { 32 } * 1024 * 1024;
+
+/// これから作る、解析に使うスレッドのスタックの大きさ。スタックがアドレス空間の上限の残りをほとんど使うと、
+/// スレッドを作れなかったり、作れてもその後にメモリを確保できず本体が止まったり(abort)するので、上限が
+/// 小さければ減らす。
+pub(crate) fn parse_stack_bytes() -> usize {
+    if crate::parallel::one_thread_fits(PARSE_STACK_BYTES as u64) {
+        PARSE_STACK_BYTES
+    } else {
+        SMALL_PARSE_STACK_BYTES
+    }
+}
+
 /// `root` の `test_dirs` 以下の PHP ファイルを全て解析する。解析用のスレッドを作れなければ、本体が
 /// 続けられない問題を返す。
 pub fn discover(
@@ -107,7 +127,7 @@ fn discover_reading(
     reads.tests(root, &sources, &walk_errors);
     let files = std::thread::scope(|scope| {
         let parsing = std::thread::Builder::new()
-            .stack_size(PARSE_STACK_BYTES)
+            .stack_size(parse_stack_bytes())
             .spawn_scoped(scope, || parse_all(sources, syntax, reads))
             .map_err(|error| thread_problem(&error))?;
         Ok(parsing
@@ -265,6 +285,30 @@ mod tests {
         discover(root, &[PathBuf::from("tests")], SyntaxVersion::Php85)
             .unwrap()
             .files
+    }
+
+    #[test]
+    fn source_nested_too_deeply_does_not_overflow_the_smaller_stack_used_under_a_small_limit() {
+        let depth = 100_000;
+        let nested = [
+            format!("{}1{}", "(".repeat(depth), ")".repeat(depth)),
+            format!("$a{}", "->m()".repeat(depth)),
+            format!("1{}", " + 1".repeat(depth)),
+        ];
+        for expression in nested {
+            let source = format!("<?php\nfunction f($a) {{\n    return {expression};\n}}\n");
+
+            let result = std::thread::Builder::new()
+                .stack_size(SMALL_PARSE_STACK_BYTES)
+                .spawn(move || collect::collect(&source, SyntaxVersion::Php85).map(|_| ()))
+                .unwrap()
+                .join()
+                .unwrap();
+
+            if let Err(error) = result {
+                assert_eq!(error.cause, collect::SyntaxCause::TooDeep);
+            }
+        }
     }
 
     #[test]

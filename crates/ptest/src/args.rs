@@ -17,6 +17,7 @@ pub const USAGE: &str = "Usage:
   ptest coverage <file-or-directory>... [--format <text|jsonl>]
   ptest dashboard [--port <number>]
   ptest setup [--output <file>] [--format <text|jsonl>]
+  ptest --version
   ptest --help";
 
 /// `ptest --help` で、書式に続けて出すテストの書き方の一覧(ptest のライブラリの属性と関数)。
@@ -150,6 +151,7 @@ pub enum Command {
     Coverage(CoverageArgs),
     Dashboard(DashboardArgs),
     Setup(SetupArgs),
+    Version,
     /// `--help`、`-h`、`help`。使い方を表示する。
     Help,
 }
@@ -222,6 +224,9 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
     };
     if subcommand == "help" || subcommand == "--help" || subcommand == "-h" {
         return Ok(Command::Help);
+    }
+    if subcommand == "--version" && rest.is_empty() {
+        return Ok(Command::Version);
     }
     if subcommand == "browser" && rest.len() == 1 && rest[0] == "stop" {
         return Ok(Command::BrowserStop);

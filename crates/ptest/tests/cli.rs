@@ -10,6 +10,23 @@ fn ptest(args: &[&str]) -> Output {
 }
 
 #[test]
+fn version_prints_the_package_version_and_exits_successfully() {
+    let output = ptest(&["--version"]);
+
+    assert_eq!(output.status.code(), Some(0));
+    let expected = format!("ptest {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn help_lists_the_version_option() {
+    let output = ptest(&["--help"]);
+    let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+    assert!(stdout.contains("ptest --version"));
+}
+
+#[test]
 fn unknown_option_exits_with_2() {
     let output = ptest(&["list", "--bogus"]);
 

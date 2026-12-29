@@ -11,10 +11,11 @@ FROM php:8.5-fpm@sha256:d553ecd923f2c205b416b0823015d9dc1553ac6f45cc9eda534eccb5
 FROM php:8.5-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
 
 # The tests fork workers with pcntl, run git for --since, and send signals with kill (procps).
+# musl-tools has the C compiler for the musl target (CC_* below).
 # docker-php-ext-install builds pcntl from the PHP source inside the image.
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends git procps; \
+    apt-get install -y --no-install-recommends git musl-tools procps; \
     rm -rf /var/lib/apt/lists/*; \
     docker-php-ext-install pcntl
 
@@ -29,3 +30,9 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 COPY rust.sh /usr/local/lib/ptest-ci/rust.sh
 RUN sh /usr/local/lib/ptest-ci/rust.sh "$RUST_TOOLCHAIN"
+
+# The C compiler for the C code of the mimalloc crate, in builds for the musl target: a wrapper (musl-tools) that makes
+# gcc use the headers of musl. Not plain gcc: it would compile against the headers of glibc, whose structs can have
+# another layout than those of the musl that the binary is linked with, and the link would not fail.
+ENV CC_x86_64_unknown_linux_musl=musl-gcc \
+    CC_aarch64_unknown_linux_musl=musl-gcc

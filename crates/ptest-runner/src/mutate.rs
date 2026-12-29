@@ -57,8 +57,8 @@ use crate::seeds::Seeds;
 use crate::watching::{Doing, Watching};
 
 use crate::worker::{
-    ChildEnd, CoverageProcess, ForkError, Listener, OutputSink, Ticker, Worker, WorkerConfig,
-    WorkerError,
+    ChildEnd, CoverageProcess, DRIVER_STACK_BYTES, ForkError, Listener, OutputSink, Ticker, Worker,
+    WorkerConfig, WorkerError,
 };
 
 /// mutant を有効にしたテスト1件の上限の、通過記録を取る実行の時間に掛ける倍率。
@@ -1237,6 +1237,7 @@ fn in_parents<J: Send, T: Send>(
             let sender = sender.clone();
             let work = &work;
             let started = std::thread::Builder::new()
+                .stack_size(DRIVER_STACK_BYTES)
                 .spawn_scoped(scope, move || work(index + 1, job, &sender));
             match started {
                 Ok(handle) => handles.push(handle),
