@@ -364,8 +364,16 @@ impl Made {
         let all = scope.all();
         let mut judged = Saved::default();
         judged.refresh(root);
+        // ディレクトリを見ている間に動かしたときなど、`tree` にあるのに、調べるファイルを探したときに無かったものが
+        // あれば、戻っても変わったことにならないので、次に全体を作り直す
+        let found: HashSet<u64> = (all.places.iter().map(|place| &place.file.absolute))
+            .chain(&all.others)
+            .map(|path| stamp::key(path))
+            .collect();
+        let missed = tree.keys.iter().any(|key| !found.contains(key));
+        drop(found);
         let mut made = Made {
-            unsettled: all.excluded != results.excluded,
+            unsettled: missed || all.excluded != results.excluded,
             seen: seen_in(tree.keys, tree.changed),
             fixed: tree.fixed,
             watched,

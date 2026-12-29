@@ -77,6 +77,8 @@ pub struct Scope {
 pub struct All {
     /// パスのバイト列の昇順。
     pub places: Vec<Place>,
+    /// 見つけたが、`places` に無いパス(除外したファイル、計装の対象でないファイル、同じ実体の2つ目からのパス)。
+    pub others: Vec<PathBuf>,
     /// `sources` の読めないディレクトリの問題。
     pub problems: Vec<Problem>,
     /// テストのディレクトリに、読めないディレクトリがあるか。
@@ -145,6 +147,13 @@ impl Scope {
             .enumerate()
             .map(|(at, file)| (file.real.clone(), at))
             .collect();
+        let mut others: Vec<PathBuf> = (tests.iter().chain(&tree.files))
+            .flat_map(|file| file.aliases.iter().cloned())
+            .collect();
+        for file in tree.excluded {
+            others.push(file.absolute);
+            others.extend(file.aliases);
+        }
         let mut places: Vec<Place> = tests.into_iter().map(in_tests).collect();
         for file in tree.files {
             let source = !self.outside.file(&file);
@@ -164,12 +173,14 @@ impl Scope {
                 }
             }
         }
-        places.retain(Place::used);
+        let unused = places.extract_if(.., |place| !place.used());
+        others.extend(unused.map(|place| place.file.absolute));
         places.sort_by(|a, b| bytes(&a.file.path).cmp(bytes(&b.file.path)));
         let excluded = tree.matched.iter().collect();
         self.matched = tree.matched;
         All {
             places,
+            others,
             problems,
             unread_tests: !unread.is_empty(),
             excluded,

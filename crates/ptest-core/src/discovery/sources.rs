@@ -20,7 +20,7 @@ pub struct SourceTree {
     /// 読めなかったディレクトリ(中の全てのファイルを除外したものを除く)。
     pub walk_errors: Vec<WalkError>,
     /// 除外した `.php` ファイル。
-    excluded: Vec<SourceFile>,
+    pub excluded: Vec<SourceFile>,
     /// `sources_exclude` に当たる全てのファイル(`.php` でないものを含む)と、下の全てのファイルに当たる
     /// ディレクトリの、実体のパス。
     pub matched: HashSet<PathBuf>,
