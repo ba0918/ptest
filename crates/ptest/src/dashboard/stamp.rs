@@ -267,6 +267,9 @@ pub struct Tree {
     pub changed: Vec<(PathBuf, State)>,
 }
 
+/// 1つのスレッドに少なくとも任せるディレクトリの数。少ないと、見る時間より、スレッドを作る時間の方が長い。
+const DIRS_PER_THREAD: usize = 32;
+
 /// テストとソースのディレクトリの下の、`.php` ファイル。ルートの `.ptest/` の中と、ディレクトリへのリンクの先は見ない。
 /// 数万のファイルを1つずつ見るので、同じ深さのディレクトリを分け合って同時に進める。
 pub fn tree(root: &Path, watched: &Watched, known: &Known) -> Tree {
@@ -286,9 +289,8 @@ pub fn tree(root: &Path, watched: &Watched, known: &Known) -> Tree {
     let mut level = tops;
     while !level.is_empty() {
         level.retain(|dir| !dir.starts_with(&skipped));
-        let found = parallel::each(cpu_count().get(), level.len(), |index| {
-            list(&level[index], known)
-        });
+        let threads = cpu_count().get().min(level.len().div_ceil(DIRS_PER_THREAD));
+        let found = parallel::each(threads, level.len(), |index| list(&level[index], known));
         level = Vec::new();
         for (seen, below) in found {
             all.fixed.merge(&seen.fixed);
