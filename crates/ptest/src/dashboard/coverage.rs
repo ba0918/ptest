@@ -477,8 +477,9 @@ impl Coverage {
                 continue;
             };
             let claims = Claims::of(tests);
-            // 途中で読めなくなるのは、画面を作った後に書き換わったときだけで、次の画面では今の内容になる
-            let _ignored = store::places_in(
+            // 終わりまで読めるまで、記録が壊れていないか分からない
+            let mut found = Vec::new();
+            let read = store::places_in(
                 &store::dir(root).join(&part.name),
                 &stored_path(root, test_file),
                 file,
@@ -488,15 +489,22 @@ impl Coverage {
                     self.versions[&number].usable.then_some(number)
                 },
                 |id, version, lines, sides| {
-                    let relocation = self.relocation(&mut relocations, version, file, shape);
-                    if let Some(relocation) = relocation {
-                        let test = (ordinal, id);
-                        relocation.add_lines(&mut moved, test, lines, wanted);
-                        relocation.add_sides(&mut moved, test, sides, wanted);
-                    }
-                    ordinal += 1;
+                    found.push((id.to_owned(), version, lines.to_vec(), sides.to_vec()));
                 },
             );
+            if read.is_none() {
+                // 画面を作った後に壊れた記録は、起動し直したときと同じく、無いものとして扱う
+                continue;
+            }
+            for (id, version, lines, sides) in &found {
+                let relocation = self.relocation(&mut relocations, *version, file, shape);
+                if let Some(relocation) = relocation {
+                    let test = (ordinal, id.as_str());
+                    relocation.add_lines(&mut moved, test, lines, wanted);
+                    relocation.add_sides(&mut moved, test, sides, wanted);
+                }
+                ordinal += 1;
+            }
         }
         moved
     }
