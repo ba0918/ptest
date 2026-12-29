@@ -838,6 +838,19 @@ fn a_source_that_becomes_the_default_bootstrap_is_no_longer_shown() {
     assert_eq!(status(&reloads), 200);
 }
 
+#[test]
+fn a_configuration_that_appears_as_a_broken_link_is_an_error() {
+    let project = small();
+    project.cover();
+    project.remove("ptest.toml");
+    let mut reloads = Reloads::of(&project);
+
+    reloads.errors("リンク切れの設定を足す", "config", |p| {
+        link(p, "missing.toml", "ptest.toml");
+    });
+    reloads.changes("消す", |p| p.remove("ptest.toml"));
+}
+
 /// 毎回同じ順に出る乱数(xorshift64)。
 struct Random(u64);
 

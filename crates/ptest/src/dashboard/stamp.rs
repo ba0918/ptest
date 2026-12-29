@@ -202,16 +202,19 @@ impl Seen {
         self.add(&[name, b"\0", real.as_os_str().as_encoded_bytes()]);
     }
 
-    /// `path` の状態。リンクは、リンクの先と、その場所を見る。
+    /// `path` の状態。リンクは、リンクの先と、その場所を見る。先を調べられないリンクは、何も無いのとは違うものに
+    /// する(設定のファイルなら、エラーになる)。
     fn path(&mut self, path: &Path) {
         let name = path.as_os_str().as_encoded_bytes();
         let real = fs::canonicalize(path).unwrap_or_default();
         let look = Look::at(path);
         self.trust = self.trust.min(look.trust);
         let state = look.bytes();
-        let state = state
-            .as_ref()
-            .map_or(&[1][..], |state| state.as_flattened());
+        let state = match &state {
+            Some(state) => state.as_flattened(),
+            None if fs::symlink_metadata(path).is_ok() => &[2],
+            None => &[1],
+        };
         self.add(&[
             name,
             b"\0",
