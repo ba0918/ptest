@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -94,7 +94,10 @@ pub fn summarize(
     let Some((look, reader)) = Chunks::open(path) else {
         return (Look::at(path), None);
     };
-    (look, summary(reader, test_file, version))
+    let summary = reader
+        .verified()
+        .and_then(|reader| summary(reader, test_file, version));
+    (look, summary)
 }
 
 fn summary(
@@ -341,6 +344,33 @@ impl Chunks {
         Some((Look::of(Some(&metadata), looked), reader))
     }
 
+    /// 終わりの XXH64 が合っていれば、初めから読むもの。壊れた記録の中の数の大きさで、メモリを確保しないために使う。
+    fn verified(mut self) -> Option<Chunks> {
+        let left = self.left;
+        while self.left > 0 {
+            self.at = self.buffer.len();
+            self.fill(1)?;
+        }
+        self.at = self.buffer.len();
+        self.ended()?;
+        self.file.rewind().ok()?;
+        Some(Chunks {
+            file: self.file,
+            buffer: Vec::new(),
+            at: 0,
+            left,
+            sum: Stream::default(),
+        })
+    }
+
+    /// 全てを使い終えていて、終わりの XXH64 が、読んだものと合うか。合わなければ `None`。
+    fn ended(&mut self) -> Option<()> {
+        let used = self.left == 0 && self.at == self.buffer.len();
+        let mut sum = [0; 8];
+        self.file.read_exact(&mut sum).ok()?;
+        (used && self.sum.finish() == u64::from_le_bytes(sum)).then_some(())
+    }
+
     /// 使っていないものを、少なくとも `length` バイトにする。残りがそれより短ければ、残り全部。
     fn fill(&mut self, length: usize) -> Option<()> {
         while self.buffer.len() - self.at < length && self.left > 0 {
@@ -405,14 +435,14 @@ impl Chunks {
     /// 数の個数と、その個数の数の並び。
     fn list(&mut self) -> Option<&[u8]> {
         let mut length = 0;
-        let mut numbers = 1;
+        let mut numbers: u64 = 1;
         while numbers > 0 {
             if self.buffer.len() - self.at < length + 10 {
                 self.fill(length + 10)?;
             }
             let (number, more) = number_at(self.buffer.get(self.at + length..)?)?;
             if length == 0 {
-                numbers += number;
+                numbers = numbers.checked_add(number)?;
             }
             length += more;
             numbers -= 1;
@@ -463,10 +493,8 @@ impl Chunks {
             }
             labels.insert(id, names);
         }
-        let mut sum = [0; 8];
-        let ended = self.left == 0 && self.at == self.buffer.len();
-        self.file.read_exact(&mut sum).ok()?;
-        (ended && self.sum.finish() == u64::from_le_bytes(sum)).then_some(labels)
+        self.ended()?;
+        Some(labels)
     }
 }
 
@@ -568,5 +596,65 @@ mod tests {
                 .1
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_record_with_a_damaged_number_is_rejected_before_its_tests_are_used() {
+        fn number(number: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            put_number(&mut out, number);
+            out
+        }
+        // 記録の中の他のバイト列と重ならない数
+        const LINE: u32 = 0x12_3456;
+        const SIDE: u32 = 0x15_4321;
+        let entry = Entry {
+            version: "0".to_owned(),
+            marked: false,
+            lines: vec![(0, LINE)],
+            sides: vec![(0, SIDE)],
+        };
+        let good = encode_compact(&Compact {
+            test_file: PathBuf::from("tests/a.php"),
+            paths: vec![PathBuf::from("src/a.php")],
+            tests: BTreeMap::from([("t".to_owned(), entry)]),
+            ..Compact::default()
+        });
+        // 側は、1 を足して保存してある
+        let (line, side) = (number(LINE.into()), number(u64::from(SIDE) + 1));
+        let with = |from: &[u8], to: &[u8]| {
+            let mut found = (0..good.len()).filter(|&at| good[at..].starts_with(from));
+            let at = found.next().unwrap();
+            assert_eq!(found.next(), None);
+            [&good[..at], to, &good[at + from.len()..]].concat()
+        };
+        let longer = with(
+            &[&[1], &line[..]].concat(),
+            &[number(u64::MAX), line.clone()].concat(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.cov");
+        let read = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            let mut used = 0;
+            let (_, summary) = summarize(&path, Path::new("tests/a.php"), |_, _| {
+                used += 1;
+                Some(0)
+            });
+            (summary.is_some(), used)
+        };
+
+        assert_eq!(read(&good), (true, 1));
+        for bad in [
+            with(&line, &number(1 << 25)),
+            with(&side, &number(1 << 22)),
+            longer.clone(),
+        ] {
+            assert_eq!(read(&bad), (false, 0));
+        }
+        // XXH64 が合っていても、並びの長さはファイルの残りを超えられない
+        let body = &longer[..longer.len() - 8];
+        let sealed = [body, &xxh64(body).to_le_bytes()].concat();
+        assert!(!read(&sealed).0);
     }
 }
