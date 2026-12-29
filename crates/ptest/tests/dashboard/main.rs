@@ -4,6 +4,7 @@
 mod command;
 mod file;
 mod list;
+mod memory;
 mod mutants;
 mod reload;
 

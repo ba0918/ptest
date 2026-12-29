@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ptest_core::affected::version::stored_path;
 use ptest_core::config::{self, CONFIG_FILE, Config, Purpose};
@@ -197,8 +197,24 @@ impl Shared {
             },
         };
         drop(content);
+        return_memory();
         refreshing.checked = Some(started);
     }
+}
+
+/// 使い終わったメモリを、OS に返させる。
+///
+/// mimalloc は、使い終わったメモリを、しばらく取っておいてから返す。返すのは、時間が過ぎた後に、どれかのスレッドが
+/// メモリを確保するか、スレッドが終わるときなので、リクエストを待っている間は返らない。だから、その時間が過ぎた後に
+/// 終わるスレッドを作る。作れなければ、返さないまま続ける。
+fn return_memory() {
+    /// mimalloc が取っておく時間(1 秒)より、少し長い時間。
+    const KEPT: Duration = Duration::from_millis(1100);
+    let _ignored = std::thread::Builder::new().stack_size(64 * 1024).spawn(|| {
+        std::hint::black_box(vec![0_u8; 1024]);
+        std::thread::sleep(KEPT);
+        std::hint::black_box(vec![0_u8; 1024]);
+    });
 }
 
 /// 作ったものと、それを決めたファイルの状態。
