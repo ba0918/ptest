@@ -1,10 +1,12 @@
 //! 出力に添える、ソースの前後の行。
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ptest_core::problem::bytes_text;
+use rustix::fs::{Mode, OFlags, open};
 
 /// 前後に添える行の数。
 pub const AROUND: u32 = 2;
@@ -87,7 +89,22 @@ pub fn shown_line(line: &[u8]) -> String {
 }
 
 fn read(path: &Path) -> Option<File> {
-    let bytes = std::fs::read(path).ok()?;
+    // 失敗の後にソースが FIFO に置き換わっていても、書き手を待たない。
+    if !path.is_file() {
+        return None;
+    }
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut file = std::fs::File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
     let starts = std::iter::once(0)
         .chain(
             bytes
@@ -136,6 +153,20 @@ mod tests {
         assert_eq!(file.line_range(8, 8), Some((3, 6..8)));
         assert_eq!(file.line_range(0, 9), None);
         assert_eq!(file.line_range(4, 3), None);
+    }
+
+    #[test]
+    fn a_source_replaced_by_a_fifo_is_skipped_without_a_writer() {
+        let (_dir, path) = source("old");
+        std::fs::remove_file(&path).unwrap();
+        rustix::fs::mkfifoat(rustix::fs::CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        assert_eq!(Sources::default().around(&path, 1, 1), None);
+    }
+
+    #[test]
+    fn a_device_at_the_failure_location_is_not_source_code() {
+        let mut sources = Sources::default();
+        assert_eq!(sources.around(Path::new("/dev/null"), 1, 1), None);
     }
 
     #[test]
