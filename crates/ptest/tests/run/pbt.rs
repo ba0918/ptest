@@ -594,6 +594,26 @@ fn assume_is_not_stopped_by_a_catch_in_the_test() {
 }
 
 #[test]
+fn releasing_an_exception_from_a_discarded_trial_can_fail_cleanup() {
+    let project = pbt_project(
+        "final class TrialError extends \\Exception {\n\
+           public function __destruct() { throw new \\RuntimeException('release failed'); }\n\
+         }\n\
+         #[Test] function t(Draw $d): void {\n\
+           cleanup(static function (): void { echo 'cleaned'; });\n\
+           try { $d->assume(false); } catch (\\Throwable) { throw new TrialError(); }\n\
+         }\n",
+    );
+
+    let (lines, code) = project.jsonl(&[]);
+
+    let trial = test_line(&lines, "T\\t");
+    assert_eq!(kinds(trial), vec!["cleanup"], "{trial}");
+    assert_eq!(trial["output"], "cleaned");
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn discarding_ten_times_the_runs_is_a_data_failure() {
     let project = pbt_project(
         "#[Test, Runs(7)] function t(Draw $d): void {\n\

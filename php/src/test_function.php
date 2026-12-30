@@ -564,7 +564,7 @@ final class TestFunction
             if ($choices?->discarded) {
                 // 捨てた試行は、本体の失敗にも検証なしにもしない(テストのコードが捨てるための例外を捕まえて
                 // 続けた後の失敗も含む)
-                $thrown = null;
+                // 例外の解放は、デストラクタの失敗を記録できる片付けまで待つ。
                 array_splice($test->failures, $before);
             } else {
                 $this->judgeBody($test, $thrown);
