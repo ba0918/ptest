@@ -797,6 +797,22 @@ echo 'grown ', memory_get_usage() - $before, ' resources ', count(get_resources(
 }
 
 #[test]
+fn a_mutation_worker_never_truncates_an_existing_record_store() {
+    let (fixture, map) = fixture_with_b();
+    let existing = fixture.file("hits", "previous records");
+    script(&fixture, "echo 'ran';\n");
+    let out = fixture.php_with(
+        Ext::Map(&map, 4),
+        &["-d", "ptest.mutate=1", "-d", "ptest.hits_file=hits"],
+        &[XDEBUG_OFF],
+        "run.php",
+    );
+    assert_eq!(fs::read(existing).unwrap(), b"previous records");
+    assert!(!out.stdout.contains("ran"), "{out:?}");
+    assert_ne!(out.code, Some(0), "{out:?}");
+}
+
+#[test]
 fn an_unavailable_mutation_record_store_stops_before_the_script() {
     let (fixture, map) = fixture_with_b();
     script(&fixture, "echo 'ran';\n");

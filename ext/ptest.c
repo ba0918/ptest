@@ -3101,7 +3101,8 @@ static zend_string *ptest_map_hits(const char *path)
 	zend_string *hits;
 	int fd;
 
-	fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	/* Each worker gets a fresh path. Never truncate another worker's mapped records on a collision. */
+	fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
 	if (fd < 0) {
 		return NULL;
 	}
