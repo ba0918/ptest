@@ -50,6 +50,25 @@ fn assert_loops_belong_to_the_test_that_left_them(setup: &dyn Fn(&Project)) {
 }
 
 #[test]
+fn error_reporting_changed_by_a_cycle_destructor_is_restored_before_the_next_test() {
+    let project = Project::new().tests(
+        "A",
+        "final class Loop {\n\
+           public function __construct() { $this->self = $this; }\n\
+           public Loop $self;\n\
+           public function __destruct() { error_reporting(0); }\n\
+         }\n\
+         #[Test] function leaves(): void { new Loop(); assert_true(true); }\n\
+         #[Test] function next(): void { trigger_error('visible', E_USER_WARNING); assert_true(true); }\n",
+    );
+
+    let (lines, code) = project.jsonl(&["--verbose", "--workers", "1"]);
+
+    assert_eq!(kinds(test_line(&lines, "T\\A\\next")), vec!["warning"]);
+    assert_eq!(code, Some(1));
+}
+
+#[test]
 fn destructor_of_an_object_pointing_to_itself_belongs_to_the_test_that_left_it() {
     assert_loops_belong_to_the_test_that_left_them(&|_| {});
 }

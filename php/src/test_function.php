@@ -699,6 +699,8 @@ final class TestFunction
             // ワーカーを作り直すので、回収を省いたテストがあれば、ここで回収する
             $problems[] = self::unfinished();
         }
+        // 回収やハンドラの解放で動いたデストラクタが設定を変えることもある。
+        error_reporting($reporting);
         return [$problems, $handler];
     }
 
