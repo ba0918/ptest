@@ -55,13 +55,25 @@ impl Failed {
         known: &[String],
     ) {
         for (function, labels) in cases {
+            if self.ids.is_empty() {
+                break;
+            }
+            let prefix = format!("{function}[");
             let labels: HashSet<&str> = labels.iter().map(String::as_str).collect();
-            self.ids.retain(|id| {
-                id.strip_prefix(function.as_str())
-                    .and_then(|rest| rest.strip_prefix('['))
-                    .and_then(|rest| rest.strip_suffix(']'))
-                    .is_none_or(|label| labels.contains(label))
-            });
+            let obsolete: Vec<_> = self
+                .ids
+                .range(prefix.clone()..)
+                .take_while(|id| id.starts_with(&prefix))
+                .filter(|id| {
+                    id[prefix.len()..]
+                        .strip_suffix(']')
+                        .is_some_and(|label| !labels.contains(label))
+                })
+                .cloned()
+                .collect();
+            for id in obsolete {
+                self.ids.remove(&id);
+            }
         }
         for (id, failed) in results {
             // 組の結果が出たなら、組を作れた(`#[CasesFrom]` のデータの準備の失敗は、組を含まない ID で記録する)
@@ -134,6 +146,19 @@ fn decode(text: &str) -> Option<Failed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_obsolete_labels_of_the_reported_function_are_removed() {
+        let mut failed = Failed::default();
+        let known = ["T\\a".to_owned(), "T\\ab".to_owned()];
+        failed.update(
+            [("T\\a[x]", true), ("T\\a[x][y]", true), ("T\\ab[x]", true)],
+            &[],
+            &known,
+        );
+        failed.update([], &[("T\\a".into(), vec!["x][y".into()])], &known);
+        assert_eq!(failed.ids().collect::<Vec<_>>(), ["T\\a[x][y]", "T\\ab[x]"]);
+    }
 
     #[test]
     fn recorded_ids_are_read_back() {
