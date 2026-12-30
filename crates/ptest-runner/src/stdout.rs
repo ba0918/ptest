@@ -155,7 +155,15 @@ impl Splitter {
         self.skipping = 0;
         match self.finished.pop_front() {
             Some(output) => output,
-            None => self.current.take().map(Limited::finish).unwrap_or_default(),
+            None => {
+                let Some(mut current) = self.current.take() else {
+                    return Vec::new();
+                };
+                // fork した子が終了しても親のパイプは閉じない。区切りにならなかった末尾もこの子の出力。
+                current.push(&self.pending);
+                self.pending.clear();
+                current.finish()
+            }
         }
     }
 
@@ -497,6 +505,19 @@ mod tests {
         assert_eq!(finished.take_unfinished(), b"all");
         assert_eq!(started.take_unfinished(), b"partial");
         assert_eq!(outside.take_unfinished(), b"");
+    }
+
+    #[test]
+    fn unfinished_output_keeps_a_partial_separator_without_waiting_for_pipe_close() {
+        let mut splitter = Splitter::new(NONCE);
+        feed_all(&mut splitter, &[&separator("start"), b"last\0pt"]);
+        assert_eq!(splitter.take_unfinished(), b"last\0pt");
+        let outside = feed_all(
+            &mut splitter,
+            &[&separator("start"), b"next", &separator("end")],
+        );
+        assert!(outside.is_empty());
+        assert_eq!(splitter.take_finished().unwrap(), b"next");
     }
 
     #[test]
