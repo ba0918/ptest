@@ -4,6 +4,8 @@
 //! 呼ぶ。パスは、リポジトリのルート(`git rev-parse --show-toplevel`)を基準にして絶対パスにする。
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,11 +53,7 @@ pub fn changes(root: &Path, commit: &str) -> Result<HashMap<PathBuf, Changed>, P
             p.message
         ))
     })?;
-    let top = PathBuf::from(
-        String::from_utf8_lossy(&top)
-            .trim_end_matches('\n')
-            .to_owned(),
-    );
+    let top = PathBuf::from(OsStr::from_bytes(top.strip_suffix(b"\n").unwrap_or(&top)));
     let spec = format!("{commit}^{{commit}}");
     let hash = git(
         root,
@@ -108,7 +106,7 @@ pub fn changes(root: &Path, commit: &str) -> Result<HashMap<PathBuf, Changed>, P
     }
     let untracked = git(&top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
     for path in untracked.split(|&b| b == 0).filter(|p| !p.is_empty()) {
-        let absolute = top.join(String::from_utf8_lossy(path).as_ref());
+        let absolute = top.join(OsStr::from_bytes(path));
         let key = std::fs::canonicalize(&absolute).unwrap_or(absolute);
         changes.insert(key, Changed::All);
     }
@@ -127,8 +125,8 @@ enum Position {
 /// `git diff --unified=0` の出力から、ファイル(リポジトリのルートからの相対パス)ごとの位置を読む。
 /// 消したファイル(`+++ /dev/null`)は含めない。`@@` の行の後ろの、消した行と足した行は、その行が示す行数だけ
 /// 読み飛ばす(`++` や `--` で始まる行を足すか消すと、ファイルの見出しと同じ形になるため)。
-fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
-    let mut files: Vec<(String, Vec<Position>)> = Vec::new();
+fn parse_diff(diff: &[u8]) -> Vec<(PathBuf, Vec<Position>)> {
+    let mut files: Vec<(PathBuf, Vec<Position>)> = Vec::new();
     let mut current: Option<usize> = None;
     // 読み残している、消した行と足した行の数
     let (mut old_left, mut new_left) = (0u32, 0u32);
@@ -151,8 +149,8 @@ fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
             } else {
                 // 空白を含むパスの後ろには git が区切りのタブを付ける。
                 let path = unquote(path.strip_suffix(b"\t").unwrap_or(path));
-                let path = path.strip_prefix("b/").map_or(path.clone(), str::to_owned);
-                files.push((path, Vec::new()));
+                let path = OsStr::from_bytes(path.strip_prefix(b"b/").unwrap_or(&path));
+                files.push((PathBuf::from(path), Vec::new()));
                 Some(files.len() - 1)
             };
             continue;
@@ -185,9 +183,9 @@ fn parse_diff(diff: &[u8]) -> Vec<(String, Vec<Position>)> {
 }
 
 /// git が `"` で囲んで書いたパス(制御文字などを含むもの)を元に戻す。囲んでいなければそのまま。
-fn unquote(path: &[u8]) -> String {
+fn unquote(path: &[u8]) -> Vec<u8> {
     let Some(inner) = path.strip_prefix(b"\"").and_then(|p| p.strip_suffix(b"\"")) else {
-        return String::from_utf8_lossy(path).into_owned();
+        return path.to_vec();
     };
     let mut out = Vec::new();
     let mut iter = inner.iter().copied().peekable();
@@ -197,6 +195,11 @@ fn unquote(path: &[u8]) -> String {
             continue;
         }
         match iter.next() {
+            Some(b'a') => out.push(7),
+            Some(b'b') => out.push(8),
+            Some(b'v') => out.push(11),
+            Some(b'f') => out.push(12),
+            Some(b'r') => out.push(b'\r'),
             Some(b'n') => out.push(b'\n'),
             Some(b't') => out.push(b'\t'),
             Some(b'"') => out.push(b'"'),
@@ -215,7 +218,7 @@ fn unquote(path: &[u8]) -> String {
             None => {}
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
@@ -223,12 +226,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changes_preserve_path_bytes_for_tracked_and_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo\n");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-q"]).unwrap();
+        let tracked = root.join(OsStr::from_bytes(b"one\r\xfe.php"));
+        let other = root.join(OsStr::from_bytes(b"two\xff.php"));
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-qm",
+                "base",
+            ],
+        )
+        .unwrap();
+        std::fs::write(&tracked, "new\n").unwrap();
+        git(&root, &["add", "."]).unwrap();
+        std::fs::write(&other, "new\n").unwrap();
+        let files = changes(&root, "HEAD").unwrap();
+        assert_eq!(files.get(&tracked), Some(&Changed::Lines(vec![1])));
+        assert_eq!(files.get(&other), Some(&Changed::All));
+    }
+
+    #[test]
+    fn git_control_character_escapes_keep_the_original_file_name() {
+        assert_eq!(
+            unquote(br#""b/\a\b\v\f\r.php""#),
+            b"b/\x07\x08\x0b\x0c\r.php"
+        );
+    }
+
+    #[test]
     fn hunks_give_the_lines_of_the_current_file_and_deletions_give_their_position() {
         let diff = b"diff --git a/src/a.php b/src/a.php\n--- a/src/a.php\n+++ b/src/a.php\n@@ -3 +3 @@\n-x\n+y\n@@ -8 +7,0 @@\n-z\n@@ -10,0 +10,2 @@\n+p\n+q\ndiff --git a/gone.php b/gone.php\n--- a/gone.php\n+++ /dev/null\n@@ -1 +0,0 @@\n-r\n";
         assert_eq!(
             parse_diff(diff),
             vec![(
-                "src/a.php".to_owned(),
+                PathBuf::from("src/a.php"),
                 vec![
                     Position::Lines(3, 1),
                     Position::Deleted(7),
@@ -245,7 +287,7 @@ mod tests {
         assert_eq!(
             parse_diff(diff),
             vec![(
-                "src/a.php".to_owned(),
+                PathBuf::from("src/a.php"),
                 vec![
                     Position::Lines(4, 1),
                     Position::Lines(7, 1),
@@ -257,7 +299,10 @@ mod tests {
 
     #[test]
     fn quoted_paths_are_read_back() {
-        assert_eq!(unquote(b"\"b/a\\tb\\303\\251.php\""), "b/a\tbé.php");
-        assert_eq!(unquote(b"b/plain.php"), "b/plain.php");
+        assert_eq!(
+            unquote(b"\"b/a\\tb\\303\\251.php\""),
+            "b/a\tbé.php".as_bytes()
+        );
+        assert_eq!(unquote(b"b/plain.php"), b"b/plain.php");
     }
 }
