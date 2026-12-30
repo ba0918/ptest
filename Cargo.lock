@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "ptest"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "mimalloc",
  "php-lexer",
@@ -382,7 +382,7 @@ dependencies = [
 
 [[package]]
 name = "ptest-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "php-ast",
  "php-lexer",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "ptest-runner"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ptest-core",
  "rustix",
