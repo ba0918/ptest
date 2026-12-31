@@ -3,12 +3,12 @@
 # inside it.
 
 # php-fpm, for the tests that send requests to it. The cli image has no php-fpm, and the fpm image has no php-cgi,
-# which another test runs. The same release as the cli image below (8.5.13-fpm-trixie), on the same Debian.
-FROM php:8.5-fpm@sha256:d553ecd923f2c205b416b0823015d9dc1553ac6f45cc9eda534eccb5fa7fd1d9 AS fpm
+# which another test runs. The same release as the cli image below (8.5.14-fpm-trixie), on the same Debian.
+FROM php:8.5-fpm@sha256:e4a0ce80fc551507e3cd4181d23bb29f6fcc7dd1e03421126abe57a5603320a2 AS fpm
 
-# php:8.5-cli (8.5.13-cli-trixie). The digest is the multi-platform index, so the same line works on both CPUs.
+# php:8.5-cli (8.5.14-cli-trixie). The digest is the multi-platform index, so the same line works on both CPUs.
 # Dependabot keeps this image within PHP 8.5 (.github/dependabot.yml): the job checks the lowest supported php.
-FROM php:8.5-cli@sha256:e33c9c494e41d56e18c4e9609b98dbdeac68682916cd7d2917582492a6e15618
+FROM php:8.5-cli@sha256:71fd4f9b2dfdc0d9398a8f5ee2318c71d94cbc5c21c4bb5f74e1d5e38732a807
 
 # The tests fork workers with pcntl, run git for --since, and send signals with kill (procps).
 # musl-tools has the C compiler for the musl target (CC_* below).
