@@ -3,11 +3,11 @@
 
 # php-fpm, for the tests that send requests to it. The cli image has no php-fpm, and the fpm image has no php-cgi,
 # which another test runs. The same release as the cli image below (8.6.0-fpm-trixie, thread-safe), on the same Debian.
-FROM php:8.6-fpm@sha256:df9ead21fc3a43c80587a5461db3b859b0f6e3effe5da33a22fc762d5d8a4364 AS fpm
+FROM php:8.6-fpm@sha256:cc26e15a96c62e9851b836c8f4ebf275092f6c0ae7205b0b768dbb281396b7e7 AS fpm
 
 # php:8.6-cli (8.6.0-cli-trixie, thread-safe from PHP 8.6 on). The digest is the multi-platform index, so the same
 # line works on both CPUs.
-FROM php:8.6-cli@sha256:9bc69093cdff73d2dcf12bc34f4c308b8496a27dc3e6a4d0c332877289c6bf13
+FROM php:8.6-cli@sha256:a0db6ef9e38b73a8f87ea30c1797bbb7425f4213488c98d43a25d989916b0a50
 
 # The tests fork workers with pcntl, run git for --since, and send signals with kill (procps).
 # musl-tools has the C compiler for the musl target (CC_* below).
